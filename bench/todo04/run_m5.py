@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""M5 ledger runner (TODO-28e, plan §19): MG-H bytecode vs the M2 AOT backends.
+
+Per workload, builds and times (min of N runs, per-rep wall normalized by REPS):
+  - magnolia -b    MG-H bytecode engine (the M5 target)
+  - magnolia --c   codegen-c AOT bundle, gcc -O2 (M2 backend #1)
+  - magnolia --go  the EXISTING lib/codegen-go.oak v2 Go-file builder:
+                   `magnolia build --entry W.oak --output W.go --go` then
+                   `go build` the emitted module (M2 backend #2)
+
+Differential oracle: every column must print the same checksum line, else the
+row is marked MISMATCH. Gate: -b <= min(--c, --go) per workload.
+
+Usage: python3 bench/todo04/run_m5.py [--runs 3] [--filter sieve] [--skip-go]
+Env: MAGNOLIA_BIN, GO_CMD, GOROOT (defaults match the sandbox provisioning).
+"""
+
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(os.path.dirname(HERE))
+MAGNOLIA = os.environ.get("MAGNOLIA_BIN", "/tmp/ref/magnolia")
+GO_CMD = os.environ.get("GO_CMD", "go")
+GOROOT = os.environ.get("GOROOT", "")
+
+WORKLOADS = ["fib", "fib35", "arith", "sieve", "records", "pipe",
+             "computefuse", "particles_soa", "lru", "stride_jit"]
+
+BUILD_TMP = "/tmp/m5_ledger"
+
+
+def sh(cmd, cwd=None, env=None):
+    return subprocess.run(cmd, shell=True, capture_output=True, text=True,
+                          cwd=cwd, env=env)
+
+
+def go_env():
+    e = dict(os.environ)
+    if GOROOT:
+        e["GOROOT"] = GOROOT
+        e["PATH"] = os.path.join(GOROOT, "bin") + ":" + e.get("PATH", "")
+    e.setdefault("GOPROXY", "direct")
+    e.setdefault("GOSUMDB", "off")
+    return e
+
+
+def reps_of(w):
+    f = os.path.join(HERE, "oak", w + ".oak")
+    m = re.search(r"REPS=(\d+)", open(f).read())
+    return int(m.group(1)) if m else 1
+
+
+def run_once(w):
+    """Run all three variants once. Returns dict kind -> (checksum, seconds)."""
+    res = {}
+    oak = os.path.join(HERE, "oak", w + ".oak")
+
+    # -b
+    t0 = time.perf_counter()
+    r = subprocess.run([MAGNOLIA, "-b", oak], capture_output=True, text=True)
+    dt = (time.perf_counter() - t0) / reps_of(w)
+    if r.returncode != 0:
+        raise RuntimeError(f"-b/{w} rc={r.returncode}: {r.stderr[:300]}")
+    m = re.search(r"(\w+)=(-?\d+)", r.stdout)
+    if not m:
+        raise RuntimeError(f"-b/{w}: no checksum in {r.stdout!r}")
+    res["magnolia-b"] = (m.group(0), dt)
+
+    # --c
+    csrc = os.path.join(BUILD_TMP, w + ".c")
+    cbin = os.path.join(BUILD_TMP, w + "_c")
+    r = sh(f'"{MAGNOLIA}" build --entry "{oak}" --output "{csrc}" --c')
+    if r.returncode != 0:
+        raise RuntimeError(f"--c/{w} transpile failed: {r.stderr[-300:]}")
+    r = sh(f'gcc -O2 -w -o "{cbin}" "{csrc}" -lm')
+    if r.returncode != 0:
+        raise RuntimeError(f"--c/{w} gcc failed: {r.stderr[-300:]}")
+    t0 = time.perf_counter()
+    r = subprocess.run([cbin], capture_output=True, text=True)
+    dt = (time.perf_counter() - t0) / reps_of(w)
+    m = re.search(r"(\w+)=(-?\d+)", r.stdout)
+    if not m:
+        raise RuntimeError(f"--c/{w}: no checksum in {r.stdout!r}")
+    res["magnolia-c"] = (m.group(0), dt)
+
+    # --go (existing lib/codegen-go.oak v2 tooling)
+    gsrc = os.path.join(BUILD_TMP, w + ".go")
+    gbin = os.path.join(BUILD_TMP, w + "_go")
+    r = sh(f'"{MAGNOLIA}" build --entry "{oak}" --output "{gsrc}" --go')
+    if r.returncode != 0:
+        raise RuntimeError(f"--go/{w} transpile failed: {r.stderr[-300:]}")
+    gdir = os.path.dirname(gsrc)
+    gname = os.path.basename(gsrc)
+    r = sh(f'"{GO_CMD}" build -o "{gbin}" "{gname}"', cwd=gdir, env=go_env())
+    if r.returncode != 0:
+        raise RuntimeError(f"--go/{w} go build failed: {r.stderr[-300:]}")
+    t0 = time.perf_counter()
+    r = subprocess.run([gbin], capture_output=True, text=True)
+    dt = (time.perf_counter() - t0) / reps_of(w)
+    m = re.search(r"(\w+)=(-?\d+)", r.stdout)
+    if not m:
+        raise RuntimeError(f"--go/{w}: no checksum in {r.stdout!r}")
+    res["magnolia-go"] = (m.group(0), dt)
+
+    return res
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--runs", type=int, default=3)
+    ap.add_argument("--filter", default="")
+    ap.add_argument("--skip-go", action="store_true",
+                    help="drop the --go column (go toolchain unavailable)")
+    args = ap.parse_args()
+
+    os.makedirs(BUILD_TMP, exist_ok=True)
+    workloads = [w for w in WORKLOADS if args.filter in w]
+    kinds = ["magnolia-b", "magnolia-c"]
+    if not args.skip_go:
+        if not shutil.which(GO_CMD, path=go_env().get("PATH")) and GOROOT:
+            print(f"go toolchain not found (GO_CMD={GO_CMD}): skipping --go column")
+        else:
+            kinds.append("magnolia-go")
+
+    rows = []
+    for w in workloads:
+        entry = {"workload": w}
+        checksums = set()
+        try:
+            for kind in kinds:
+                best, csum = None, None
+                for _ in range(args.runs):
+                    csum, dt = run_once(w)[kind]
+                    if best is None or dt < best:
+                        best = dt
+                entry[kind] = best
+                checksums.add(csum)
+        except RuntimeError as e:
+            print(f"{w}: FAILED ({e})")
+            entry["failed"] = str(e)
+        for kind in ("magnolia-b", "magnolia-c", "magnolia-go"):
+            entry.setdefault(kind, None)
+        entry["oracle_ok"] = len(checksums) == 1 and len(checksums) > 0
+        entry["checksum"] = sorted(checksums)[0] if checksums else "?"
+        rows.append(entry)
+
+    print()
+    cols = [k for k in ("magnolia-b", "magnolia-c", "magnolia-go")
+            if any(e.get(k) is not None for e in rows)]
+    hdr = f"{'workload':<14} {'checksum':<24} " + " ".join(f"{k:>14}" for k in cols) + "  oracle  M5 gate"
+    print(hdr)
+    print("-" * len(hdr))
+    csv_lines = ["workload,checksum," + ",".join(cols) + ",oracle_ok"]
+    for e in rows:
+        cells = []
+        for k in cols:
+            v = e.get(k)
+            cells.append(f"{v*1e6:>13.0f}us" if v is not None else f"{'FAIL':>14}")
+        target = e.get("magnolia-b")
+        beat = None
+        if target is not None:
+            others = [e[k] for k in ("magnolia-c", "magnolia-go") if e.get(k) is not None]
+            beat = all(target <= o for o in others) if others else None
+        gate = "?" if beat is None else ("PASS" if beat else "gap")
+        oks = "OK" if e["oracle_ok"] else "MISMATCH"
+        print(f"{e['workload']:<14} {e['checksum']:<24} " + " ".join(cells) +
+              f"  {oks:>6}  {gate}")
+        csv_lines.append(e["workload"] + "," + e["checksum"] + "," +
+                         ",".join(f"{e[k]:.4f}" if e.get(k) is not None else "" for k in cols) +
+                         "," + str(e["oracle_ok"]))
+
+    out = os.path.join(HERE, "results_m5.csv")
+    with open(out, "w") as f:
+        f.write("\n".join(csv_lines) + "\n")
+    print(f"\nresults written to {out}")
+
+
+if __name__ == "__main__":
+    main()

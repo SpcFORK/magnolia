@@ -58,6 +58,9 @@ Every item maps 1-to-1 to its governing design section (`§X.Y`) and carries an 
 - [x] **TODO-19 (`-> §10.2`)**: Implement **`lib/compute.oak`** unifying fused pure HOF pipelines (`map` / `filter` / `reduce` / `dotProduct` / `softmax` from `lib/ai.oak`) with automatic **GLSL/HLSL/SPIR-V & OpenCL/CUDA kernel generation** (`lib/gui-shader-codegen.oak` + `lib/gpus.oak`) and multi-core CPU chunked fallback. *(landed: tagged expression IR with fusion (map/filter collapse + same-sweep reduce), OpenCL C / CUDA C / GLSL 430 / HLSL 5.0 kernel generation, full OpenCL launch lifecycle via lib/gpus.oak FFI with transparent CPU fallback, go()-worker chunked CPU execution with deterministic worker-ordered partials; SPIR-V emission deferred to external tooling — commits 158ebf4 + core)*
 - [x] **TODO-20 (`-> §11.2`)**: Run full regression tests, differential oracle checks across all engines/targets, and record live head-to-head benchmark numbers (Goose vs. C++ vs. Baseline Magnolia vs. Magnolia-Hyper) in §11. *(landed: micro-bench allocs/op gate re-run — zero regressions vs §11.2.1 (8/10/646/15 bytecode allocs intact); 7-workload cross-language differential oracle incl. new `computefuse` + `fib35` workloads (`bench/todo04/results.csv`, oracle OK ×7; oak workloads reconstructed from committed cpp sources, all 6 original checksums reproduced); `bench/todo20/oracle.sh` interpreter/web/C/Go target oracle 6/6; §11.3 head-to-head filled incl. `--c` column — fib35 `--c` 647 ms (4× over `-b`), records near-cpp parity, pipe transpiles; three `--c` gaps surfaced as the M2 C-backend worklist (sieve element-store, lru `<<` rebound-list push, go()/chan runtime); goose column auto-skips when compiler absent — commit series 74df5b5..)*
 
+### Phase F — Milestone M5: MG-H bytecode faster than the M2 AOT backends
+- [ ] **TODO-28 (`-> §19, M5`)**: Make **MG-H bytecode (`-b`) quicker than the M2 solutions** — the AOT backends (`--c`, the existing Go-file builder `lib/codegen-go.oak` v2 + `lib/ast-go.oak` via `build --go`, and `codegen-native`) — on the full §6.3 workload ledger with oracle parity intact. Post-TODO-27 the AOT column wins every workload 2–50× (§19 gap table); M5 closes it VM-side: expanded superinstruction coverage, unboxed int-array element traffic, record hidden-class/IC offset caching, and frame pooling below the 8–10 allocs/op floor, gated by a `bench/todo04/run_bench.py` ledger that gains a `--go` column driven by the existing `lib/codegen-go.oak` tooling (no new Go-file build tooling needed — it already ships in `lib/`).
+
 ---
 
 ## §1. Executive Thesis & The Speed Equation
@@ -1008,3 +1011,68 @@ Validation: 14-probe C ladder 14/14 byte-parity with `-n`; rest1–5
 green; sj1/sj2/t0/dce1/sd3 probes unchanged; oracle 6/6; `go test
 ./...` green; all 10 `--c` workloads exact (lru 14968, stride 125035100
 incl. the TODO-26 lowering contract compileNs=0).
+
+## §19. Milestone M5 — MG-H bytecode (`-b`) quicker than the M2 solutions (TODO-28, planned)
+
+The M2 milestone shipped the AOT backends (`--c`, `--go`, native). The
+existing build suite already carries the Go-file building tools —
+`lib/codegen-go.oak` (v2: Oak AST → Go 1.18+ with MIR-typed
+monomorphized `func(int64) int64` companions, `lib/ast-go.oak`,
+`lib/build.oak renderGoBundle` via `magnolia build --go`) — so M5 needs
+**no new transpiler tooling**: the gate compiles the workloads through
+the shipped `--go` path and times real `go build` binaries.
+
+### The gap (post-TODO-27 ledger, min-of-3, this box)
+
+| workload | `-b` MG-H | `--c` M2 | gap | `--go` M2 |
+| :--- | ---: | ---: | ---: | ---: |
+| fib35 | 2,572 ms | 630 ms | 4.1× | tbd |
+| arith | 10,385 ms | 1,183 ms | 8.8× | tbd |
+| sieve | 3,754 ms | 802 ms | 4.7× | tbd |
+| records | 583 ms | ~321 ms | 1.8× | tbd |
+| pipe | 676 ms | 193 ms | 3.5× | tbd |
+| computefuse | 370 ms | 56 ms | 6.6× | tbd |
+| particles_soa | 249 ms | 22 ms | 11.3× | tbd |
+| lru | 3,280 ms | 1,683 ms | 1.95× | tbd |
+| stride_jit | 1,405 ms | 122 ms | 11.5× | tbd |
+
+**Gate: `-b` wall ≤ the fastest M2 backend wall per workload**, oracle
+parity on all engines, micro-bench allocs/op floors not regressed
+(§11.2.1: 8/10/646/15).
+
+### Sub-TODOs (bytecode VM work, `bytecode.go`)
+
+- **TODO-28a — superinstruction coverage wave 2.** `opLtLocalJumpTrue`
+  (TODO-10) fuses the compare-match prologue; add the arith-loop
+  counterparts: local+local add (`opAddLocalLocal`), a fused
+  load-const-add-store for `acc +` accumulators, and a fused
+  compare+loop-back (`opLtLocalLoop`) for the
+  `fn gsum(i, acc) if i < n { true -> gsum(i+1, acc+...) }` idiom that
+  drives the fib/arith/sieve/stride inner loops. Build a
+  `-b --trace-dispatch` per-opcode counter FIRST (measure, then spend).
+- **TODO-28b — unboxed list element traffic.** Sieve and
+  particles_soa burn time in per-element `Value` interface boxing.
+  Add an int-tagged list slab (`[]int64` behind the existing list API,
+  promoted by the MIR int lattice TODO-13 already computes) with
+  `opLoadListElemInt` / `opStoreListElemInt` reading the slab without
+  reboxing; the §5.3 SoA-shape proof ports to the VM unchanged.
+- **TODO-28c — record shape/IC offset caching.** lru + records pay a
+  Go map lookup per field access. Extend the TODO-11 inline caches
+  (`opGetPropConst`) with a per-object hidden class: first access
+  interns the key set → field offsets; later hits read an offset array
+  (no map traffic). lru's `slots.(nd).p <- nx` pointer relinks become
+  offset stores.
+- **TODO-28d — frame pooling.** The remaining 8–10 allocs/op floor
+  (§11.2.1) is closure env + `[]Value` args. Pool frames per
+  function shape (reuse the TODO-08 localsSlab across calls of the
+  same `fnNode` when no closure escaped); target ≤2 allocs/op on
+  fib35 + fnCallOverhead.
+- **TODO-28e — M5 ledger runner.** Extend `bench/todo04/run_bench.py`
+  with a `magnolia-go` variant: `magnolia build --entry W.oak --output
+  W.go --go` + `go build -o W_go W.go` (toolchain already provisioned
+  at `/tmp/ref/go_pkg/go`), min-of-3, differential oracle vs the other
+  columns; fold the `--c` column in so M5's gate is one command.
+
+Order of attack: 28e first (measure, don't guess), then 28a (cheap,
+biggest single-loop win), 28b (sieve/particles), 28c (lru/records),
+28d (everything).

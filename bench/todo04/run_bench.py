@@ -7,6 +7,14 @@ Compares, per workload:
   - goose         (aardappel/goose compiled to native C via gcc)
   - c++           (g++ -O3 -march=native)
 
+M5 (TODO-28e, plan §19) adds the Magnolia-vs-Magnolia AOT columns:
+  - magnolia --c  (codegen-c AOT bundle, gcc-compiled — run_m5.sh)
+  - magnolia --go (the EXISTING lib/codegen-go.oak v2 Go-file builder:
+                   build --go, then go build the emitted module)
+Both reuse the same differential-oracle protocol. Use run_m5.py for the
+M5 ledger (-b vs --c vs --go only; the full 4-language matrix stays
+here).
+
 Protocol: build once, run each variant N times, keep the MINIMUM wall time
 (min is the stable statistic on shared machines), and verify that every
 engine prints the same checksum line (differential oracle). Results are
@@ -27,6 +35,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
 MAGNOLIA = os.environ.get("MAGNOLIA_BIN", "/tmp/ref/magnolia")
 GOOSE = os.environ.get("GOOSE_BIN", "/tmp/ref/goose/build/goose")
+# M5 ledger knobs (--go column): the Go toolchain used to compile emitted
+# modules. Defaults match the sandbox provisioning recipe.
+GO_CMD = os.environ.get("GO_CMD", "go")
+GOROOT = os.environ.get("GOROOT", "")
 
 WORKLOADS = ["fib", "arith", "sieve", "lru", "records", "pipe", "computefuse", "particles_soa", "stride_jit"]
 
