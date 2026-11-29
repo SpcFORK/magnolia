@@ -720,3 +720,36 @@ Findings closing §6.3 row #8:
 4. `--c stride_jit` remains transpile-✗ (jit is a host-side module;
    verified pre-existing at HEAD this segment) — documented, not
    forced. 21c ticked.
+
+## §13. TODO-22 — `-b` int32 literal wrap (engine fix, landed 2026-11-26)
+
+The TODO-22 candidate recorded in §12 (finding from 21a) is fixed in
+`bytecode.go`. Root cause: `opConstInt` encodes integer literals as an
+inline **i32 operand**, and `intNode.payload` is `int64` —
+`emitI32(int(n.payload))` silently truncated, so `-b` printed
+`-1640531535` where `-n` prints `2654435761` (wrap + lost sign on
+unary minus).
+
+Fix (additive, no bytecode-format break — `.mgb` stays version 2,
+loader-only):
+- `constInt64` constant-pool kind (stored as its decimal string, like
+  `constFloat`) + deduplicated `addInt64` helper.
+- New `opConstInt64` (opcode 63, `CONST_INT64`): u16 pool index, VM
+  pushes `makeIntValue(pool.i)`.
+- `intNode` emission: in-i32-range literals keep the compact inline
+  `opConstInt` (zero overhead on existing code); out-of-range literals
+  route through the pool.
+- `matchLtLocalImmTrue` (fused `local < imm` superinstruction, whose
+  immediate is i32) now rejects out-of-i32-range literals so those
+  comparisons take the generic path.
+- Deserializer + disassembler handle `constInt64` for round-trip parity.
+
+Validation: `-n` = `-b` byte-parity on the wrap probe (2654435761,
++small/×65537 arithmetic, unary minus), on the boundary ladder
+(`±2147483647/8/9`, `4294967296`, `5000000000`, duplicate big literal
+dedup), and on a big-bound loop exercising the fused-lt guard fallback;
+`go test ./...` green; differential oracle 6/6; all 10 oak bench
+workloads exact on `-b` (fib 503283 … stride_jit 125035100). The
+int32-safe-multiplier workaround in `stride_jit` (§12 finding) can now
+be retired in a future workload revision — left as-is here to keep
+checksums stable across engines and languages.

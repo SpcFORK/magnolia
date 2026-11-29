@@ -102,6 +102,11 @@ const (
 	// key *StringValue per access (zero alloc) and skips the key pop.
 	opGetPropConst opcode = 61 // pop obj; push obj.<name>
 	opSetPropConst opcode = 62 // pop val, pop obj; obj.<name> = val; push val
+
+	// opConstInt64 pushes an int64 literal via the constant pool (TODO-22):
+	// opConstInt's i32 operand wraps literals >= 2^31, so out-of-i32-range
+	// integer literals go through a constInt64 pool entry instead.
+	opConstInt64 opcode = 63 // u16 constant pool index (constInt64)
 )
 
 var opcodeNames = [...]string{
@@ -124,6 +129,7 @@ var opcodeNames = [...]string{
 	"HOF_MAP", "HOF_FILTER", "HOF_EACH", "HOF_REDUCE",
 	"LT_LOCAL_JUMP_TRUE",
 	"GET_PROP_CONST", "SET_PROP_CONST",
+	"CONST_INT64",
 }
 
 // ---------------------------------------------------------------------------
@@ -136,12 +142,14 @@ const (
 	constString constKind = 0
 	constAtom   constKind = 1
 	constFloat  constKind = 2
+	constInt64  constKind = 3
 )
 
 type constEntry struct {
 	kind constKind
 	str  string  // for constString and constAtom
 	f    float64 // for constFloat
+	i    int64   // for constInt64
 }
 
 // ---------------------------------------------------------------------------
@@ -314,6 +322,12 @@ func deserializeConstantPool(data []byte) ([]constEntry, error) {
 				return nil, fmt.Errorf("mgb: bad float constant %q: %w", raw, err)
 			}
 			entries = append(entries, constEntry{kind: kind, f: f})
+		case constInt64:
+			v, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil {
+				return nil, fmt.Errorf("mgb: bad int64 constant %q: %w", raw, err)
+			}
+			entries = append(entries, constEntry{kind: kind, i: v})
 		default:
 			return nil, fmt.Errorf("mgb: unknown constant kind %d", kind)
 		}
@@ -532,6 +546,17 @@ func (co *compiler) addFloat(v float64) int {
 	return idx
 }
 
+func (co *compiler) addInt64(v int64) int {
+	for i, c := range co.constants {
+		if c.kind == constInt64 && c.i == v {
+			return i
+		}
+	}
+	idx := len(co.constants)
+	co.constants = append(co.constants, constEntry{kind: constInt64, i: v})
+	return idx
+}
+
 // --- Local variable tracking ---
 
 func (co *compiler) resolveLocal(name string) int {
@@ -636,8 +661,17 @@ func (co *compiler) compileNodeTail(node astNode, isTail bool) {
 		}
 
 	case intNode:
-		co.emitOp(opConstInt)
-		co.emitI32(int(n.payload))
+		// TODO-22: opConstInt's operand is i32; literals outside that range
+		// wrapped (e.g. 2654435761 -> -1640531535). Route out-of-range
+		// literals through a 64-bit pool constant instead.
+		if n.payload >= math.MinInt32 && n.payload <= math.MaxInt32 {
+			co.emitOp(opConstInt)
+			co.emitI32(int(n.payload))
+		} else {
+			idx := co.addInt64(n.payload)
+			co.emitOp(opConstInt64)
+			co.emitU16(idx)
+		}
 
 	case floatNode:
 		idx := co.addFloat(n.payload)
@@ -1057,6 +1091,11 @@ func (co *compiler) matchLtLocalImmTrue(n ifExprNode) (int, int64, bool) {
 	if !ok {
 		return 0, 0, false
 	}
+	// the fused op stores the immediate as i32; out-of-range comparisons
+	// must take the generic path (opConstInt64) or they wrap (TODO-22)
+	if lit.payload < math.MinInt32 || lit.payload > math.MaxInt32 {
+		return 0, 0, false
+	}
 	if len(n.branches) == 0 {
 		return 0, 0, false
 	}
@@ -1432,9 +1471,11 @@ func disassemble(chunk *bytecodeChunk) string {
 			v := int(bc[i+1]) | int(bc[i+2])<<8 | int(bc[i+3])<<16 | int(bc[i+4])<<24
 			fmt.Fprintf(&sb, " %d", v)
 			advance = 5
-		case opConstFloat, opConstStr, opConstAtom:
+		case opConstFloat, opConstStr, opConstAtom, opConstInt64:
 			v := int(bc[i+1]) | int(bc[i+2])<<8
-			if op == opConstStr && v < len(chunk.constants) {
+			if op == opConstInt64 && v < len(chunk.constants) {
+				fmt.Fprintf(&sb, " #%d (%d)", v, chunk.constants[v].i)
+			} else if op == opConstStr && v < len(chunk.constants) {
 				fmt.Fprintf(&sb, " #%d (%q)", v, chunk.constants[v].str)
 			} else if op == opConstAtom && v < len(chunk.constants) {
 				fmt.Fprintf(&sb, " #%d (:%s)", v, chunk.constants[v].str)
@@ -2194,6 +2235,10 @@ func (vm *VM) run() (Value, *runtimeError) {
 		case opConstInt:
 			v := vm.fetchI32()
 			vm.push(makeIntValue(int64(v)))
+
+		case opConstInt64:
+			idx := vm.fetchU16()
+			vm.push(makeIntValue(vm.chunk.constants[idx].i))
 
 		case opConstFloat:
 			idx := vm.fetchU16()
