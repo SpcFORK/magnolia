@@ -787,3 +787,38 @@ envelope `keys()` = 2, list-valued messages); string-repr probes
 (atoms, nested containers, quoted strings, null) byte-parity;
 `go test ./...` green; oracle 6/6; all 9 `--c` workloads exact
 (particles_soa still fires SoA, `201088676`).
+
+## §15. TODO-24 — bulk JIT bridge: `spec.call_many` (landed 2026-11-26)
+
+The §12.3 ledger finding #2 conclusion — per-element JIT specialization
+loses on `-b` because the bridge is paid per element, and "flips
+positive only with a bulk/vector call API" — is implemented:
+
+- Host: `___runtime_jit_call_many(addr, list)` (runtime_jit.go) — one
+  BUILTIN dispatch, then a tight Go loop calling the function pointer
+  once per element via `oakSyscallN`, building the result list
+  in-process. Integer machine-word elements; error objects on bad
+  addr/element types (same jitErr convention); empty list → empty list.
+- Oak: `spec.call_many(xs)` added to the descriptor in `lib/jit.oak`
+  alongside `call`/`free`.
+
+Per-element kernel cost of the locked stride kernel (1M elements,
+`T_probe − T_base` with a kernel-free `acc + xs.(i)` baseline probe
+sharing the identical build/index/sum loop shape; checksum parity
+`124958502` on every path and engine):
+
+| path | `-n` | `-b` |
+| :-- | --: | --: |
+| **bulk `spec.call_many(xs)`** | **0.19 µs** | **0.17 µs** |
+| per-element `spec.call(xs.(i))` | 1.27 µs | 1.26 µs |
+| generic oak kernel call | 1.34 µs | 0.27 µs |
+
+Findings:
+1. The bulk bridge is **~7× cheaper per element than `spec.call`** on
+   both engines — the VM round-trip dominated the per-element path.
+2. **Ledger finding #2 flips sign**: on `-b`, native specialization now
+   BEATS the bytecode kernel call per element (~0.17 vs ~0.27 µs,
+   ~1.6×) instead of losing 5×. On `-n` it is ~7× ahead.
+3. The locked `stride_jit` workload is intentionally left on
+   per-element `spec.call` (checksum/provenance stability, §6.3);
+   a future workload revision can adopt `call_many`.

@@ -112,6 +112,43 @@ func (c *Context) oakRuntimeJITCall(args []Value) (Value, *runtimeError) {
 	return IntValue(int64(result)), nil
 }
 
+// oakRuntimeJITCallMany bulk-invokes the native function once per list
+// element inside a single bridge crossing (TODO-24): one BUILTIN dispatch
+// and one result list instead of per-element VM round-trips. Elements
+// must be integers (machine words); the result is a list of int64s.
+func (c *Context) oakRuntimeJITCallMany(args []Value) (Value, *runtimeError) {
+	if !oakJITCallSupported {
+		return jitErr("___runtime_jit_call_many requires a cgo Linux or Windows build"), nil
+	}
+	if len(args) != 2 {
+		return jitErr("___runtime_jit_call_many requires 2 arguments (address, list of integers)"), nil
+	}
+	addr, ok := args[0].(IntValue)
+	if !ok || int64(addr) <= 0 {
+		return jitErr("___runtime_jit_call_many address must be a positive integer"), nil
+	}
+	jitRegionsMu.Lock()
+	_, known := jitRegions[uintptr(addr)]
+	jitRegionsMu.Unlock()
+	if !known {
+		return jitErr("___runtime_jit_call_many address was not produced by ___runtime_jit_compile"), nil
+	}
+	list, ok := args[1].(*ListValue)
+	if !ok {
+		return jitErr("___runtime_jit_call_many second argument must be a list of integers"), nil
+	}
+	out := make(ListValue, 0, len(*list))
+	for _, arg := range *list {
+		iv, ok := arg.(IntValue)
+		if !ok {
+			return jitErr("___runtime_jit_call_many elements must be integers (machine words)"), nil
+		}
+		result, _, _ := oakSyscallN(uintptr(addr), uintptr(int64(iv)))
+		out = append(out, IntValue(int64(result)))
+	}
+	return &out, nil
+}
+
 func (c *Context) oakRuntimeJITFree(args []Value) (Value, *runtimeError) {
 	if len(args) != 1 {
 		return jitErr("___runtime_jit_free requires 1 argument (address)"), nil

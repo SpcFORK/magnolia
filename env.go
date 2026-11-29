@@ -104,6 +104,7 @@ func (c *Context) LoadBuiltins() {
 	// executable-memory bridge for lib/jit.oak runtime value specialization
 	c.LoadFunc("___runtime_jit_compile", c.oakRuntimeJITCompile)
 	c.LoadFunc("___runtime_jit_call", c.oakRuntimeJITCall)
+	c.LoadFunc("___runtime_jit_call_many", c.oakRuntimeJITCallMany)
 	c.LoadFunc("___runtime_jit_free", c.oakRuntimeJITFree)
 	c.LoadFunc("pointer", c.oakPointer) // convert integer or string to a pointer value
 	c.LoadFunc("memread", c.oakMemRead)
