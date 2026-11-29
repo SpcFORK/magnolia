@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -107,6 +108,41 @@ const (
 	// opConstInt's i32 operand wraps literals >= 2^31, so out-of-i32-range
 	// integer literals go through a constInt64 pool entry instead.
 	opConstInt64 opcode = 63 // u16 constant pool index (constInt64)
+
+	// Superinstruction wave 2 (M5 TODO-28a, §19.3): selected by the
+	// --trace-dispatch per-opcode counters (measure, then spend). The
+	// profiles put three unfused patterns far ahead of the plan's guesses:
+	//   - the match-guard prologue DUP;CONST_TRUE;EQ;JUMP_FALSE;POP (~25% of
+	//     arith/sieve/records/lru dispatches — TODO-10 fused only the
+	//     local<imm guard, not the equality guards),
+	//   - LOAD_LOCAL;CONST_INT;SUB/ADD arg updates n-1 / i+1 (~23% fib,
+	//     ~20% arith/pipe),
+	//   - the loop guard LOAD_LOCAL;LOAD_UPVAL_FAST;LT;JUMP_FALSE (`i < n`
+	//     with n a captured var — the plan's local-local opLtLocalLoop never
+	//     fires on this corpus; the measured shape is local-vs-upval).
+	opEqTrueJump opcode = 64 // peek cond; == true → fall through, else jump i32 (cond NOT consumed — stack parity with JUMP_FALSE)
+	// opAddConstLocal / opSubConstLocal fuse `LOAD_LOCAL s; CONST_INT imm;
+	// ADD|SUB` (3 dispatches) into one. Int fast path; vmAdd/vmSub fallback
+	// for non-int locals. Function bodies only (top-level phantom-local
+	// semantics stay on the generic path, mirroring TODO-10).
+	opAddConstLocal opcode = 65 // u16 slot, i32 imm → push locals[slot] + imm
+	opSubConstLocal opcode = 66 // u16 slot, i32 imm → push locals[slot] - imm
+	// opLtLocalUpvalJumpFalse fuses the captured-bound loop guard
+	// `LOAD_LOCAL a; LOAD_UPVAL_FAST d s; LT; JUMP_FALSE` (4 dispatches).
+	// Falls through (cond consumed) when locals[a] < upval(d,s), else jumps.
+	opLtLocalUpvalJumpFalse opcode = 67 // u16 slot, u16 depth, u16 uslot, u16 nameIdx, i32 else-target
+
+	// Wave 2b (still TODO-28a, measured): arith/pipe's `(i * 3) % 1000007`
+	// and the equality twin of TODO-10.
+	opMulConstLocal opcode = 68 // u16 slot, i32 imm → push locals[slot] * imm
+	// opModConst pops the left operand, pushes left % imm (int fast,
+	// vmMod fallback — including the divide-by-zero error reason).
+	opModConst opcode = 69 // i32 imm
+	// opEqLocalConstJumpTrue is the equality twin of opLtLocalJumpTrue:
+	// `LOAD_LOCAL s; CONST_INT imm; EQ; DUP; CONST_TRUE; EQ; JUMP_FALSE; POP`
+	// (8 dispatches) into one. Falls through (cond consumed) when
+	// locals[s] == imm, else jumps i32.
+	opEqLocalConstJumpTrue opcode = 70 // u16 slot, i32 imm, i32 else-target
 )
 
 var opcodeNames = [...]string{
@@ -130,6 +166,13 @@ var opcodeNames = [...]string{
 	"LT_LOCAL_JUMP_TRUE",
 	"GET_PROP_CONST", "SET_PROP_CONST",
 	"CONST_INT64",
+	"EQ_TRUE_JUMP",
+	"ADD_CONST_LOCAL",
+	"SUB_CONST_LOCAL",
+	"LT_LOCAL_UPVAL_JUMP_FALSE",
+	"MUL_CONST_LOCAL",
+	"MOD_CONST",
+	"EQ_LOCAL_CONST_JUMP_TRUE",
 }
 
 // ---------------------------------------------------------------------------
@@ -745,6 +788,36 @@ func (co *compiler) compileNodeTail(node astNode, isTail bool) {
 		// into fnCallNode{fn: f, args: [x, a, b]} at parse time (parse.go),
 		// so a binaryNode carrying pipeArrow can never reach the compiler
 		// from parsed Oak programs.
+		// TODO-28a wave 2: `local ± imm` in expression position (the n-1 /
+		// i+1 recursive-arg updates) — LOAD_LOCAL;CONST_INT;SUB|ADD (3
+		// dispatches) fuse into one op. Out-of-i32 immediates and non-local
+		// lefts stay on the generic path.
+		if co.parentLocals != nil {
+			if id, ok := n.left.(identifierNode); ok {
+				if slot := co.resolveLocal(id.payload); slot >= 0 {
+					if lit, ok2 := n.right.(intNode); ok2 && lit.payload >= math.MinInt32 && lit.payload <= math.MaxInt32 {
+						if n.op == plus {
+							co.emitOp(opAddConstLocal)
+							co.emitU16(slot)
+							co.emitI32(int(lit.payload))
+							return
+						}
+						if n.op == minus {
+							co.emitOp(opSubConstLocal)
+							co.emitU16(slot)
+							co.emitI32(int(lit.payload))
+							return
+						}
+						if n.op == times {
+							co.emitOp(opMulConstLocal)
+							co.emitU16(slot)
+							co.emitI32(int(lit.payload))
+							return
+						}
+					}
+				}
+			}
+		}
 		co.compileNode(n.left)
 		co.compileNode(n.right)
 		switch n.op {
@@ -973,6 +1046,18 @@ func (co *compiler) compileIfTail(n ifExprNode, isTail bool) {
 			co.compileLtLocalImmTrue(n, sl, imm, isTail)
 			return
 		}
+		// TODO-28a wave 2: the captured-bound loop guard `if i < n` (n an
+		// upvalue) drives the gsum/fill/psum loops — 4 dispatches fuse into 1.
+		if sl, dep, usl, nidx, ok := co.matchLtLocalUpvalLoop(n); ok {
+			co.compileLtLocalUpvalLoop(n, sl, dep, usl, nidx, isTail)
+			return
+		}
+		// TODO-28a wave 2b: the equality twin `if local = imm` — the whole
+		// guard including the TODO-10 match prologue fuses into one op.
+		if sl, imm, ok := co.matchEqLocalImmTrue(n); ok {
+			co.compileEqLocalImmTrue(n, sl, imm, isTail)
+			return
+		}
 	}
 	co.compileNode(n.cond)
 	var endJumps []int
@@ -1025,13 +1110,24 @@ func (co *compiler) compileIfTail(n ifExprNode, isTail bool) {
 			// single shared body emitted after all tests.
 			var toBody []int
 			for _, t := range g.targets {
-				co.emitOp(opDup)
-				co.compileNode(t)
-				co.emitOp(opEq)
-				co.emitOp(opJumpFalse)
-				skipOffset := co.offset()
-				co.emitI32(0)
-				groupSkips = append(groupSkips, skipOffset)
+				if bt, isBool := t.(boolNode); isBool && bt.payload {
+					// TODO-28a wave 2: equality-with-true guard. opEqTrueJump
+					// peeks the cond and falls through on match (cond kept on
+					// the stack — identical stack flow to DUP;CONST_TRUE;EQ;
+					// JUMP_FALSE, 4 dispatches become 1).
+					co.emitOp(opEqTrueJump)
+					skipOffset := co.offset()
+					co.emitI32(0)
+					groupSkips = append(groupSkips, skipOffset)
+				} else {
+					co.emitOp(opDup)
+					co.compileNode(t)
+					co.emitOp(opEq)
+					co.emitOp(opJumpFalse)
+					skipOffset := co.offset()
+					co.emitI32(0)
+					groupSkips = append(groupSkips, skipOffset)
+				}
 				// Match: pop condition, jump to shared body
 				co.emitOp(opPop)
 				co.emitOp(opJump)
@@ -1133,6 +1229,148 @@ func (co *compiler) compileLtLocalImmTrue(n ifExprNode, slot int, imm int64, isT
 	} else {
 		// No wildcard: else jumps to an emitted null (no-match parity with
 		// the tree-walker); the match path skips it.
+		co.emitOp(opJump)
+		skipNull := co.offset()
+		co.emitI32(0)
+		co.patchI32(elseSite, co.offset())
+		co.emitOp(opConstNull)
+		co.patchI32(skipNull, co.offset())
+	}
+}
+
+// matchLtLocalUpvalLoop reports the captured-bound loop-guard shape:
+// cond = `local < upvalName`, first arm targets literal true (+ optional
+// wildcard). Returns the local slot and the upvalue's lexical coordinates.
+func (co *compiler) matchLtLocalUpvalLoop(n ifExprNode) (int, int, int, string, bool) {
+	bin, ok := n.cond.(binaryNode)
+	if !ok || bin.op != less {
+		return 0, 0, 0, "", false
+	}
+	id, ok := bin.left.(identifierNode)
+	if !ok {
+		return 0, 0, 0, "", false
+	}
+	slot := co.resolveLocal(id.payload)
+	if slot < 0 {
+		return 0, 0, 0, "", false
+	}
+	uid, ok := bin.right.(identifierNode)
+	if !ok {
+		return 0, 0, 0, "", false
+	}
+	if co.resolveLocal(uid.payload) >= 0 {
+		// plain local: the generic cond path already emits two fast loads
+		return 0, 0, 0, "", false
+	}
+	depth, uslot, ok := co.resolveUpvalueCoord(uid.payload)
+	if !ok {
+		return 0, 0, 0, "", false
+	}
+	if len(n.branches) == 0 {
+		return 0, 0, 0, "", false
+	}
+	if tb, ok := n.branches[0].target.(boolNode); !ok || !tb.payload {
+		return 0, 0, 0, "", false
+	}
+	if len(n.branches) == 1 {
+		return slot, depth, uslot, uid.payload, true
+	}
+	if len(n.branches) == 2 {
+		if _, ok := n.branches[1].target.(emptyNode); ok {
+			return slot, depth, uslot, uid.payload, true
+		}
+	}
+	return 0, 0, 0, "", false
+}
+
+// compileLtLocalUpvalLoop emits the fused captured-bound loop guard
+// (scaffolding mirrors compileLtLocalImmTrue).
+func (co *compiler) compileLtLocalUpvalLoop(n ifExprNode, slot, depth, uslot int, uname string, isTail bool) {
+	nameIdx := co.addString(uname)
+	co.emitOp(opLtLocalUpvalJumpFalse)
+	co.emitU16(slot)
+	co.emitU16(depth)
+	co.emitU16(uslot)
+	co.emitU16(nameIdx)
+	elseSite := co.offset()
+	co.emitI32(0)
+
+	co.compileNodeTail(n.branches[0].body, isTail)
+	if len(n.branches) == 2 {
+		co.emitOp(opJump)
+		endSite := co.offset()
+		co.emitI32(0)
+		co.patchI32(elseSite, co.offset())
+		co.compileNodeTail(n.branches[1].body, isTail)
+		co.patchI32(endSite, co.offset())
+	} else {
+		co.emitOp(opJump)
+		skipNull := co.offset()
+		co.emitI32(0)
+		co.patchI32(elseSite, co.offset())
+		co.emitOp(opConstNull)
+		co.patchI32(skipNull, co.offset())
+	}
+}
+
+// matchEqLocalImmTrue reports the equality-guard shape: cond = `local = imm
+// literal`, first arm targets literal true (+ optional wildcard). Returns
+// the local slot and immediate. (TODO-28a wave 2b.)
+func (co *compiler) matchEqLocalImmTrue(n ifExprNode) (int, int64, bool) {
+	bin, ok := n.cond.(binaryNode)
+	if !ok || bin.op != eq {
+		return 0, 0, false
+	}
+	id, ok := bin.left.(identifierNode)
+	if !ok {
+		return 0, 0, false
+	}
+	slot := co.resolveLocal(id.payload)
+	if slot < 0 {
+		return 0, 0, false
+	}
+	lit, ok := bin.right.(intNode)
+	if !ok {
+		return 0, 0, false
+	}
+	if lit.payload < math.MinInt32 || lit.payload > math.MaxInt32 {
+		return 0, 0, false
+	}
+	if len(n.branches) == 0 {
+		return 0, 0, false
+	}
+	if tb, ok := n.branches[0].target.(boolNode); !ok || !tb.payload {
+		return 0, 0, false
+	}
+	if len(n.branches) == 1 {
+		return slot, lit.payload, true
+	}
+	if len(n.branches) == 2 {
+		if _, ok := n.branches[1].target.(emptyNode); ok {
+			return slot, lit.payload, true
+		}
+	}
+	return 0, 0, false
+}
+
+// compileEqLocalImmTrue emits the fused equality guard (scaffolding mirrors
+// compileLtLocalImmTrue; the else stream keeps the no-match null parity).
+func (co *compiler) compileEqLocalImmTrue(n ifExprNode, slot int, imm int64, isTail bool) {
+	co.emitOp(opEqLocalConstJumpTrue)
+	co.emitU16(slot)
+	co.emitI32(int(imm))
+	elseSite := co.offset()
+	co.emitI32(0)
+
+	co.compileNodeTail(n.branches[0].body, isTail)
+	if len(n.branches) == 2 {
+		co.emitOp(opJump)
+		endSite := co.offset()
+		co.emitI32(0)
+		co.patchI32(elseSite, co.offset())
+		co.compileNodeTail(n.branches[1].body, isTail)
+		co.patchI32(endSite, co.offset())
+	} else {
 		co.emitOp(opJump)
 		skipNull := co.offset()
 		co.emitI32(0)
@@ -1515,6 +1753,42 @@ func disassemble(chunk *bytecodeChunk) string {
 			tgt := int32(uint32(bc[i+7]) | uint32(bc[i+8])<<8 | uint32(bc[i+9])<<16 | uint32(bc[i+10])<<24)
 			fmt.Fprintf(&sb, " @%d <%d else->%d", s, imm, tgt)
 			advance = 11
+		case opEqTrueJump:
+			tgt := int32(uint32(bc[i+1]) | uint32(bc[i+2])<<8 | uint32(bc[i+3])<<16 | uint32(bc[i+4])<<24)
+			fmt.Fprintf(&sb, " eq-true else->%d", tgt)
+			advance = 5
+		case opAddConstLocal, opSubConstLocal:
+			sl := int(bc[i+1]) | int(bc[i+2])<<8
+			imm := int32(uint32(bc[i+3]) | uint32(bc[i+4])<<8 | uint32(bc[i+5])<<16 | uint32(bc[i+6])<<24)
+			fmt.Fprintf(&sb, " @%d %c %d", sl, map[bool]byte{true: '+', false: '-'}[op == opAddConstLocal], imm)
+			advance = 7
+		case opLtLocalUpvalJumpFalse:
+			sl := int(bc[i+1]) | int(bc[i+2])<<8
+			dp := int(bc[i+3]) | int(bc[i+4])<<8
+			ul := int(bc[i+5]) | int(bc[i+6])<<8
+			nm := int(bc[i+7]) | int(bc[i+8])<<8
+			tgt := int32(uint32(bc[i+9]) | uint32(bc[i+10])<<8 | uint32(bc[i+11])<<16 | uint32(bc[i+12])<<24)
+			nstr := "?"
+			if nm < len(chunk.constants) {
+				nstr = chunk.constants[nm].str
+			}
+			fmt.Fprintf(&sb, " @%d < d%d s%d '%s' else->%d", sl, dp, ul, nstr, tgt)
+			advance = 13
+		case opMulConstLocal:
+			sl := int(bc[i+1]) | int(bc[i+2])<<8
+			imm := int32(uint32(bc[i+3]) | uint32(bc[i+4])<<8 | uint32(bc[i+5])<<16 | uint32(bc[i+6])<<24)
+			fmt.Fprintf(&sb, " @%d * %d", sl, imm)
+			advance = 7
+		case opModConst:
+			imm := int32(uint32(bc[i+1]) | uint32(bc[i+2])<<8 | uint32(bc[i+3])<<16 | uint32(bc[i+4])<<24)
+			fmt.Fprintf(&sb, " %% %d", imm)
+			advance = 5
+		case opEqLocalConstJumpTrue:
+			sl := int(bc[i+1]) | int(bc[i+2])<<8
+			imm := int32(uint32(bc[i+3]) | uint32(bc[i+4])<<8 | uint32(bc[i+5])<<16 | uint32(bc[i+6])<<24)
+			tgt := int32(uint32(bc[i+7]) | uint32(bc[i+8])<<8 | uint32(bc[i+9])<<16 | uint32(bc[i+10])<<24)
+			fmt.Fprintf(&sb, " @%d =%d else->%d", sl, imm, tgt)
+			advance = 11
 		case opLoadUpvalFast, opStoreUpvalFast:
 			d := int(bc[i+1]) | int(bc[i+2])<<8
 			s := int(bc[i+3]) | int(bc[i+4])<<8
@@ -1585,6 +1859,10 @@ type callFrame struct {
 	parentScope *vmScope
 }
 
+// traceDispatchEnabled enables the per-opcode dispatch counter (--trace-dispatch,
+// TODO-28a §19.3). Counters dump to stderr when the top-level VM run exits.
+var traceDispatchEnabled = false
+
 // VM is the bytecode virtual machine.
 type VM struct {
 	chunk      *bytecodeChunk
@@ -1603,6 +1881,10 @@ type VM struct {
 	// hofStack drives in-frame higher-order-function loops (opHOF*). Each
 	// entry is one active HOF whose callback frame is currently executing.
 	hofStack []hofState
+	// dispatch counts per opcode when --trace-dispatch is set (nil = off,
+	// so the production loop pays one nil check).
+	dispatch []uint64
+	dispatched bool
 }
 
 // hofKind enumerates the in-frame HOF loop shapes.
@@ -1855,7 +2137,7 @@ const vmSlabSlots = 65536
 const vmSlabHeadroom = 8
 
 func newVM(chunk *bytecodeChunk, ctx *Context) *VM {
-	return &VM{
+	vm := &VM{
 		chunk:      chunk,
 		pc:         0,
 		stack:      make([]Value, 1024),
@@ -1864,6 +2146,10 @@ func newVM(chunk *bytecodeChunk, ctx *Context) *VM {
 		ctx:        ctx,
 		localsSlab: make([]Value, vmSlabSlots),
 	}
+	if traceDispatchEnabled {
+		vm.dispatch = make([]uint64, len(opcodeNames))
+	}
+	return vm
 }
 
 // vmPool recycles VM structs to reduce allocations for bytecode() calls.
@@ -2170,6 +2456,13 @@ func (vm *VM) ensureClosureCallable(cv *closureVal) {
 func (vm *VM) run() (Value, *runtimeError) {
 	code := vm.chunk.code
 
+	// TODO-28a (§19.3): --trace-dispatch per-opcode profile, dumped once
+	// when the outermost run exits.
+	if vm.dispatch != nil && !vm.dispatched {
+		vm.dispatched = true
+		defer vm.dumpDispatch()
+	}
+
 	// Skip expensive top-level allocation when we're already inside a frame
 	// (e.g., callClosure for callback dispatch). The frame has its own locals
 	// and scope, so topLocals/topScope are never accessed.
@@ -2209,6 +2502,9 @@ func (vm *VM) run() (Value, *runtimeError) {
 
 		op := opcode(code[vm.pc])
 		vm.pc++
+		if vm.dispatch != nil {
+			vm.dispatch[op]++
+		}
 
 		switch op {
 		case opHalt:
@@ -2337,6 +2633,144 @@ func (vm *VM) run() (Value, *runtimeError) {
 			} else {
 				// No match (incl. non-bool cond): jump to the else stream —
 				// wildcard body, or an emitted null for the 1-arm shape.
+				vm.pc = target
+			}
+
+		case opEqTrueJump:
+			// TODO-28a wave 2: equality-with-true match guard. Peeks the
+			// condition (stack parity with JUMP_FALSE: the cond survives on
+			// both paths; the compiler's POP after the match consumes it).
+			target := vm.fetchI32()
+			cond := vm.peek()
+			match := false
+			if bt, ok := cond.(BoolValue); ok {
+				match = bool(bt)
+			} else {
+				// opEq parity: the only fast path that can fire against
+				// BoolValue(true) is the Eq fallback.
+				match = cond.Eq(BoolValue(true))
+			}
+			if !match {
+				vm.pc = target
+			}
+
+		case opAddConstLocal, opSubConstLocal:
+			slot := vm.fetchU16()
+			imm := vm.fetchI32()
+			var lv Value = null
+			frame := vm.currentFrame()
+			if frame != nil {
+				if slot < len(frame.locals) {
+					lv = frame.locals[slot]
+				}
+			} else if slot < len(topLocals) {
+				lv = topLocals[slot]
+			}
+			if li, ok := lv.(IntValue); ok {
+				if op == opAddConstLocal {
+					vm.push(makeIntValue(int64(li + IntValue(imm))))
+				} else {
+					vm.push(makeIntValue(int64(li - IntValue(imm))))
+				}
+				break
+			}
+			// generic parity with opAdd/opSub for non-int locals
+			rv := makeIntValue(int64(imm))
+			if op == opAddConstLocal {
+				vm.push(vmAdd(lv, rv))
+			} else {
+				vm.push(vmSub(lv, rv))
+			}
+
+		case opLtLocalUpvalJumpFalse:
+			// TODO-28a wave 2: captured-bound loop guard `locals[slot] <
+			// upval(depth,uslot)`; cond consumed on both paths.
+			slot := vm.fetchU16()
+			depth := int(vm.fetchU16())
+			uslot := int(vm.fetchU16())
+			nameIdx := vm.fetchU16()
+			target := vm.fetchI32()
+			var lv Value = null
+			frame := vm.currentFrame()
+			if frame != nil {
+				if slot < len(frame.locals) {
+					lv = frame.locals[slot]
+				}
+			} else if slot < len(topLocals) {
+				lv = topLocals[slot]
+			}
+			uv, _ := vm.readUpvalFast(depth, uslot, vm.chunk.constants[nameIdx].str, topScope)
+			var cond Value
+			if li, ok := lv.(IntValue); ok {
+				if ui, ok2 := uv.(IntValue); ok2 {
+					cond = BoolValue(li < ui)
+				}
+			}
+			if cond == nil {
+				cond = vmLt(lv, uv)
+			}
+			if bv, ok := cond.(BoolValue); ok && bool(bv) {
+				// Match: fall through to the true arm (cond consumed).
+			} else {
+				vm.pc = target
+			}
+
+		case opMulConstLocal:
+			slot := vm.fetchU16()
+			imm := vm.fetchI32()
+			var lv Value = null
+			frame := vm.currentFrame()
+			if frame != nil {
+				if slot < len(frame.locals) {
+					lv = frame.locals[slot]
+				}
+			} else if slot < len(topLocals) {
+				lv = topLocals[slot]
+			}
+			if li, ok := lv.(IntValue); ok {
+				vm.push(makeIntValue(int64(li * IntValue(imm))))
+				break
+			}
+			vm.push(vmMul(lv, makeIntValue(int64(imm))))
+
+		case opModConst:
+			imm := vm.fetchI32()
+			left := vm.pop()
+			if li, ok := left.(IntValue); ok && imm != 0 {
+				vm.push(makeIntValue(int64(li % IntValue(imm))))
+				break
+			}
+			result, errReason := vmMod(left, makeIntValue(int64(imm)))
+			if errReason != "" {
+				return nil, vm.vmError(errReason)
+			}
+			vm.push(result)
+
+		case opEqLocalConstJumpTrue:
+			// TODO-28a wave 2b: fused equality guard; cond consumed on both
+			// paths (else stream pushes the no-match null, as in TODO-10).
+			slot := vm.fetchU16()
+			imm := vm.fetchI32()
+			target := vm.fetchI32()
+			var lv Value = null
+			frame := vm.currentFrame()
+			if frame != nil {
+				if slot < len(frame.locals) {
+					lv = frame.locals[slot]
+				}
+			} else if slot < len(topLocals) {
+				lv = topLocals[slot]
+			}
+			var cond Value
+			if li, ok := lv.(IntValue); ok {
+				cond = BoolValue(li == IntValue(imm))
+			} else {
+				// opEq parity: only the Eq fallback can fire against an int
+				cond = BoolValue(lv.Eq(makeIntValue(int64(imm))))
+			}
+			if bv, ok := cond.(BoolValue); ok && bool(bv) {
+				// Match: fall through to the true arm (cond consumed).
+			} else {
 				vm.pc = target
 			}
 
@@ -3386,6 +3820,68 @@ func (vm *VM) run() (Value, *runtimeError) {
 }
 
 // ---------------------------------------------------------------------------
+// readUpvalFast resolves an upvalue by lexical coordinate — the read half of
+// opLoadUpvalFast, factored for the fused loop-guard superinstruction
+// (TODO-28a). Returns (value, found); never returns nil value when found.
+func (vm *VM) readUpvalFast(depth, slot int, name string, topScope *vmScope) (Value, bool) {
+	frame := vm.currentFrame()
+	var sc *vmScope
+	if frame != nil {
+		if frame.scope != nil {
+			sc = frame.scope.parent
+		} else {
+			sc = frame.parentScope
+		}
+	} else {
+		sc = topScope
+	}
+	// Walk (depth-1) lexical hops up the persistent heap scope chain.
+	for hop := 1; hop < depth && sc != nil; hop++ {
+		sc = sc.parent
+	}
+	if sc != nil && slot < len(sc.values) {
+		v := sc.values[slot]
+		if v == nil {
+			v = null
+		}
+		return v, true
+	}
+	// Defensive fallback: resolve by name (bridges, extended slots).
+	if sc != nil {
+		if val, ok := sc.get(name); ok && val != nil && val != null {
+			return val, true
+		}
+	}
+	if val, _ := vm.ctx.scope.get(name); val != nil && val != null {
+		return val, true
+	}
+	return null, false
+}
+
+// dumpDispatch prints the per-opcode dispatch counters (stderr), hottest
+// first. Zero-count opcodes are omitted.
+func (vm *VM) dumpDispatch() {
+	total := uint64(0)
+	for _, c := range vm.dispatch {
+		total += c
+	}
+	type row struct {
+		name string
+		n    uint64
+	}
+	rows := make([]row, 0, len(opcodeNames))
+	for i, name := range opcodeNames {
+		if i < len(vm.dispatch) && vm.dispatch[i] > 0 {
+			rows = append(rows, row{name, vm.dispatch[i]})
+		}
+	}
+	sort.Slice(rows, func(a, b int) bool { return rows[a].n > rows[b].n })
+	fmt.Fprintf(os.Stderr, "--trace-dispatch: total=%d\n", total)
+	for _, r := range rows {
+		fmt.Fprintf(os.Stderr, "  %-22s %12d  %5.1f%%\n", r.name, r.n, 100*float64(r.n)/float64(total))
+	}
+}
+
 // Built-in function dispatch
 // ---------------------------------------------------------------------------
 

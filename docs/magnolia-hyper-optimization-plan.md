@@ -59,7 +59,7 @@ Every item maps 1-to-1 to its governing design section (`§X.Y`) and carries an 
 - [x] **TODO-20 (`-> §11.2`)**: Run full regression tests, differential oracle checks across all engines/targets, and record live head-to-head benchmark numbers (Goose vs. C++ vs. Baseline Magnolia vs. Magnolia-Hyper) in §11. *(landed: micro-bench allocs/op gate re-run — zero regressions vs §11.2.1 (8/10/646/15 bytecode allocs intact); 7-workload cross-language differential oracle incl. new `computefuse` + `fib35` workloads (`bench/todo04/results.csv`, oracle OK ×7; oak workloads reconstructed from committed cpp sources, all 6 original checksums reproduced); `bench/todo20/oracle.sh` interpreter/web/C/Go target oracle 6/6; §11.3 head-to-head filled incl. `--c` column — fib35 `--c` 647 ms (4× over `-b`), records near-cpp parity, pipe transpiles; three `--c` gaps surfaced as the M2 C-backend worklist (sieve element-store, lru `<<` rebound-list push, go()/chan runtime); goose column auto-skips when compiler absent — commit series 74df5b5..)*
 
 ### Phase F — Milestone M5: MG-H bytecode faster than the M2 AOT backends
-- [ ] **TODO-28 (`-> §19, M5`)**: Make **MG-H bytecode (`-b`) quicker than the M2 solutions** — the AOT backends (`--c`, the existing Go-file builder `lib/codegen-go.oak` v2 + `lib/ast-go.oak` via `build --go`, and `codegen-native`) — on the full §6.3 workload ledger with oracle parity intact. Post-TODO-27 the AOT column wins every workload 2–50× (§19 gap table); M5 closes it VM-side: expanded superinstruction coverage, unboxed int-array element traffic, record hidden-class/IC offset caching, and frame pooling below the 8–10 allocs/op floor, gated by a `bench/todo04/run_bench.py` ledger that gains a `--go` column driven by the existing `lib/codegen-go.oak` tooling (no new Go-file build tooling needed — it already ships in `lib/`).
+- [~] **TODO-28 (`-> §19, M5`)**: 28e+28a landed (§19.1–§19.3); 28b/c/d open. Make **MG-H bytecode (`-b`) quicker than the M2 solutions** — the AOT backends (`--c`, the existing Go-file builder `lib/codegen-go.oak` v2 + `lib/ast-go.oak` via `build --go`, and `codegen-native`) — on the full §6.3 workload ledger with oracle parity intact. Post-TODO-27 the AOT column wins every workload 2–50× (§19 gap table); M5 closes it VM-side: expanded superinstruction coverage, unboxed int-array element traffic, record hidden-class/IC offset caching, and frame pooling below the 8–10 allocs/op floor, gated by a `bench/todo04/run_bench.py` ledger that gains a `--go` column driven by the existing `lib/codegen-go.oak` tooling (no new Go-file build tooling needed — it already ships in `lib/`).
 
 ---
 
@@ -1232,3 +1232,64 @@ and get the bridge error object at runtime.
 
 Next: TODO-28a (dispatch counter + superinstruction wave 2) per §19 order —
 `-b` must close the 5–12× gap to `--c` on arith/sieve/pipe/particles/lru.
+
+### §19.3 TODO-28a landed — dispatch counter + superinstruction wave 2 (2026-11-26)
+
+**Measure, then spend.** `-b --trace-dispatch` (bytecode.go) instruments the
+dispatch loop with a per-opcode counter (`nil` slice in production = one
+nil-check per dispatch) and dumps the hottest opcodes to stderr at VM exit.
+The first full profile overturned the plan's guesses:
+
+| pattern (pre-28a) | share | where |
+|---|---|---|
+| `DUP;CONST_TRUE;EQ;JUMP_FALSE;POP` match prologue | ~25% | arith/sieve/records/lru/stride (`if x = lit` guards — TODO-10 fused only `local < imm`) |
+| `LOAD_LOCAL;CONST_INT;SUB/ADD` (`n-1`, `i+1` args) | ~23% | fib/fib35, ~20% arith/pipe |
+| `LOAD_LOCAL;LOAD_UPVAL_FAST;LT;JUMP_FALSE` (`i < n`, n captured) | ~14% | sieve/stride/fib35 loop guards |
+| `LOAD_LOCAL;CONST_INT;MUL` + `CONST;MOD` | ~19% | pipe (`x*3 % 1000003`), arith |
+
+Notably the plan's `opLtLocalLoop` (local < local) would never fire: every
+hot loop guard compares against a CAPTURED var (upvalue), not a local.
+
+**Landed (bytecode.go, opcodes 64–70):**
+
+- `opEqTrueJump` (64): peek cond; true → fall through else jump i32; cond
+  NOT consumed (stack parity with JUMP_FALSE — the compiler's POP still
+  consumes it), replacing `DUP;CONST_TRUE;EQ;JUMP_FALSE` per match target.
+- `opAddConstLocal` (65) / `opSubConstLocal` (66): `LOAD_LOCAL;CONST_INT;
+  ADD|SUB` → one op (u16 slot, i32 imm). Int fast path, vmAdd/vmSub
+  fallback; function bodies only (top-level phantom-local parity, as
+  TODO-10).
+- `opLtLocalUpvalJumpFalse` (67): `LOAD_LOCAL;LOAD_UPVAL_FAST;LT;JUMP_FALSE`
+  → one op (u16 slot, u16 depth, u16 uslot, u16 nameIdx, i32 else). The
+  upvalue read factors opLoadUpvalFast's heap-scope walk into `readUpvalFast`.
+- `opMulConstLocal` (68) / `opModConst` (69): wave 2b for `(i * 3) % K`
+  chains (vmMod keeps the divide-by-zero error reason).
+- `opEqLocalConstJumpTrue` (70): the equality twin of TODO-10 — the whole
+  `LOAD;CONST;EQ;DUP;CONST_TRUE;EQ;JUMP_FALSE;POP` guard (8 dispatches)
+  fuses into one; else stream keeps the no-match null parity.
+- Compiler: `matchLtLocalUpvalLoop`/`compileLtLocalUpvalLoop` and
+  `matchEqLocalImmTrue`/`compileEqLocalImmTrue` join the compileIfTail fast
+  path (mutually exclusive guards, same true-arm/wildcard scaffolding as
+  `matchLtLocalImmTrue`); the binary emitter fuses `local ±/* imm` in
+  expression position. Disassembler learns all seven ops.
+
+**Dispatch-count results (total per workload, pre → post):** fib 13.8M (=),
+fib35 253.8M → 194.1M (−23%), arith 1000.0M → 450.0M (−55%), sieve
+406.7M → 212.3M (−48%), records 35.9M → 24.7M (−31%), pipe 53.3M → 45.3M
+(−15%), lru 254.1M → 212.0M (−17%).
+
+**Wall (-b, min-of-3, µs/rep, pre → post):** fib 154.8k → 136.1k (−12%),
+fib35 2,567k → 2,354k (−8%), arith 10,439k → 7,573k (−27%), sieve 3,531k →
+2,353k (−33%), records 628k → 477k (−24%), pipe 636k → 575k (−10%),
+particles_soa 24.4k → 21.9k (−10%), lru 3,443k → 2,892k (−16%), stride_jit
+1,476k → 1,346k (−9%). Oracle 10/10 vs `-n` and `--c` (stride_jit's
+`compileNs` field is the runtime JIT's own nanotime — nondeterministic by
+design; the `stride=` checksum is the oracle).
+
+Remaining -b profile (post-28a): CALL/RETURN (~15% each in fib35 — frame
+pooling TODO-28d), LOAD_UPVAL_FAST (5–19% — heap scope walk), POP/DUP/JUMP
+match-path residue in lru (multi-target guards), GET_PROP in particles
+(TODO-28b/c). The gate still favors `--c` everywhere; 28b (unboxed lists),
+28c (record ICs) and 28d (frames) attack the remaining structure.
+
+Next: TODO-28b (unboxed int list slabs) per §19 order.

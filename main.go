@@ -26,6 +26,16 @@ func main() {
 				return
 			case "--bytecode", "-b":
 				cutArg(1)
+				// TODO-28a (§19.3): --trace-dispatch enables the per-opcode
+				// dispatch counter (dumped to stderr at VM exit) so the
+				// superinstruction work is spent on measured hotspots.
+				for i := 1; i < len(os.Args); i++ {
+					if os.Args[i] == "--trace-dispatch" {
+						traceDispatchEnabled = true
+						os.Args = append(os.Args[:i], os.Args[i+1:]...)
+						break
+					}
+				}
 				runFileBytecode(os.Args[1])
 				return
 			case "--executable", "-x":
