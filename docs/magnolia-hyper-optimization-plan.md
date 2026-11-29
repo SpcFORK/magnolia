@@ -1091,3 +1091,45 @@ parity on all engines, micro-bench allocs/op floors not regressed
 Order of attack: 28e first (measure, don't guess), then 28a (cheap,
 biggest single-loop win), 28b (sieve/particles), 28c (lru/records),
 28d (everything).
+
+### §19.1 TODO-28e landed — first full M5 ledger (2026-11-26)
+
+`bench/todo04/run_m5.py` shipped: per-workload `-b` vs `--c` vs `--go`
+(min-of-N, per-rep REPS-normalized, per-kind failure containment so one
+backend's emission bug cannot kill a row), oracle over the agreeing
+kinds, results to `bench/todo04/results_m5.csv`. First full datapoint
+(runs=1):
+
+| workload | `-b` | `--c` | `--go` | gate |
+| :--- | ---: | ---: | ---: | :--- |
+| fib | 143,615 µs | 39,088 µs | **6,254 µs** | gap |
+| fib35 | 2,663,178 µs | 639,634 µs | **62,233 µs** | gap |
+| arith | 10,992,151 µs | 1,274,838 µs | 17,421,015 µs | gap (go mono path misses arith's shape) |
+| sieve | 3,683,321 µs | 813,795 µs | 4,862,510 µs | gap |
+| records | 614,203 µs | 414,583 µs | **313,864 µs** | gap |
+| pipe | 662,839 µs | 195,302 µs | 1,012,118 µs | gap |
+| computefuse | 370,000 µs | 56,000 µs | build error | gap |
+| particles_soa | 26,374 µs | 2,208 µs | 14,468 µs | gap |
+| lru | 3,354,204 µs | 1,828,315 µs | 2,057,412 µs | gap |
+| stride_jit | ~1,400,000 µs | ~122,000 µs | build error | gap |
+
+Findings (the ledger exists to surface exactly these):
+
+1. **`--go` is the fastest M2 backend on fib/fib35/records** (9–42×
+   over `--c`) — the TODO-15 MIR-monomorphized companions compile to
+   tight Go. M5's real target is `--go`, not `--c`.
+2. **codegen-go unused-local bug (fixed in the same commit)**: oak
+   allows assign-without-read; the emitter declared `var c1 OakValue`
+   with only an assignment — Go rejects unused vars. All six var-decl
+   sites now emit `_ = name;` after the declaration (sieve unblocked).
+3. **codegen-go cond-assign-in-arg-list bug (open, first TODO-28e item)**:
+   syntax-parse's `if right := parseNode() {...}` hoisting emits
+   `notError.(OakFn)(right := parseNode.(OakFn)(), ...)` — `:=` inside a
+   call argument list — breaking any bundle that imports the syntax
+   framework through jit (stride_jit).
+4. **codegen-go `...` receiver misuse on compute's go()/chan bodies**
+   (computefuse line 763: "method has no receiver") — open, second
+   TODO-28e item.
+5. arith's `--go` 17.4 s vs `-b` 11 s: the MIR int-monomorphizer does
+   not fire on arith's accumulator shape — TODO-28a/b VM work should
+   consult what the mono path is missing.

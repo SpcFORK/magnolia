@@ -133,21 +133,23 @@ def main():
     for w in workloads:
         entry = {"workload": w}
         checksums = set()
-        try:
-            for kind in kinds:
-                best, csum = None, None
+        # per-kind containment: one backend's build failure (e.g. a
+        # codegen emission bug) must not kill the whole ledger row
+        for kind in kinds:
+            best, csum = None, None
+            try:
                 for _ in range(args.runs):
                     csum, dt = run_once(w)[kind]
                     if best is None or dt < best:
                         best = dt
                 entry[kind] = best
                 checksums.add(csum)
-        except RuntimeError as e:
-            print(f"{w}: FAILED ({e})")
-            entry["failed"] = str(e)
+            except RuntimeError as e:
+                print(f"{w}/{kind}: FAILED ({e})")
+                entry[kind + "-err"] = str(e)
         for kind in ("magnolia-b", "magnolia-c", "magnolia-go"):
             entry.setdefault(kind, None)
-        entry["oracle_ok"] = len(checksums) == 1 and len(checksums) > 0
+        entry["oracle_ok"] = len(checksums) == 1 and len(checksums) > 0  # agreeing kinds only
         entry["checksum"] = sorted(checksums)[0] if checksums else "?"
         rows.append(entry)
 
