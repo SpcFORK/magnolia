@@ -822,3 +822,52 @@ Findings:
 3. The locked `stride_jit` workload is intentionally left on
    per-element `spec.call` (checksum/provenance stability, §6.3);
    a future workload revision can adopt `call_many`.
+
+## §16. TODO-25 — rest args + spread calls in the C backend (landed 2026-11-26)
+
+The C backend had NO support for rest parameters (`fn(a, rest...)`) or
+spread calls (`f(x, lst...)`) — rest fns emitted C referencing an
+undeclared `__mg_v_args`. Found while chasing `--c stride_jit` (lib/
+jit.oak's `spec.call = fn(args...) ___runtime_jit_call(addr, args...)`
+is the first construct the backend ever saw that needs them). Fixed
+with the closure-ABI-native design:
+
+- Runtime: `mg_rest_of(a, n, k)` builds the tail list;
+  `mg_adapt(out, a, n, k)` produces the fixed `(p1..pk, rest)` shape
+  (null-padding short calls); `mg_spread_from(&out, pre, npre, lst)`
+  builds a runtime arg array for spread sites.
+- Emitters: rest fns get a `mg_val_t __mg_v_<rest>` list param on their
+  boxed body (`cBoxedBody` gained a restName param, bound in the env
+  map); capture-free trampolines and capturing-closure trampolines
+  adapt via `mg_adapt`; export adapters (`__mgfnv_`, which HOF/dyn
+  dispatch consult) adapt rest fns the same way; prototypes account for
+  the extra slot.
+- Call sites: `emitBoxedCall` pads named params and collects surplus
+  args into a runtime list for rest callees; spread calls build the
+  runtime array (`mg_spread_from`) and either adapt into the rest
+  callee's fixed signature or dispatch through the callee's closure
+  adapter; `emitDynCall` handles spread the same way. Self-tail loop
+  lowering now refuses spread self-calls (they took the wrong arity
+  before).
+
+Two further lib-code gaps surfaced and were fixed (never hit before
+because no prior C bundle included those modules): 2-arg `slice(xs, i)`
+(std.slice defaults `max` to `len(xs)`) and 1-arg `range(n)` (= `0..n`,
+used by ai-data/applet-runtime) — both `builtinCall` and the fused-HOF
+range fast path now apply std.range's defaults.
+
+Honest status of `--c stride_jit`: the rest/spread blockers are gone
+and lib/jit.oak now transpiles, but its transitive closure (cgn IR +
+x86-64 generators + syntax-parse + macro framework) makes the C bundle
+compile impractically slow (>5 min transpile alone on this box).
+Full `--c` parity for jit workloads needs BUILD-TIME specialization
+lowering (`jit.specialize(src, binds)` lowered at build time to a C
+closure over the parsed kernel, never emitting the framework) — future
+work; the documented "host-side module" note in §12.1 stands.
+
+Validation: 5-probe rest/spread ladder (collection, spread-forwarding,
+fixed+rest mixed with surplus/short/exact calls, rest fn as HOF
+callback, spread through a fn-value) byte-parity with `-n`; 14-probe
+C-backend ladder green (13 previous + l14 rest combined); oracle 6/6;
+`go test ./...` green; all 9 `--c` workloads exact (particles_soa still
+SoA-firing).

@@ -124,6 +124,28 @@ static void mg_soa_set(mg_val_t v, mg_val_t k, int f, mg_val_t val) {
 }
 static mg_val_t mg_mkclo(mg_closure_t* c) { mg_val_t r; r.tag = MG_CLOSURE; r.u.c = c; return r; }
 
+// rest-args support (TODO-25): rest params collect the tail of the arg
+// array into a list; adapters adapt (a,n) to (p1..pk, rest) via mg_adapt;
+// spread calls build a runtime arg array via mg_spread_from.
+static mg_val_t mg_rest_of(mg_val_t* a, int n, int k) {
+    mg_list_t* l = mg_list_new(n > k ? n - k : 1);
+    for (int i = k; i < n; i++) mg_list_push(l, a[i]);
+    return mg_mklist(l);
+}
+static int mg_adapt(mg_val_t* out, mg_val_t* a, int n, int k) {
+    for (int i = 0; i < k; i++) out[i] = i < n ? a[i] : mg_mknull();
+    out[k] = mg_rest_of(a, n, k);
+    return k + 1;
+}
+static int mg_spread_from(mg_val_t** outp, mg_val_t* pre, int npre, mg_val_t lst) {
+    int64_t ln = (lst.tag == MG_LIST) ? lst.u.l->len : 0;
+    mg_val_t* arr = (mg_val_t*)malloc(sizeof(mg_val_t) * (size_t)(npre + ln));
+    for (int i = 0; i < npre; i++) arr[i] = pre[i];
+    if (lst.tag == MG_LIST) { for (int64_t i = 0; i < ln; i++) arr[npre + i] = lst.u.l->data[i]; }
+    *outp = arr;
+    return (int)(npre + ln);
+}
+
 static char** mg_atom_names = 0;
 static int mg_atom_count = 0;
 static int mg_atom_id_of(const char* name) {
@@ -1055,13 +1077,33 @@ fn renderCBundle(bundleNode) {
 			_ -> ?
 		}
 		aa(0)
-		'mg_callguard(' + fexpr + ', ' + arrT + ', ' + string(nargs) + ')'
+		rsp := if node.restArg {
+			? -> ?
+			_ -> node.restArg
+		}
+		if rsp {
+			? -> 'mg_callguard(' + fexpr + ', ' + arrT + ', ' + string(nargs) + ')'
+			_ -> {
+				// spread call f(pre..., lst...): build a runtime arg array
+				// (TODO-25) and dispatch through the callee's adapter, which
+				// handles rest collection and null padding
+				lstX := cStmt(rsp, env, out)
+				spN := arrT + 'sp'
+				saN := arrT + 'sa'
+				snN := arrT + 'sn'
+				out.(len(out)) <- 'mg_val_t ' + spN + ' = ' + lstX + ';'
+				out.(len(out)) <- 'mg_val_t* ' + saN + '; int ' + snN + ' = mg_spread_from(&' + saN + ', ' + arrT + ', ' + string(nargs) + ', ' + spN + ');'
+				'mg_callguard(' + fexpr + ', ' + saN + ', ' + snN + ')'
+			}
+		}
 	}
 	// emitBoxedCall: named top-level program fn -> direct boxed call with
 	// null-padded trailing args. Depth-1 helper (see emitMethodCall).
 	fn emitBoxedCall(name, node, env, out) {
 		ensureBoxed(name)
 		key := boxedKey(name)
+		st.tmpCount <- st.tmpCount + 1
+		uid := string(st.tmpCount)
 		argsX := []
 		fn ca(i) if i < len(node.args) {
 			true -> {
@@ -1071,23 +1113,117 @@ fn renderCBundle(bundleNode) {
 			_ -> ?
 		}
 		ca(0)
-		// pad omitted trailing args with nulls: Oak passes ? for unsupplied
-		// params, the C callee still expects every slot
 		fnode := st.fns.(key)
 		nparams := 0
 		if fnode.args {
 			? -> nparams <- 0
 			_ -> nparams <- len(fnode.args)
 		}
-		fn pad(i) if i < nparams - len(node.args) {
-			true -> {
-				argsX << 'mg_mknull()'
-				pad(i + 1)
-			}
-			_ -> ?
+		rs := if fnode.restArg {
+			? -> ''
+			_ -> fnode.restArg
 		}
-		pad(0)
-		'__mg_' + cIdent(key) + '_bx(' + (argsX |> str.join(', ')) + ')'
+		rsp := if node.restArg {
+			? -> ?
+			_ -> node.restArg
+		}
+		if rsp {
+			? -> {
+				// fixed call: pad omitted trailing args with nulls (Oak passes
+				// ? for unsupplied params); rest callees additionally collect
+				// surplus args into a runtime list (TODO-25)
+				callX := []
+				if rs = '' {
+					true -> {
+						fn pad(i) if i < nparams - len(node.args) {
+							true -> {
+								argsX << 'mg_mknull()'
+								pad(i + 1)
+							}
+							_ -> ?
+						}
+						pad(0)
+						fn cp0(i) if i < len(argsX) {
+							true -> {
+								callX << argsX.(i)
+								cp0(i + 1)
+							}
+							_ -> ?
+						}
+						cp0(0)
+					}
+					_ -> {
+						m := len(argsX)
+						fn pad2(i) if i < nparams - m {
+							true -> {
+								argsX << 'mg_mknull()'
+								pad2(i + 1)
+							}
+							_ -> ?
+						}
+						pad2(0)
+						fn cp(i) if i < nparams {
+							true -> {
+								callX << argsX.(i)
+								cp(i + 1)
+							}
+							_ -> ?
+						}
+						cp(0)
+						if m > nparams {
+							true -> {
+								rtN := '__rt' + uid
+								out.(len(out)) <- 'mg_list_t* ' + rtN + ' = mg_list_new(' + string(m - nparams) + ');'
+								fn rp(i) if i < m {
+									true -> {
+										if i >= nparams {
+											true -> out.(len(out)) <- 'mg_list_push(' + rtN + ', ' + argsX.(i) + ');'
+											_ -> ?
+										}
+										rp(i + 1)
+									}
+									_ -> ?
+								}
+								rp(0)
+								callX << 'mg_mklist(' + rtN + ')'
+							}
+							_ -> callX << 'mg_mklist(mg_list_new(1))'
+						}
+					}
+				}
+				'__mg_' + cIdent(key) + '_bx(' + (callX |> str.join(', ')) + ')'
+			}
+			_ -> {
+				// spread call f(pre..., lst...): build a runtime arg array
+				// (TODO-25); rest callees adapt to their fixed signature,
+				// fixed callees dispatch through their closure adapter
+				lstX := cStmt(rsp, env, out)
+				pre := if len(argsX) = 0 {
+					true -> '0'
+					_ -> '(mg_val_t[]){' + (argsX |> str.join(', ')) + '}'
+				}
+				saN := '__sa' + uid
+				snN := '__sn' + uid
+				taN := '__ta' + uid
+				out.(len(out)) <- 'mg_val_t* ' + saN + '; int ' + snN + ' = mg_spread_from(&' + saN + ', ' + pre + ', ' + string(len(argsX)) + ', ' + lstX + ');'
+				if rs != '' {
+					true -> {
+						out.(len(out)) <- 'mg_val_t ' + taN + '[' + string(nparams + 1) + ']; (void)mg_adapt(' + taN + ', ' + saN + ', ' + snN + ', ' + string(nparams) + ');'
+						ta := []
+						fn tb(i) if i < nparams + 1 {
+							true -> {
+								ta << taN + '[' + string(i) + ']'
+								tb(i + 1)
+							}
+							_ -> ?
+						}
+						tb(0)
+						'__mg_' + cIdent(key) + '_bx(' + (ta |> str.join(', ')) + ')'
+					}
+					_ -> 'mg_callguard(' + fnValueExpr(name) + ', ' + saN + ', ' + snN + ')'
+				}
+			}
+		}
 	}
 	// emitNamedCall resolves an identifier callee (called only when
 	// builtinCall missed): env-bound fn VALUE, boxed program fn, module
@@ -1125,15 +1261,19 @@ fn renderCBundle(bundleNode) {
 	// heap-env closures. Depth-1 helper: the literal arm sits 4-5 scopes
 	// deep in cStmt where value-ternaries and stores misfire in the host VM.
 	fn emitFnLiteral(node, env, out) {
+		frs := if node.restArg = '' {
+			true -> ''
+			_ -> node.restArg
+		}
 		capRes := pickCaptures(node.body, env, '')
 		if len(capRes.lst) > 0 {
-			true -> emitCaptureClosure(node.args, node.body, '', env, out)
+			true -> emitCaptureClosure(node.args, frs, node.body, '', env, out)
 			_ -> {
 				cid := string(allocWrapCid())
 				prevHoisted := swapHoisted([])
-				body2 := cBoxedBody('__mgcb' + cid, node.args, node.body, {}, '')
+				body2 := cBoxedBody('__mgcb' + cid, node.args, node.body, {}, '', frs)
 				swapHoisted(prevHoisted)
-				regWrapper('__MGCB' + cid, emitTrampoline(cid, node.args, body2))
+				regWrapper('__MGCB' + cid, emitTrampoline(cid, node.args, body2, frs))
 				'__MGCB' + cid
 			}
 		}
@@ -1141,18 +1281,33 @@ fn renderCBundle(bundleNode) {
 	// emitLocalDecl: local named fn decl -> capturing closure bound to the
 	// local C var. Depth-1 helper (see emitFnLiteral).
 	fn emitLocalDecl(node, env, out) {
-		cv := emitCaptureClosure(node.args, node.body, node.name, env, out)
+		lrs := if node.restArg = '' {
+			true -> ''
+			_ -> node.restArg
+		}
+		cv := emitCaptureClosure(node.args, lrs, node.body, node.name, env, out)
 		out.(len(out)) <- '__mg_v_' + cIdent(node.name) + ' = ' + cv + ';'
 		'mg_mknull()'
 	}
 	// emitTrampoline: wraps a capture-free boxed body in a (env,a,n)
 	// trampoline that binds a[i] to the __mg_v_ param names. Pure concat.
-	fn emitTrampoline(cid, names, body2) {
+	fn emitTrampoline(cid, names, body2, restName) {
 		fn bindA(i, acc) if i < len(names) {
 			true -> bindA(i + 1, acc + 'mg_val_t __mg_v_' + cIdent(names.(i)) + ' = a[' + string(i) + ']; ')
 			_ -> acc
 		}
-		'static mg_val_t __mgcb' + cid + '(void* env, mg_val_t* a, int n) { (void)env; (void)n; ' + bindA(0, '') + body2 + ' }'
+		if restName != '' {
+			true -> {
+				k := len(names)
+				fn bindR(i, acc) if i < k {
+					true -> bindR(i + 1, acc + 'mg_val_t __mg_v_' + cIdent(names.(i)) + ' = __ta[' + string(i) + ']; ')
+					_ -> acc
+				}
+				head := 'static mg_val_t __mgcb' + cid + '(void* env, mg_val_t* a, int n) { (void)env; mg_val_t __ta[' + string(k + 1) + ']; (void)mg_adapt(__ta, a, n, ' + string(k) + '); '
+				head + bindR(0, '') + 'mg_val_t __mg_v_' + cIdent(restName) + ' = __ta[' + string(k) + ']; ' + body2 + ' }'
+			}
+			_ -> 'static mg_val_t __mgcb' + cid + '(void* env, mg_val_t* a, int n) { (void)env; (void)n; ' + bindA(0, '') + body2 + ' }'
+		}
 	}
 	// emitCaptureClosure compiles a capturing fn (literal or local named
 	// decl) into a REAL runtime closure: a heap mg_val_t env-list holding
@@ -1160,7 +1315,7 @@ fn renderCBundle(bundleNode) {
 	// static trampoline + body fn. The closure value is created fresh at
 	// each declaration-site execution, so re-entrant calls (recursion
 	// through the captured self slot) are safe. Returns the C value expr.
-	fn emitCaptureClosure(params, body, selfName, env, out) {
+	fn emitCaptureClosure(params, restName, body, selfName, env, out) {
 		cid := string(allocWrapCid()) + 'c'
 		capRes := pickCaptures(body, env, selfName)
 		capList := capRes.lst
@@ -1182,13 +1337,25 @@ fn renderCBundle(bundleNode) {
 		}
 		bodyEnv := envL(0, {})
 		prevHoisted := swapHoisted([])
-		cbfBody := cBoxedBody('__mgcbf' + cid, params, body, bodyEnv, selfName)
+		cbfBody := cBoxedBody('__mgcbf' + cid, params, body, bodyEnv, selfName, restName)
 		swapHoisted(prevHoisted)
-		fn trL(i, acc) if i < len(params) {
-			true -> trL(i + 1, acc + ', a[' + string(i) + ']')
-			_ -> acc
+		trArgs := if restName != '' {
+			true -> {
+				k := len(params)
+				fn trT(i, acc) if i < k {
+					true -> trT(i + 1, acc + ', __ta[' + string(i) + ']')
+					_ -> acc
+				}
+				trT(0, ', __ta[' + string(k) + ']')
+			}
+			_ -> {
+				fn trL(i, acc) if i < len(params) {
+					true -> trL(i + 1, acc + ', a[' + string(i) + ']')
+					_ -> acc
+				}
+				trL(0, '')
+			}
 		}
-		trArgs := trL(0, '')
 		// sig built by PURE concat (no <<, no deep ternary — both misfire in
 		// the host VM inside depth-1 helpers)
 		fn sdL(i, acc, ps) if i < len(ps) {
@@ -1196,9 +1363,17 @@ fn renderCBundle(bundleNode) {
 			_ -> acc
 		}
 		sigParams := 'mg_val_t __mg_v_envlst' + sdL(0, '', params)
+		if restName != '' {
+			true -> sigParams <- sigParams + ', mg_val_t __mg_v_' + cIdent(restName)
+			_ -> ?
+		}
 		// ONE expression: local `<-` reassignment inside these helpers is
 		// silently dropped by the host VM (captured-env write bug)
-		wcode := 'static mg_val_t __mgcbf' + cid + '(' + sigParams + ') {\n' + cbfBody + '\n}\nstatic mg_val_t __mgcb' + cid + '(void* envp, mg_val_t* a, int n) { (void)envp; (void)n; mg_val_t __lst = *(mg_val_t*)envp; return __mgcbf' + cid + '(__lst' + trArgs + '); }'
+		trHead := if restName != '' {
+			true -> '(void)envp; mg_val_t __ta[' + string(len(params) + 1) + ']; (void)mg_adapt(__ta, a, n, ' + string(len(params)) + '); mg_val_t __lst = *(mg_val_t*)envp; '
+			_ -> '(void)envp; (void)n; mg_val_t __lst = *(mg_val_t*)envp; '
+		}
+		wcode := 'static mg_val_t __mgcbf' + cid + '(' + sigParams + ') {\n' + cbfBody + '\n}\nstatic mg_val_t __mgcb' + cid + '(void* envp, mg_val_t* a, int n) { ' + trHead + 'return __mgcbf' + cid + '(__lst' + trArgs + '); }'
 		regWrapper('__MGCB' + cid, wcode)
 		evn := '__mgev' + cid
 		out.(len(out)) <- 'mg_list_t* ' + evn + ' = mg_list_new(' + string(if len(capList) {
@@ -1312,9 +1487,13 @@ fn renderCBundle(bundleNode) {
 			? -> 0
 			_ -> len(st.fns.(key).args)
 		}
+		vrs := if st.fns.(key).restArg = '' {
+			true -> ''
+			_ -> st.fns.(key).restArg
+		}
 		if st.fnVals.(key) {
 			? -> {
-				st.exportAdapters.(len(st.exportAdapters)) <- ['__mgfnv_' + cIdent(key), '__mgfnvclo_' + cIdent(key), k, key]
+				st.exportAdapters.(len(st.exportAdapters)) <- ['__mgfnv_' + cIdent(key), '__mgfnvclo_' + cIdent(key), k, key, vrs]
 				st.fnVals.(key) <- len(st.exportAdapters) - 1
 			}
 			_ -> ?
@@ -1534,9 +1713,16 @@ fn renderCBundle(bundleNode) {
 		elemVar := '__e0'
 		if isRange {
 			true -> {
-				lo := cStmt(subj.args.0, env, out)
-				hi := cStmt(subj.args.1, env, out)
-				stepExpr := if len(subj.args) > 2 {
+				na := len(subj.args)
+				lo := if na > 1 {
+					true -> cStmt(subj.args.0, env, out)
+					_ -> 'mg_mkint(0)'
+				}
+				hi := if na > 0 {
+					true -> cStmt(subj.args.(na - 1), env, out)
+					_ -> 'mg_mkint(0)'
+				}
+				stepExpr := if na > 2 {
 					true -> cStmt(subj.args.2, env, out)
 					_ -> 'mg_mkint(1)'
 				}
@@ -2251,15 +2437,29 @@ fn renderCBundle(bundleNode) {
 		'keys' -> 'mg_keys(' + cStmt(node.args.0, env, out) + ')'
 		'append' -> 'mg_append(' + cStmt(node.args.0, env, out) + ', ' + cStmt(node.args.1, env, out) + ')'
 		'slice' -> {
+			// 2-arg form slice(xs, i) = xs.(i)..end (std.slice defaults
+			// max to len(xs)) — lib modules (syntax-parse, jit) use it
 			l := cStmt(node.args.0, env, out)
+			lt := tmp(out, 'mg_val_t')
+			out.(len(out)) <- lt + ' = ' + l + ';'
 			lo := cStmt(node.args.1, env, out)
-			hi := cStmt(node.args.2, env, out)
-			'mg_slice(' + l + ', (' + lo + ').u.i, (' + hi + ').u.i)'
+			hi := if len(node.args) > 2 {
+				true -> cStmt(node.args.2, env, out)
+				_ -> 'mg_len(' + lt + ')'
+			}
+			'mg_slice(' + lt + ', (' + lo + ').u.i, (' + hi + ').u.i)'
 		}
 		'range' -> {
-			a := cStmt(node.args.0, env, out)
-			b := cStmt(node.args.1, env, out)
-			stp := if len(node.args) > 2 {
+			nra := len(node.args)
+			a := if nra > 1 {
+				true -> cStmt(node.args.0, env, out)
+				_ -> 'mg_mkint(0)'
+			}
+			b := if nra > 0 {
+				true -> cStmt(node.args.(nra - 1), env, out)
+				_ -> 'mg_mkint(0)'
+			}
+			stp := if nra > 2 {
 				true -> cStmt(node.args.2, env, out)
 				_ -> 'mg_mkint(1)'
 			}
@@ -2770,7 +2970,11 @@ fn renderCBundle(bundleNode) {
 					}
 					_ -> ?
 				}
-				if isSelf & len(node.args) = len(params) {
+				selfSpread := if node.restArg {
+				? -> false
+				_ -> true
+			}
+			if isSelf & !selfSpread & len(node.args) = len(params) {
 					true -> {
 						argTemps := []
 						fn ev(i) if i < len(node.args) {
@@ -2866,7 +3070,7 @@ fn renderCBundle(bundleNode) {
 		}
 		_ -> ld
 	}
-	fn cBoxedBody(fnName, params, body, extraEnv, selfName) {
+	fn cBoxedBody(fnName, params, body, extraEnv, selfName, restName) {
 		ld := lastDotIdx(fnName, 0, -1)
 		tailName := if ld >= 0 {
 			true -> std.slice(fnName, ld + 1)
@@ -2888,6 +3092,10 @@ fn renderCBundle(bundleNode) {
 		collectLocals(body, locs)
 		names := keys(locs)
 		env := std.clone(extraEnv)
+		if restName != '' {
+			true -> env.(restName) <- '__mg_v_' + cIdent(restName)
+			_ -> ?
+		}
 		// param/local env-binding goes through depth-1 writer helpers:
 		// arrow-writes to members from helpers nested >=2 deep are dropped
 		// by the host VM (same class as the captured-write bug)
@@ -2959,9 +3167,16 @@ fn renderCBundle(bundleNode) {
 			? -> []
 			_ -> node.args
 		}
+		rsig := if node.restArg = '' {
+			true -> ''
+			_ -> node.restArg
+		}
 		fnDecl := 'static mg_val_t __mg_' + cIdent(key) + '_bx('
 		if len(params) = 0 {
-			true -> fnDecl <- fnDecl + 'void'
+			true -> if rsig != '' {
+				true -> fnDecl <- fnDecl + 'mg_val_t __mg_v_' + cIdent(rsig)
+				_ -> fnDecl <- fnDecl + 'void'
+			}
 			_ -> {
 				fn pd(i) if i < len(params) {
 					true -> {
@@ -2974,10 +3189,14 @@ fn renderCBundle(bundleNode) {
 					_ -> ?
 				}
 				pd(0)
+				if rsig != '' {
+					true -> fnDecl <- fnDecl + ', mg_val_t __mg_v_' + cIdent(rsig)
+					_ -> ?
+				}
 			}
 		}
 		fnDecl <- fnDecl + ') {'
-		[fnDecl, cBoxedBody(key, params, node.body, {}, ''), '}'] |> str.join('\n')
+		[fnDecl, cBoxedBody(key, params, node.body, {}, '', rsig), '}'] |> str.join('\n')
 	}
 
 	fn declParams(n) if n {
@@ -3049,7 +3268,11 @@ fn renderCBundle(bundleNode) {
 				? -> 0
 				_ -> len(node.args)
 			}
-			protos.(len(protos)) <- 'static mg_val_t __mg_' + cIdent(nm) + '_bx(' + declParams(nargs) + ');'
+			nrs := if node.restArg = '' {
+				true -> 0
+				_ -> 1
+			}
+			protos.(len(protos)) <- 'static mg_val_t __mg_' + cIdent(nm) + '_bx(' + declParams(nargs + nrs) + ');'
 			mkProto(i + 1)
 		}
 		_ -> ?
@@ -3091,7 +3314,23 @@ fn renderCBundle(bundleNode) {
 		true -> {
 			ad := st.exportAdapters.(i)
 			fwd := fwdArgs(ad.2)
-			acc2 := acc + 'static mg_val_t ' + ad.0 + '(void* env, mg_val_t* a, int n) { (void)env; (void)n; return __mg_' + cIdent(ad.3) + '_bx(' + fwd + '); }\n'
+			ars := if len(ad) > 4 {
+				true -> ad.4
+				_ -> ''
+			}
+			acc2 := acc + if ars != '' {
+				true -> {
+					fn fwdT(i2, acc3) if i2 < ad.2 + 1 {
+						true -> fwdT(i2 + 1, acc3 + if i2 {
+							0 -> '__ta[0]'
+							_ -> ', __ta[' + string(i2) + ']'
+						})
+						_ -> acc3
+					}
+					'static mg_val_t ' + ad.0 + '(void* env, mg_val_t* a, int n) { (void)env; mg_val_t __ta[' + string(ad.2 + 1) + ']; (void)mg_adapt(__ta, a, n, ' + string(ad.2) + '); return __mg_' + cIdent(ad.3) + '_bx(' + fwdT(0, '') + '); }\n'
+				}
+				_ -> 'static mg_val_t ' + ad.0 + '(void* env, mg_val_t* a, int n) { (void)env; (void)n; return __mg_' + cIdent(ad.3) + '_bx(' + fwd + '); }\n'
+			}
 			emitExportAdapters(i + 1, acc2)
 		}
 		_ -> acc
