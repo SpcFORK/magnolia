@@ -1012,6 +1012,21 @@ green; sj1/sj2/t0/dce1/sd3 probes unchanged; oracle 6/6; `go test
 ./...` green; all 10 `--c` workloads exact (lru 14968, stride 125035100
 incl. the TODO-26 lowering contract compileNs=0).
 
+### §18.1 Follow-ups (landed same day)
+
+- **Hybrid lookup** — the hash index cost record-shaped objects ~20%
+  (records 306→377 ms); `mg_obj_idx` now stays on the linear scan for
+  ≤8-key objects and hashes beyond (records 321 ms, lru 1661 ms).
+- **DCE keys() determinism (critical)** — `seedAll`/`fnsDrop` indexed
+  `keys(map).(i)` inside their loops; `keys()` re-iterates the host Go
+  map in random order per call, so with multi-key ref sets some entry
+  refs were seeded twice and others NEVER — the computefuse bundle
+  spuriously dropped compute/gpu/gpus in ~1/6 builds (run-to-run
+  nondeterminism, caught by the 12-build harness). Both walkers now
+  snapshot the key list once (`seedAll(0, keys(...))`,
+  `fnsDrop(0, keys(st.fns))`). The same latent pattern was fixed in
+  `lib/js-runtime.oak __jsForIn`.
+
 ## §19. Milestone M5 — MG-H bytecode (`-b`) quicker than the M2 solutions (TODO-28, planned)
 
 The M2 milestone shipped the AOT backends (`--c`, `--go`, native). The
