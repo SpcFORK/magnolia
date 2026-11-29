@@ -871,3 +871,94 @@ callback, spread through a fn-value) byte-parity with `-n`; 14-probe
 C-backend ladder green (13 previous + l14 rest combined); oracle 6/6;
 `go test ./...` green; all 9 `--c` workloads exact (particles_soa still
 SoA-firing).
+
+## §17. TODO-26 — build-time `jit.specialize` lowering + dead-module elimination in codegen-c (landed 2026-11-26)
+
+§16 left `--c stride_jit` impractical: importing `jit` dragged its
+transitive closure (cgn IR + x86-64 generators + syntax-parse + macro
+framework) into the C bundle, making the transpile alone exceed 5
+minutes. TODO-26 removes the framework from `--c` bundles entirely:
+
+**Build-time specialize lowering (codegen-c, renderCBundle).** A
+pre-pass over the bundle AST rewrites every `jit.specialize(src,
+binds)` call site whose args are a string literal + an object literal
+into the result object literal directly:
+
+- `specRewrite` (pure AST builder, renderCBundle-level fn) parses the
+  kernel source with `syntax.parse`, requires exactly one top-level
+  `:function` node, maps the binds literal `key.val -> AST value node`,
+  and returns the original node mutated to
+  `{call, call_many, compileNs: 0, free, addr: 0}` — `compileNs: 0` is
+  the build-time marker (interp reports real ns; the C bundle never
+  compiles at runtime).
+- `call` lowers to an anonymous fn over the kernel's UNBOUND params
+  with the bound identifiers spliced as AST VALUE NODES (literal binds
+  are gcc-folded immediates; identifier binds — e.g. stride_jit's
+  data-derived `{s: s, d: d, t: t}` — become globals the kernel reads).
+- `call_many` lowers to `fn(xs) { specAccOut := range(len(xs)); fn
+  lp(i) if i < len(xs) { true -> { specAccOut.(i) <- kernel(xs.(i));
+  lp(i + 1) } _ -> ? }; lp(0); specAccOut }` — matching the host
+  builtin's list-of-results shape (sj2 probe: `.1` of
+  `call_many([1,2,3])` = 16 == interp). The accumulator is a
+  bundle-global scratch (`__mg_g_specAccOut`, registered once by
+  specRewrite) because collectLocals promotes locals of anonymous fn
+  literals to module globals and the lp helper must agree; the
+  pre-sized `range(len(xs))` + in-bounds index writes keep it O(n)
+  (mg_set_at does not extend lists; append() rebinding would be O(n²)).
+- The walk (`specWalkNode`/`specWalkCall`/`specWalkCallKids`) is
+  host-VM-flat on purpose: the rewrite decision lives in flat helper
+  fns because deeply nested match arms silently drop in the host VM.
+- `emitMethodCall` keeps a runtime hook (specTryLower) for any
+  specialize site the walk did not rewrite.
+
+**Dead-module elimination (DCE).** After the walk: bindScan records
+`x := import('m')` bindings (incl. destructured lefts); refScan counts
+bind-name identifiers per module and for the entry (the entry file is
+itself a module and its refs seed the BFS); module bodies end with the
+transpiler's implicit exports object, whose `{bind: bind}` entries are
+not real uses — refScanModExprs skips that final object literal;
+seedAlive/seedAll/bfs compute the reachable set; pureNode/bodyPure
+classify bodies of imports, fn defs/literals, pure literals, reads and
+assignments-of-pure as drop-eligible; dropScan drops unref+pure
+modules (never the entry), keepScan/modsKeep filter moduleOrder and
+modules, fnsDrop nulls dropped fns in st.fns, boxedKeep rebuilds
+boxedOrder, and specNeutral rewrites `import('dropped')` assignments
+in alive code to `{}` so no mg_module_run is emitted for them. main()
+calls mg_module_run only when module thunks were emitted.
+
+**Bitwise ops in the C backend (pre-existing gap, surfaced by
+stride_jit's kernel).** `&` `|` `^` `<<` `>>` had no int semantics on
+`--c` (`&`/`|` were logical-only, `>>` emitted `mg_mknull() /* op
+rshift */` — reading the null union's storage made runs
+non-deterministic). New runtime helpers `mg_band/mg_bor/mg_bxor`
+(bool pairs = logical, int pairs = bitwise, string pairs = byte-wise
+with zero-extension, matching eval.go), `mg_shl` (int shift with Go
+overflow semantics, else mg_push for the list/string `<<` forms — the
+temp-statement emission is required: a pure-expression arm makes the
+statement-position push vanish), and `mg_shr`.
+
+Results (this box, REPS as committed):
+
+| path | before TODO-26 | after |
+|---|---|---|
+| `--c stride_jit` transpile | >300 s (timeout) | 8.5 s |
+| `--c stride_jit` run | n/a | 0.15 s, `stride=125035100` == `-n`/`-b` (compileNs=0 by contract) |
+| sj1 probe bundle | 120 s timeout | ~1 s, `v=37b=16` == interp |
+| DCE drop set (sj1) | 17 modules emitted | framework fully pruned (jit/syntax*/codegen-native/thread dropped) |
+
+Negative gates: an unreferenced module is dropped (dce1: registry =
+entry only) and a referenced module is kept (njthread: registry
+contains `thread`); dynamic (non-literal) specialize sites are not
+rewritten and keep the framework alive via the entry ref scan.
+
+Known limitations: the specBinds map is per-bundle (last bind of a
+duplicated local name wins — the stdlib uses distinct names so BFS
+seeding is unaffected); bundles that legitimately keep the framework
+(dynamic specialize) still emit slowly — that is the pre-existing
+emission cost, not a DCE regression.
+
+Validation: 14-probe C ladder 14/14 byte-parity with `-n`; 5-probe
+rest/spread ladder green; sd3 bitwise probe deterministic + parity;
+oracle 6/6; `go test ./...` green; all 9 `--c` workloads exact;
+stride_jit `--c` self-check passes (specialized kernel == generic
+interpreted kernel over 1M evals).

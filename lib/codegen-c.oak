@@ -21,6 +21,7 @@
 
 std := import('std')
 str := import('str')
+synx := import('syntax')
 
 // ---------------------------------------------------------------------------
 // C runtime preamble (verbatim; no single-quote char literals inside)
@@ -529,6 +530,67 @@ static mg_val_t mg_pow(mg_val_t a, mg_val_t b) {
     double r = pow(x, y);
     if (a.tag == MG_INT && b.tag == MG_INT) return mg_mkint((int64_t)r);
     return mg_mkfloat(r);
+}
+static mg_val_t mg_push(mg_val_t l, mg_val_t v);
+static mg_val_t mg_band(mg_val_t a, mg_val_t b) {
+    if (a.tag == MG_BOOL && b.tag == MG_BOOL) return mg_mkbool(mg_truthy(a) && mg_truthy(b));
+    if (a.tag == MG_INT && b.tag == MG_INT) return mg_mkint(a.u.i & b.u.i);
+    if (a.tag == MG_STR && b.tag == MG_STR) {
+        int64_t m = a.u.s.n > b.u.s.n ? a.u.s.n : b.u.s.n;
+        char* p = (char*)malloc((size_t)(m > 0 ? m : 1));
+        for (int64_t i = 0; i < m; i++) {
+            char x = i < a.u.s.n ? a.u.s.p[i] : 0;
+            char y = i < b.u.s.n ? b.u.s.p[i] : 0;
+            p[i] = x & y;
+        }
+        return mg_mkstr(p, m);
+    }
+    return mg_mknull();
+}
+static mg_val_t mg_bor(mg_val_t a, mg_val_t b) {
+    if (a.tag == MG_BOOL && b.tag == MG_BOOL) return mg_mkbool(mg_truthy(a) || mg_truthy(b));
+    if (a.tag == MG_INT && b.tag == MG_INT) return mg_mkint(a.u.i | b.u.i);
+    if (a.tag == MG_STR && b.tag == MG_STR) {
+        int64_t m = a.u.s.n > b.u.s.n ? a.u.s.n : b.u.s.n;
+        char* p = (char*)malloc((size_t)(m > 0 ? m : 1));
+        for (int64_t i = 0; i < m; i++) {
+            char x = i < a.u.s.n ? a.u.s.p[i] : 0;
+            char y = i < b.u.s.n ? b.u.s.p[i] : 0;
+            p[i] = x | y;
+        }
+        return mg_mkstr(p, m);
+    }
+    return mg_mknull();
+}
+static mg_val_t mg_bxor(mg_val_t a, mg_val_t b) {
+    if (a.tag == MG_INT && b.tag == MG_INT) return mg_mkint(a.u.i ^ b.u.i);
+    if (a.tag == MG_STR && b.tag == MG_STR) {
+        int64_t m = a.u.s.n > b.u.s.n ? a.u.s.n : b.u.s.n;
+        char* p = (char*)malloc((size_t)(m > 0 ? m : 1));
+        for (int64_t i = 0; i < m; i++) {
+            char x = i < a.u.s.n ? a.u.s.p[i] : 0;
+            char y = i < b.u.s.n ? b.u.s.p[i] : 0;
+            p[i] = x ^ y;
+        }
+        return mg_mkstr(p, m);
+    }
+    return mg_mknull();
+}
+static mg_val_t mg_shl(mg_val_t a, mg_val_t b) {
+    if (a.tag == MG_INT && b.tag == MG_INT) {
+        if (b.u.i < 0) return mg_mknull();
+        if (b.u.i >= 64) return mg_mkint(0);
+        return mg_mkint((int64_t)((uint64_t)a.u.i << (uint64_t)b.u.i));
+    }
+    return mg_push(a, b);
+}
+static mg_val_t mg_shr(mg_val_t a, mg_val_t b) {
+    if (a.tag == MG_INT && b.tag == MG_INT) {
+        if (b.u.i < 0) return mg_mknull();
+        if (b.u.i >= 64) return mg_mkint(a.u.i < 0 ? -1 : 0);
+        return mg_mkint(a.u.i >> (int)b.u.i);
+    }
+    return mg_mknull();
 }
 static mg_val_t mg_neg(mg_val_t a) {
     if (a.tag == MG_FLOAT) return mg_mkfloat(-a.u.d);
@@ -1046,7 +1108,152 @@ fn renderCBundle(bundleNode) {
 	// emitMethodCall lowers obj.m(args) as TRUE dynamic dispatch: look up
 	// the member fn value on the object and guarded-call it. Depth-1 helper:
 	// conditional arms 3 levels deep silently misfire in the host VM.
+	// ---- build-time jit.specialize lowering (TODO-26, plan 12.1/16) ----
+	// X.specialize(srcString, bindsObjectLiteral) with a single-fn source
+	// lowers to an object literal {call, call_many, compileNs, free, addr}
+	// whose members are fn literals over the SUBSTITUTED kernel AST (binds
+	// value nodes spliced for bound params, remaining params kept, caller
+	// values captured per specialize-time semantics). gcc -O2 then folds
+	// the specialized kernel natively — no jit.oak framework in the bundle.
+	fn specSub(n2, binds) if n2 {
+		? -> n2
+		_ -> if n2.type {
+			:identifier -> if binds.(n2.val) != ? {
+				true -> binds.(n2.val)
+				_ -> n2
+			}
+			:binary -> { type: :binary, tok: n2.tok, op: n2.op, left: specSub(n2.left, binds), right: specSub(n2.right, binds) }
+			:unary -> { type: :unary, tok: n2.tok, op: n2.op, right: specSub(n2.right, binds) }
+			:propertyAccess -> { type: :propertyAccess, tok: n2.tok, left: specSub(n2.left, binds), right: if n2.right.type {
+				:block -> specSub(n2.right, binds)
+				_ -> n2.right
+			} }
+			:block -> { type: :block, tok: n2.tok, exprs: n2.exprs |> std.map(fn(e) specSub(e, binds)) }
+			:list -> { type: :list, tok: n2.tok, elems: n2.elems |> std.map(fn(e) specSub(e, binds)) }
+			:object -> { type: :object, tok: n2.tok, entries: n2.entries |> std.map(fn(en) { key: en.key, val: specSub(en.val, binds) }) }
+			:ifExpr -> { type: :ifExpr, tok: n2.tok, cond: specSub(n2.cond, binds), branches: n2.branches |> std.map(fn(br) { target: br.target, body: specSub(br.body, binds) }) }
+			:assignment -> { type: :assignment, tok: n2.tok, local?: n2.local?, left: specSub(n2.left, binds), right: specSub(n2.right, binds) }
+			:fnCall -> { type: :fnCall, tok: n2.tok, function: n2.function, args: n2.args |> std.map(fn(a) specSub(a, binds)), restArg: n2.restArg }
+			_ -> n2
+		}
+	}
+	// specRewrite: pure AST builder for the specialize lowering — parses
+	// the source, substitutes binds value nodes, returns the replacement
+	// object node (or ? to keep the original dynamic path). No emission.
+	fn specRewrite(node) {
+		st.specAcc <- { kf: ?, n: 0 }
+		nodes := synx.parse(node.args.0.val)
+		nodes |> std.each(fn(x) if x.type {
+			:function -> st.specAcc.kf <- x
+			_ -> st.specAcc.n <- st.specAcc.n + 1
+		})
+		if st.specAcc.kf {
+			? -> ?
+			_ -> if st.specAcc.n != 0 {
+				true -> ?
+				_ -> {
+					kern := st.specAcc.kf
+					binds := {}
+					ents := if node.args.1.entries {
+						? -> []
+						_ -> node.args.1.entries
+					}
+					fn cb(i) if i < len(ents) {
+						true -> {
+							binds.(ents.(i).key.val) <- ents.(i).val
+							cb(i + 1)
+						}
+						_ -> ?
+					}
+					cb(0)
+					kparams := if kern.args {
+						? -> []
+						_ -> kern.args
+					}
+					unbound := []
+					fn ub(i) if i < len(kparams) {
+						true -> {
+							if binds.(kparams.(i)) = ? {
+								true -> unbound.(len(unbound)) <- kparams.(i)
+								_ -> ?
+							}
+							ub(i + 1)
+						}
+						_ -> ?
+					}
+					ub(0)
+					litCall := { type: :function, tok: kern.tok, name: '', args: unbound, body: specSub(kern.body, binds), restArg: '' }
+					// call_many: fn(xs) { fn lp(i, acc) if i < len(xs) { true -> lp(i + 1, acc + <kernel elem>), _ -> acc }; lp(0, 0) }
+					mn := {}
+					keys(binds) |> std.each(fn(k) mn.(k) <- binds.(k))
+					elemName := if len(unbound) > 0 {
+						true -> unbound.0
+						_ -> '?'
+					}
+					mn.(elemName) <- { type: :propertyAccess, tok: kern.tok, left: { type: :identifier, tok: kern.tok, val: 'xs' }, right: { type: :block, tok: kern.tok, exprs: [{ type: :identifier, tok: kern.tok, val: 'i' }] } }
+					elemBody := specSub(kern.body, mn)
+					outDecl := { type: :assignment, tok: kern.tok, left: { type: :identifier, tok: kern.tok, val: 'specAccOut' }, right: { type: :fnCall, tok: kern.tok, function: { type: :identifier, tok: kern.tok, val: 'range' }, args: [{ type: :fnCall, tok: kern.tok, function: { type: :identifier, tok: kern.tok, val: 'len' }, args: [{ type: :identifier, tok: kern.tok, val: 'xs' }], restArg: ? }], restArg: ? } }
+					outPush := { type: :assignment, tok: kern.tok, left: { type: :propertyAccess, tok: kern.tok, left: { type: :identifier, tok: kern.tok, val: 'specAccOut' }, right: { type: :block, tok: kern.tok, exprs: [{ type: :identifier, tok: kern.tok, val: 'i' }] } }, right: elemBody }
+					lpCall := { type: :fnCall, tok: kern.tok, function: { type: :identifier, tok: kern.tok, val: 'lp' }, args: [{ type: :binary, tok: kern.tok, op: :plus, left: { type: :identifier, tok: kern.tok, val: 'i' }, right: { type: :int, tok: kern.tok, val: 1 } }], restArg: ? }
+					lpFn := { type: :function, tok: kern.tok, name: 'lp', args: ['i'], body: { type: :ifExpr, tok: kern.tok, cond: { type: :binary, tok: kern.tok, op: :less, left: { type: :identifier, tok: kern.tok, val: 'i' }, right: { type: :fnCall, tok: kern.tok, function: { type: :identifier, tok: kern.tok, val: 'len' }, args: [{ type: :identifier, tok: kern.tok, val: 'xs' }], restArg: ? } }, branches: [
+						{ target: { type: :bool, tok: kern.tok, val: true }, body: { type: :block, tok: kern.tok, exprs: [outPush, lpCall] } },
+						{ target: { type: :empty, tok: kern.tok }, body: { type: :null, tok: kern.tok } }
+					] }, restArg: '' }
+					manyBody := { type: :block, tok: kern.tok, exprs: [outDecl, lpFn, { type: :fnCall, tok: kern.tok, function: { type: :identifier, tok: kern.tok, val: 'lp' }, args: [{ type: :int, tok: kern.tok, val: 0 }], restArg: ? }, { type: :identifier, tok: kern.tok, val: 'specAccOut' }] }
+					litMany := { type: :function, tok: kern.tok, name: '', args: ['xs'], body: manyBody, restArg: '' }
+					litFree := { type: :function, tok: kern.tok, name: '', args: [], body: { type: :int, tok: kern.tok, val: 0 }, restArg: '' }
+					// the call_many accumulator is a bundle-global scratch so the
+					// lp helper needs no captures: register the C decl once
+					if st.globals.('specAccOut') {
+						? -> {
+							st.globals.('specAccOut') <- true
+							st.globalDecls.(len(st.globalDecls)) <- 'static mg_val_t __mg_g_specAccOut = { MG_NULLV, { 0 } };'
+						}
+						_ -> ?
+					}
+					node.type <- :object
+					node.entries <- [
+						{ key: { type: :identifier, tok: kern.tok, val: 'call' }, val: litCall },
+						{ key: { type: :identifier, tok: kern.tok, val: 'call_many' }, val: litMany },
+						{ key: { type: :identifier, tok: kern.tok, val: 'compileNs' }, val: { type: :int, tok: kern.tok, val: 0 } },
+						{ key: { type: :identifier, tok: kern.tok, val: 'free' }, val: litFree },
+						{ key: { type: :identifier, tok: kern.tok, val: 'addr' }, val: { type: :int, tok: kern.tok, val: 0 } }
+					]
+					node
+				}
+			}
+		}
+	}
+	fn specTryLower(node, env, out) {
+		ok := node.function.type = :propertyAccess & node.function.right.type = :identifier & node.function.right.val = 'specialize' & len(node.args) = 2
+		go := 0
+		if ok {
+			true -> if node.args.0.type = :string {
+				true -> if node.args.1.type = :object {
+					true -> go <- 1
+					_ -> ?
+				}
+				_ -> ?
+			}
+			_ -> ?
+		}
+		if go != 1 {
+			true -> ?
+			_ -> {
+				r := specRewrite(node)
+				if r {
+					? -> ?
+					_ -> cStmt(r, env, out)
+				}
+			}
+		}
+	}
 	fn emitMethodCall(node, env, out) {
+		hooked := specTryLower(node, env, out)
+		if hooked {
+			? -> ?
+			_ -> hooked
+		}
 		objX := cStmt(node.function.left, env, out)
 		kf := tmp(out, 'char*')
 		kx := cStringLit(node.function.right.val)
@@ -2527,17 +2734,19 @@ fn renderCBundle(bundleNode) {
 				// operand may be ANY expression (not just an lvalue), so route
 				// through a temp and return it
 				pv := tmp(out, 'mg_val_t')
-				out.(len(out)) <- pv + ' = mg_push(' + l + ', ' + r + ');'
+				out.(len(out)) <- pv + ' = mg_shl(' + l + ', ' + r + ');'
 				pv
-			}
+				}
 				:eq -> 'mg_eq(' + l + ', ' + r + ')'
 				:neq -> 'mg_neq(' + l + ', ' + r + ')'
 				:less -> 'mg_cmp_lt(' + l + ', ' + r + ')'
 				:greater -> 'mg_cmp_gt(' + l + ', ' + r + ')'
 				:leq -> 'mg_cmp_le(' + l + ', ' + r + ')'
 				:geq -> 'mg_cmp_ge(' + l + ', ' + r + ')'
-				:and -> 'mg_and(' + l + ', ' + r + ')'
-				:or -> 'mg_or(' + l + ', ' + r + ')'
+				:and -> 'mg_band(' + l + ', ' + r + ')'
+				:or -> 'mg_bor(' + l + ', ' + r + ')'
+				:xor -> 'mg_bxor(' + l + ', ' + r + ')'
+				:rshift -> 'mg_shr(' + l + ', ' + r + ')'
 				_ -> 'mg_mknull() /* op ' + string(node.op) + ' */'
 			}
 		}
@@ -3221,6 +3430,529 @@ fn renderCBundle(bundleNode) {
 	// flatten runs here (after every helper fn is defined)
 	flatten(bundleNode, entryExprs)
 
+	// ---- TODO-26 pre-pass: lower jit.specialize sites, then dead-module
+	// elimination. Pure lib modules (fn defs + import/literal bindings
+	// only) whose exports binding is NEVER referenced after lowering are
+	// dropped from the bundle — e.g. import('jit') whose only use was a
+	// build-time-lowered specialize call no longer drags the jit/cgn/
+	// syntax-parse framework into the C output.
+	fn specMatch(n2) if n2 {
+		? -> false
+		_ -> if n2.type {
+			:fnCall -> if n2.function.type = :propertyAccess {
+				true -> if n2.function.right.type = :identifier {
+					true -> if n2.function.right.val = 'specialize' {
+						true -> if len(n2.args) = 2 {
+							true -> if n2.args.0.type = :string {
+								true -> if n2.args.1.type = :object {
+									true -> true
+									_ -> false
+								}
+								_ -> false
+							}
+							_ -> false
+						}
+						_ -> false
+					}
+					_ -> false
+				}
+				_ -> false
+			}
+			_ -> false
+		}
+	}
+	// host-VM discipline: the rewrite decision lives in flat helper fns —
+	// deeply nested match arms silently drop in the host VM (x4 rule)
+	fn specWalkCall(n2) {
+		m2 := specMatch(n2)
+		if m2 {
+			true -> {
+				r3 := specRewrite(n2)
+				st.specRes <- r3
+				st.specHit <- !(r3 = ?)
+			}
+			_ -> st.specHit <- false
+		}
+		if st.specHit {
+			true -> st.specRes
+			_ -> specWalkCallKids(n2)
+		}
+	}
+	fn specWalkCallKids(n2) if n2.function.type = :propertyAccess {
+		true -> { type: :fnCall, tok: n2.tok, function: { type: :propertyAccess, tok: n2.function.tok, left: specWalkNode(n2.function.left), right: n2.function.right }, args: n2.args |> std.map(fn(a) specWalkNode(a)), restArg: n2.restArg }
+		_ -> { type: :fnCall, tok: n2.tok, function: n2.function, args: n2.args |> std.map(fn(a) specWalkNode(a)), restArg: n2.restArg }
+	}
+	fn specWalkNode(n2) if n2 {
+		? -> n2
+		_ -> if n2.type {
+			:fnCall -> specWalkCall(n2)
+			:block -> { type: :block, tok: n2.tok, exprs: n2.exprs |> std.map(fn(e) specWalkNode(e)) }
+			:assignment -> { type: :assignment, tok: n2.tok, local?: n2.local?, left: specWalkNode(n2.left), right: specWalkNode(n2.right) }
+			:binary -> { type: :binary, tok: n2.tok, op: n2.op, left: specWalkNode(n2.left), right: specWalkNode(n2.right) }
+			:unary -> { type: :unary, tok: n2.tok, op: n2.op, right: specWalkNode(n2.right) }
+			:propertyAccess -> { type: :propertyAccess, tok: n2.tok, left: specWalkNode(n2.left), right: n2.right }
+			:list -> { type: :list, tok: n2.tok, elems: n2.elems |> std.map(fn(e) specWalkNode(e)) }
+			:object -> { type: :object, tok: n2.tok, entries: n2.entries |> std.map(fn(en) { key: en.key, val: specWalkNode(en.val) }) }
+			:ifExpr -> { type: :ifExpr, tok: n2.tok, cond: specWalkNode(n2.cond), branches: n2.branches |> std.map(fn(br) { target: br.target, body: specWalkNode(br.body) }) }
+			:function -> { type: :function, tok: n2.tok, name: n2.name, args: n2.args, body: specWalkNode(n2.body), restArg: n2.restArg }
+			_ -> n2
+		}
+	}
+	fn specWalkMods(i) if i < len(st.moduleOrder) {
+		true -> {
+			mod2 := st.moduleOrder.(i)
+			st.specMods.(mod2) <- { body: specWalkNode(st.modules.(mod2).body) }
+			specWalkMods(i + 1)
+		}
+		_ -> ?
+	}
+	st.specMods <- {}
+	specWalkMods(0)
+	st.modules <- st.specMods
+	entryExprs <- entryExprs |> std.map(fn(e) specWalkNode(e))
+
+	// DCE: collect import bindings, count references, keep the reachable
+	// set (BFS from the entry), drop unreferenced PURE modules.
+	st.specBinds <- {}
+	st.specRefsE <- {}
+	st.specRefs <- {}
+	st.specInEntry <- false
+	st.specCur := ''
+	fn bindScan(n2) if n2 {
+		? -> ?
+		_ -> if n2.type = :assignment {
+			true -> if n2.right.type = :fnCall {
+				true -> if n2.right.function.type = :identifier {
+					true -> if n2.right.function.val = 'import' {
+						true -> if len(n2.right.args) > 0 {
+							true -> if n2.right.args.0.type = :string {
+								true -> if n2.left.type = :identifier {
+									true -> st.specBinds.(n2.left.val) <- n2.right.args.0.val
+									_ -> if n2.left.type = :object {
+										true -> {
+											fn db(i) if i < len(n2.left.entries) {
+												true -> {
+													st.specBinds.(n2.left.entries.(i).key.val) <- n2.right.args.0.val
+													db(i + 1)
+												}
+												_ -> ?
+											}
+											db(0)
+										}
+										_ -> ?
+									}
+								_ -> ?
+							}
+							_ -> ?
+						}
+						_ -> ?
+					}
+					_ -> ?
+				}
+				_ -> ?
+			}
+			_ -> ?
+		}
+	}
+	}
+	fn bindScanBody(exprs, i) if i < len(exprs) {
+		true -> {
+			bindScan(exprs.(i))
+			bindScanBody(exprs, i + 1)
+		}
+		_ -> ?
+	}
+	fn refScan(n2) if n2 {
+		? -> ?
+		_ -> if n2.type = :identifier {
+			true -> if st.specBinds.(n2.val) != ? {
+				true -> if st.specInEntry {
+					true -> st.specRefsE.(n2.val) <- true
+					_ -> st.specRefs.(st.specCur).(n2.val) <- true
+				}
+				_ -> ?
+			}
+			_ -> refScanKids(n2)
+		}
+	}
+	fn refScanKids(n2) if n2.type {
+		:assignment -> if n2.right.type = :fnCall {
+			true -> if n2.right.function.type = :identifier {
+				true -> if n2.right.function.val = 'import' {
+					true -> ?
+					_ -> {
+						refScan(n2.left)
+						refScan(n2.right)
+						}
+				}
+				_ -> {
+					refScan(n2.left)
+					refScan(n2.right)
+					}
+			}
+			_ -> {
+				refScan(n2.left)
+				refScan(n2.right)
+			}
+		}
+		:block -> {
+			fn rb(i) if i < len(n2.exprs) {
+				true -> {
+					refScan(n2.exprs.(i))
+					rb(i + 1)
+				}
+				_ -> ?
+			}
+			rb(0)
+		}
+		:fnCall -> {
+			if n2.function.type = :propertyAccess {
+				true -> refScan(n2.function.left)
+				_ -> ?
+			}
+			fn ra(i) if i < len(n2.args) {
+				true -> {
+					refScan(n2.args.(i))
+					ra(i + 1)
+				}
+				_ -> ?
+			}
+			ra(0)
+		}
+		:binary -> {
+			refScan(n2.left)
+			refScan(n2.right)
+		}
+		:unary -> refScan(n2.right)
+		:propertyAccess -> refScan(n2.left)
+		:list -> {
+			fn rl(i) if i < len(n2.elems) {
+				true -> {
+					refScan(n2.elems.(i))
+					rl(i + 1)
+				}
+				_ -> ?
+			}
+			rl(0)
+		}
+		:object -> {
+			fn ro(i) if i < len(n2.entries) {
+				true -> {
+					refScan(n2.entries.(i).val)
+					ro(i + 1)
+				}
+				_ -> ?
+			}
+			ro(0)
+		}
+		:ifExpr -> {
+			refScan(n2.cond)
+			fn rbr(i) if i < len(n2.branches) {
+				true -> {
+					refScan(n2.branches.(i).body)
+					rbr(i + 1)
+				}
+				_ -> ?
+			}
+			rbr(0)
+		}
+		:function -> refScan(n2.body)
+		_ -> ?
+	}
+	fn refScanBody(exprs, i) if i < len(exprs) {
+		true -> {
+			refScan(exprs.(i))
+			refScanBody(exprs, i + 1)
+		}
+		_ -> ?
+	}
+	// module bodies end with the transpiler's implicit exports object
+	// ({bind: bind, ...}) — its self-referential identifiers are not real
+	// uses, so the ref scan skips that final object literal
+	fn refScanModExprs(exprs) {
+		n4 := len(exprs)
+		if n4 > 0 {
+			true -> if exprs.(n4 - 1).type = :object {
+				true -> {
+					fn rr(i) if i < n4 - 1 {
+						true -> {
+							refScan(exprs.(i))
+							rr(i + 1)
+						}
+						_ -> ?
+					}
+					rr(0)
+				}
+				_ -> refScanBody(exprs, 0)
+			}
+			_ -> refScanBody(exprs, 0)
+		}
+	}
+	fn specScanMods(i) if i < len(st.moduleOrder) {
+		true -> {
+			st.specCur <- st.moduleOrder.(i)
+			// the entry file is itself a module: its refs seed the BFS
+			if st.specCur = st.entryModule {
+				true -> st.specInEntry <- true
+				_ -> ?
+			}
+			st.specRefs.(st.specCur) <- {}
+			bindScanBody(st.modules.(st.specCur).body.exprs, 0)
+			refScanModExprs(st.modules.(st.specCur).body.exprs)
+			if st.specCur = st.entryModule {
+				true -> st.specInEntry <- false
+				_ -> ?
+			}
+			specScanMods(i + 1)
+		}
+		_ -> ?
+	}
+	st.specInEntry <- true
+	bindScanBody(entryExprs, 0)
+	refScanModExprs(entryExprs)
+	st.specInEntry <- false
+	specScanMods(0)
+
+	// BFS alive set from the entry references
+	st.specAlive <- {}
+	st.specWork <- []
+	fn seedAlive(b) if st.specBinds.(b) != ? {
+		true -> if st.specAlive.(st.specBinds.(b)) != true {
+			true -> {
+				st.specAlive.(st.specBinds.(b)) <- true
+				st.specWork.(len(st.specWork)) <- st.specBinds.(b)
+			}
+			_ -> ?
+		}
+		_ -> ?
+	}
+	fn seedAll(i) if i < len(keys(st.specRefsE)) {
+		true -> {
+			seedAlive(keys(st.specRefsE).(i))
+			seedAll(i + 1)
+		}
+		_ -> ?
+	}
+	seedAll(0)
+	fn bfs(i) if i < len(st.specWork) {
+		true -> {
+			m3 := st.specWork.(i)
+			bs := keys(st.specRefs.(m3))
+			fn sb(j) if j < len(bs) {
+				true -> {
+					seedAlive(bs.(j))
+					sb(j + 1)
+				}
+				_ -> ?
+			}
+			sb(0)
+			bfs(i + 1)
+		}
+		_ -> ?
+	}
+	bfs(0)
+
+	// purity: only drop modules whose body has no side effects
+	st.specPure := true
+	fn pureNode(n2) if n2.type {
+		:function -> true
+		:int -> true
+		:float -> true
+		:string -> true
+		:bool -> true
+		:atom -> true
+		:null -> true
+		:identifier -> true
+		:propertyAccess -> true
+		:binary -> {
+			st.specPure <- true
+			if !pureNode(n2.left) {
+				true -> st.specPure <- false
+				_ -> ?
+			}
+			if !pureNode(n2.right) {
+				true -> st.specPure <- false
+				_ -> ?
+			}
+			st.specPure
+		}
+		:unary -> pureNode(n2.right)
+		:assignment -> pureNode(n2.right)
+		:fnCall -> if n2.function.type = :identifier {
+			true -> n2.function.val = 'import'
+			_ -> false
+		}
+		:object -> {
+			st.specPure <- true
+			fn po(i) if i < len(n2.entries) {
+				true -> {
+					if !pureNode(n2.entries.(i).val) {
+						true -> st.specPure <- false
+						_ -> ?
+					}
+					po(i + 1)
+				}
+				_ -> ?
+			}
+			po(0)
+			st.specPure
+		}
+		:list -> {
+			st.specPure <- true
+			fn pl(i) if i < len(n2.elems) {
+				true -> {
+					if !pureNode(n2.elems.(i)) {
+						true -> st.specPure <- false
+						_ -> ?
+					}
+					pl(i + 1)
+				}
+				_ -> ?
+			}
+			pl(0)
+			st.specPure
+		}
+		_ -> false
+	}
+	fn bodyPure(exprs) {
+		st.specPure <- true
+		fn bp(i) if i < len(exprs) {
+			true -> {
+				if !pureNode(exprs.(i)) {
+					true -> st.specPure <- false
+					_ -> ?
+				}
+				bp(i + 1)
+			}
+			_ -> ?
+		}
+		bp(0)
+		st.specPure
+	}
+	st.specDrop := {}
+	fn dropScan(i) if i < len(st.moduleOrder) {
+		true -> {
+			m3 := st.moduleOrder.(i)
+			if m3 != st.entryModule {
+				true -> if st.specAlive.(m3) != true {
+					true -> if bodyPure(st.modules.(m3).body.exprs) {
+						true -> st.specDrop.(m3) <- true
+						_ -> ?
+					}
+					_ -> ?
+				}
+				_ -> ?
+			}
+			dropScan(i + 1)
+		}
+		_ -> ?
+	}
+	dropScan(0)
+
+	// apply drops: filter moduleOrder + modules, null dropped fns,
+	// rebuild boxedOrder
+	st.specKeep <- []
+	fn keepScan(i) if i < len(st.moduleOrder) {
+		true -> {
+			if st.specDrop.(st.moduleOrder.(i)) != true {
+				true -> st.specKeep.(len(st.specKeep)) <- st.moduleOrder.(i)
+				_ -> ?
+			}
+			keepScan(i + 1)
+		}
+		_ -> ?
+	}
+	keepScan(0)
+	st.moduleOrder <- st.specKeep
+	st.specMods2 <- {}
+	fn modsKeep(i) if i < len(st.moduleOrder) {
+		true -> {
+			st.specMods2.(st.moduleOrder.(i)) <- st.modules.(st.moduleOrder.(i))
+			modsKeep(i + 1)
+		}
+		_ -> ?
+	}
+	modsKeep(0)
+	st.modules <- st.specMods2
+	fn fnsDrop(i) if i < len(keys(st.fns)) {
+		true -> {
+			k4 := keys(st.fns).(i)
+				if st.modOf.(k4) != ? {
+					true -> if st.specDrop.(st.modOf.(k4)) = true {
+						true -> st.fns.(k4) <- ?
+						_ -> ?
+					}
+					_ -> ?
+				}
+			fnsDrop(i + 1)
+			}
+		_ -> ?
+	}
+	fnsDrop(0)
+	st.specBoxed <- []
+	fn boxedKeep(i) if i < len(st.boxedOrder) {
+		true -> {
+			k4 := st.boxedOrder.(i)
+				if st.modOf.(k4) != ? {
+					true -> if st.specDrop.(st.modOf.(k4)) != true {
+						true -> st.specBoxed.(len(st.specBoxed)) <- k4
+						_ -> ?
+					}
+					_ -> st.specBoxed.(len(st.specBoxed)) <- k4
+				}
+			boxedKeep(i + 1)
+		}
+		_ -> ?
+	}
+	boxedKeep(0)
+	st.boxedOrder <- st.specBoxed
+
+	// neutralize import assignments of dropped modules in alive code:
+	// `j := import('jit')` with jit dropped must not emit mg_module_run
+	fn specNeutral(n2) if n2 {
+		? -> n2
+		_ -> if n2.type = :assignment {
+			true -> if n2.right.type = :fnCall {
+				true -> if n2.right.function.type = :identifier {
+					true -> if n2.right.function.val = 'import' {
+						true -> if len(n2.right.args) > 0 {
+							true -> if n2.right.args.0.type = :string {
+								true -> if st.specDrop.(n2.right.args.0.val) = true {
+									true -> { type: :assignment, tok: n2.tok, local?: n2.local?, left: n2.left, right: { type: :object, tok: n2.tok, entries: [] } }
+									_ -> n2
+								}
+								_ -> n2
+							}
+							_ -> n2
+						}
+						_ -> n2
+					}
+					_ -> n2
+				}
+				_ -> { type: :assignment, tok: n2.tok, local?: n2.local?, left: specNeutral(n2.left), right: specNeutral(n2.right) }
+			}
+			_ -> if n2.type = :block {
+				true -> { type: :block, tok: n2.tok, exprs: n2.exprs |> std.map(fn(e) specNeutral(e)) }
+				_ -> if n2.type = :ifExpr {
+					true -> { type: :ifExpr, tok: n2.tok, cond: specNeutral(n2.cond), branches: n2.branches |> std.map(fn(br) { target: br.target, body: specNeutral(br.body) }) }
+					_ -> if n2.type = :function {
+						true -> { type: :function, tok: n2.tok, name: n2.name, args: n2.args, body: specNeutral(n2.body), restArg: n2.restArg }
+						_ -> n2
+					}
+				}
+			}
+		}
+	}
+	fn neutralMods(i) if i < len(st.moduleOrder) {
+		true -> {
+			st.modules.(st.moduleOrder.(i)).body <- specNeutral(st.modules.(st.moduleOrder.(i)).body)
+			neutralMods(i + 1)
+		}
+		_ -> ?
+	}
+	neutralMods(0)
+	entryExprs <- entryExprs |> std.map(fn(e) specNeutral(e))
+
 	// register module globals BEFORE compiling boxed fns — each module's
 	// collectLocals must run under ITS curModule or its named fns miss the
 	// qualified st.fns keys and leak into st.globals as __mg_g_ vars
@@ -3529,7 +4261,10 @@ fn renderCBundle(bundleNode) {
 
 	mainStmts := if st.entryModule {
 		? -> mainOut |> str.join('\n')
-		_ -> 'mg_module_run(' + cStringLit(st.entryModule) + ');'
+		_ -> if len(st.moduleOrder) > 0 {
+			true -> 'mg_module_run(' + cStringLit(st.entryModule) + ');'
+			_ -> mainOut |> str.join('\n')
+		}
 	}
 	fn hoM(i, acc2) if i < len(st.hoisted) {
 		true -> hoM(i + 1, acc2 + st.hoisted.(i) + '\n')
