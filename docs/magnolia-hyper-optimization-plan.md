@@ -59,7 +59,7 @@ Every item maps 1-to-1 to its governing design section (`§X.Y`) and carries an 
 - [x] **TODO-20 (`-> §11.2`)**: Run full regression tests, differential oracle checks across all engines/targets, and record live head-to-head benchmark numbers (Goose vs. C++ vs. Baseline Magnolia vs. Magnolia-Hyper) in §11. *(landed: micro-bench allocs/op gate re-run — zero regressions vs §11.2.1 (8/10/646/15 bytecode allocs intact); 7-workload cross-language differential oracle incl. new `computefuse` + `fib35` workloads (`bench/todo04/results.csv`, oracle OK ×7; oak workloads reconstructed from committed cpp sources, all 6 original checksums reproduced); `bench/todo20/oracle.sh` interpreter/web/C/Go target oracle 6/6; §11.3 head-to-head filled incl. `--c` column — fib35 `--c` 647 ms (4× over `-b`), records near-cpp parity, pipe transpiles; three `--c` gaps surfaced as the M2 C-backend worklist (sieve element-store, lru `<<` rebound-list push, go()/chan runtime); goose column auto-skips when compiler absent — commit series 74df5b5..)*
 
 ### Phase F — Milestone M5: MG-H bytecode faster than the M2 AOT backends
-- [~] **TODO-28 (`-> §19, M5`)**: 28e+28a landed (§19.1–§19.3); 28b/c/d open. Make **MG-H bytecode (`-b`) quicker than the M2 solutions** — the AOT backends (`--c`, the existing Go-file builder `lib/codegen-go.oak` v2 + `lib/ast-go.oak` via `build --go`, and `codegen-native`) — on the full §6.3 workload ledger with oracle parity intact. Post-TODO-27 the AOT column wins every workload 2–50× (§19 gap table); M5 closes it VM-side: expanded superinstruction coverage, unboxed int-array element traffic, record hidden-class/IC offset caching, and frame pooling below the 8–10 allocs/op floor, gated by a `bench/todo04/run_bench.py` ledger that gains a `--go` column driven by the existing `lib/codegen-go.oak` tooling (no new Go-file build tooling needed — it already ships in `lib/`).
+- [~] **TODO-28 (`-> §19, M5`)**: 28e+28a+28b landed (§19.1–§19.4); 28c/d open. Make **MG-H bytecode (`-b`) quicker than the M2 solutions** — the AOT backends (`--c`, the existing Go-file builder `lib/codegen-go.oak` v2 + `lib/ast-go.oak` via `build --go`, and `codegen-native`) — on the full §6.3 workload ledger with oracle parity intact. Post-TODO-27 the AOT column wins every workload 2–50× (§19 gap table); M5 closes it VM-side: expanded superinstruction coverage, unboxed int-array element traffic, record hidden-class/IC offset caching, and frame pooling below the 8–10 allocs/op floor, gated by a `bench/todo04/run_bench.py` ledger that gains a `--go` column driven by the existing `lib/codegen-go.oak` tooling (no new Go-file build tooling needed — it already ships in `lib/`).
 
 ---
 
@@ -1293,3 +1293,47 @@ match-path residue in lru (multi-target guards), GET_PROP in particles
 28c (record ICs) and 28d (frames) attack the remaining structure.
 
 Next: TODO-28b (unboxed int list slabs) per §19 order.
+
+### §19.4 TODO-28b landed — statement-mode assignment compilation (2026-11-26)
+
+The plan guessed "per-element `Value` boxing" was burning sieve/particles
+time. The counters said otherwise: `makeIntValue` already caches
+−4096..65535 (env.go), `vmGetProp`/`vmSetProp` already direct-index lists,
+and sieve's elements are booleans. The real measured cost of the element
+traffic is **dispatch count**: `xs.(i) <- v` in statement position emits
+`…; SET_PROP; POP` — the assigned value is pushed only for the block loop
+to pop it (2 wasted dispatches per store), and scalar `x <- e` statements
+pay `DUP; STORE; POP` for the same reason.
+
+**Landed (bytecode.go, opcodes 71–72 + compiler statement context):**
+
+- The block/top-level statement loops wrap each NON-LAST statement in
+  `compileStmtExpr`, which sets a one-shot `stmtFlag`. `compileNodeTail`
+  captures and clears it at entry, so only the DIRECT statement node opts
+  in — call args, conditions, and if-arm values always push (stack parity
+  is structural, not best-effort).
+- `compileAssignment(n, stmt)`: statement-position identifier stores drop
+  the `DUP` (`x <- e` → `e; STORE_LOCAL`), property/index stores emit
+  `opSetPropStmt` (71) / `opSetPropConstStmt` (72) — no result push, and
+  the loop skips the POP (real byte savings, no NOP padding).
+- A backstop peephole (`elideSetPropResult`) still rewrites adjacent
+  `SET_PROP|SET_PROP_CONST; POP` pairs that survive from nested construct
+  tails; a dead `GET_PROP; POP` elides to NOPs.
+- Destructuring assignments keep the pushing path (rare, not hot).
+
+**Dispatch totals (post-28a → post-28b):** sieve 212.3M → 197.7M (−6.9%),
+lru 212.0M → 191.3M (−9.8%), stride_jit → 13.7M (−43% cumulative from the
+28a-era 24.0M). Wall deltas are inside noise for sieve/lru (the fused ops
+were already cheap); the structural win compounds with later waves.
+
+**Cumulative -b wall vs the §19.2 baseline (min-of-3, µs/rep):** fib
+154.8k → 133.7k (−13.6%), fib35 2,567k → 2,403k (−6.4%), arith 10,439k →
+7,581k (−27.4%), sieve 3,531k → 2,417k (−31.5%), records 628k → 497k
+(−20.9%), pipe 636k → 601k (−5.5%), particles_soa 24.4k → 23.9k, lru
+3,443k → 2,829k (−17.8%), stride_jit 1,476k → 1,290k (−12.6%), computefuse
+336k → 327k. Oracle 10/10 vs `-n`/`--c`; `go test ./...` and oracle.sh 6/6.
+
+Remaining -b profile: CALL/RETURN frame machinery (fib35 15%+15% — TODO-28d
+frame pooling), LOAD_UPVAL_FAST heap-scope walks (5–19%), lru's record
+field traffic via GET_PROP + hash maps (TODO-28c), particles' GET_PROP /
+GET_PROP_CONST (TODO-28c). Next: TODO-28c (record shape/IC offset caching).

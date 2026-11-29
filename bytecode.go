@@ -143,6 +143,16 @@ const (
 	// (8 dispatches) into one. Falls through (cond consumed) when
 	// locals[s] == imm, else jumps i32.
 	opEqLocalConstJumpTrue opcode = 70 // u16 slot, i32 imm, i32 else-target
+
+	// Wave 2c (TODO-28b, measured): statement-position property/index writes
+	// push the assigned value only for the block loop to POP it — sieve's
+	// `sieve.(k) <- false` (14.6M SET_PROP + matching POPs) and lru's pointer
+	// relinks pay two dispatches for nothing. The block-compile peephole
+	// rewrites the SET|POP pair into the no-result op + NOP (same byte
+	// length, no jump fixups). A trailing bare `GET_PROP; POP` (dead element
+	// read) elides to two NOPs entirely.
+	opSetPropStmt      opcode = 71 // pop val, pop key, pop obj; set; no push
+	opSetPropConstStmt opcode = 72 // u16 key idx; pop val, pop obj; set; no push
 )
 
 var opcodeNames = [...]string{
@@ -173,6 +183,8 @@ var opcodeNames = [...]string{
 	"MUL_CONST_LOCAL",
 	"MOD_CONST",
 	"EQ_LOCAL_CONST_JUMP_TRUE",
+	"SET_PROP_STMT",
+	"SET_PROP_CONST_STMT",
 }
 
 // ---------------------------------------------------------------------------
@@ -501,6 +513,13 @@ type compiler struct {
 	locals       []string   // current scope local names
 	scopeStack   [][]string // saved locals for outer scopes
 	parentLocals [][]string // stack of parent scope local name lists (for upvalue resolution)
+	// TODO-28b statement context: the block loop sets stmtFlag around each
+	// NON-LAST statement; an assignment compiled directly in that context
+	// skips the value push (and the loop skips the POP). compileNodeTail
+	// clears the flag on entry so only the DIRECT statement node opts in —
+	// nested expressions (call args, conditions, if-arm values) always push.
+	stmtFlag   bool
+	stmtNoValue bool
 	sourceMap    []sourceMapEntry
 	fnScopeFlags []bool // per-function: body contains an inner fnNode (needsHeapScope)
 }
@@ -676,6 +695,44 @@ func (co *compiler) resolveUpvalue(name string) bool {
 // AST → Bytecode compilation
 // ---------------------------------------------------------------------------
 
+// compileStmtExpr compiles a statement-position expression (a non-last
+// block element). Returns true when the expression pushed NO value (an
+// assignment that opted into statement mode) so the caller can skip the
+// POP. TODO-28b.
+func (co *compiler) compileStmtExpr(expr astNode) bool {
+	co.stmtFlag = true
+	co.stmtNoValue = false
+	co.compileNode(expr)
+	co.stmtFlag = false
+	return co.stmtNoValue
+}
+
+// elideSetPropResult rewrites a statement-trailing `SET_PROP|SET_PROP_CONST;
+// POP` pair into the no-result variant + NOP (same byte length — no jump
+// fixups). TODO-28b: assignment-as-statement discards the assigned value,
+// so the push/pop round-trip is pure dispatch overhead. Call AFTER the
+// block loop emitted the statement and its POP. A trailing bare
+// `GET_PROP; POP` (dead element read) elides to two NOPs.
+func (co *compiler) elideSetPropResult() {
+	n := len(co.code)
+	if n < 2 || co.code[n-1] != byte(opPop) {
+		return
+	}
+	switch co.code[n-2] {
+	case byte(opSetProp):
+		co.code[n-2] = byte(opSetPropStmt)
+		co.code[n-1] = byte(opNop)
+	case byte(opGetProp):
+		co.code[n-2] = byte(opNop)
+		co.code[n-1] = byte(opNop)
+	default:
+		if n >= 3 && co.code[n-3] == byte(opSetPropConst) {
+			co.code[n-3] = byte(opSetPropConstStmt)
+			co.code[n-1] = byte(opNop)
+		}
+	}
+}
+
 func (co *compiler) compileNode(node astNode) {
 	co.compileNodeTail(node, false)
 }
@@ -685,6 +742,11 @@ func (co *compiler) compileNodeTail(node astNode, isTail bool) {
 		co.emitOp(opConstNull)
 		return
 	}
+
+	// TODO-28b: only the DIRECT statement node may opt out of the value
+	// push; nested compiles (RHS, args, arms) always push.
+	wasStmt := co.stmtFlag
+	co.stmtFlag = false
 
 	// Record source position for this node's bytecode
 	co.notePos(node.pos())
@@ -860,7 +922,10 @@ func (co *compiler) compileNodeTail(node astNode, isTail bool) {
 		}
 
 	case assignmentNode:
-		co.compileAssignment(n)
+		if wasStmt {
+			co.stmtNoValue = true
+		}
+		co.compileAssignment(n, wasStmt)
 
 	case propertyAccessNode:
 		co.compileNode(n.left)
@@ -905,8 +970,10 @@ func (co *compiler) compileNodeTail(node astNode, isTail bool) {
 				if isLast {
 					co.compileNodeTail(expr, isTail)
 				} else {
-					co.compileNode(expr)
-					co.emitOp(opPop)
+					if !co.compileStmtExpr(expr) {
+						co.emitOp(opPop)
+					}
+					co.elideSetPropResult()
 				}
 			}
 		}
@@ -938,21 +1005,28 @@ func (co *compiler) compileNodeTail(node astNode, isTail bool) {
 	}
 }
 
-// compileAssignment handles := and <- for identifiers, property access, and destructuring.
-func (co *compiler) compileAssignment(n assignmentNode) {
+// compileAssignment handles := and <- for identifiers, property access, and
+// destructuring. stmt marks a statement-position assignment (TODO-28b): the
+// assigned value is discarded by the block loop, so identifier/property
+// stores skip the value push and the caller skips the POP.
+func (co *compiler) compileAssignment(n assignmentNode, stmt bool) {
 	switch left := n.left.(type) {
 	case identifierNode:
 		co.compileNode(n.right)
 		// Check if the target is a local or an upvalue
 		localIdx := co.resolveLocal(left.payload)
 		if localIdx >= 0 {
-			co.emitOp(opDup)
+			if !stmt {
+				co.emitOp(opDup)
+			}
 			co.emitOp(opStoreLocal)
 			co.emitU16(localIdx)
 		} else if depth, slot, ok := co.resolveUpvalueCoord(left.payload); ok {
 			// Assignment to an outer variable with known coordinates
 			nameIdx := co.addString(left.payload)
-			co.emitOp(opDup)
+			if !stmt {
+				co.emitOp(opDup)
+			}
 			co.emitOp(opStoreUpvalFast)
 			co.emitU16(depth)
 			co.emitU16(slot)
@@ -960,13 +1034,17 @@ func (co *compiler) compileAssignment(n assignmentNode) {
 		} else if co.resolveUpvalue(left.payload) {
 			// Assignment to an outer variable
 			nameIdx := co.addString(left.payload)
-			co.emitOp(opDup)
+			if !stmt {
+				co.emitOp(opDup)
+			}
 			co.emitOp(opStoreUpval)
 			co.emitU16(nameIdx)
 		} else {
 			// New local variable
 			localIdx = co.declareLocal(left.payload)
-			co.emitOp(opDup)
+			if !stmt {
+				co.emitOp(opDup)
+			}
 			co.emitOp(opStoreLocal)
 			co.emitU16(localIdx)
 		}
@@ -977,12 +1055,20 @@ func (co *compiler) compileAssignment(n assignmentNode) {
 			// Inline cache (M1 TODO-11): constant key fused into the op.
 			idx := co.addString(ident.payload)
 			co.compileNode(n.right)
-			co.emitOp(opSetPropConst)
+			if stmt {
+				co.emitOp(opSetPropConstStmt)
+			} else {
+				co.emitOp(opSetPropConst)
+			}
 			co.emitU16(idx)
 		} else {
 			co.compileNode(left.right)
 			co.compileNode(n.right)
-			co.emitOp(opSetProp)
+			if stmt {
+				co.emitOp(opSetPropStmt)
+			} else {
+				co.emitOp(opSetProp)
+			}
 		}
 
 	case listNode:
@@ -1666,9 +1752,13 @@ func resolveBuiltinIndex(name string) int {
 func compileToByteCode(nodes []astNode) *bytecodeChunk {
 	co := newCompiler()
 	for i, node := range nodes {
-		co.compileNode(node)
 		if i < len(nodes)-1 {
-			co.emitOp(opPop)
+			if !co.compileStmtExpr(node) {
+				co.emitOp(opPop)
+			}
+			co.elideSetPropResult()
+		} else {
+			co.compileNode(node)
 		}
 	}
 	co.emitOp(opHalt)
@@ -1789,6 +1879,13 @@ func disassemble(chunk *bytecodeChunk) string {
 			tgt := int32(uint32(bc[i+7]) | uint32(bc[i+8])<<8 | uint32(bc[i+9])<<16 | uint32(bc[i+10])<<24)
 			fmt.Fprintf(&sb, " @%d =%d else->%d", sl, imm, tgt)
 			advance = 11
+		case opSetPropStmt:
+			fmt.Fprintf(&sb, " (stmt)")
+			advance = 1
+		case opSetPropConstStmt:
+			v := int(bc[i+1]) | int(bc[i+2])<<8
+			fmt.Fprintf(&sb, " #%d (stmt)", v)
+			advance = 3
 		case opLoadUpvalFast, opStoreUpvalFast:
 			d := int(bc[i+1]) | int(bc[i+2])<<8
 			s := int(bc[i+3]) | int(bc[i+4])<<8
@@ -2772,6 +2869,29 @@ func (vm *VM) run() (Value, *runtimeError) {
 				// Match: fall through to the true arm (cond consumed).
 			} else {
 				vm.pc = target
+			}
+
+		case opSetPropStmt:
+			// TODO-28b: statement-position write — no result push (the
+			// block loop emitted a NOP in place of the POP).
+			val := vm.pop()
+			key := vm.pop()
+			obj := vm.pop()
+			vmSetProp(obj, key, val)
+
+		case opSetPropConstStmt:
+			idx := vm.fetchU16()
+			keyStr := vm.chunk.constants[idx].str
+			val := vm.pop()
+			obj := vm.pop()
+			switch o := obj.(type) {
+			case ObjectValue:
+				mu := objLock(o)
+				o[keyStr] = val
+				mu.Unlock()
+			default:
+				sv := StringValue(keyStr)
+				vmSetProp(obj, &sv, val)
 			}
 
 		case opHOFMap, opHOFFilter, opHOFEach, opHOFReduce:
