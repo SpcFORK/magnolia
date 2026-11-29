@@ -57,59 +57,60 @@ def reps_of(w):
     return int(m.group(1)) if m else 1
 
 
-def run_once(w):
-    """Run all three variants once. Returns dict kind -> (checksum, seconds)."""
-    res = {}
+def _checksum(out, kind, w):
+    m = re.search(r"(\w+)=(-?\d+)", out)
+    if not m:
+        raise RuntimeError(f"{kind}/{w}: no checksum in {out!r}")
+    return m.group(0)
+
+
+def run_kind(w, kind):
+    """Run ONE backend variant once. Returns (checksum, seconds).
+
+    Per-kind isolation: a build failure in one backend raises here and the
+    caller's per-kind containment preserves the other backends' datapoints.
+    """
     oak = os.path.join(HERE, "oak", w + ".oak")
 
-    # -b
-    t0 = time.perf_counter()
-    r = subprocess.run([MAGNOLIA, "-b", oak], capture_output=True, text=True)
-    dt = (time.perf_counter() - t0) / reps_of(w)
-    if r.returncode != 0:
-        raise RuntimeError(f"-b/{w} rc={r.returncode}: {r.stderr[:300]}")
-    m = re.search(r"(\w+)=(-?\d+)", r.stdout)
-    if not m:
-        raise RuntimeError(f"-b/{w}: no checksum in {r.stdout!r}")
-    res["magnolia-b"] = (m.group(0), dt)
+    if kind == "magnolia-b":
+        t0 = time.perf_counter()
+        r = subprocess.run([MAGNOLIA, "-b", oak], capture_output=True, text=True)
+        dt = (time.perf_counter() - t0) / reps_of(w)
+        if r.returncode != 0:
+            raise RuntimeError(f"-b/{w} rc={r.returncode}: {r.stderr[:300]}")
+        return _checksum(r.stdout, kind, w), dt
 
-    # --c
-    csrc = os.path.join(BUILD_TMP, w + ".c")
-    cbin = os.path.join(BUILD_TMP, w + "_c")
-    r = sh(f'"{MAGNOLIA}" build --entry "{oak}" --output "{csrc}" --c')
-    if r.returncode != 0:
-        raise RuntimeError(f"--c/{w} transpile failed: {r.stderr[-300:]}")
-    r = sh(f'gcc -O2 -w -o "{cbin}" "{csrc}" -lm')
-    if r.returncode != 0:
-        raise RuntimeError(f"--c/{w} gcc failed: {r.stderr[-300:]}")
-    t0 = time.perf_counter()
-    r = subprocess.run([cbin], capture_output=True, text=True)
-    dt = (time.perf_counter() - t0) / reps_of(w)
-    m = re.search(r"(\w+)=(-?\d+)", r.stdout)
-    if not m:
-        raise RuntimeError(f"--c/{w}: no checksum in {r.stdout!r}")
-    res["magnolia-c"] = (m.group(0), dt)
+    if kind == "magnolia-c":
+        csrc = os.path.join(BUILD_TMP, w + ".c")
+        cbin = os.path.join(BUILD_TMP, w + "_c")
+        r = sh(f'"{MAGNOLIA}" build --entry "{oak}" --output "{csrc}" --c')
+        if r.returncode != 0:
+            raise RuntimeError(f"--c/{w} transpile failed: {r.stderr[-300:]}")
+        r = sh(f'gcc -O2 -w -o "{cbin}" "{csrc}" -lm')
+        if r.returncode != 0:
+            raise RuntimeError(f"--c/{w} gcc failed: {r.stderr[-300:]}")
+        t0 = time.perf_counter()
+        r = subprocess.run([cbin], capture_output=True, text=True)
+        dt = (time.perf_counter() - t0) / reps_of(w)
+        return _checksum(r.stdout, kind, w), dt
 
-    # --go (existing lib/codegen-go.oak v2 tooling)
-    gsrc = os.path.join(BUILD_TMP, w + ".go")
-    gbin = os.path.join(BUILD_TMP, w + "_go")
-    r = sh(f'"{MAGNOLIA}" build --entry "{oak}" --output "{gsrc}" --go')
-    if r.returncode != 0:
-        raise RuntimeError(f"--go/{w} transpile failed: {r.stderr[-300:]}")
-    gdir = os.path.dirname(gsrc)
-    gname = os.path.basename(gsrc)
-    r = sh(f'"{GO_CMD}" build -o "{gbin}" "{gname}"', cwd=gdir, env=go_env())
-    if r.returncode != 0:
-        raise RuntimeError(f"--go/{w} go build failed: {r.stderr[-300:]}")
-    t0 = time.perf_counter()
-    r = subprocess.run([gbin], capture_output=True, text=True)
-    dt = (time.perf_counter() - t0) / reps_of(w)
-    m = re.search(r"(\w+)=(-?\d+)", r.stdout)
-    if not m:
-        raise RuntimeError(f"--go/{w}: no checksum in {r.stdout!r}")
-    res["magnolia-go"] = (m.group(0), dt)
+    if kind == "magnolia-go":
+        gsrc = os.path.join(BUILD_TMP, w + ".go")
+        gbin = os.path.join(BUILD_TMP, w + "_go")
+        r = sh(f'"{MAGNOLIA}" build --entry "{oak}" --output "{gsrc}" --go')
+        if r.returncode != 0:
+            raise RuntimeError(f"--go/{w} transpile failed: {r.stderr[-300:]}")
+        gdir = os.path.dirname(gsrc)
+        gname = os.path.basename(gsrc)
+        r = sh(f'"{GO_CMD}" build -o "{gbin}" "{gname}"', cwd=gdir, env=go_env())
+        if r.returncode != 0:
+            raise RuntimeError(f"--go/{w} go build failed: {r.stderr[-300:]}")
+        t0 = time.perf_counter()
+        r = subprocess.run([gbin], capture_output=True, text=True)
+        dt = (time.perf_counter() - t0) / reps_of(w)
+        return _checksum(r.stdout, kind, w), dt
 
-    return res
+    raise RuntimeError(f"unknown kind {kind}")
 
 
 def main():
@@ -139,7 +140,7 @@ def main():
             best, csum = None, None
             try:
                 for _ in range(args.runs):
-                    csum, dt = run_once(w)[kind]
+                    csum, dt = run_kind(w, kind)
                     if best is None or dt < best:
                         best = dt
                 entry[kind] = best

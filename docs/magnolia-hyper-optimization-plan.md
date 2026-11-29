@@ -1133,3 +1133,102 @@ Findings (the ledger exists to surface exactly these):
 5. arith's `--go` 17.4 s vs `-b` 11 s: the MIR int-monomorphizer does
    not fire on arith's accumulator shape — TODO-28a/b VM work should
    consult what the mono path is missing.
+
+### §19.2 TODO-28e complete — codegen-go correctness wave + full 10/10 ledger (2026-11-26)
+
+§19.1's open bugs #3/#4 are fixed, plus the five further codegen-go gaps the
+fix surfaced. All work is in `lib/codegen-go.oak` + `bench/todo04/run_m5.py`;
+every probe builds and matches the interpreter oracle exactly.
+
+**Bug #3 (cond-assign in arg list)** — `collectBlockLocals` now also collects
+arg-position `x := e` locals (the `with f(x := e) fn{...}` desugar appends the
+fn as a trailing call arg; the host binds x in the ENCLOSING block), and a new
+`renderArg` helper renders such args as
+`func() OakValue { x = e; return x }()` at `:fnCall`/`:pipe` sites. Probe
+`wa1.oak`: `--go` builds, `f-x=6y=6y2=12` == interp.
+
+**Bug #4 (double else from multi-catch-all ifs)** — the root parse error
+(`cf.go:763: expected ';' found 'else'`; the "method has no receiver" errors
+were cascades) is compute.oak's `_isBoolExpr`: an if with TWO `_ ->` arms.
+Oak if-arms are first-match-wins, so arms after the first catch-all are
+unreachable — but the generic `:ifExpr` emitter appended a bare `else` per
+`:empty` arm, producing invalid `if C {A} else {B} else {C}`. Fix: arms after
+a catch-all are dropped (unreachable), a leading catch-all renders its body
+alone (consuming `__oak_cond` so Go's unused check passes). The typed
+companion `:ifExpr` had the same dedup bug plus a mis-counted trailing-brace
+close (`opens` = non-empty-arm count instead of open-block count) — rewritten
+around an `opened`/`seenElse` pair with exactly one trailing close.
+
+**Five further codegen-go gaps fixed (all surfaced by the new passes):**
+
+1. **Missing host builtins in the prelude** — compute.oak references
+   `pow`, `make_chan`, `chan_send`, `chan_recv`, `go` (mangled
+   `__oak_go_go`), `___runtime_sys_info`, and the FFI-probe set
+   `syscall`/`pointer`/`sysproc`/`bits`. The prelude now defines them:
+   real goroutine-backed chan registry (`OakObject{"type","id","cap"}` +
+   `chan_recv(ch).data`, mirroring env.go's shapes), `math.Pow` pow,
+   list↔byte-string `bits`, `{os, cpus}` sys info; the FFI probes degrade
+   to null exactly like the C bundle's `mg_std_fn`+`mg_callguard` (GPU
+   probing fails gracefully to the CPU path). Static types must be
+   `OakValue` (not `OakFn`) — bare call sites emit `.(OakFn)` casts, and a
+   1-arg `__oak_go_range(3)` now means 0..n like std (call_many exposed it).
+2. **Bitwise operator semantics** — `& | ^ << >>` mapped to the LOGICAL
+   `__oak_and/__oak_or` (sd3 gave `k0=24 … gen=480000` vs `230/175/137/
+   2500702`). New `__oak_band/__oak_bor/__oak_bxor/__oak_shl/__oak_shr`
+   mirror eval.go + mg_band/mg_shl/mg_shr (bitwise on ints, logical on
+   bools, bytewise on strings; `<<` falls back to push for lists; negative
+   shifts → null, ≥64 clamps). sd3 `--go` now exact.
+3. **Dead value statements** — a trailing `{...}` literal the host evaluates
+   and discards (compute.oak's two export objects) rendered as a bare
+   `OakObject{...};` — Go rejects unused expression statements.
+   `renderStatement` now discards them as `_ = <expr>;`.
+4. **Param-shadow duplicates + unused rest args** — `order := …` rebinding a
+   parameter redeclared `var order` (gpus.oak); `renderHoistedBlockExprs`
+   takes a skip list (fn args + rest arg), and rest bindings emit `_ = args;`.
+   The k=0 typed fast path binds `iv` it never uses — now `if _, ok :=`.
+5. **Build-time jit.specialize lowering + module-reachability DCE** —
+   ported the C backend's TODO-26 pre-pass: `X.specialize(srcLiteral,
+   bindsLiteral)` rewrites to `{call, call_many, compileNs: 0, free, addr}`
+   over the SUBSTITUTED kernel AST (call_many = pre-sized `range(len(xs))`
+   + indexed writes). After lowering, module-level reachability from the
+   entry prunes dead modules — the implicit trailing exports object does
+   NOT count as a use (refScanModExprs parity), so the jit/cgn/syntax*/
+   thread modules (whose bodies reference host parser internals) drop out
+   of bundles that no longer need them; non-modularize tail nodes (the
+   entry invocation) are always kept. `sj1/sj2/stride_jit --go` now build
+   and match: `v=37b=16`, `len=3r0=9`, `stride=125035100compileNs=0`.
+
+**Host-VM traps hit while porting (all pre-documented classes):** captured
+local writes from nested closures are silently lost (`entry <- nm`,
+`isImp <- true` — route through helper fns that RETURN, or object-property
+writes); `expr.local?` on lowered-AST nodes is `?` so `true & ?` crashes —
+guard with `= true`; bare `if cond { stmts }` without arms does not parse
+(bisected via PROBE_FILE prefix harness).
+
+**Full M5 ledger, runs=3 (min-of-3, µs per rep, `results_m5.csv`):**
+
+| workload | -b | --c | --go | fastest |
+|---|---|---|---|---|
+| fib | 154,807 | 35,874 | **6,112** | go |
+| fib35 | 2,567,216 | 640,814 | **54,398** | go |
+| arith | 10,439,415 | **1,182,974** | 17,891,941 | c |
+| sieve | 3,530,890 | **804,657** | 4,290,416 | c |
+| records | 627,600 | 306,723 | **316,986** | go |
+| pipe | 636,067 | **186,524** | 973,039 | c |
+| computefuse | 336,070 | 55,723 | **48,994** | go |
+| particles_soa | 24,368 | **2,333** | 14,247 | c |
+| lru | 3,442,878 | **1,845,398** | 1,940,106 | c |
+| stride_jit | 1,475,599 | **114,098** | 1,193,901 | c |
+
+Oracle: 10/10 rows OK (all three backends agree on the checksum line).
+`--go` is fastest on 4/10 (fib 5.9× over --c, fib35 11.8×, records ~1.0×,
+computefuse 1.1×); `--c` still fastest overall (arith's go-mono gap and
+sieve/pipe/particles/lru/stride remain). `run_m5.py` now runs per-kind
+(`run_kind`) so one backend's failure cannot erase the other columns'
+datapoints. Known remaining gaps: dce1-style bundles keep a broken bundled
+`thread` module only when it is genuinely reachable (unreachable ones are
+pruned); deeper `jit.specialize` sites (non-top-level) keep the dynamic path
+and get the bridge error object at runtime.
+
+Next: TODO-28a (dispatch counter + superinstruction wave 2) per §19 order —
+`-b` must close the 5–12× gap to `--c` on arith/sieve/pipe/particles/lru.
