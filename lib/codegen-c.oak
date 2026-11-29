@@ -46,7 +46,7 @@ typedef mg_val_t (*mg_fn_t)(void* env, mg_val_t* args, int nargs);
 
 struct mg_val { uint8_t tag; union { int64_t i; double d; int b; uint32_t a; struct { char* p; int64_t n; } s; mg_list_t* l; mg_obj_t* o; mg_closure_t* c; struct mg_chan* ch; struct mg_soa* soa; } u; };
 struct mg_list { int64_t len, cap; mg_val_t* data; };
-struct mg_obj { int64_t len, cap; char** keys; mg_val_t* vals; };
+struct mg_obj { int64_t len, cap; char** keys; mg_val_t* vals; uint64_t* hidx; int64_t hmask; };
 struct mg_closure { mg_fn_t fp; void* env; };
 
 static mg_val_t mg_mkint(int64_t v) { mg_val_t r; r.tag = MG_INT; r.u.i = v; return r; }
@@ -74,10 +74,38 @@ static mg_obj_t* mg_obj_new(void) {
     o->len = 0; o->cap = 8;
     o->keys = (char**)malloc(8 * sizeof(char*));
     o->vals = (mg_val_t*)malloc(8 * sizeof(mg_val_t));
+    o->hidx = 0; o->hmask = 0;
     return o;
 }
+/* O(1) object keys: FNV-1a hash + open addressing (slot = entry idx + 1).
+   Keys are never deleted (null-assign updates in place), so no tombstones. */
+static uint64_t mg_key_hash(const char* s) {
+    uint64_t h = 1469598103934665603ULL;
+    while (*s) { h ^= (unsigned char)*s++; h *= 1099511628211ULL; }
+    return h;
+}
+static void mg_obj_rehash(mg_obj_t* o) {
+    int64_t ns = 16;
+    while (ns < o->cap * 2) ns <<= 1;
+    free(o->hidx);
+    o->hidx = (uint64_t*)calloc((size_t)ns, sizeof(uint64_t));
+    o->hmask = ns - 1;
+    for (int64_t i = 0; i < o->len; i++) {
+        uint64_t h = mg_key_hash(o->keys[i]);
+        int64_t j = (int64_t)(h & (uint64_t)o->hmask);
+        while (o->hidx[j]) j = (j + 1) & o->hmask;
+        o->hidx[j] = (uint64_t)(i + 1);
+    }
+}
 static int64_t mg_obj_idx(mg_obj_t* o, const char* k) {
-    for (int64_t i = 0; i < o->len; i++) if (strcmp(o->keys[i], k) == 0) return i;
+    if (!o->hidx) mg_obj_rehash(o);
+    uint64_t h = mg_key_hash(k);
+    int64_t j = (int64_t)(h & (uint64_t)o->hmask);
+    while (o->hidx[j]) {
+        int64_t e = (int64_t)o->hidx[j] - 1;
+        if (strcmp(o->keys[e], k) == 0) return e;
+        j = (j + 1) & o->hmask;
+    }
     return -1;
 }
 static mg_val_t mg_obj_get(mg_obj_t* o, const char* k) {
@@ -92,9 +120,18 @@ static void mg_obj_set(mg_obj_t* o, const char* k, mg_val_t v) {
         o->cap *= 2;
         o->keys = (char**)realloc(o->keys, (size_t)o->cap * sizeof(char*));
         o->vals = (mg_val_t*)realloc(o->vals, (size_t)o->cap * sizeof(mg_val_t));
+        free(o->hidx); o->hidx = 0;
+    } else if ((o->len + 1) * 2 > o->hmask) {
+        free(o->hidx); o->hidx = 0;
     }
     o->keys[o->len] = strdup(k);
     o->vals[o->len++] = v;
+    if (o->hidx) {
+        uint64_t h = mg_key_hash(k);
+        int64_t j = (int64_t)(h & (uint64_t)o->hmask);
+        while (o->hidx[j]) j = (j + 1) & o->hmask;
+        o->hidx[j] = (uint64_t)o->len;
+    }
 }
 static mg_val_t mg_mkobj(mg_obj_t* o) { mg_val_t r; r.tag = MG_OBJ; r.u.o = o; return r; }
 struct mg_soa { int64_t len; int nf; char** keys; double** cols; int* isint; };
@@ -639,11 +676,15 @@ static mg_val_t mg_at(mg_val_t l, mg_val_t k) {
         return mg_mkstr(p, 1);
     }
     if (l.tag == MG_OBJ) {
-        mg_val_t ks = k.tag == MG_STR ? k : mg_string_of(k);
         char buf[256];
-        int64_t m = ks.u.s.n > 255 ? 255 : ks.u.s.n;
-        memcpy(buf, ks.u.s.p, (size_t)m);
-        buf[m] = 0;
+        if (k.tag == MG_INT) {
+            snprintf(buf, 256, "%lld", (long long)k.u.i);
+        } else {
+            mg_val_t ks = mg_string_of(k);
+            int64_t m = ks.u.s.n > 255 ? 255 : ks.u.s.n;
+            memcpy(buf, ks.u.s.p, (size_t)m);
+            buf[m] = 0;
+        }
         return mg_obj_get(l.u.o, buf);
     }
     return mg_mknull();
@@ -655,11 +696,15 @@ static mg_val_t mg_set_at(mg_val_t l, mg_val_t k, mg_val_t v) {
         return v;
     }
     if (l.tag == MG_OBJ) {
-        mg_val_t ks = k.tag == MG_STR ? k : mg_string_of(k);
         char buf[256];
-        int64_t m = ks.u.s.n > 255 ? 255 : ks.u.s.n;
-        memcpy(buf, ks.u.s.p, (size_t)m);
-        buf[m] = 0;
+        if (k.tag == MG_INT) {
+            snprintf(buf, 256, "%lld", (long long)k.u.i);
+        } else {
+            mg_val_t ks = mg_string_of(k);
+            int64_t m = ks.u.s.n > 255 ? 255 : ks.u.s.n;
+            memcpy(buf, ks.u.s.p, (size_t)m);
+            buf[m] = 0;
+        }
         mg_obj_set(l.u.o, buf, v);
         return v;
     }

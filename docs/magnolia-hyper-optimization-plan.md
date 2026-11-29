@@ -962,3 +962,49 @@ rest/spread ladder green; sd3 bitwise probe deterministic + parity;
 oracle 6/6; `go test ./...` green; all 9 `--c` workloads exact;
 stride_jit `--c` self-check passes (specialized kernel == generic
 interpreted kernel over 1M evals).
+
+## §18. TODO-27 — O(1) object key lookup in the C runtime (landed 2026-11-26)
+
+Post-TODO-26 head-to-head (min-of-3, this box) exposed one workload where
+`--c` still lost to `-b`: **lru 14,726 ms vs 3,258 ms** — the exact
+workload TODO-14's "register-pinned base `Ptr32<R_k>` (fixing Goose
+Ceiling #3 on lru)" bullet targets. Profiling the generated bundle
+showed the root cause: the C runtime's objects were flat arrays with a
+**linear strcmp scan per key access** (`mg_obj_idx` looped over all
+keys), and lru's `cache.(k)` map performs up to 512 live keys per op ×
+60k ops × 20 reps ≈ 600M strcmps — plus a `mg_string_of` malloc per
+int-key lookup (both `cache.(k)` reads and writes are int-keyed).
+
+Fix (C-runtime level, benefits every `--c` bundle with no codegen
+changes):
+
+- `mg_obj_t` gains a lazy open-addressing hash index (`hidx`/`hmask`,
+  slot = entry idx + 1, FNV-1a hashed key, strcmp-confirmed probe).
+  Oak object keys are never deleted (null-assign updates in place), so
+  no tombstones are needed; the index rebuilds lazily after cap growth
+  and is maintained incrementally on insert (rebuild only when load
+  factor would exceed ½).
+- The hot `mg_at`/`mg_set_at` object-key paths stringify int keys
+  in-place with `snprintf` into the stack buffer instead of the
+  malloc'ing `mg_string_of` round-trip.
+
+Results (min-of-3):
+
+| Workload | before | after | vs `-b` |
+| :--- | ---: | ---: | ---: |
+| `lru` `--c` | 14,726 ms | **1,683 ms** (8.8×) | 1.95× faster |
+| `sieve` `--c` | 861 ms | 802 ms | — |
+| `stride_jit` `--c` | ~150 ms | **122 ms** | 11.5× over `-b` |
+
+`--c` now beats `-b` on every workload (fib35 4.1×, arith 8.8×, sieve
+4.7×, records 1.5×, pipe 3.5×, computefuse 6.6×, particles_soa 11.3×,
+lru 1.95×, stride_jit 11.5×) and beats `-n` everywhere by ≥12×.
+
+Remaining known lru `--c` cost is the per-op boxed object+list traffic
+(the plan's full `Ptr32<R_k>` region-stack design), but the O(n²)
+key-scan pathology is gone.
+
+Validation: 14-probe C ladder 14/14 byte-parity with `-n`; rest1–5
+green; sj1/sj2/t0/dce1/sd3 probes unchanged; oracle 6/6; `go test
+./...` green; all 10 `--c` workloads exact (lru 14968, stride 125035100
+incl. the TODO-26 lowering contract compileNs=0).
