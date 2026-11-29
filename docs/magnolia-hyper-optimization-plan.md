@@ -753,3 +753,37 @@ workloads exact on `-b` (fib 503283 … stride_jit 125035100). The
 int32-safe-multiplier workaround in `stride_jit` (§12 finding) can now
 be retired in a future workload revision — left as-is here to keep
 checksums stable across engines and languages.
+
+## §14. TODO-23 — chan envelope + `string()` repr parity in the C backend (landed 2026-11-26)
+
+Two parity gaps found by the 13-probe C-backend ladder (l8 chan probe),
+both fixed in `lib/codegen-c.oak`'s runtime blob:
+
+1. **chan envelope**: the interpreter's `chan_recv` returns the
+   `chanDataObj` envelope `{data: v, type: :data}` (env.go); the C
+   runtime returned the raw payload, so `chan_recv(ch).data` was `?`
+   and bare `chan_recv(ch)` printed the value. The C runtime now wraps
+   the received value in the same envelope (`mg_chan_data_env`), with
+   the `:data` atom id resolved by name (`mg_atom_id_of`) and the name
+   interned unconditionally at compile time so the lookup always
+   succeeds. `lib/compute.oak`'s `chan_recv(ch).data` fan-out pattern
+   now works on `--c`.
+2. **`string()` repr semantics**: C `mg_string_of` printed `<value>`
+   for lists/objects and a colon-prefixed name for top-level atoms.
+   Interpreter truth: `string(:a)` = `a` (bare), `string([1,'x',:z])`
+   = `[1, 'x', :z]` (strings quoted inside containers), `string({a: 1})`
+   = `{a: 1}`, nested reprs recurse. Added a small dynamic-buffer
+   repr builder (`mg_repr_sb`) shared by list/object cases; atom case
+   prints the bare name; `mg_join`/concat inherit the parity.
+
+Emitting-side caution recorded: the CRuntime blob lives inside an oak
+single-quoted string — raw `'` characters in inserted C (even in
+comments) terminate the blob and corrupt the file; char literals are
+written oak-escaped or as ASCII codes (39 for apostrophe).
+
+Validation: 13-probe ladder **13/13 exact** for the first time
+(including l8 `.data` unwrap, envelope print `{data: 42, type: :data}`,
+envelope `keys()` = 2, list-valued messages); string-repr probes
+(atoms, nested containers, quoted strings, null) byte-parity;
+`go test ./...` green; oracle 6/6; all 9 `--c` workloads exact
+(particles_soa still fires SoA, `201088676`).

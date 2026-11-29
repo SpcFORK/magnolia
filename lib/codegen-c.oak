@@ -126,6 +126,12 @@ static mg_val_t mg_mkclo(mg_closure_t* c) { mg_val_t r; r.tag = MG_CLOSURE; r.u.
 
 static char** mg_atom_names = 0;
 static int mg_atom_count = 0;
+static int mg_atom_id_of(const char* name) {
+    if (!mg_atom_names) return -1;
+    for (int i = 0; i < mg_atom_count; i++)
+        if (mg_atom_names[i] && strcmp(mg_atom_names[i], name) == 0) return i;
+    return -1;
+}
 
 static void mg_print(mg_val_t v) {
     switch (v.tag) {
@@ -160,14 +166,48 @@ static int64_t mg_len(mg_val_t v) {
     return 0;
 }
 
+// repr semantics for string(): containers recurse with strings quoted
+// and atoms colon-prefixed — interpreter parity (TODO-23);
+// top-level string(:a) is the bare name, string([..])/string({..}) the
+// bracketed repr.
+typedef struct { char* p; size_t n, cap; } mg_strbuf_t;
+static void mg_sb_putc(mg_strbuf_t* b, char c) {
+    if (b->n + 1 >= b->cap) { b->cap = b->cap ? b->cap * 2 : 64; b->p = (char*)realloc(b->p, b->cap); }
+    b->p[b->n++] = c; b->p[b->n] = 0;
+}
+static void mg_sb_puts(mg_strbuf_t* b, const char* s) { for (; *s; s++) mg_sb_putc(b, *s); }
+static void mg_sb_putn(mg_strbuf_t* b, const char* s, int64_t l) { for (int64_t i = 0; i < l; i++) mg_sb_putc(b, s[i]); }
+static void mg_repr_sb(mg_strbuf_t* b, mg_val_t v) {
+    switch (v.tag) {
+    case MG_INT: { char t[24]; snprintf(t, 24, "%lld", (long long)v.u.i); mg_sb_puts(b, t); break; }
+    case MG_FLOAT: { char t[40]; snprintf(t, 40, "%g", v.u.d); mg_sb_puts(b, t); break; }
+    case MG_BOOL: mg_sb_puts(b, v.u.b ? "true" : "false"); break;
+    case MG_ATOM: { int id = (int)v.u.a; if (mg_atom_names && id < mg_atom_count && mg_atom_names[id]) { mg_sb_putc(b, \':\'); mg_sb_puts(b, mg_atom_names[id]); } break; }
+    case MG_STR: { mg_sb_putc(b, 39); mg_sb_putn(b, v.u.s.p, v.u.s.n); mg_sb_putc(b, 39); break; }
+    case MG_NULLV: mg_sb_puts(b, "?"); break;
+    case MG_LIST: { mg_sb_putc(b, \'[\'); for (int64_t i = 0; i < v.u.l->len; i++) { if (i) mg_sb_puts(b, ", "); mg_repr_sb(b, v.u.l->data[i]); } mg_sb_putc(b, \']\'); break; }
+    case MG_OBJ: { mg_sb_putc(b, \'{\'); for (int64_t i = 0; i < v.u.o->len; i++) { if (i) mg_sb_puts(b, ", "); mg_sb_puts(b, v.u.o->keys[i]); mg_sb_puts(b, ": "); mg_repr_sb(b, v.u.o->vals[i]); } mg_sb_putc(b, \'}\'); break; }
+    default: mg_sb_puts(b, "<value>");
+    }
+}
 static mg_val_t mg_string_of(mg_val_t v) {
     char buf[80];
     int n = 0;
     if (v.tag == MG_STR) return v;
+    if (v.tag == MG_ATOM) {
+        int id = (int)v.u.a;
+        const char* nm = (mg_atom_names && id < mg_atom_count && mg_atom_names[id]) ? mg_atom_names[id] : "";
+        return mg_mkstrc(nm);
+    }
+    if (v.tag == MG_LIST || v.tag == MG_OBJ) {
+        mg_strbuf_t b; b.p = 0; b.n = 0; b.cap = 0;
+        mg_repr_sb(&b, v);
+        if (!b.p) b.p = (char*)malloc(1), b.p[0] = 0;
+        return mg_mkstr(b.p, (int64_t)b.n);
+    }
     if (v.tag == MG_INT) n = snprintf(buf, 80, "%lld", (long long)v.u.i);
     else if (v.tag == MG_FLOAT) n = snprintf(buf, 80, "%g", v.u.d);
     else if (v.tag == MG_BOOL) n = snprintf(buf, 80, "%s", v.u.b ? "true" : "false");
-    else if (v.tag == MG_ATOM) n = snprintf(buf, 80, ":%s", mg_atom_names[v.u.a]);
     else if (v.tag == MG_NULLV) n = snprintf(buf, 80, "?");
     else n = snprintf(buf, 80, "<value>");
     {
@@ -293,6 +333,16 @@ static void __mg_run_one_task(void) {
         mg_callguard(t, none, 0);
     }
 }
+// chan_recv returns the interpreter-parity envelope {data: v, type: :data}
+// (env.go chanDataObj). "data" is interned unconditionally by the compiler,
+// so the id lookup always succeeds in generated programs.
+static mg_val_t mg_chan_data_env(mg_val_t v) {
+    mg_obj_t* o = mg_obj_new();
+    mg_obj_set(o, "data", v);
+    int ta = mg_atom_id_of("data");
+    mg_obj_set(o, "type", ta >= 0 ? mg_mkatom((uint32_t)ta) : mg_mkstrc("data"));
+    return mg_mkobj(o);
+}
 static mg_val_t mg_std_ad_chanrecv(void* e, mg_val_t* a, int n) {
     (void)e; (void)n;
     if (a[0].tag != MG_CHAN) return mg_mknull();
@@ -302,7 +352,7 @@ static mg_val_t mg_std_ad_chanrecv(void* e, mg_val_t* a, int n) {
             mg_val_t v = buf->data[0];
             for (int64_t i = 1; i < buf->len; i++) buf->data[i - 1] = buf->data[i];
             buf->len--;
-            return v;
+            return mg_chan_data_env(v);
         }
         if (__mg_taskq && __mg_task_head < __mg_taskq->len) {
             __mg_run_one_task();
@@ -3225,6 +3275,9 @@ fn renderCBundle(bundleNode) {
 	// export adapters) so atoms first interned during thunk emission are
 	// included — previously built before thunk emission, which produced
 	// a zero-size __mg_atoms with a nonzero mg_atom_count (OOB read)
+	// the chan_recv envelope atom (TODO-23): interned in EVERY bundle so
+	// the runtime's mg_chan_data_env id lookup always succeeds
+	atomId('data')
 	atomInit := 'static const char* __mg_atoms[] = { '
 	fn atomItem(i, acc) if i < len(st.atomNames) {
 		true -> atomItem(i + 1, acc + if i {
