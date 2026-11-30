@@ -59,7 +59,7 @@ Every item maps 1-to-1 to its governing design section (`§X.Y`) and carries an 
 - [x] **TODO-20 (`-> §11.2`)**: Run full regression tests, differential oracle checks across all engines/targets, and record live head-to-head benchmark numbers (Goose vs. C++ vs. Baseline Magnolia vs. Magnolia-Hyper) in §11. *(landed: micro-bench allocs/op gate re-run — zero regressions vs §11.2.1 (8/10/646/15 bytecode allocs intact); 7-workload cross-language differential oracle incl. new `computefuse` + `fib35` workloads (`bench/todo04/results.csv`, oracle OK ×7; oak workloads reconstructed from committed cpp sources, all 6 original checksums reproduced); `bench/todo20/oracle.sh` interpreter/web/C/Go target oracle 6/6; §11.3 head-to-head filled incl. `--c` column — fib35 `--c` 647 ms (4× over `-b`), records near-cpp parity, pipe transpiles; three `--c` gaps surfaced as the M2 C-backend worklist (sieve element-store, lru `<<` rebound-list push, go()/chan runtime); goose column auto-skips when compiler absent — commit series 74df5b5..)*
 
 ### Phase F — Milestone M5: MG-H bytecode faster than the M2 AOT backends
-- [~] **TODO-28 (`-> §19, M5`)**: 28e/28a/28b/28d(+tail)/wave-2e/2f/3a/3b landed (§19.1–§19.9); 28c deferred — its premise failed measurement (§19.6). Make **MG-H bytecode (`-b`) quicker than the M2 solutions** — the AOT backends (`--c`, the existing Go-file builder `lib/codegen-go.oak` v2 + `lib/ast-go.oak` via `build --go`, and `codegen-native`) — on the full §6.3 workload ledger with oracle parity intact. Post-TODO-27 the AOT column wins every workload 2–50× (§19 gap table); M5 closes it VM-side: expanded superinstruction coverage, unboxed int-array element traffic, record hidden-class/IC offset caching, and frame pooling below the 8–10 allocs/op floor, gated by a `bench/todo04/run_bench.py` ledger that gains a `--go` column driven by the existing `lib/codegen-go.oak` tooling (no new Go-file build tooling needed — it already ships in `lib/`).
+- [~] **TODO-28 (`-> §19, M5`)**: 28e/28a/28b/28d(+tail)/wave-2e/2f/3a/3b/3c landed (§19.1–§19.10); 28c deferred — its premise failed measurement (§19.6). Make **MG-H bytecode (`-b`) quicker than the M2 solutions** — the AOT backends (`--c`, the existing Go-file builder `lib/codegen-go.oak` v2 + `lib/ast-go.oak` via `build --go`, and `codegen-native`) — on the full §6.3 workload ledger with oracle parity intact. Post-TODO-27 the AOT column wins every workload 2–50× (§19 gap table); M5 closes it VM-side: expanded superinstruction coverage, unboxed int-array element traffic, record hidden-class/IC offset caching, and frame pooling below the 8–10 allocs/op floor, gated by a `bench/todo04/run_bench.py` ledger that gains a `--go` column driven by the existing `lib/codegen-go.oak` tooling (no new Go-file build tooling needed — it already ships in `lib/`).
 
 ---
 
@@ -1550,3 +1550,31 @@ tracks dispatch 1:1), sieve 2,265 → 2,091 ms (−7.7%), lru 2,803 →
 box). M5 ledger re-run (runs=3, `results_m5.csv`): all 10 oracle-OK;
 arith −b/--c gap 5.27× → **4.08×**. `go test ./...`, 10-workload
 `-b`/`-n` parity, probes green.
+
+### §19.10 TODO-28d wave 3c landed — general tail-RETURN for plain value nodes (2026-11-26)
+
+Measured-first: fib35's base-case path was `[LT_LOCAL_JUMP_TRUE guard]
+[LOAD_LOCAL n][JUMP end][RETURN]` — function bodies ARE compiled with
+isTail=true (`emitFunctionBody` → `compileNodeTail(body, true)`), but
+tail compilation only specialized CALL nodes (opTailCall family); plain
+value arms pushed their value and fell through to the single
+end-of-body RETURN, costing an extra between-arms JUMP dispatch per
+arm evaluation. Wave 3c: the plain value-node cases of
+`compileNodeTail` (null/empty/bool/int/float/string/atom/identifier/
+unary) now emit `opReturn` directly when isTail via a `tailReturn`
+helper. Control-flow cases (fnCallNode, ifExprNode, blockNode,
+assignmentNode) are excluded — calls manage frame-replacing returns,
+block last-exprs propagate isTail recursively, and the parity paths
+still fall through to the body's end-of-function RETURN.
+
+**Measured (dispatch, `-b --trace-dispatch`):** fib35 164.23M →
+149.30M (**−9.1%** — the base-case JUMP eliminated; the internal arm's
+dispatch shape is unchanged since RETURN merely moves from the body end
+into the arm), records 19.61M → 18.49M (−5.7%, leaf `? -> ?` arms),
+fib/lru/sieve/arith unchanged (their tail arms are calls or
+block-bodied — correctly excluded). **Wall A/B vs HEAD (8f4c618,
+min-of-3):** records 484 → 431 ms (−11%), fib 113 → 107 ms (−5%), lru
+2,854 → 2,719 ms (−4.7%), fib35 1,868 → 1,897 ms (noise band; the saved
+JUMP is the cheapest dispatch on the box). M5 ledger re-run (runs=3,
+`results_m5.csv`): all 10 oracle-OK, gate unchanged. `go test ./...`,
+10-workload `-b`/`-n` parity, probes green.

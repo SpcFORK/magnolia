@@ -813,6 +813,17 @@ func (co *compiler) compileNode(node astNode) {
 	co.compileNodeTail(node, false)
 }
 
+// tailReturn emits opReturn when the node just compiled is in tail position
+// and pushed its value on the stack (TODO-28d wave 3c). Only the plain
+// value-node cases call this — control-flow cases (calls, ifs, blocks,
+// assignments) manage their own returns or fall through to the body's
+// end-of-function RETURN.
+func (co *compiler) tailReturn(isTail bool) {
+	if isTail {
+		co.emitOp(opReturn)
+	}
+}
+
 func (co *compiler) compileNodeTail(node astNode, isTail bool) {
 	if node == nil {
 		co.emitOp(opConstNull)
@@ -830,6 +841,7 @@ func (co *compiler) compileNodeTail(node astNode, isTail bool) {
 	switch n := node.(type) {
 	case nullNode:
 		co.emitOp(opConstNull)
+		co.tailReturn(isTail)
 
 	case emptyNode:
 		co.emitOp(opConstEmpty)
@@ -840,6 +852,7 @@ func (co *compiler) compileNodeTail(node astNode, isTail bool) {
 		} else {
 			co.emitOp(opConstFalse)
 		}
+		co.tailReturn(isTail)
 
 	case intNode:
 		// TODO-22: opConstInt's operand is i32; literals outside that range
@@ -853,6 +866,7 @@ func (co *compiler) compileNodeTail(node astNode, isTail bool) {
 			co.emitOp(opConstInt64)
 			co.emitU16(idx)
 		}
+		co.tailReturn(isTail)
 
 	case floatNode:
 		idx := co.addFloat(n.payload)
@@ -868,11 +882,13 @@ func (co *compiler) compileNodeTail(node astNode, isTail bool) {
 		idx := co.addString(string(n.payload))
 		co.emitOp(opConstStr)
 		co.emitU16(idx)
+		co.tailReturn(isTail)
 
 	case atomNode:
 		idx := co.addAtom(n.payload)
 		co.emitOp(opConstAtom)
 		co.emitU16(idx)
+		co.tailReturn(isTail)
 
 	case identifierNode:
 		// First check current locals
@@ -906,6 +922,7 @@ func (co *compiler) compileNodeTail(node astNode, isTail bool) {
 			co.emitOp(opLoadLocal)
 			co.emitU16(localIdx)
 		}
+		co.tailReturn(isTail)
 
 	case unaryNode:
 		co.compileNode(n.right)
@@ -919,6 +936,7 @@ func (co *compiler) compileNodeTail(node astNode, isTail bool) {
 			co.emitI32(-1)
 			co.emitOp(opBXor)
 		}
+		co.tailReturn(isTail)
 
 	case binaryNode:
 		// NOTE: the former `n.op == pipeArrow` branch was dead code and has
