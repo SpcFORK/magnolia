@@ -943,6 +943,7 @@ fn renderCBundle(bundleNode) {
 		modOf: {}
 		curModule: ''
 		entryModule: ?
+		intCtx: { mod: '', selfKey: '', selfTok: false, rt: {}, pt: {}, env: {} }
 		exportAdapters: []
 		fnVals: {}
 		hoisted: []
@@ -3281,25 +3282,62 @@ fn renderCBundle(bundleNode) {
 			if isSelf & !selfSpread & len(node.args) = len(params) {
 					true -> {
 						argTemps := []
-						fn ev(i) if i < len(node.args) {
+						rawArgs := []
+						fn ra(i) if i < len(node.args) {
 							true -> {
-								x := cStmt(node.args.(i), env, out)
-								t := tmp(out, 'mg_val_t')
-								out.(len(out)) <- t + ' = ' + x + ';'
-								argTemps.(len(argTemps)) <- t
-								ev(i + 1)
+								rawArgs.(len(rawArgs)) <- cTailRawArg(node, env.('@intvars'), i)
+								ra(i + 1)
 							}
 							_ -> ?
 						}
-						ev(0)
+						ra(0)
+						// EVERY arg is evaluated into a temp BEFORE any param
+						// store: a raw arg may read another param's shadow
+						// (rloop's fib(20+n) must see the OLD n), so writes
+						// happen strictly after all reads (C1's ev/asg split).
+						rawTemps := []
+						fn re(i) if i < len(node.args) {
+							true -> {
+								if rawArgs.(i) = '' {
+									true -> {
+										x := cStmt(node.args.(i), env, out)
+										t := tmp(out, 'mg_val_t')
+										out.(len(out)) <- t + ' = ' + x + ';'
+										argTemps.(len(argTemps)) <- t
+										rawTemps.(len(rawTemps)) <- ''
+									}
+									_ -> {
+										rt2 := tmp(out, 'int64_t')
+										out.(len(out)) <- rt2 + ' = ' + rawArgs.(i) + ';'
+										rawTemps.(len(rawTemps)) <- rt2
+										// keep argTemps index-aligned with args
+										argTemps.(len(argTemps)) <- ''
+									}
+								}
+								re(i + 1)
+							}
+							_ -> ?
+						}
+						re(0)
 						fn asg(i) if i < len(params) {
 							true -> {
-								out.(len(out)) <- '__mg_v_' + cIdent(params.(i)) + ' = ' + argTemps.(i) + ';'
-								if env.('@intvars') {
-									? -> ?
-									_ -> if env.('@intvars').(params.(i)) {
-										? -> ?
-										_ -> out.(len(out)) <- '__mgi_' + cIdent(params.(i)) + ' = __mg_v_' + cIdent(params.(i)) + '.u.i;'
+								if rawArgs.(i) = '' {
+									true -> {
+										out.(len(out)) <- '__mg_v_' + cIdent(params.(i)) + ' = ' + argTemps.(i) + ';'
+										if env.('@intvars') {
+											? -> ?
+											_ -> if env.('@intvars').(params.(i)) {
+												? -> ?
+												_ -> out.(len(out)) <- '__mgi_' + cIdent(params.(i)) + ' = __mg_v_' + cIdent(params.(i)) + '.u.i;'
+											}
+										}
+									}
+									_ -> {
+										// wave C2: raw arg (pre-evaluated into the
+										// int64 temp rawTemps.(i) in the re pass) —
+										// direct tag+union store, shadow in sync
+										out.(len(out)) <- '__mg_v_' + cIdent(params.(i)) + '.tag = MG_INT; __mg_v_' + cIdent(params.(i)) + '.u.i = ' + rawTemps.(i) + ';'
+										out.(len(out)) <- '__mgi_' + cIdent(params.(i)) + ' = ' + rawTemps.(i) + ';'
 									}
 								}
 								asg(i + 1)
@@ -3311,7 +3349,14 @@ fn renderCBundle(bundleNode) {
 						true
 					}
 					_ -> {
-						out.(len(out)) <- 'return (' + cStmt(node, env, out) + ');'
+						// wave C2: tail-return raw fast path — when the value
+						// renders as a raw int64 expr, return mg_mkint(raw)
+						// directly (no boxed temp, no struct copy)
+						rawv := cIntIv(node, env)
+						if rawv = '' {
+							true -> out.(len(out)) <- 'return (' + cStmt(node, env, out) + ');'
+							_ -> out.(len(out)) <- 'return (mg_mkint(' + rawv + '));'
+						}
 						true
 					}
 				}
@@ -3339,7 +3384,12 @@ fn renderCBundle(bundleNode) {
 				}
 			}
 			_ -> {
-				out.(len(out)) <- 'return (' + cStmt(node, env, out) + ');'
+				// wave C2: tail-return raw fast path (see above)
+				rawv := cIntIv(node, env)
+				if rawv = '' {
+					true -> out.(len(out)) <- 'return (' + cStmt(node, env, out) + ');'
+					_ -> out.(len(out)) <- 'return (mg_mkint(' + rawv + '));'
+				}
 				true
 			}
 		}
@@ -3423,6 +3473,13 @@ fn renderCBundle(bundleNode) {
 			}
 		}
 		env.('@intvars') <- ivx2
+		// wave C2: cInt call rendering context — the lexical module scope
+		// for callee resolution, the fixpoint tables, and THIS fn's env so
+		// local shadowing of fn names disables raw rendering. Restored at
+		// body end so an enclosing compile is not polluted by inner
+		// literal bodies compiled through here.
+		prevCtx := st.intCtx
+		st.intCtx <- { mod: st.curModule, selfKey: fnName, selfTok: false, rt: st.intRT, pt: st.intPT, env: env }
 		fn decl(i) if i < len(names) {
 			true -> {
 				nm := names.(i)
@@ -3504,6 +3561,7 @@ fn renderCBundle(bundleNode) {
 			_ -> ?
 		}
 		cp2(0)
+		st.intCtx <- prevCtx
 		out |> str.join('\n')
 	}
 
@@ -3571,7 +3629,116 @@ fn renderCBundle(bundleNode) {
 				}
 			}
 		}
+		:fnCall -> cIntCall(node, iv)
 		_ -> ''
+	}
+
+	// wave C2: int-returning user calls render raw when the callee's
+	// params are ALL fixpoint-proven int, its returns are proven int, the
+	// arity matches exactly (no rest), the name is not env-shadowed, and
+	// every arg renders raw. Renders F_bx(mg_mkint(a), ...).u.i so raw
+	// chains survive around call results (fib's acc + fib(n-1) + fib(n-2)).
+	fn cIntCallArgs(node, iv, raws, allok, i) if i < len(node.args) {
+		true -> {
+			a := cInt(node.args.(i), iv)
+			if a = '' {
+				true -> allok.(0) <- false
+				_ -> raws.(len(raws)) <- a
+			}
+			cIntCallArgs(node, iv, raws, allok, i + 1)
+		}
+		_ -> ?
+	}
+	fn cIntJoinArgs(raws, i, acc) if i < len(raws) {
+		true -> cIntJoinArgs(raws, i + 1, acc + if i {
+			0 -> ''
+			_ -> ', '
+		} + 'mg_mkint(' + raws.(i) + ')')
+		_ -> acc
+	}
+	fn cIntCall(node, iv) {
+		if iv {
+			? -> ''
+			_ -> if node.function.type = :identifier {
+				true -> {
+					cn := node.function.val
+					if lastDotIdx(cn, 0, -1) >= 0 {
+						true -> ''
+						_ -> if iv.(cn) {
+							? -> {
+								ictx := st.intCtx
+								rkey := if ictx {
+									? -> ''
+									_ -> resKey(ictx.mod, cn)
+								}
+								if rkey = '' {
+									true -> ''
+									_ -> if ictx.env.(cn) {
+										? -> {
+											cf := st.fns.(rkey)
+											cparams := if cf {
+												? -> []
+												_ -> if cf.args {
+													? -> []
+													_ -> cf.args
+												}
+											}
+											restok := if cf.restArg {
+												? -> true
+												_ -> false
+											}
+											ptflags := if ictx.pt.(rkey) {
+												? -> []
+												_ -> ictx.pt.(rkey)
+											}
+											if restok | len(node.args) != len(cparams) {
+												true -> ''
+												_ -> {
+													ptok := [len(cparams) > 0]
+													cPtScan(ptflags, cparams, ptok, 0)
+													rtok := if ictx.rt.(rkey) {
+														? -> false
+														_ -> ictx.rt.(rkey) = 1
+													}
+													if ptok.(0) & rtok {
+														true -> {
+															raws := []
+															allok := [true]
+															cIntCallArgs(node, iv, raws, allok, 0)
+															if allok.(0) {
+																true -> '__mg_' + cIdent(rkey) + '_bx(' + cIntJoinArgs(raws, 0, '') + ').u.i'
+																_ -> ''
+															}
+														}
+														_ -> ''
+													}
+												}
+											}
+										}
+										_ -> ''
+									}
+								}
+							}
+							_ -> ''
+						}
+					}
+				}
+				_ -> ''
+			}
+		}
+	}
+	fn cPtScan(ptflags, cparams, ptok, i) if i < len(cparams) {
+		true -> {
+			if i < len(ptflags) {
+				true -> if ptflags.(i) = 1 {
+					true -> ?
+					_ -> ptok.(0) <- false
+				}
+				_ -> ptok.(0) <- false
+			}
+			cPtScan(ptflags, cparams, ptok, i + 1)
+		}
+		_ -> ?
 	}
 
 	// int-valued predicate. rt: resolved fnKey -> 1 when returns proven
@@ -3694,6 +3861,58 @@ fn renderCBundle(bundleNode) {
 	}
 	fn cInnerCapturesObj1(node, nm) { cInnerCapturesObj(node, nm, 0) }
 
+	// wave C2 soundness: does nm have at least one BARE identifier
+	// assignment? A var with zero assignments is null (or an unproven
+	// param) — the vacuous "all assignments are int" proof must not
+	// apply. Index/property writes mutate containers, they do not rebind.
+	fn cHasAssignTo(node, nm) if node {
+		? -> false
+		_ -> if node.type {
+			:assignment -> if node.left.type = :identifier {
+				true -> if node.left.val = nm {
+					true -> true
+					_ -> cHasAssignTo(node.right, nm)
+				}
+				_ -> cHasAssignTo(node.right, nm)
+			}
+			:function -> cHasAssignTo(node.body, nm)
+			:binary -> cHasAssignTo(node.left, nm) | cHasAssignTo(node.right, nm)
+			:unary -> cHasAssignTo(node.right, nm)
+			:propertyAccess -> cHasAssignTo(node.left, nm) | cHasAssignTo(node.right, nm)
+			:fnCall -> cHasAssignTo(node.function, nm) | cHasAssignToArgs1(node, nm)
+			:ifExpr -> cHasAssignTo(node.cond, nm) | cHasAssignToBr1(node, nm)
+			:block -> cHasAssignToBlk1(node, nm)
+			:list -> cHasAssignToList1(node, nm)
+			:object -> cHasAssignToObj1(node, nm)
+			_ -> false
+		}
+	}
+	fn cHasAssignToArgs(node, nm, i) if i < len(node.args) {
+		true -> cHasAssignTo(node.args.(i), nm) | cHasAssignToArgs(node, nm, i + 1)
+		_ -> false
+	}
+	fn cHasAssignToArgs1(node, nm) { cHasAssignToArgs(node, nm, 0) }
+	fn cHasAssignToBr(node, nm, i) if i < len(node.branches) {
+		true -> cHasAssignTo(node.branches.(i).target, nm) | cHasAssignTo(node.branches.(i).body, nm) | cHasAssignToBr(node, nm, i + 1)
+		_ -> false
+	}
+	fn cHasAssignToBr1(node, nm) { cHasAssignToBr(node, nm, 0) }
+	fn cHasAssignToBlk(node, nm, i) if i < len(node.exprs) {
+		true -> cHasAssignTo(node.exprs.(i), nm) | cHasAssignToBlk(node, nm, i + 1)
+		_ -> false
+	}
+	fn cHasAssignToBlk1(node, nm) { cHasAssignToBlk(node, nm, 0) }
+	fn cHasAssignToList(node, nm, i) if i < len(node.elems) {
+		true -> cHasAssignTo(node.elems.(i), nm) | cHasAssignToList(node, nm, i + 1)
+		_ -> false
+	}
+	fn cHasAssignToList1(node, nm) { cHasAssignToList(node, nm, 0) }
+	fn cHasAssignToObj(node, nm, i) if i < len(node.entries) {
+		true -> cHasAssignTo(node.entries.(i).val, nm) | cHasAssignToObj(node, nm, i + 1)
+		_ -> false
+	}
+	fn cHasAssignToObj1(node, nm) { cHasAssignToObj(node, nm, 0) }
+
 	// every assignment to nm has an int-valued RHS; nm is never the base of
 	// a property access.
 	fn cAllAssignsInt(node, nm, iv, rt, selfKey, selfTok, mod) if node {
@@ -3810,10 +4029,13 @@ fn renderCBundle(bundleNode) {
 		true -> {
 			nm := lnames.(i)
 			if iv.(nm) {
-				? -> if cAllAssignsInt(fnode.body, nm, iv, rt, selfKey, allP, mod) {
-					true -> if cInnerCaptures(fnode.body, nm) {
-						true -> ?
-						_ -> iv.(nm) <- true
+				? -> if cHasAssignTo(fnode.body, nm) {
+					true -> if cAllAssignsInt(fnode.body, nm, iv, rt, selfKey, allP, mod) {
+						true -> if cInnerCaptures(fnode.body, nm) {
+							true -> ?
+							_ -> iv.(nm) <- true
+						}
+						_ -> ?
 					}
 					_ -> ?
 				}
@@ -3951,6 +4173,21 @@ fn renderCBundle(bundleNode) {
 					}
 				}
 			}
+		}
+	}
+	// wave C2: cInt guarded on the iv map being live ('' when this fn has
+	// no int typing — keeps call sites terse)
+	fn cIntIv(node, env) if env.('@intvars') {
+		? -> ''
+		_ -> cInt(node, env.('@intvars'))
+	}
+	// wave C2: per-arg raw render for self-tail-call arg rebinds — '' when
+	// the arg must go through the boxed temp path
+	fn cTailRawArg(node, iv, i) if iv {
+		? -> ''
+		_ -> if i < len(node.args) {
+			true -> cInt(node.args.(i), iv)
+			_ -> ''
 		}
 	}
 	fn cCopyLines(src, dst, i) if i < len(src) {
@@ -4219,24 +4456,34 @@ fn renderCBundle(bundleNode) {
 			}
 			_ -> ?
 		}
+		fn anyExternal(sitesL, k5, i) if i < len(sitesL) {
+			true -> if sitesL.(i).caller = k5 {
+				true -> anyExternal(sitesL, k5, i + 1)
+				_ -> true
+			}
+			_ -> false
+		}
 		fn pfSites(pt, rt, sites, ch, k5, params, civs, pi) if pi < len(params) {
 			true -> {
 				sitesL := sites.(k5)
 				if sitesL {
 					? -> ?
-					_ -> {
-						allint := [true]
-						pfScan(pt, rt, sites, k5, params, civs, sitesL, pi, allint, 0)
-						if allint.(0) {
-							true -> if pt.(k5).(pi) = 0 {
-								true -> {
-									pt.(k5).(pi) <- 1
-									ch.(0) <- true
+					_ -> if anyExternal(sitesL, k5, 0) {
+						true -> {
+							allint := [true]
+							pfScan(pt, rt, sites, k5, params, civs, sitesL, pi, allint, 0)
+							if allint.(0) {
+								true -> if pt.(k5).(pi) = 0 {
+									true -> {
+										pt.(k5).(pi) <- 1
+										ch.(0) <- true
+									}
+									_ -> ?
 								}
 								_ -> ?
 							}
-							_ -> ?
 						}
+						_ -> ?
 					}
 				}
 				pfSites(pt, rt, sites, ch, k5, params, civs, pi + 1)

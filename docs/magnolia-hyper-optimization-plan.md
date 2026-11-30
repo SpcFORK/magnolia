@@ -59,7 +59,7 @@ Every item maps 1-to-1 to its governing design section (`§X.Y`) and carries an 
 - [x] **TODO-20 (`-> §11.2`)**: Run full regression tests, differential oracle checks across all engines/targets, and record live head-to-head benchmark numbers (Goose vs. C++ vs. Baseline Magnolia vs. Magnolia-Hyper) in §11. *(landed: micro-bench allocs/op gate re-run — zero regressions vs §11.2.1 (8/10/646/15 bytecode allocs intact); 7-workload cross-language differential oracle incl. new `computefuse` + `fib35` workloads (`bench/todo04/results.csv`, oracle OK ×7; oak workloads reconstructed from committed cpp sources, all 6 original checksums reproduced); `bench/todo20/oracle.sh` interpreter/web/C/Go target oracle 6/6; §11.3 head-to-head filled incl. `--c` column — fib35 `--c` 647 ms (4× over `-b`), records near-cpp parity, pipe transpiles; three `--c` gaps surfaced as the M2 C-backend worklist (sieve element-store, lru `<<` rebound-list push, go()/chan runtime); goose column auto-skips when compiler absent — commit series 74df5b5..)*
 
 ### Phase F — Milestone M5: MG-H bytecode faster than the M2 AOT backends
-- [~] **TODO-28 (`-> §19, M5`)**: 28e/28a/28b/28d(+tail)/wave-2e/2f/3a/3b/3c/3d/3e/3f/3g/3h landed (§19.1–§19.13); 28c deferred; wave C1 landed — typed raw-int `--c` codegen, arith 22.4× over boxed `--c`, cpp-class (§19.14); §11.2.2a: 4-language matrix incl. goose filled (first time) — its premise failed measurement (§19.6). Make **MG-H bytecode (`-b`) quicker than the M2 solutions** — the AOT backends (`--c`, the existing Go-file builder `lib/codegen-go.oak` v2 + `lib/ast-go.oak` via `build --go`, and `codegen-native`) — on the full §6.3 workload ledger with oracle parity intact. Post-TODO-27 the AOT column wins every workload 2–50× (§19 gap table); M5 closes it VM-side: expanded superinstruction coverage, unboxed int-array element traffic, record hidden-class/IC offset caching, and frame pooling below the 8–10 allocs/op floor, gated by a `bench/todo04/run_bench.py` ledger that gains a `--go` column driven by the existing `lib/codegen-go.oak` tooling (no new Go-file build tooling needed — it already ships in `lib/`).
+- [~] **TODO-28 (`-> §19, M5`)**: 28e/28a/28b/28d(+tail)/wave-2e/2f/3a/3b/3c/3d/3e/3f/3g/3h landed (§19.1–§19.13); 28c deferred; wave C1+C2 landed — typed raw-int `--c` codegen (§19.14) + raw-call chains/tail returns (§19.15: fib 3.4×, fib35 4× over C1); §11.2.2a: 4-language matrix incl. goose filled (first time) — its premise failed measurement (§19.6). Make **MG-H bytecode (`-b`) quicker than the M2 solutions** — the AOT backends (`--c`, the existing Go-file builder `lib/codegen-go.oak` v2 + `lib/ast-go.oak` via `build --go`, and `codegen-native`) — on the full §6.3 workload ledger with oracle parity intact. Post-TODO-27 the AOT column wins every workload 2–50× (§19 gap table); M5 closes it VM-side: expanded superinstruction coverage, unboxed int-array element traffic, record hidden-class/IC offset caching, and frame pooling below the 8–10 allocs/op floor, gated by a `bench/todo04/run_bench.py` ledger that gains a `--go` column driven by the existing `lib/codegen-go.oak` tooling (no new Go-file build tooling needed — it already ships in `lib/`).
 
 ---
 
@@ -1801,3 +1801,49 @@ shape in `run(r)`, to profile in C2). particles is SoA-helper-bound (17
 synthesis (TODO-21b) owns that row. Float workloads (records/pipe/particles
 math) intentionally stay boxed — float typing is C2 scope, as is raw-call
 materialization (callee params proven int could take `int64_t` args directly).
+
+### §19.15 Wave C2 landed — raw-call chains + order-safe raw tail args (2026-11-26)
+
+C1's raw chains died at every call boundary: fib's `fib(n-1) + fib(n-2)`
+fell back to boxed `mg_add` because `cInt` could not render a call. C2
+makes int-returning calls render raw — `F_bx(mg_mkint(a), ...).u.i` —
+when the callee's params are ALL fixpoint-proven int, its returns are
+proven int, arity matches exactly (no rest), the name is neither
+env-shadowed (checked via the per-body `st.intCtx` set in `cBoxedBody`)
+nor a local, and every arg renders raw. Two more emitters: self-tail
+arg rebinds render raw ints into direct tag+union stores (no boxed
+temps), and tail RETURNS render `return (mg_mkint(raw))` directly — the
+struct lands straight in the return slot with no boxed temp and no
+struct copy, which is what unlocked fib's 3.4× (the temp materialization
+was the last per-recursion overhead).
+
+**Two soundness bugs found and fixed on the way, both pre-existing C1
+flaws that C2's raw reads made lethal:**
+
+1. **Vacuous int proofs.** `cAllAssignsInt` proves "every assignment to
+   x has an int RHS" — trivially true when x is NEVER assigned. A param
+   holding a list/string was therefore "proven int" and seeded with a
+   pointer-as-int shadow; C1 never read those shadows raw, but C2's raw
+   tail args stored them back into the boxed vars (lists became ints).
+   Fix: `cHasAssignTo` — the proof requires at least one bare-identifier
+   assignment to exist.
+
+2. **Self-only site lists.** `_paramValue`'s only collected call site
+   was its own recursion (its external caller sits inside a nested
+   lambda, which site collection deliberately skips), so the induction
+   hypothesis proved all params int with NO base case. Fix: param flags
+   require at least one non-self site; self-only fns get no param
+   typing. (Also re-learned: `? ->` on a bool condition does not mean
+   "false" — it matches null only; `true ->`/`_ ->` for bools.)
+
+**Measured (same-machine A/B, min-of-5 wall):** fib 17 → **5 ms**
+(3.4×; `-b`/`--c` ledger gap 25.8×), fib35 229 → **57 ms** (4.0×), arith
+52 → **47 ms**, and parity-or-better on every container workload (sieve
+694→687, records 333→332, pipe 211→212, computefuse 63→63, particles
+20→20, stride 127→126, lru faster from turn start). An apparent 10–16%
+ledger regression on the container rows was cross-session CPU noise —
+the A/B above is the record. M5 ledger re-run (runs=3): all 10
+oracle-OK, `go test ./...` green, 10-workload `-n`==`-b`==`--c` parity.
+
+Next (C3): raw-signature variants for fully-int fns (the remaining
+per-call mg_mkint/.u.i round-trips), global int shadows, float typing.
