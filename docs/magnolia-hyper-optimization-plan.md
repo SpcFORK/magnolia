@@ -59,7 +59,7 @@ Every item maps 1-to-1 to its governing design section (`§X.Y`) and carries an 
 - [x] **TODO-20 (`-> §11.2`)**: Run full regression tests, differential oracle checks across all engines/targets, and record live head-to-head benchmark numbers (Goose vs. C++ vs. Baseline Magnolia vs. Magnolia-Hyper) in §11. *(landed: micro-bench allocs/op gate re-run — zero regressions vs §11.2.1 (8/10/646/15 bytecode allocs intact); 7-workload cross-language differential oracle incl. new `computefuse` + `fib35` workloads (`bench/todo04/results.csv`, oracle OK ×7; oak workloads reconstructed from committed cpp sources, all 6 original checksums reproduced); `bench/todo20/oracle.sh` interpreter/web/C/Go target oracle 6/6; §11.3 head-to-head filled incl. `--c` column — fib35 `--c` 647 ms (4× over `-b`), records near-cpp parity, pipe transpiles; three `--c` gaps surfaced as the M2 C-backend worklist (sieve element-store, lru `<<` rebound-list push, go()/chan runtime); goose column auto-skips when compiler absent — commit series 74df5b5..)*
 
 ### Phase F — Milestone M5: MG-H bytecode faster than the M2 AOT backends
-- [~] **TODO-28 (`-> §19, M5`)**: 28e/28a/28b/28d(+tail)/wave-2e landed (§19.1–§19.7); 28c deferred — its premise failed measurement (§19.6). Make **MG-H bytecode (`-b`) quicker than the M2 solutions** — the AOT backends (`--c`, the existing Go-file builder `lib/codegen-go.oak` v2 + `lib/ast-go.oak` via `build --go`, and `codegen-native`) — on the full §6.3 workload ledger with oracle parity intact. Post-TODO-27 the AOT column wins every workload 2–50× (§19 gap table); M5 closes it VM-side: expanded superinstruction coverage, unboxed int-array element traffic, record hidden-class/IC offset caching, and frame pooling below the 8–10 allocs/op floor, gated by a `bench/todo04/run_bench.py` ledger that gains a `--go` column driven by the existing `lib/codegen-go.oak` tooling (no new Go-file build tooling needed — it already ships in `lib/`).
+- [~] **TODO-28 (`-> §19, M5`)**: 28e/28a/28b/28d(+tail)/wave-2e/2f landed (§19.1–§19.8); 28c deferred — its premise failed measurement (§19.6). Make **MG-H bytecode (`-b`) quicker than the M2 solutions** — the AOT backends (`--c`, the existing Go-file builder `lib/codegen-go.oak` v2 + `lib/ast-go.oak` via `build --go`, and `codegen-native`) — on the full §6.3 workload ledger with oracle parity intact. Post-TODO-27 the AOT column wins every workload 2–50× (§19 gap table); M5 closes it VM-side: expanded superinstruction coverage, unboxed int-array element traffic, record hidden-class/IC offset caching, and frame pooling below the 8–10 allocs/op floor, gated by a `bench/todo04/run_bench.py` ledger that gains a `--go` column driven by the existing `lib/codegen-go.oak` tooling (no new Go-file build tooling needed — it already ships in `lib/`).
 
 ---
 
@@ -1479,3 +1479,34 @@ multi-level captures); eliminating it needs the register-file locals
 redesign (§19.6 closing note), not more caching. `go test ./...`, 10-
 workload `-b`/`-n` parity, sj1/sj2/sd3/dce1 + objspread/min probes all
 green.
+
+### §19.8 TODO-28d wave 2f landed — literal match-arm guards via the M1-era opMatchJump (2026-11-26)
+
+The §19.6 residue called out the match-guard POP/DUP/EQ/JUMP_FALSE
+machinery (~20% of records dispatch, ~25% combined in lru). For every
+non-bool target, `compileIfTail` emitted `DUP;CONST;EQ;JUMP_FALSE`
+(4 dispatches on the fail path) per arm; the VM already carried the
+M1-era `opMatchJump` (opcode 50: pop pattern, peek scrutinee, jump on
+no match) but nothing emitted it. Wave 2f wires it up: literal pattern
+targets (int/float/string/null/atom — `isLiteralPattern`, compileNode
+emits exactly one constant push) now compile to
+`CONST;opMatchJump → afterGroup` (2 dispatches on the fail path, 6→4 on
+the match path), with identical stack flow — the scrutinee stays under
+the pattern until the arm's `POP;JUMP`. Comparison consistency: opEq's
+general case already delegates to `left.Eq(right)`, so `tos.Eq(pattern)`
+is the same predicate; bool targets stay on opEqTrueJump (equivalent),
+non-literal targets (ranges, identifiers) keep the generic prologue.
+No new opcode, no operand changes — a resurrected one.
+
+**Measured (dispatch, `-b --trace-dispatch`):** records 22.42M → 20.17M
+(**−10%**, MATCH_JUMP=1.12M replacing 4-op guard prologues), lru
+187.74M → 185.34M (−1.3%); fib/fib35/arith/sieve/pipe/stride unchanged
+(their guards were already covered by 28a's local-const fusions).
+**Wall A/B vs HEAD (1dfb2df), min-of-3:** records 372 → 358 ms
+(−3.8%), lru 2,460 → 2,535 ms (noise band). M5 ledger re-run (runs=3,
+`results_m5.csv`): records −b 349.6k µs vs --c 319.5k — the gap is down
+to **1.09×**, the closest any workload has come to flipping the M5
+gate; remaining records profile is the CALL_SELF/RETURN/LOAD_LOCAL/JUMP
+call-return quartet (44%) — the HOF/inlining structural fix, not more
+superinstructions. `go test ./...`, 10-workload `-b`/`-n` parity, all
+probes green.

@@ -1288,6 +1288,17 @@ func (co *compiler) compileIfTail(n ifExprNode, isTail bool) {
 					skipOffset := co.offset()
 					co.emitI32(0)
 					groupSkips = append(groupSkips, skipOffset)
+				} else if isLiteralPattern(t) {
+					// TODO-28d wave 2f: literal pattern arms push the pattern
+					// and fuse DUP;CONST;EQ;JUMP_FALSE into the M1-era
+					// opMatchJump (pop pattern, peek scrutinee, jump on no
+					// match) — 4 dispatches become 2 on the fail path, with
+					// identical stack flow (scrutinee stays under the pop).
+					co.compileNode(t)
+					co.emitOp(opMatchJump)
+					skipOffset := co.offset()
+					co.emitI32(0)
+					groupSkips = append(groupSkips, skipOffset)
 				} else {
 					co.emitOp(opDup)
 					co.compileNode(t)
@@ -1333,6 +1344,18 @@ func (co *compiler) compileIfTail(n ifExprNode, isTail bool) {
 	for _, off := range endJumps {
 		co.patchI32(off, endTarget)
 	}
+}
+
+// isLiteralPattern reports whether a match target is a self-evaluating
+// literal whose compileNode emits exactly one constant push — eligible for
+// the opMatchJump guard fusion. Non-literals (ranges, identifiers, calls)
+// keep the generic DUP;EQ;JUMP_FALSE prologue.
+func isLiteralPattern(t astNode) bool {
+	switch t.(type) {
+	case intNode, floatNode, stringNode, nullNode, atomNode:
+		return true
+	}
+	return false
 }
 
 // matchLtLocalImmTrue reports whether the if-expression has the superinstr
