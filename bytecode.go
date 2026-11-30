@@ -187,6 +187,10 @@ const (
 	opTailCallSelfInplace   opcode = 79 // u8 arity, u8 idMask; args for clear bits on stack, masked slots keep locals
 	opGetIndexFast          opcode = 80 // u8 kind, u16 a, u16 b, u16 nameIdx, u16 idxSlot → push obj.(locals[idxSlot])
 	opSetIndexFastConstStmt opcode = 81 // same coords + u8 valKind, i32 valImm; obj.(locals[idxSlot]) = const, no result push
+	// TODO-28d waves 3f/3g: counter-step tail recursion + pipe lambda fusions.
+	opModConstLocal    opcode = 82 // u16 slot, i32 imm → push locals[slot] %% imm
+	opAddTOSConst      opcode = 83 // i32 imm → pop TOS, push TOS + imm
+	opTailCallSelfStep opcode = 84 // u8 arity, u8 idMask, u16 decSlot, i32 decImm; arg[decSlot] = locals[decSlot]-decImm computed in-op
 )
 
 var opcodeNames = [...]string{
@@ -228,6 +232,9 @@ var opcodeNames = [...]string{
 	"TAIL_CALL_SELF_INPLACE",
 	"GET_INDEX_FAST",
 	"SET_INDEX_FAST_CONST_STMT",
+	"MOD_CONST_LOCAL",
+	"ADD_TOS_CONST",
+	"TAIL_CALL_SELF_STEP",
 }
 
 // ---------------------------------------------------------------------------
@@ -976,6 +983,19 @@ func (co *compiler) compileNodeTail(node astNode, isTail bool) {
 						}
 					}
 				}
+				// TODO-28d wave 3f: `local % imm` — the filter-predicate
+				// idiom (pipe). LOAD_LOCAL;CONST_INT;MOD (3 dispatches) fuse
+				// into one op. Zero modulus keeps the erroring generic path.
+				if idm, ok2 := n.left.(identifierNode); ok2 {
+					if mslot := co.resolveLocal(idm.payload); mslot >= 0 {
+						if dk, ok3 := n.right.(intNode); ok3 && dk.payload >= math.MinInt32 && dk.payload <= math.MaxInt32 && dk.payload != 0 {
+							co.emitOp(opModConstLocal)
+							co.emitU16(mslot)
+							co.emitI32(int(dk.payload))
+							return
+						}
+					}
+				}
 			}
 			if id, ok := n.left.(identifierNode); ok {
 				if slot := co.resolveLocal(id.payload); slot >= 0 {
@@ -1006,6 +1026,20 @@ func (co *compiler) compileNodeTail(node astNode, isTail bool) {
 						co.compileNode(n.right)
 						co.emitOp(opAddLocalTOS)
 						co.emitU16(slot)
+						return
+					}
+				}
+			}
+			// TODO-28d wave 3f: `expr + imm` with a non-identifier left — the
+			// map-lambda idiom (pipe's `x * 2 + 1`). compileNode(left);
+			// CONST_INT;ADD (3 dispatches) become left;ADD_TOS_CONST (2).
+			// Identifier lefts already keep opAddConstLocal above.
+			if n.op == plus {
+				if _, isId := n.left.(identifierNode); !isId {
+					if lit, ok := n.right.(intNode); ok && lit.payload >= math.MinInt32 && lit.payload <= math.MaxInt32 {
+						co.compileNode(n.left)
+						co.emitOp(opAddTOSConst)
+						co.emitI32(int(lit.payload))
 						return
 					}
 				}
@@ -2033,37 +2067,67 @@ func (co *compiler) compileFnCallTail(n fnCallNode, isTail bool) {
 				// TODO-28d wave 3d: identity-arg elision. When arg i IS the
 				// callee's own param i (bare identifier resolving to local
 				// slot i), a tail frame-reuse call would copy locals[i] onto
-				// itself — pushing it is pure waste. Elide the push and let
-				// the VM skip the slot. Only sound when every other arg is
+				// itself — pushing it is pure waste. Wave 3g adds one
+				// literal-STEP arg (locals[s] ± imm with s == its own param
+				// index — the recursion counter): computed in the op instead
+				// of pushed. Only sound when every other arg is
 				// side-effect-free (an impure arg evaluated before the frame
-				// copy could observe a rebounded identity local); arity ≤ 8
-				// for the u8 mask.
+				// copy could observe a rebounded identity/counter local);
+				// arity ≤ 8 for the u8 mask.
 				mask := 0
-				if isTail && len(co.parentLocals) > 0 && len(n.args) <= 8 {
-					othersPure := true
-					for ai, arg := range n.args {
-						if aid, okA := arg.(identifierNode); okA {
-							if sl := co.resolveLocal(aid.payload); sl == ai {
-								mask |= 1 << uint(ai)
-								continue
-							}
-						}
-						if !isPureCompileNode(arg) {
-							othersPure = false
+				decSlot := -1
+				var decImm int64
+				othersPure := true
+				for ai, arg := range n.args {
+					if aid, okA := arg.(identifierNode); okA {
+						if sl := co.resolveLocal(aid.payload); sl == ai {
+							mask |= 1 << uint(ai)
+							continue
 						}
 					}
-					if mask != 0 && othersPure {
-						for ai, arg := range n.args {
-							if mask&(1<<uint(ai)) != 0 {
-								continue
+					if bd, okB := arg.(binaryNode); okB && (bd.op == minus || bd.op == plus) && decSlot < 0 {
+						if bid, okI := bd.left.(identifierNode); okI {
+							if sl := co.resolveLocal(bid.payload); sl == ai {
+								if lit, okL := bd.right.(intNode); okL && lit.payload >= math.MinInt32 && lit.payload <= math.MaxInt32 {
+									// arg = locals[ai] - decImm: `a - k` gives
+									// decImm = k; `a + k` gives decImm = -k
+									// (stays inside i32 — see range guards).
+									if bd.op == minus {
+										if lit.payload > math.MinInt32 {
+											decSlot, decImm = ai, lit.payload
+											continue
+										}
+									} else if lit.payload > math.MinInt32 {
+										decSlot, decImm = ai, -lit.payload
+										continue
+									}
+								}
 							}
-							co.compileNode(arg)
 						}
+					}
+					if !isPureCompileNode(arg) {
+						othersPure = false
+					}
+				}
+				if isTail && len(co.parentLocals) > 0 && len(n.args) <= 8 && (mask != 0 || decSlot >= 0) && othersPure {
+					for ai, arg := range n.args {
+						if mask&(1<<uint(ai)) != 0 || ai == decSlot {
+							continue
+						}
+						co.compileNode(arg)
+					}
+					if decSlot >= 0 {
+						co.emitOp(opTailCallSelfStep)
+						co.emit(byte(len(n.args) & 0xFF))
+						co.emit(byte(mask))
+						co.emitU16(decSlot)
+						co.emitI32(int(decImm))
+					} else {
 						co.emitOp(opTailCallSelfInplace)
 						co.emit(byte(len(n.args) & 0xFF))
 						co.emit(byte(mask))
-						return
 					}
+					return
 				}
 				for _, arg := range n.args {
 					co.compileNode(arg)
@@ -2336,6 +2400,18 @@ func disassemble(chunk *bytecodeChunk) string {
 				fmt.Fprintf(&sb, " d%d s%d '%s'.(local@%d) = valKind%d(%d) (stmt)", a, b, chunk.constants[v].str, idx, vk, imm)
 			}
 			advance = 15
+		case opModConstLocal:
+			sl := int(bc[i+1]) | int(bc[i+2])<<8
+			imm := int32(uint32(bc[i+3]) | uint32(bc[i+4])<<8 | uint32(bc[i+5])<<16 | uint32(bc[i+6])<<24)
+			fmt.Fprintf(&sb, " @%d %% %d", sl, imm)
+			advance = 7
+		case opAddTOSConst:
+			imm := int32(uint32(bc[i+1]) | uint32(bc[i+2])<<8 | uint32(bc[i+3])<<16 | uint32(bc[i+4])<<24)
+			fmt.Fprintf(&sb, " TOS+%d", imm)
+			advance = 5
+		case opTailCallSelfStep:
+			fmt.Fprintf(&sb, " arity=%d mask=%#02x dec@%d imm=%d", bc[i+1], bc[i+2], int(bc[i+3])|int(bc[i+4])<<8, int32(uint32(bc[i+5])|uint32(bc[i+6])<<8|uint32(bc[i+7])<<16|uint32(bc[i+8])<<24))
+			advance = 9
 		case opEqLocalConstJumpTrue:
 			sl := int(bc[i+1]) | int(bc[i+2])<<8
 			imm := int32(uint32(bc[i+3]) | uint32(bc[i+4])<<8 | uint32(bc[i+5])<<16 | uint32(bc[i+6])<<24)
@@ -4331,6 +4407,40 @@ func (vm *VM) run() (Value, *runtimeError) {
 			}
 			vm.push(result)
 
+		case opModConstLocal:
+			// TODO-28d wave 3f: locals[slot] % imm in one dispatch.
+			slot := vm.fetchU16()
+			imm := vm.fetchI32()
+			var lv Value = null
+			frame := vm.currentFrame()
+			if frame != nil {
+				if slot < len(frame.locals) {
+					lv = frame.locals[slot]
+				}
+			} else if slot < len(topLocals) {
+				lv = topLocals[slot]
+			}
+			if li, ok := lv.(IntValue); ok && imm != 0 {
+				vm.push(makeIntValue(int64(li % IntValue(imm))))
+				break
+			}
+			modRes, modErr := vmMod(lv, makeIntValue(int64(imm)))
+			if modErr != "" {
+				return nil, vm.vmError(modErr)
+			}
+			vm.push(modRes)
+
+		case opAddTOSConst:
+			// TODO-28d wave 3f: pop TOS, push TOS + imm (the map-lambda
+			// `expr + imm` idiom); operand order preserved via vmAdd.
+			imm := vm.fetchI32()
+			left := vm.pop()
+			if li, ok := left.(IntValue); ok {
+				vm.push(makeIntValue(int64(li + IntValue(imm))))
+				break
+			}
+			vm.push(vmAdd(left, makeIntValue(int64(imm))))
+
 		case opAddLocalTOS:
 			// TODO-28d wave 3b: locals[slot] + TOS in one dispatch (the
 			// accumulator update `acc + expr`; left-operand order preserved
@@ -4493,6 +4603,111 @@ func (vm *VM) run() (Value, *runtimeError) {
 							args = append(args, null)
 						}
 					} else {
+						args = append(args, vm.stack[j])
+						j++
+					}
+				}
+				vm.sp -= pushedCount
+				for _, a := range args {
+					vm.push(a)
+				}
+			}
+			vm.callClosureFn(fnIdx, parentScope, arity, 0)
+			continue
+
+		case opTailCallSelfStep:
+			// TODO-28d wave 3g: tail self-call with identity args elided AND
+			// one recursion-counter arg computed in-op: arg[decSlot] =
+			// locals[decSlot] - decImm (the `i - 1` / `i + 1` update — no
+			// SUB/ADD_CONST_LOCAL dispatch, no push). Stack holds only the
+			// pushed args (clear mask bits, skip decSlot), left to right.
+			// Same soundness gate as wave 3d: every other arg pure.
+			arity := int(vm.fetchU8())
+			mask := int(vm.fetchU8())
+			decSlot := int(vm.fetchU16())
+			decImm := vm.fetchI32()
+			frame := vm.currentFrame()
+			if frame == nil {
+				return nil, vm.vmError("opTailCallSelfStep outside a function frame")
+			}
+			fnIdx := frame.fnIdx
+			ft := &vm.chunk.functions[fnIdx]
+			var parentScope *vmScope
+			if frame.scope != nil {
+				parentScope = frame.scope.parent
+			} else {
+				parentScope = frame.parentScope
+			}
+			if len(frame.locals) >= ft.localCount {
+				if di, okInt := frame.locals[decSlot].(IntValue); okInt {
+					locals := frame.locals
+					paramCount := ft.arity
+					pushed := 0
+					for i := 0; i < arity; i++ {
+						if mask&(1<<uint(i)) != 0 || i == decSlot {
+							continue
+						}
+						pushed++
+					}
+					argBase := vm.sp - pushed
+					j := argBase
+					for i := 0; i < paramCount && i < arity; i++ {
+						if mask&(1<<uint(i)) != 0 {
+							continue // identity arg: locals[i] already holds it
+						}
+						if i == decSlot {
+							// Counter arg: read-then-write (i == decSlot).
+							locals[i] = makeIntValue(int64(di - IntValue(decImm)))
+							continue
+						}
+						locals[i] = vm.stack[j]
+						j++
+					}
+					for i := paramCount; i < ft.localCount; i++ {
+						locals[i] = null
+					}
+					if ft.hasRestArg && paramCount < len(locals) {
+						restList := ListValue{}
+						locals[paramCount] = &restList
+					}
+					vm.sp = argBase
+					if frame.scope != nil {
+						frame.scope.values = locals
+						frame.scope.parent = parentScope
+					}
+					vm.pc = ft.offset
+					continue
+				}
+			}
+			// Fallback (small frame or non-int counter): rebuild the full
+			// arg list in call order — identity from locals, counter from
+			// locals via vmSub, pushed args from the stack.
+			{
+				fl := frame.locals
+				pushedCount := 0
+				for i := 0; i < arity; i++ {
+					if mask&(1<<uint(i)) != 0 || i == decSlot {
+						continue
+					}
+					pushedCount++
+				}
+				j := vm.sp - pushedCount
+				args := make([]Value, 0, arity)
+				for i := 0; i < arity; i++ {
+					var av Value = null
+					if i < len(fl) {
+						av = fl[i]
+					}
+					switch {
+					case mask&(1<<uint(i)) != 0:
+						args = append(args, av)
+					case i == decSlot:
+						if di, okInt := av.(IntValue); okInt {
+							args = append(args, makeIntValue(int64(di-IntValue(decImm))))
+						} else {
+							args = append(args, vmSub(av, makeIntValue(int64(decImm))))
+						}
+					default:
 						args = append(args, vm.stack[j])
 						j++
 					}
