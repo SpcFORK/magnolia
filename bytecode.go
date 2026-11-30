@@ -182,6 +182,11 @@ const (
 	// TODO-28d wave 3b: data-plane fusions for tail-loop arg updates.
 	opMulModConstLocal opcode = 77 // u16 slot, i32 mulK, i32 modK → push (locals[slot]*mulK)%modK
 	opAddLocalTOS      opcode = 78 // u16 slot → push locals[slot] + pop()
+
+	// TODO-28d waves 3d/3e: frame-reuse arg elision + fast computed-index ops.
+	opTailCallSelfInplace   opcode = 79 // u8 arity, u8 idMask; args for clear bits on stack, masked slots keep locals
+	opGetIndexFast          opcode = 80 // u8 kind, u16 a, u16 b, u16 nameIdx, u16 idxSlot → push obj.(locals[idxSlot])
+	opSetIndexFastConstStmt opcode = 81 // same coords + u8 valKind, i32 valImm; obj.(locals[idxSlot]) = const, no result push
 )
 
 var opcodeNames = [...]string{
@@ -220,6 +225,9 @@ var opcodeNames = [...]string{
 	"TAIL_CALL_KNOWN",
 	"MUL_MOD_CONST_LOCAL",
 	"ADD_LOCAL_TOS",
+	"TAIL_CALL_SELF_INPLACE",
+	"GET_INDEX_FAST",
+	"SET_INDEX_FAST_CONST_STMT",
 }
 
 // ---------------------------------------------------------------------------
@@ -1051,6 +1059,26 @@ func (co *compiler) compileNodeTail(node astNode, isTail bool) {
 		co.compileAssignment(n, wasStmt)
 
 	case propertyAccessNode:
+		// TODO-28d wave 3e: computed index `base.(key)` with a known-coords
+		// base and a plain local key — LOAD base;LOAD key;GET_PROP (3
+		// dispatches) fuse into opGetIndexFast.
+		if co.parentLocals != nil {
+			if keyNode, okKey := computedKeyNode(n.right); okKey {
+				if kid, okId := keyNode.(identifierNode); okId {
+					if idxSlot := co.resolveLocal(kid.payload); idxSlot >= 0 {
+						if kind, a, b, nameIdx, okC := co.fastIndexCoords(n.left); okC {
+							co.emitOp(opGetIndexFast)
+							co.emit(byte(kind))
+							co.emitU16(a)
+							co.emitU16(b)
+							co.emitU16(nameIdx)
+							co.emitU16(idxSlot)
+							return
+						}
+					}
+				}
+			}
+		}
 		co.compileNode(n.left)
 		if ident, ok := n.right.(identifierNode); ok {
 			// Inline cache (M1 TODO-11): constant key fused into the op.
@@ -1180,6 +1208,30 @@ func (co *compiler) compileAssignment(n assignmentNode, stmt bool) {
 		}
 
 	case propertyAccessNode:
+		// TODO-28d wave 3e: statement write `base.(key) <- scalar-literal`
+		// with known coords — LOAD base;LOAD key;CONST val;SET_PROP_STMT
+		// (4 dispatches) fuse into opSetIndexFastConstStmt.
+		if stmt && co.parentLocals != nil {
+			if keyNode, okKey := computedKeyNode(left.right); okKey {
+				if kid, okId := keyNode.(identifierNode); okId {
+					if idxSlot := co.resolveLocal(kid.payload); idxSlot >= 0 {
+						if kind, a, b, nameIdx, okC := co.fastIndexCoords(left.left); okC {
+							if vk, vim, okV := constScalarNode(n.right); okV {
+								co.emitOp(opSetIndexFastConstStmt)
+								co.emit(byte(kind))
+								co.emitU16(a)
+								co.emitU16(b)
+								co.emitU16(nameIdx)
+								co.emitU16(idxSlot)
+								co.emit(byte(vk))
+								co.emitI32(int(vim))
+								return
+							}
+						}
+					}
+				}
+			}
+		}
 		co.compileNode(left.left)
 		if ident, ok := left.right.(identifierNode); ok {
 			// Inline cache (M1 TODO-11): constant key fused into the op.
@@ -1413,6 +1465,95 @@ func isLiteralPattern(t astNode) bool {
 		return true
 	}
 	return false
+}
+
+// isPureCompileNode reports whether evaluating the node cannot mutate any
+// local or observable state (TODO-28d wave 3d soundness gate): literals,
+// bare identifiers, unary/binary arithmetic over pure operands, property
+// reads over pure bases, list/object construction over pure elements, and
+// closure literals. Calls, assignments, ifs, and anything else are impure.
+func isPureCompileNode(n astNode) bool {
+	switch t := n.(type) {
+	case intNode, floatNode, stringNode, *stringNode, boolNode,
+		nullNode, atomNode, emptyNode, identifierNode:
+		return true
+	case unaryNode:
+		return isPureCompileNode(t.right)
+	case binaryNode:
+		return isPureCompileNode(t.left) && isPureCompileNode(t.right)
+	case propertyAccessNode:
+		return isPureCompileNode(t.left)
+	case listNode:
+		for _, e := range t.elems {
+			if !isPureCompileNode(e) {
+				return false
+			}
+		}
+		return true
+	case objectNode:
+		for _, e := range t.entries {
+			if !isPureCompileNode(e.val) {
+				return false
+			}
+		}
+		return true
+	case fnNode:
+		return true
+	case *fnNode:
+		return true
+	}
+	return false
+}
+
+// computedKeyNode unwraps the parser's computed-key form `base.(expr)`:
+// a parenthesized expression stays a blockNode (bare identifiers are kept
+// so evalAsObjKey sees a computed key), so a single-expression block IS the
+// computed key carrier. Returns the inner expression.
+func computedKeyNode(right astNode) (astNode, bool) {
+	if blk, ok := right.(blockNode); ok && len(blk.exprs) == 1 {
+		return blk.exprs[0], true
+	}
+	return nil, false
+}
+
+// fastIndexCoords resolves the base of a computed property access to direct
+// storage coordinates: kind 0 = local slot a; kind 1 = upvalue at lexical
+// coordinate (depth a, slot b) with nameIdx for the defensive fallback.
+// The VM re-reads the coordinate on every execution — no identity caching —
+// so any depth is sound (unlike the wave-2e callee cache).
+func (co *compiler) fastIndexCoords(base astNode) (kind, a, b, nameIdx int, ok bool) {
+	id, okId := base.(identifierNode)
+	if !okId {
+		return 0, 0, 0, 0, false
+	}
+	nameIdx = co.addString(id.payload)
+	if sl := co.resolveLocal(id.payload); sl >= 0 {
+		return 0, sl, 0, nameIdx, true
+	}
+	if depth, uslot, okU := co.resolveUpvalueCoord(id.payload); okU {
+		return 1, depth, uslot, nameIdx, true
+	}
+	return 0, 0, 0, 0, false
+}
+
+// constScalarNode encodes a scalar literal for opSetIndexFastConstStmt:
+// valKind 0=null, 1=true, 2=false, 3=int32. Anything else (floats, strings,
+// expressions) keeps the generic write path.
+func constScalarNode(n astNode) (valKind int, imm int64, ok bool) {
+	switch t := n.(type) {
+	case nullNode:
+		return 0, 0, true
+	case boolNode:
+		if t.payload {
+			return 1, 0, true
+		}
+		return 2, 0, true
+	case intNode:
+		if t.payload >= math.MinInt32 && t.payload <= math.MaxInt32 {
+			return 3, t.payload, true
+		}
+	}
+	return 0, 0, false
 }
 
 // matchLtLocalImmTrue reports whether the if-expression has the superinstr
@@ -1889,6 +2030,41 @@ func (co *compiler) compileFnCallTail(n fnCallNode, isTail bool) {
 		if id, ok := n.fn.(identifierNode); ok {
 			ctx := co.fnCtxStack[len(co.fnCtxStack)-1]
 			if id.payload == ctx.name && ctx.name != "" && len(n.args) == ctx.arity && co.resolveLocal(id.payload) < 0 {
+				// TODO-28d wave 3d: identity-arg elision. When arg i IS the
+				// callee's own param i (bare identifier resolving to local
+				// slot i), a tail frame-reuse call would copy locals[i] onto
+				// itself — pushing it is pure waste. Elide the push and let
+				// the VM skip the slot. Only sound when every other arg is
+				// side-effect-free (an impure arg evaluated before the frame
+				// copy could observe a rebounded identity local); arity ≤ 8
+				// for the u8 mask.
+				mask := 0
+				if isTail && len(co.parentLocals) > 0 && len(n.args) <= 8 {
+					othersPure := true
+					for ai, arg := range n.args {
+						if aid, okA := arg.(identifierNode); okA {
+							if sl := co.resolveLocal(aid.payload); sl == ai {
+								mask |= 1 << uint(ai)
+								continue
+							}
+						}
+						if !isPureCompileNode(arg) {
+							othersPure = false
+						}
+					}
+					if mask != 0 && othersPure {
+						for ai, arg := range n.args {
+							if mask&(1<<uint(ai)) != 0 {
+								continue
+							}
+							co.compileNode(arg)
+						}
+						co.emitOp(opTailCallSelfInplace)
+						co.emit(byte(len(n.args) & 0xFF))
+						co.emit(byte(mask))
+						return
+					}
+				}
 				for _, arg := range n.args {
 					co.compileNode(arg)
 				}
@@ -2131,6 +2307,35 @@ func disassemble(chunk *bytecodeChunk) string {
 			sl := int(bc[i+1]) | int(bc[i+2])<<8
 			fmt.Fprintf(&sb, " @%d +TOS", sl)
 			advance = 3
+		case opTailCallSelfInplace:
+			fmt.Fprintf(&sb, " arity=%d mask=%#02x", bc[i+1], bc[i+2])
+			advance = 3
+		case opGetIndexFast:
+			kd := int(bc[i+1])
+			a := int(bc[i+2]) | int(bc[i+3])<<8
+			b := int(bc[i+4]) | int(bc[i+5])<<8
+			v := int(bc[i+6]) | int(bc[i+7])<<8
+			idx := int(bc[i+8]) | int(bc[i+9])<<8
+			if kd == 0 {
+				fmt.Fprintf(&sb, " local@%d.(local@%d)", a, idx)
+			} else {
+				fmt.Fprintf(&sb, " d%d s%d '%s'.(local@%d)", a, b, chunk.constants[v].str, idx)
+			}
+			advance = 10
+		case opSetIndexFastConstStmt:
+			kd := int(bc[i+1])
+			a := int(bc[i+2]) | int(bc[i+3])<<8
+			b := int(bc[i+4]) | int(bc[i+5])<<8
+			v := int(bc[i+6]) | int(bc[i+7])<<8
+			idx := int(bc[i+8]) | int(bc[i+9])<<8
+			vk := int(bc[i+10])
+			imm := int32(uint32(bc[i+11]) | uint32(bc[i+12])<<8 | uint32(bc[i+13])<<16 | uint32(bc[i+14])<<24)
+			if kd == 0 {
+				fmt.Fprintf(&sb, " local@%d.(local@%d) = valKind%d(%d) (stmt)", a, idx, vk, imm)
+			} else {
+				fmt.Fprintf(&sb, " d%d s%d '%s'.(local@%d) = valKind%d(%d) (stmt)", a, b, chunk.constants[v].str, idx, vk, imm)
+			}
+			advance = 15
 		case opEqLocalConstJumpTrue:
 			sl := int(bc[i+1]) | int(bc[i+2])<<8
 			imm := int32(uint32(bc[i+3]) | uint32(bc[i+4])<<8 | uint32(bc[i+5])<<16 | uint32(bc[i+6])<<24)
@@ -3672,6 +3877,95 @@ func (vm *VM) run() (Value, *runtimeError) {
 			}
 			vm.push(obj)
 
+		case opGetIndexFast:
+			// TODO-28d wave 3e: computed index `base.(locals[idxSlot])` with
+			// the base resolved by direct storage coordinates — the object
+			// is re-read every execution (no identity caching). Semantics
+			// identical to opGetProp.
+			kind := vm.fetchU8()
+			a := int(vm.fetchU16())
+			b := int(vm.fetchU16())
+			nameIdx := vm.fetchU16()
+			idxSlot := int(vm.fetchU16())
+			var obj Value = null
+			if kind == 0 {
+				frame := vm.currentFrame()
+				if frame != nil {
+					if a < len(frame.locals) {
+						obj = frame.locals[a]
+					}
+				} else if a < len(topLocals) {
+					obj = topLocals[a]
+				}
+			} else {
+				v, ok := vm.readUpvalFast(a, b, vm.chunk.constants[nameIdx].str, topScope)
+				if ok {
+					obj = v
+				}
+			}
+			var key Value = null
+			frame := vm.currentFrame()
+			if frame != nil {
+				if idxSlot < len(frame.locals) {
+					key = frame.locals[idxSlot]
+				}
+			} else if idxSlot < len(topLocals) {
+				key = topLocals[idxSlot]
+			}
+			result, errReason := vmGetProp(obj, key)
+			if errReason != "" {
+				return nil, vm.vmError(errReason)
+			}
+			vm.push(result)
+
+		case opSetIndexFastConstStmt:
+			// TODO-28d wave 3e: statement write `base.(locals[idxSlot]) =
+			// scalar literal` — coords as opGetIndexFast, constant value
+			// inline (valKind 0=null, 1=true, 2=false, 3=int32). No result
+			// push, identical to opSetPropStmt.
+			kind := vm.fetchU8()
+			a := int(vm.fetchU16())
+			b := int(vm.fetchU16())
+			nameIdx := vm.fetchU16()
+			idxSlot := int(vm.fetchU16())
+			valKind := vm.fetchU8()
+			valImm := vm.fetchI32()
+			var obj Value = null
+			if kind == 0 {
+				frame := vm.currentFrame()
+				if frame != nil {
+					if a < len(frame.locals) {
+						obj = frame.locals[a]
+					}
+				} else if a < len(topLocals) {
+					obj = topLocals[a]
+				}
+			} else {
+				v, ok := vm.readUpvalFast(a, b, vm.chunk.constants[nameIdx].str, topScope)
+				if ok {
+					obj = v
+				}
+			}
+			var key Value = null
+			frame := vm.currentFrame()
+			if frame != nil {
+				if idxSlot < len(frame.locals) {
+					key = frame.locals[idxSlot]
+				}
+			} else if idxSlot < len(topLocals) {
+				key = topLocals[idxSlot]
+			}
+			var val Value = null
+			switch valKind {
+			case 1:
+				val = BoolValue(true)
+			case 2:
+				val = BoolValue(false)
+			case 3:
+				val = makeIntValue(int64(valImm))
+			}
+			vmSetProp(obj, key, val)
+
 		case opGetProp:
 			key := vm.pop()
 			obj := vm.pop()
@@ -4119,6 +4413,95 @@ func (vm *VM) run() (Value, *runtimeError) {
 			}
 			// Frame too small (rare non-reusable shape): fall back to a
 			// full call — correct, only loses the frame-reuse optimization.
+			vm.callClosureFn(fnIdx, parentScope, arity, 0)
+			continue
+
+		case opTailCallSelfInplace:
+			// TODO-28d wave 3d: tail self-call with identity args elided.
+			// The stack holds ONLY the args whose mask bit is clear (pushed
+			// left to right); masked slots keep the frame's current locals —
+			// which is exactly their value at call time because the compiler
+			// proved every other arg side-effect-free. In-place frame reuse,
+			// same as opTailCallSelf otherwise.
+			arity := int(vm.fetchU8())
+			mask := int(vm.fetchU8())
+			frame := vm.currentFrame()
+			if frame == nil {
+				return nil, vm.vmError("opTailCallSelfInplace outside a function frame")
+			}
+			fnIdx := frame.fnIdx
+			ft := &vm.chunk.functions[fnIdx]
+			var parentScope *vmScope
+			if frame.scope != nil {
+				parentScope = frame.scope.parent
+			} else {
+				parentScope = frame.parentScope
+			}
+			if len(frame.locals) >= ft.localCount {
+				locals := frame.locals
+				paramCount := ft.arity
+				pushed := 0
+				for i := 0; i < arity; i++ {
+					if mask&(1<<uint(i)) == 0 {
+						pushed++
+					}
+				}
+				argBase := vm.sp - pushed
+				j := argBase
+				for i := 0; i < paramCount && i < arity; i++ {
+					if mask&(1<<uint(i)) != 0 {
+						continue // identity arg: locals[i] already holds it
+					}
+					locals[i] = vm.stack[j]
+					j++
+				}
+				for i := paramCount; i < ft.localCount; i++ {
+					locals[i] = null
+				}
+				if ft.hasRestArg && paramCount < len(locals) {
+					// The inplace fusion is emitted only for exact-arity
+					// calls, so the rest list is always empty here.
+					restList := ListValue{}
+					locals[paramCount] = &restList
+				}
+				vm.sp = argBase
+				if frame.scope != nil {
+					frame.scope.values = locals
+					frame.scope.parent = parentScope
+				}
+				vm.pc = ft.offset
+				continue
+			}
+			// Frame too small: fall back to a full call. Identity args must
+			// be materialized for the callee's frame — rebuild the arg list
+			// in call order from the current locals and the pushed args.
+			{
+				fl := frame.locals
+				pushedCount := 0
+				for i := 0; i < arity; i++ {
+					if mask&(1<<uint(i)) == 0 {
+						pushedCount++
+					}
+				}
+				j := vm.sp - pushedCount
+				args := make([]Value, 0, arity)
+				for i := 0; i < arity; i++ {
+					if mask&(1<<uint(i)) != 0 {
+						if i < len(fl) {
+							args = append(args, fl[i])
+						} else {
+							args = append(args, null)
+						}
+					} else {
+						args = append(args, vm.stack[j])
+						j++
+					}
+				}
+				vm.sp -= pushedCount
+				for _, a := range args {
+					vm.push(a)
+				}
+			}
 			vm.callClosureFn(fnIdx, parentScope, arity, 0)
 			continue
 

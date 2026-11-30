@@ -59,7 +59,7 @@ Every item maps 1-to-1 to its governing design section (`§X.Y`) and carries an 
 - [x] **TODO-20 (`-> §11.2`)**: Run full regression tests, differential oracle checks across all engines/targets, and record live head-to-head benchmark numbers (Goose vs. C++ vs. Baseline Magnolia vs. Magnolia-Hyper) in §11. *(landed: micro-bench allocs/op gate re-run — zero regressions vs §11.2.1 (8/10/646/15 bytecode allocs intact); 7-workload cross-language differential oracle incl. new `computefuse` + `fib35` workloads (`bench/todo04/results.csv`, oracle OK ×7; oak workloads reconstructed from committed cpp sources, all 6 original checksums reproduced); `bench/todo20/oracle.sh` interpreter/web/C/Go target oracle 6/6; §11.3 head-to-head filled incl. `--c` column — fib35 `--c` 647 ms (4× over `-b`), records near-cpp parity, pipe transpiles; three `--c` gaps surfaced as the M2 C-backend worklist (sieve element-store, lru `<<` rebound-list push, go()/chan runtime); goose column auto-skips when compiler absent — commit series 74df5b5..)*
 
 ### Phase F — Milestone M5: MG-H bytecode faster than the M2 AOT backends
-- [~] **TODO-28 (`-> §19, M5`)**: 28e/28a/28b/28d(+tail)/wave-2e/2f/3a/3b/3c landed (§19.1–§19.10); 28c deferred — its premise failed measurement (§19.6). Make **MG-H bytecode (`-b`) quicker than the M2 solutions** — the AOT backends (`--c`, the existing Go-file builder `lib/codegen-go.oak` v2 + `lib/ast-go.oak` via `build --go`, and `codegen-native`) — on the full §6.3 workload ledger with oracle parity intact. Post-TODO-27 the AOT column wins every workload 2–50× (§19 gap table); M5 closes it VM-side: expanded superinstruction coverage, unboxed int-array element traffic, record hidden-class/IC offset caching, and frame pooling below the 8–10 allocs/op floor, gated by a `bench/todo04/run_bench.py` ledger that gains a `--go` column driven by the existing `lib/codegen-go.oak` tooling (no new Go-file build tooling needed — it already ships in `lib/`).
+- [~] **TODO-28 (`-> §19, M5`)**: 28e/28a/28b/28d(+tail)/wave-2e/2f/3a/3b/3c/3d/3e landed (§19.1–§19.11); 28c deferred — its premise failed measurement (§19.6). Make **MG-H bytecode (`-b`) quicker than the M2 solutions** — the AOT backends (`--c`, the existing Go-file builder `lib/codegen-go.oak` v2 + `lib/ast-go.oak` via `build --go`, and `codegen-native`) — on the full §6.3 workload ledger with oracle parity intact. Post-TODO-27 the AOT column wins every workload 2–50× (§19 gap table); M5 closes it VM-side: expanded superinstruction coverage, unboxed int-array element traffic, record hidden-class/IC offset caching, and frame pooling below the 8–10 allocs/op floor, gated by a `bench/todo04/run_bench.py` ledger that gains a `--go` column driven by the existing `lib/codegen-go.oak` tooling (no new Go-file build tooling needed — it already ships in `lib/`).
 
 ---
 
@@ -1578,3 +1578,49 @@ min-of-3):** records 484 → 431 ms (−11%), fib 113 → 107 ms (−5%), lru
 JUMP is the cheapest dispatch on the box). M5 ledger re-run (runs=3,
 `results_m5.csv`): all 10 oracle-OK, gate unchanged. `go test ./...`,
 10-workload `-b`/`-n` parity, probes green.
+
+### §19.11 TODO-28d waves 3d+3e landed — tail-call identity-arg elision + fast computed-index ops (2026-11-26)
+
+Measured-first: sieve's post-3b residue was LOAD_LOCAL 25.9% (identity
+tail args + element-access prologues) and the `sieve.(k) <- bool`
+element-write sequence (LOAD_UPVAL base; LOAD_LOCAL key; CONST val;
+SET_PROP_STMT = 4 dispatches × 14.65M); lru's GET_PROP 9.56M was
+`slots.(nd)` chains. Three additions:
+
+**Wave 3d — opTailCallSelfInplace (opcode 79)** `[u8 arity, u8 idMask]`
+(adv 3): when arg i of a tail self-call IS the callee's own param i
+(bare identifier resolving to local slot i), the frame-reuse copy would
+write locals[i] onto itself — the push is elided and the VM skips the
+slot (masked bits keep the frame's current locals). Sound only when
+every other arg is side-effect-free (`isPureCompileNode`: literals,
+identifiers, pure arithmetic, property reads over pure bases, pure
+list/object literals, closure literals) — an impure arg evaluated
+before the frame copy could observe a rebounded identity local; arity
+≤ 8 for the mask. Non-tail calls CANNOT elide (the callee's fresh frame
+needs the value materialized). A too-small frame falls back to a full
+call, rebuilding args in call order from locals + stack.
+
+**Wave 3e — opGetIndexFast (80)** `[u8 kind, u16 a, u16 b, u16 nameIdx,
+u16 idxSlot]` (adv 10) fuses `base.(key)` when base has direct storage
+coords (kind 0 local slot / kind 1 upvalue depth+slot) and key is a
+plain local: LOAD base;LOAD key;GET_PROP (3 dispatches) in one op; the
+object is re-read through the coordinate on every execution (no
+identity caching — any depth is sound, unlike wave 2e's callee cache).
+**opSetIndexFastConstStmt (81)** `[same coords, u8 valKind, i32 valImm]`
+(adv 15) fuses the statement write `base.(key) <- scalar-literal`
+(valKind 0=null/1=true/2=false/3=int32): 4 dispatches in one, no result
+push. The parser keeps `(k)` parenthesized identifiers as blockNodes
+precisely so they are computed keys — `computedKeyNode` unwraps that.
+
+**Measured (dispatch, `-b --trace-dispatch`):** sieve 168.25M →
+**100.07M (−40.5%)** (SET_INDEX_FAST_CONST_STMT 14.65M,
+TAIL_CALL_SELF_INPLACE 14.19M, GET_INDEX_FAST 5.02M), lru 178.15M →
+**161.43M (−9.4%)**, stride_jit 11.66M → **9.62M (−17.5%)**;
+records/arith unchanged (no computed-index or identity patterns).
+**Wall A/B vs HEAD (0e8bd0a), min-of-3:** sieve 1,839 → 1,521 ms
+(−17.3%), lru 2,559 → 2,382 ms (−6.9%), stride_jit 1,237 → 1,121 ms
+(−9.4%); records 369 → 414 ms is box noise (identical dispatch). M5
+ledger re-run (runs=3, `results_m5.csv`): all 10 oracle-OK; sieve
+−b/--c gap **2.7× → 1.97×**, lru **1.46×** — sieve and lru now inside
+2× of the C backend. `go test ./...`, 10-workload `-b`/`-n` parity
+green.
