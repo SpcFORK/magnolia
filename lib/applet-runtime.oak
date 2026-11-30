@@ -249,8 +249,7 @@ fn awtColor(r, g, b, state) _tagRef(state,
 fn _point?(value) type(value) = :object &
     value.className = 'java/awt/Point' & type(value.fields) = :object
 fn _pointKey(name) fieldKey('java/awt/Point', name, 'I')
-fn _int32?(value) type(value) = :int &
-    value >= -2147483648 & value <= 2147483647
+fn _int32?(value) vmLib._int32?(value)
 // Integer.valueOf(String) returns an identity-bearing reference, not a
 // primitive. Java guarantees cached references for -128..127. Keep the
 // bounded cache per VM run; outside that range allocate distinct objects.
@@ -1339,10 +1338,9 @@ fn _drainRepaint(program, state) {
                                 'update', '(Ljava/awt/Graphics;)V', [graphics],
                                 target, state)
                             if state.error = ? & state.thrown = ? &
-                                state.frameSink != ? &
-                                target.fields.('fliplay.loaded:Z') = 1 ->
+                                state.frameSink != ? ->
                                 _captureFrame(state, state.screen,
-                                    target.fields.('fliplay.frame_number:I'))
+                                    state.captureCount)
                         }
                     }
                     drain()
@@ -3090,18 +3088,15 @@ fn _hostAdmitted(program, owner, name, desc, opcode, recv, args, state, spec) if
                     state.repaintCount <- state.repaintCount + 1
                     // The original first-frame method has already painted
                     // bimage before it requests the first repaint.
-                    if state.frameSink != ? & state.captureCount = 0 &
-                        recv.fields.('fliplay.frame_number:I') = 0 &
-                        recv.fields.('fliplay.display_frame:Z') = 1 ->
-                        _captureFrame(state,
-                            recv.fields.('fliplay.bimage:Ljava/awt/Image;'), 0)
+                    if state.frameSink != ? & state.captureCount = 0 ->
+                        _captureFrame(state, state.screen, 0)
                     // AWT coalesces queued repaints; deliver ONE update per
                     // target at the next virtual Thread.sleep yield.
                     if state.pendingRepaint = ? -> state.pendingRepaint <- recv
                     if state.traceRepaints? -> std.println(
                         '[headless-repaint] event=' + string(state.repaintCount) +
                         ' steps=' + string(state.steps) +
-                        ' frame=' + string(recv.fields.('fliplay.frame_number:I')))
+                        ' frame=' + string(state.captureCount))
                     ?
                 }
             }
@@ -4368,8 +4363,7 @@ fn valueText(value) if _long?(value) {
         {error: ?, thrown: ?})}
     _ -> if fp.float?(value) | fp.double?(value) {
         true -> if fp.text(value) {
-            ? -> {type: :error,
-                message: 'JVM floating decimal formatting outside bounded subset'}
+            ? -> std.error('JVM floating decimal formatting outside bounded subset')
             _ -> {type: :ok, value: fp.text(value)}
         }
         _ -> {type: :ok, value: string(value)}
@@ -4380,7 +4374,7 @@ fn valueText(value) if _long?(value) {
 // retained GUI session. Never accept arbitrary object references, unbounded
 // coordinates, extra fields, or a browser-provided JVM Event object.
 fn _checkedLegacyEvent(record) if type(record) != :object {
-    true -> {type: :error, message: 'invalid legacy AWT event record'}
+    true -> std.error('invalid legacy AWT event record')
     _ -> {
         id := record.id
         key := record.key |> default(0)
@@ -4395,8 +4389,7 @@ fn _checkedLegacyEvent(record) if type(record) != :object {
             !_int32?(x) | x < -16384 | x > 16384 |
             !_int32?(y) | y < -16384 | y > 16384 |
             !_int32?(modifiers) | modifiers < 0 | modifiers > 65535 {
-            true -> {type: :error,
-                message: 'invalid or out-of-bounds legacy AWT event'}
+            true -> std.error('invalid or out-of-bounds legacy AWT event')
             _ -> {type: :ok, value: {id: id, key: key,
                 x: x, y: y, modifiers: modifiers}}
         }
@@ -4436,16 +4429,16 @@ fn _deliverLegacyEvent(program, obj, state, record) {
 // there are no MIDP/AWT callbacks, class loading or new host API contracts
 // in this generic path. Refuse malformed/uncompiled calls before execution.
 fn dispatchMethod(session, name, desc, args) if type(session) != :object {
-    true -> {type: :error, message: 'expected retained JVM method session'}
+    true -> std.error('expected retained JVM method session')
     _ -> if session.kind != 'bounded-method' |
         session.program.kind != 'method' |
         session.object = ? | session.state = ? {
-        true -> {type: :error, message: 'unlinked JVM method session'}
+        true -> std.error('unlinked JVM method session')
         _ -> {
             state := session.state
             if type(name) != :string | type(desc) != :string |
                 type(args) != :list | name = '<init>' | name = '<clinit>' {
-                true -> {type: :error, message: 'invalid retained JVM callback'}
+                true -> std.error('invalid retained JVM callback')
                 _ -> if state.error != ? | state.thrown != ? |
                     state.depth != 0 | state.currentThreadRef != ? |
                     session.calls >= 4 | len(args) > 1 |
@@ -4457,8 +4450,7 @@ fn dispatchMethod(session, name, desc, args) if type(session) != :object {
                         args.(0) != 0 & args.(0) != 1) |
                     _findMethod(session.program, session.program.entry,
                         name, desc) = ? {
-                    true -> {type: :error,
-                        message: 'JVM callback uncompiled, busy or exceeds four-call/int32-void bound'}
+                    true -> std.error('JVM callback uncompiled, busy or exceeds four-call/int32-void bound')
                     _ -> {
                         session.calls <- session.calls + 1
                         value := execute(session.program, session.program.entry,
@@ -4490,10 +4482,10 @@ fn dispatchMethod(session, name, desc, args) if type(session) != :object {
 // A distinct service model may attach its resulting image for ONE later
 // synchronous callback in a preflighted method; no concurrent queue/softkeys.
 fn dispatchMidpPaint(session) if type(session) != :object {
-    true -> {type: :error, message: 'expected retained one-frame MIDP session'}
+    true -> std.error('expected retained one-frame MIDP session')
     _ -> if session.kind != 'bounded-method' | session.program = ? |
         session.object = ? | session.state = ? {
-        true -> {type: :error, message: 'unlinked one-frame MIDP session'}
+        true -> std.error('unlinked one-frame MIDP session')
         _ -> {
             program := session.program
             state := session.state
@@ -4501,8 +4493,7 @@ fn dispatchMidpPaint(session) if type(session) != :object {
                 program.midpOnePaint? != true | session.calls != 1 |
                 state.error != ? | state.thrown != ? | state.depth != 0 |
                 state.currentThreadRef != ? {
-                true -> {type: :error,
-                    message: 'MIDP paint requires one idle, preflighted startApp session'}
+                true -> std.error('MIDP paint requires one idle, preflighted startApp session')
                 _ -> {
                     statics := state.statics.('javax/microedition/lcdui/Display')
                     display := if statics = ? {true -> ?, _ -> statics.(
@@ -4526,8 +4517,7 @@ fn dispatchMidpPaint(session) if type(session) != :object {
                             'javax/microedition/lcdui/Canvas') |
                         callback = ? | shown = ? |
                         (pending != 0 & pending != 1) {
-                        true -> {type: :error,
-                            message: 'MIDP paint requires one owned selected Canvas with linked callbacks'}
+                        true -> std.error('MIDP paint requires one owned selected Canvas with linked callbacks')
                         _ -> {
                             // 176x176 is the separately observed default
                             // MicroEmulator surface. The Image island charges
@@ -4580,12 +4570,12 @@ fn dispatchMidpPaint(session) if type(session) != :object {
 }
 
 fn dispatchEvent(session, record) if type(session) != :object {
-    true -> {type: :error, message: 'expected retained JVM event session'}
+    true -> std.error('expected retained JVM event session')
     _ -> if session.kind != 'bounded-legacy-event' |
         session.program.eventEnabled? != true |
         session.program.kind != 'applet' |
         session.object = ? | session.state = ? {
-        true -> {type: :error, message: 'unlinked JVM event session'}
+        true -> std.error('unlinked JVM event session')
         _ -> {
             state := session.state
             checked := _checkedLegacyEvent(record)
@@ -4594,13 +4584,12 @@ fn dispatchEvent(session, record) if type(session) != :object {
                 _ -> if state.error != ? | state.thrown != ? |
                     state.depth != 0 | state.currentThreadRef != ? |
                     len(state.eventResults) >= 16 {
-                    true -> {type: :error,
-                        message: 'JVM event session failed, busy or exceeds 16-event bound'}
+                    true -> std.error('JVM event session failed, busy or exceeds 16-event bound')
                     _ -> {
                         _deliverLegacyEvent(session.program, session.object,
                             state, checked.value)
                         if state.error != ? {
-                            true -> {type: :error, message: state.error}
+                            true -> std.error(state.error)
                             _ -> if state.thrown != ? {
                                 true -> {type: :error,
                                     message: 'uncaught JVM event ' + state.thrown.className}
