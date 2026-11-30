@@ -153,6 +153,16 @@ const (
 	// read) elides to two NOPs entirely.
 	opSetPropStmt      opcode = 71 // pop val, pop key, pop obj; set; no push
 	opSetPropConstStmt opcode = 72 // u16 key idx; pop val, pop obj; set; no push
+
+	// Wave 2d (TODO-28d, measured): the profile's top remaining pattern is
+	// the self-recursive call — fib35 spends 15.4% of dispatches just
+	// LOADING the callee (the fn's own name resolves as an upvalue through
+	// the heap scope chain) before every CALL. opCallSelf encodes no callee:
+	// args only (compiler emits them without the load); the VM recovers the
+	// closure identity (fnIdx + captured parent scope) from the CURRENT
+	// frame. Exact-arity, non-rest, non-tail (opTailCall already keeps its
+	// own self fast path).
+	opCallSelf opcode = 73 // u8 arity; args on stack, no callee
 )
 
 var opcodeNames = [...]string{
@@ -185,6 +195,7 @@ var opcodeNames = [...]string{
 	"EQ_LOCAL_CONST_JUMP_TRUE",
 	"SET_PROP_STMT",
 	"SET_PROP_CONST_STMT",
+	"CALL_SELF",
 }
 
 // ---------------------------------------------------------------------------
@@ -520,6 +531,9 @@ type compiler struct {
 	// nested expressions (call args, conditions, if-arm values) always push.
 	stmtFlag   bool
 	stmtNoValue bool
+	// TODO-28d: enclosing function identity (name + arity) for the
+	// opCallSelf self-recursion fusion; pushed/popped by emitFunctionBody.
+	fnCtxStack []fnSelfCtx
 	sourceMap    []sourceMapEntry
 	fnScopeFlags []bool // per-function: body contains an inner fnNode (needsHeapScope)
 }
@@ -731,6 +745,13 @@ func (co *compiler) elideSetPropResult() {
 			co.code[n-1] = byte(opNop)
 		}
 	}
+}
+
+// fnSelfCtx identifies the function whose body is being compiled (for the
+// opCallSelf fusion).
+type fnSelfCtx struct {
+	name  string
+	arity int
 }
 
 func (co *compiler) compileNode(node astNode) {
@@ -1561,7 +1582,9 @@ func (co *compiler) emitFunctionBody(n *fnNode) int {
 
 	// Compile body (may register inner function templates!)
 	// Mark body as tail position so recursive calls emit opTailCall
+	co.fnCtxStack = append(co.fnCtxStack, fnSelfCtx{name: n.name, arity: len(n.args)})
 	co.compileNodeTail(n.body, true)
+	co.fnCtxStack = co.fnCtxStack[:len(co.fnCtxStack)-1]
 	co.emitOp(opReturn)
 
 	fnBodyEnd := co.offset()
@@ -1703,6 +1726,25 @@ func (co *compiler) compileFnCallTail(n fnCallNode, isTail bool) {
 			}
 			co.emit(byte(arity & 0xFF))
 			return
+		}
+	}
+
+	// TODO-28d: self-recursive call fusion. The callee name is the function
+	// being compiled (pre-declared in the enclosing scope, so it can only
+	// resolve as an upvalue — a shadowing local disables the fusion), the
+	// arity matches exactly, rest args and tail positions are excluded
+	// (opTailCall keeps its own self fast path). Args only, no callee.
+	if n.restArg == nil && !isTail && len(co.fnCtxStack) > 0 {
+		if id, ok := n.fn.(identifierNode); ok {
+			ctx := co.fnCtxStack[len(co.fnCtxStack)-1]
+			if id.payload == ctx.name && ctx.name != "" && len(n.args) == ctx.arity && co.resolveLocal(id.payload) < 0 {
+				for _, arg := range n.args {
+					co.compileNode(arg)
+				}
+				co.emitOp(opCallSelf)
+				co.emit(byte(len(n.args) & 0xFF))
+				return
+			}
 		}
 	}
 
@@ -1904,7 +1946,7 @@ func disassemble(chunk *bytecodeChunk) string {
 			v := int(bc[i+1]) | int(bc[i+2])<<8
 			fmt.Fprintf(&sb, " fn#%d", v)
 			advance = 3
-		case opCall, opTailCall, opCallSpread:
+		case opCall, opTailCall, opCallSpread, opCallSelf:
 			fmt.Fprintf(&sb, " (%d args)", bc[i+1])
 			advance = 2
 		case opMakeList, opMakeObj:
@@ -3477,6 +3519,27 @@ func (vm *VM) run() (Value, *runtimeError) {
 			ft := &vm.chunk.functions[fnIdx]
 			vm.push(&closureVal{fnIdx: fnIdx, parentScope: curScope, defn: ft.defn})
 
+		case opCallSelf:
+			// TODO-28d wave 2d: self-recursive call — no callee on the
+			// stack; the closure identity comes from the current frame
+			// (same fnIdx; the captured parent scope is the frame's own
+			// closure scope chain head).
+			arity := int(vm.fetchU8())
+			frame := vm.currentFrame()
+			if frame == nil {
+				// Unreachable via the compiler (the fusion requires an
+				// enclosing function); keep a hard stop for safety.
+				return nil, vm.vmError("opCallSelf outside a function frame")
+			}
+			var parentScope *vmScope
+			if frame.scope != nil {
+				parentScope = frame.scope.parent
+			} else {
+				parentScope = frame.parentScope
+			}
+			vm.callClosureFn(frame.fnIdx, parentScope, arity, 0)
+			continue
+
 		case opCall:
 			arity := int(vm.fetchU8())
 
@@ -3484,79 +3547,8 @@ func (vm *VM) run() (Value, *runtimeError) {
 			callee := vm.stack[vm.sp-arity-1]
 
 			if fn, ok := callee.(*closureVal); ok {
-				// Fast path for closure calls: copy args directly from
-				// stack to locals, avoiding intermediate args slice allocation.
-				ft := &vm.chunk.functions[fn.fnIdx]
-
-				// Slab fast path (M1 TODO-08, §7.2): frames of functions that
-				// contain no inner fnNode run entirely on the VM's contiguous
-				// locals slab — 0 heap allocations for locals, scope, or frame.
-				if !ft.needsHeapScope && !ft.hasRestArg {
-					if base := vm.localSP; base+ft.localCount+vmSlabHeadroom <= len(vm.localsSlab) {
-						window := vm.localsSlab[base : base+ft.localCount : base+ft.localCount+vmSlabHeadroom]
-						for i := range window {
-							window[i] = null
-						}
-						argBase := vm.sp - arity
-						n := ft.arity
-						if arity < n {
-							n = arity
-						}
-						copy(window[:n], vm.stack[argBase:argBase+n])
-						vm.localSP = base + ft.localCount + vmSlabHeadroom
-						vm.sp = argBase - 1 // pop callee + args
-						vm.frames = append(vm.frames, callFrame{
-							returnPC:    vm.pc,
-							baseSlot:    vm.sp,
-							fnIdx:       fn.fnIdx,
-							locals:      window,
-							scope:       nil,
-							baseLocal:   base,
-							parentScope: fn.parentScope,
-						})
-						vm.pc = ft.offset
-						continue
-					}
-				}
-
-				locals := make([]Value, ft.localCount)
-				for i := range locals {
-					locals[i] = null
-				}
-				paramCount := ft.arity
-				// Copy args from stack directly to locals
-				argBase := vm.sp - arity
-				for i := 0; i < paramCount && i < arity; i++ {
-					locals[i] = vm.stack[argBase+i]
-				}
-				if ft.hasRestArg && paramCount < len(locals) {
-					var restList ListValue
-					if arity > paramCount {
-						restList = make(ListValue, arity-paramCount)
-						copy(restList, vm.stack[argBase+paramCount:vm.sp])
-					} else {
-						restList = ListValue{}
-					}
-					locals[paramCount] = &restList
-				}
-
-				// Pop callee + args
-				vm.sp = argBase - 1
-
-				scope := &vmScope{
-					names:  ft.localNames,
-					values: locals,
-					parent: fn.parentScope,
-				}
-
-				vm.frames = append(vm.frames, callFrame{
-					returnPC: vm.pc,
-					baseSlot: vm.sp,
-					fnIdx:    fn.fnIdx,
-					locals:   locals,
-					scope:    scope,
-				})
-				vm.pc = ft.offset
+				vm.callClosureFn(fn.fnIdx, fn.parentScope, arity, 1)
+				continue
 			} else {
 				// General path for builtins, FnValue, ClassValue
 				args := make([]Value, arity)
@@ -3976,6 +3968,86 @@ func (vm *VM) readUpvalFast(depth, slot int, name string, topScope *vmScope) (Va
 		return val, true
 	}
 	return null, false
+}
+
+// callClosureFn performs a closure call of function template fnIdx with the
+// given captured parent scope, consuming arity args (and calleeSlots extra
+// stack slots below them: 1 for opCall, 0 for opCallSelf). Shared by opCall
+// and opCallSelf (TODO-28d); sets pc to the callee entry and pushes the
+// frame. Slab fast path mirrors TODO-08; falls back to the heap path when
+// the slab window does not fit or the template needs a heap scope.
+func (vm *VM) callClosureFn(fnIdx int, parentScope *vmScope, arity, calleeSlots int) {
+	ft := &vm.chunk.functions[fnIdx]
+
+	// Slab fast path (M1 TODO-08, §7.2): frames of functions that contain
+	// no inner fnNode run entirely on the VM's contiguous locals slab —
+	// 0 heap allocations for locals, scope, or frame.
+	if !ft.needsHeapScope && !ft.hasRestArg {
+		if base := vm.localSP; base+ft.localCount+vmSlabHeadroom <= len(vm.localsSlab) {
+			window := vm.localsSlab[base : base+ft.localCount : base+ft.localCount+vmSlabHeadroom]
+			for i := range window {
+				window[i] = null
+			}
+			argBase := vm.sp - arity
+			n := ft.arity
+			if arity < n {
+				n = arity
+			}
+			copy(window[:n], vm.stack[argBase:argBase+n])
+			vm.localSP = base + ft.localCount + vmSlabHeadroom
+			vm.sp = argBase - calleeSlots // pop callee (if any) + args
+			vm.frames = append(vm.frames, callFrame{
+				returnPC:    vm.pc,
+				baseSlot:    vm.sp,
+				fnIdx:       fnIdx,
+				locals:      window,
+				scope:       nil,
+				baseLocal:   base,
+				parentScope: parentScope,
+			})
+			vm.pc = ft.offset
+			return
+		}
+	}
+
+	locals := make([]Value, ft.localCount)
+	for i := range locals {
+		locals[i] = null
+	}
+	paramCount := ft.arity
+	// Copy args from stack directly to locals
+	argBase := vm.sp - arity
+	for i := 0; i < paramCount && i < arity; i++ {
+		locals[i] = vm.stack[argBase+i]
+	}
+	if ft.hasRestArg && paramCount < len(locals) {
+		var restList ListValue
+		if arity > paramCount {
+			restList = make(ListValue, arity-paramCount)
+			copy(restList, vm.stack[argBase+paramCount:vm.sp])
+		} else {
+			restList = ListValue{}
+		}
+		locals[paramCount] = &restList
+	}
+
+	// Pop callee + args
+	vm.sp = argBase - calleeSlots
+
+	scope := &vmScope{
+		names:  ft.localNames,
+		values: locals,
+		parent: parentScope,
+	}
+
+	vm.frames = append(vm.frames, callFrame{
+		returnPC: vm.pc,
+		baseSlot: vm.sp,
+		fnIdx:    fnIdx,
+		locals:   locals,
+		scope:    scope,
+	})
+	vm.pc = ft.offset
 }
 
 // dumpDispatch prints the per-opcode dispatch counters (stderr), hottest

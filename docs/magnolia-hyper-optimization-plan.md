@@ -59,7 +59,7 @@ Every item maps 1-to-1 to its governing design section (`§X.Y`) and carries an 
 - [x] **TODO-20 (`-> §11.2`)**: Run full regression tests, differential oracle checks across all engines/targets, and record live head-to-head benchmark numbers (Goose vs. C++ vs. Baseline Magnolia vs. Magnolia-Hyper) in §11. *(landed: micro-bench allocs/op gate re-run — zero regressions vs §11.2.1 (8/10/646/15 bytecode allocs intact); 7-workload cross-language differential oracle incl. new `computefuse` + `fib35` workloads (`bench/todo04/results.csv`, oracle OK ×7; oak workloads reconstructed from committed cpp sources, all 6 original checksums reproduced); `bench/todo20/oracle.sh` interpreter/web/C/Go target oracle 6/6; §11.3 head-to-head filled incl. `--c` column — fib35 `--c` 647 ms (4× over `-b`), records near-cpp parity, pipe transpiles; three `--c` gaps surfaced as the M2 C-backend worklist (sieve element-store, lru `<<` rebound-list push, go()/chan runtime); goose column auto-skips when compiler absent — commit series 74df5b5..)*
 
 ### Phase F — Milestone M5: MG-H bytecode faster than the M2 AOT backends
-- [~] **TODO-28 (`-> §19, M5`)**: 28e+28a+28b landed (§19.1–§19.4); 28c/d open. Make **MG-H bytecode (`-b`) quicker than the M2 solutions** — the AOT backends (`--c`, the existing Go-file builder `lib/codegen-go.oak` v2 + `lib/ast-go.oak` via `build --go`, and `codegen-native`) — on the full §6.3 workload ledger with oracle parity intact. Post-TODO-27 the AOT column wins every workload 2–50× (§19 gap table); M5 closes it VM-side: expanded superinstruction coverage, unboxed int-array element traffic, record hidden-class/IC offset caching, and frame pooling below the 8–10 allocs/op floor, gated by a `bench/todo04/run_bench.py` ledger that gains a `--go` column driven by the existing `lib/codegen-go.oak` tooling (no new Go-file build tooling needed — it already ships in `lib/`).
+- [~] **TODO-28 (`-> §19, M5`)**: 28e/28a/28b/28d landed (§19.1–§19.5); 28c open. Make **MG-H bytecode (`-b`) quicker than the M2 solutions** — the AOT backends (`--c`, the existing Go-file builder `lib/codegen-go.oak` v2 + `lib/ast-go.oak` via `build --go`, and `codegen-native`) — on the full §6.3 workload ledger with oracle parity intact. Post-TODO-27 the AOT column wins every workload 2–50× (§19 gap table); M5 closes it VM-side: expanded superinstruction coverage, unboxed int-array element traffic, record hidden-class/IC offset caching, and frame pooling below the 8–10 allocs/op floor, gated by a `bench/todo04/run_bench.py` ledger that gains a `--go` column driven by the existing `lib/codegen-go.oak` tooling (no new Go-file build tooling needed — it already ships in `lib/`).
 
 ---
 
@@ -1337,3 +1337,42 @@ Remaining -b profile: CALL/RETURN frame machinery (fib35 15%+15% — TODO-28d
 frame pooling), LOAD_UPVAL_FAST heap-scope walks (5–19%), lru's record
 field traffic via GET_PROP + hash maps (TODO-28c), particles' GET_PROP /
 GET_PROP_CONST (TODO-28c). Next: TODO-28c (record shape/IC offset caching).
+
+### §19.5 TODO-28d landed — opCallSelf (self-recursive call fusion) (2026-11-26)
+
+The plan's frame-pooling guess was already half-built: TODO-08's localsSlab
+serves non-escaping frames with zero allocations, and opTailCall reuses the
+frame in place for tail self-recursion. The profile showed the real residue:
+in NON-tail self-recursion (`fib(n-1) + fib(n-2)` — the shape that drives
+fib/fib35), every call first LOADs the callee — the fn's own name resolves
+as an upvalue through the heap scope chain — costing fib35 a full 15.4% of
+all dispatches before CALL/RETURN even run.
+
+**Landed (bytecode.go, opcode 73 `opCallSelf`):** the compiler's generic
+call path detects callee == the function being compiled (name match against
+a new `fnCtxStack` pushed by `emitFunctionBody`; a shadowing local or
+arity mismatch disables the fusion; tail positions keep opTailCall) and
+emits args only — no callee. The VM recovers the closure identity from the
+CURRENT frame (`fnIdx` + the captured parent scope via `frame.scope.parent`
+or `frame.parentScope`). opCall's slab/heap call machinery factored into
+`callClosureFn(fnIdx, parentScope, arity, calleeSlots)`, shared by both
+ops (`calleeSlots` 1 vs 0 covers the stack-layout difference).
+
+**Results:** fib35 dispatches 194.1M → 164.2M (−15.4%, exactly the callee
+load); wall fib35 2,403k → 1,911k µs/rep (−20.5%), fib 133.7k → 108.4k
+(−19%). Tail-recursive workloads (arith/sieve/pipe) correctly show no
+CALL_SELF — their loops were already optimal via opTailCall. Oracle 10/10
+vs `-n`/`--c`; `go test ./...`; oracle.sh 6/6.
+
+**Cumulative -b wall vs the §19.2 baseline (min-of-3, µs/rep):** fib
+154.8k → 108.4k (**−30%**), fib35 2,567k → 1,911k (**−26%**), records
+628k → 459k (−27%), arith 10,439k → ~8,011k (−23%; box band 7.6–8.0M),
+sieve 3,531k → ~2,639k (−25%; band 2,353–2,639k), lru 3,443k → 2,883k
+(−16%), pipe 636k → 578k (−9%), stride_jit 1,476k → ~1,513k (band
+1,290–1,513k), particles_soa 24.4k → 24.0k, computefuse 336k → 335k.
+
+Remaining -b profile: LOAD_UPVAL_FAST heap-scope walks (5–19% per
+workload), CALL/RETURN frame push/pop themselves, lru's GET_PROP record
+field traffic (TODO-28c), sieve's `DUP;CONST_FALSE;EQ;JUMP_FALSE` fill
+guards (bool literal targets — opEqTrueJump covers only `true`). Next:
+TODO-28c (record shape/IC offset caching) — the last open M5 sub-TODO.
