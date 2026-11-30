@@ -59,7 +59,7 @@ Every item maps 1-to-1 to its governing design section (`§X.Y`) and carries an 
 - [x] **TODO-20 (`-> §11.2`)**: Run full regression tests, differential oracle checks across all engines/targets, and record live head-to-head benchmark numbers (Goose vs. C++ vs. Baseline Magnolia vs. Magnolia-Hyper) in §11. *(landed: micro-bench allocs/op gate re-run — zero regressions vs §11.2.1 (8/10/646/15 bytecode allocs intact); 7-workload cross-language differential oracle incl. new `computefuse` + `fib35` workloads (`bench/todo04/results.csv`, oracle OK ×7; oak workloads reconstructed from committed cpp sources, all 6 original checksums reproduced); `bench/todo20/oracle.sh` interpreter/web/C/Go target oracle 6/6; §11.3 head-to-head filled incl. `--c` column — fib35 `--c` 647 ms (4× over `-b`), records near-cpp parity, pipe transpiles; three `--c` gaps surfaced as the M2 C-backend worklist (sieve element-store, lru `<<` rebound-list push, go()/chan runtime); goose column auto-skips when compiler absent — commit series 74df5b5..)*
 
 ### Phase F — Milestone M5: MG-H bytecode faster than the M2 AOT backends
-- [~] **TODO-28 (`-> §19, M5`)**: 28e/28a/28b/28d(+tail)/wave-2e/2f/3a/3b/3c/3d/3e/3f/3g/3h landed (§19.1–§19.13); 28c deferred; §11.2.2a: 4-language matrix incl. goose filled (first time) — its premise failed measurement (§19.6). Make **MG-H bytecode (`-b`) quicker than the M2 solutions** — the AOT backends (`--c`, the existing Go-file builder `lib/codegen-go.oak` v2 + `lib/ast-go.oak` via `build --go`, and `codegen-native`) — on the full §6.3 workload ledger with oracle parity intact. Post-TODO-27 the AOT column wins every workload 2–50× (§19 gap table); M5 closes it VM-side: expanded superinstruction coverage, unboxed int-array element traffic, record hidden-class/IC offset caching, and frame pooling below the 8–10 allocs/op floor, gated by a `bench/todo04/run_bench.py` ledger that gains a `--go` column driven by the existing `lib/codegen-go.oak` tooling (no new Go-file build tooling needed — it already ships in `lib/`).
+- [~] **TODO-28 (`-> §19, M5`)**: 28e/28a/28b/28d(+tail)/wave-2e/2f/3a/3b/3c/3d/3e/3f/3g/3h landed (§19.1–§19.13); 28c deferred; wave C1 landed — typed raw-int `--c` codegen, arith 22.4× over boxed `--c`, cpp-class (§19.14); §11.2.2a: 4-language matrix incl. goose filled (first time) — its premise failed measurement (§19.6). Make **MG-H bytecode (`-b`) quicker than the M2 solutions** — the AOT backends (`--c`, the existing Go-file builder `lib/codegen-go.oak` v2 + `lib/ast-go.oak` via `build --go`, and `codegen-native`) — on the full §6.3 workload ledger with oracle parity intact. Post-TODO-27 the AOT column wins every workload 2–50× (§19 gap table); M5 closes it VM-side: expanded superinstruction coverage, unboxed int-array element traffic, record hidden-class/IC offset caching, and frame pooling below the 8–10 allocs/op floor, gated by a `bench/todo04/run_bench.py` ledger that gains a `--go` column driven by the existing `lib/codegen-go.oak` tooling (no new Go-file build tooling needed — it already ships in `lib/`).
 
 ---
 
@@ -1723,3 +1723,81 @@ is the M5 gap table's reason for being; closing it is the AOT backends'
 job (`--c` already sits at cpp-class per-rep on most rows, §19.2), and
 the bytecode wave's job is the `-b`/`--c` ratio (§19.12: sieve 2.26×,
 records 1.17×, lru 1.68×).
+
+### §19.14 Wave C1 landed — typed raw-int codegen for the `--c` backend (2026-11-26)
+
+The cross-language matrix (§11.2.2a) exposed the real remaining gap: not the
+VM (`-b`, all TODO-28 waves) but the `--c` AOT backend itself. Its boxed
+codegen rendered every hot op as a tagged-helper call
+(`mg_add(mg_mul(...), mg_mkint(...))`) with boxing/unboxing on each boundary —
+measured 24× over hand-typed C on arith (1212 ms vs 51 ms probe, cpp 53 ms).
+This wave closes it: when a fn's params/locals are **provably int64
+module-wide**, its hot arithmetic renders as raw C `int64_t` expressions
+materialized into boxed temps, so every consumer (calls, containers, prints,
+globals) keeps its boxed contract. One emitted fn per user fn — no dispatch
+variants — with **shadow-synced boxed values**: each proven int var gets an
+`int64_t __mgi_x` shadow seeded from `__mg_v_x.u.i` on entry and refreshed
+after every boxed write (direct assignment and the tail-loop arg rebind), so
+unpatched consumers always read fresh, correct values.
+
+**Inference (all in `lib/codegen-c.oak`, §19.14 block above `emitBoxed`).**
+`cTypeFixpoint()` runs once after global registration and before any body
+emission. It collects every call site (keyed by RESOLVED callee key, each site
+recording caller full key + caller module scope + raw args, entry/module
+top-levels included), then iterates ≤4 monotone rounds over `keys(st.fns)`:
+per-param flags `st.intPT` (param int iff EVERY site passes an int arg — self
+sites checked under the induction hypothesis that all params are int, external
+sites under the caller's own proven map via `cIntVars`), and per-fn
+returns-int `st.intRT` (every branch body int-valued). `cIntVars` seeds params
+from the flags and proves locals by two assignment passes (`cAllAssignsInt` —
+int-valued RHS everywhere, never a property-access base, never captured by an
+inner fn literal). `cInt` renders raw int64 (arith, comparisons, bit ops,
+`LL` literals for >32-bit); `cIntVal` is the value predicate. Call-arg
+int-ness resolves bare callees through the caller's module scope, mirroring
+`boxedKey`. Hot-path emitters: `:binary` raw render (boxed `cBinBoxed`
+fallback), `:ifExpr`/`cTailB` raw guard chains over int64 compares
+(`cRawIfEmit`/`cRawIfEmitT`, the latter emitting into a scratch buffer so a
+failed tail arm falls back cleanly), raw shadow decls + refresh in
+`cBoxedBody`, `opTailCallSelfStep`-style rebinding refreshes shadows too.
+Unproven vars/calls/fns keep the generic boxed path unchanged.
+
+**Oak-host lessons now baked into the block** (they cost the day): `if` is an
+expression — no `else`, every braced if needs arrow arms (`? ->` matches NULL
+only, `_ ->` is the wildcard, `true ->` only bools); object/map-valued
+conditions MUST use the `? ->`/`_ ->` idiom, never `true ->`; parenthesized
+expressions parse as 1-expr `:block` nodes (both the renderer and the
+predicate need a `:block` arm); helper fns that arrow-write state stay direct
+children of their parent (the host VM drops writes from fns nested ≥2 deep —
+all fixpoint helpers thread state as params); `keys(st.fns)` (not
+`st.boxedOrder`, which fills lazily during emission) drives the fixpoint, and
+spec-dropped fns appear as null `st.fns` entries — guard them.
+
+**Measured (M5 ledger re-run, runs=3, per-rep µs, `-b`/`--c`, same machine):**
+
+| workload | -b | --c (boxed, pre-C1) | --c (C1) | -b/--c |
+|---|---|---|---|---|
+| fib | 117,345 | 35,146 | **13,575** | 8.6× (was 2.65×) |
+| fib35 | 2,036,127 | 589,765 | **227,242** | 9.0× (was 2.7×) |
+| arith | 4,673,124 | 1,165,121 | **52,046** | 89.8× (was 3.2×) — 22.4× over pre-C1 |
+| sieve | 1,834,429 | 812,523 | **609,578** | 3.0× |
+| records | 455,582 | 320,883 | 319,594 | 1.43× |
+| pipe | 562,399 | 188,790 | 192,465 | 2.9× |
+| computefuse | 345,244 | 60,380 | **56,809** | 6.1× |
+| particles_soa | 22,936 | 1,875 | **1,749** | 13.1× |
+| lru | 2,888,446 | 1,449,011 | 1,648,934 | 1.75× (was 1.66×) |
+| stride_jit | 1,387,094 | 112,963 | **111,756** | 12.4× |
+
+All 10 workloads: `--c` output checksum == `-n` == `-b` (differential oracle
+green across the board), `go test ./...` green. Standalone probe (min-of-3
+wall): arith 1191 ms → **53 ms**, matching the hand-typed hot-fn probe (51 ms)
+and the handwritten cpp port (53 ms) — the 24× codegen gap on arith is closed;
+`--c` now sits at cpp-class per-rep on the pure-int loops, which is exactly
+what the §11.2.2a standings demanded.
+
+Open items, noted honestly: lru `--c` regressed ~11% (only its tiny driver
+loops type — the object/list hot path is unchanged; suspected guard-chain
+shape in `run(r)`, to profile in C2). particles is SoA-helper-bound (17
+`mg_soa_*` calls per the C), so int typing barely moves it — the Auto-SoA
+synthesis (TODO-21b) owns that row. Float workloads (records/pipe/particles
+math) intentionally stay boxed — float typing is C2 scope, as is raw-call
+materialization (callee params proven int could take `int64_t` args directly).

@@ -2738,6 +2738,40 @@ fn renderCBundle(bundleNode) {
 	// ---- boxed statement/value compiler ----
 	// returns a C expression yielding the node's value as mg_val_t; hoists
 	// any required statements into `out`.
+	// boxed binary-op rendering (wave C1: extracted so the raw-int fast
+	// path can fall back to it; operands stay fully boxed here)
+	fn cBinBoxed(node, env, out) {
+		l := cStmt(node.left, env, out)
+		r := cStmt(node.right, env, out)
+		if node.op {
+				:plus -> 'mg_add(' + l + ', ' + r + ')'
+				:minus -> 'mg_sub(' + l + ', ' + r + ')'
+				:times -> 'mg_mul(' + l + ', ' + r + ')'
+				:divide -> 'mg_div(' + l + ', ' + r + ')'
+				:modulus -> 'mg_mod(' + l + ', ' + r + ')'
+				:power -> 'mg_pow(' + l + ', ' + r + ')'
+				:pushArrow -> {
+				// << mutates lists in place and concatenates strings; the left
+				// operand may be ANY expression (not just an lvalue), so route
+				// through a temp and return it
+				pv := tmp(out, 'mg_val_t')
+				out.(len(out)) <- pv + ' = mg_shl(' + l + ', ' + r + ');'
+				pv
+				}
+				:eq -> 'mg_eq(' + l + ', ' + r + ')'
+				:neq -> 'mg_neq(' + l + ', ' + r + ')'
+				:less -> 'mg_cmp_lt(' + l + ', ' + r + ')'
+				:greater -> 'mg_cmp_gt(' + l + ', ' + r + ')'
+				:leq -> 'mg_cmp_le(' + l + ', ' + r + ')'
+				:geq -> 'mg_cmp_ge(' + l + ', ' + r + ')'
+				:and -> 'mg_band(' + l + ', ' + r + ')'
+				:or -> 'mg_bor(' + l + ', ' + r + ')'
+				:xor -> 'mg_bxor(' + l + ', ' + r + ')'
+				:rshift -> 'mg_shr(' + l + ', ' + r + ')'
+				_ -> 'mg_mknull() /* op ' + string(node.op) + ' */'
+			}
+	}
+
 	fn cStmt(node, env, out) if node.type {
 		:int -> 'mg_mkint(' + string(node.val) + ')'
 		:float -> 'mg_mkfloat(' + string(node.val) + ')'
@@ -2772,35 +2806,18 @@ fn renderCBundle(bundleNode) {
 			_ -> env.(node.val)
 			}
 		}
-		:binary -> {
-			l := cStmt(node.left, env, out)
-			r := cStmt(node.right, env, out)
-			if node.op {
-				:plus -> 'mg_add(' + l + ', ' + r + ')'
-				:minus -> 'mg_sub(' + l + ', ' + r + ')'
-				:times -> 'mg_mul(' + l + ', ' + r + ')'
-				:divide -> 'mg_div(' + l + ', ' + r + ')'
-				:modulus -> 'mg_mod(' + l + ', ' + r + ')'
-				:power -> 'mg_pow(' + l + ', ' + r + ')'
-				:pushArrow -> {
-				// << mutates lists in place and concatenates strings; the left
-				// operand may be ANY expression (not just an lvalue), so route
-				// through a temp and return it
-				pv := tmp(out, 'mg_val_t')
-				out.(len(out)) <- pv + ' = mg_shl(' + l + ', ' + r + ');'
-				pv
+		:binary -> if env.('@intvars') {
+			? -> cBinBoxed(node, env, out)
+			_ -> {
+				rawx := cInt(node, env.('@intvars'))
+				if rawx = '' {
+					true -> cBinBoxed(node, env, out)
+					_ -> {
+						tv := tmp(out, 'mg_val_t')
+						out.(len(out)) <- tv + '.tag = MG_INT; ' + tv + '.u.i = ' + rawx + ';'
+						tv
+					}
 				}
-				:eq -> 'mg_eq(' + l + ', ' + r + ')'
-				:neq -> 'mg_neq(' + l + ', ' + r + ')'
-				:less -> 'mg_cmp_lt(' + l + ', ' + r + ')'
-				:greater -> 'mg_cmp_gt(' + l + ', ' + r + ')'
-				:leq -> 'mg_cmp_le(' + l + ', ' + r + ')'
-				:geq -> 'mg_cmp_ge(' + l + ', ' + r + ')'
-				:and -> 'mg_band(' + l + ', ' + r + ')'
-				:or -> 'mg_bor(' + l + ', ' + r + ')'
-				:xor -> 'mg_bxor(' + l + ', ' + r + ')'
-				:rshift -> 'mg_shr(' + l + ', ' + r + ')'
-				_ -> 'mg_mknull() /* op ' + string(node.op) + ' */'
 			}
 		}
 		:unary -> if node.op {
@@ -2873,6 +2890,12 @@ fn renderCBundle(bundleNode) {
 			}
 		}
 		:ifExpr -> {
+			// wave C1: raw int64 guard chain when cond + all targets are
+			// int-renderable
+			rawR := cRawIfEmit(node, env, out)
+			if rawR != '' {
+				true -> rawR
+				_ -> {
 			// match arms: literal targets compare by deep equality,
 			// :empty target = wildcard else; no match -> null
 			cv := cStmt(node.cond, env, out)
@@ -2929,6 +2952,8 @@ fn renderCBundle(bundleNode) {
 			}
 			arm(0, true)
 			rvar
+				}
+			}
 		}
 		:assignment -> if soaIsBuildAssign(node) {
 			true -> emitSoaBuild(node, env, out)
@@ -2962,6 +2987,18 @@ fn renderCBundle(bundleNode) {
 						_ -> env.(node.left.val)
 					}
 					out.(len(out)) <- tgt + ' = ' + rhs + ';'
+					// wave C1: keep the raw int64 shadow in sync so raw
+					// arithmetic reads fresh values
+					if env.('@intvars') {
+						? -> ?
+						_ -> if env.('@intvars').(node.left.val) {
+							? -> ?
+							_ -> if env.(node.left.val) {
+								? -> ?
+								_ -> out.(len(out)) <- '__mgi_' + cIdent(node.left.val) + ' = ' + tgt + '.u.i;'
+							}
+						}
+					}
 					rhs
 				}
 				:propertyAccess -> {
@@ -3150,10 +3187,13 @@ fn renderCBundle(bundleNode) {
 		256 -> false
 		_ -> if node.type {
 			:ifExpr -> {
+				hadW := [true]
+				if cRawIfEmitT(node, env, out, fnName, params, depth, looseSelf, hadW) {
+					true -> true
+					_ -> {
 				cv := cStmt(node.cond, env, out)
 				cvar := hoist('mg_val_t')
 				out.(len(out)) <- cvar + ' = ' + cv + ';'
-				hadW := [true]
 				// pass 1: pre-evaluate every match target into its own temp —
 				// target statements must NOT land between the if/else-if
 				// chain (C forbids statements there and the chain breaks)
@@ -3213,6 +3253,8 @@ fn renderCBundle(bundleNode) {
 					_ -> ?
 				}
 				true
+				}
+			}
 			}
 			:fnCall -> {
 				isSelf := false
@@ -3253,6 +3295,13 @@ fn renderCBundle(bundleNode) {
 						fn asg(i) if i < len(params) {
 							true -> {
 								out.(len(out)) <- '__mg_v_' + cIdent(params.(i)) + ' = ' + argTemps.(i) + ';'
+								if env.('@intvars') {
+									? -> ?
+									_ -> if env.('@intvars').(params.(i)) {
+										? -> ?
+										_ -> out.(len(out)) <- '__mgi_' + cIdent(params.(i)) + ' = __mg_v_' + cIdent(params.(i)) + '.u.i;'
+									}
+								}
 								asg(i + 1)
 							}
 							_ -> ?
@@ -3362,6 +3411,18 @@ fn renderCBundle(bundleNode) {
 		// arrow-writes to members from helpers nested >=2 deep are dropped
 		// by the host VM (same class as the captured-write bug)
 		bindParam(env, params, 0)
+		// wave C1: int typing for this fn (params flagged by the module
+		// fixpoint + locals proven by assignments); closures (fnName not in
+		// st.fns) stay untyped
+		fnode0 := st.fns.(fnName)
+		ivx2 := if fnode0 {
+			? -> {}
+			_ -> if st.intPT {
+				? -> {}
+				_ -> cIntVars(fnName, fnode0, st.intPT, st.intRT, modOfKey(fnName))
+			}
+		}
+		env.('@intvars') <- ivx2
 		fn decl(i) if i < len(names) {
 			true -> {
 				nm := names.(i)
@@ -3375,6 +3436,34 @@ fn renderCBundle(bundleNode) {
 		}
 		decl(0)
 		bindLocals(env, names, 0)
+		// wave C1: raw int64 shadow declarations
+		if ivx2 != {} {
+			true -> {
+			fn rdp(i) if i < len(params) {
+				true -> {
+					if ivx2.(params.(i)) {
+						? -> ?
+						_ -> out.(len(out)) <- 'int64_t __mgi_' + cIdent(params.(i)) + ' = __mg_v_' + cIdent(params.(i)) + '.u.i;'
+					}
+					rdp(i + 1)
+				}
+				_ -> ?
+			}
+			rdp(0)
+			fn rdl(i) if i < len(names) {
+				true -> {
+					if ivx2.(names.(i)) {
+						? -> ?
+						_ -> out.(len(out)) <- 'int64_t __mgi_' + cIdent(names.(i)) + ' = 0;'
+					}
+					rdl(i + 1)
+				}
+				_ -> ?
+			}
+			rdl(0)
+			}
+			_ -> ?
+		}
 		scratch := []
 		stmts := []
 		tailOK := cTailB(tailName, params, body, env, stmts, 0, looseSelf)
@@ -3416,6 +3505,812 @@ fn renderCBundle(bundleNode) {
 		}
 		cp2(0)
 		out |> str.join('\n')
+	}
+
+	// ---- TODO-28 wave C1: int-typing inference + raw-int codegen (§19.14) ----
+	// The boxed backend pays mg_add/mg_eq helper calls plus tagged-value
+	// boxing on every hot-loop op (measured 24x over hand-typed C on arith).
+	// When a fn's params/locals are provably int64 module-wide, hot
+	// arithmetic renders as raw C int64 expressions materialized into boxed
+	// temps (tag+union store), so every consumer keeps its contract.
+	// Globals, containers, closures and non-int values keep the generic
+	// boxed path. Soundness is gated by the differential oracle.
+
+	// raw-int renderer: a C int64 expression string, or '' when not
+	// provably int. Pure/emission-free — callers may probe freely.
+	fn cInt(node, iv) if node.type {
+		:int -> if node.val > 2147483647 | node.val < -2147483648 {
+			true -> string(node.val) + 'LL'
+			_ -> string(node.val)
+		}
+		:identifier -> if iv.(node.val) {
+			? -> ''
+			_ -> '__mgi_' + cIdent(node.val)
+		}
+		:unary -> if node.op = :minus {
+			true -> {
+				s := cInt(node.right, iv)
+				if s = '' {
+					true -> ''
+					_ -> '(-(' + s + '))'
+				}
+			}
+			_ -> ''
+		}
+		:block -> if len(node.exprs) = 1 {
+			true -> cInt(node.exprs.0, iv)
+			_ -> ''
+		}
+		:binary -> {
+			l := cInt(node.left, iv)
+			if l = '' {
+				true -> ''
+				_ -> {
+					r := cInt(node.right, iv)
+					if r = '' {
+						true -> ''
+						_ -> if node.op {
+							:plus -> '((' + l + ') + (' + r + '))'
+							:minus -> '((' + l + ') - (' + r + '))'
+							:times -> '((' + l + ') * (' + r + '))'
+							:divide -> '((' + l + ') / (' + r + '))'
+							:modulus -> '((' + l + ') % (' + r + '))'
+							:eq -> '((' + l + ') == (' + r + '))'
+							:neq -> '((' + l + ') != (' + r + '))'
+							:less -> '((' + l + ') < (' + r + '))'
+							:greater -> '((' + l + ') > (' + r + '))'
+							:leq -> '((' + l + ') <= (' + r + '))'
+							:geq -> '((' + l + ') >= (' + r + '))'
+							:and -> '((' + l + ') & (' + r + '))'
+							:or -> '((' + l + ') | (' + r + '))'
+							:xor -> '((' + l + ') ^ (' + r + '))'
+							:rshift -> '((' + l + ') >> (' + r + '))'
+							_ -> ''
+						}
+					}
+				}
+			}
+		}
+		_ -> ''
+	}
+
+	// int-valued predicate. rt: resolved fnKey -> 1 when returns proven
+	// int; selfKey/selfTok: the analyzing fn's own key and whether its
+	// recursive calls may be trusted int (params proven). mod: the lexical
+	// module scope used to resolve bare callee names (mirrors boxedKey).
+	fn modOfKey(k) if st.modOf.(k) {
+		? -> ''
+		_ -> st.modOf.(k)
+	}
+	fn resKey(mod, cnb) if mod {
+		'' -> if st.fns.(cnb) {
+			? -> ''
+			_ -> cnb
+		}
+		_ -> if st.fns.(mod + '.' + cnb) {
+			? -> if st.fns.(cnb) {
+				? -> ''
+				_ -> cnb
+			}
+			_ -> mod + '.' + cnb
+		}
+	}
+	fn cIntVal(node, iv, rt, selfKey, selfTok, mod) if node.type {
+		:int -> true
+		:identifier -> if iv.(node.val) {
+			? -> false
+			_ -> true
+		}
+		:unary -> if node.op = :minus {
+			true -> cIntVal(node.right, iv, rt, selfKey, selfTok, mod)
+			_ -> false
+		}
+		:binary -> if node.op {
+			:plus -> cIntVal(node.left, iv, rt, selfKey, selfTok, mod) & cIntVal(node.right, iv, rt, selfKey, selfTok, mod)
+			:minus -> cIntVal(node.left, iv, rt, selfKey, selfTok, mod) & cIntVal(node.right, iv, rt, selfKey, selfTok, mod)
+			:times -> cIntVal(node.left, iv, rt, selfKey, selfTok, mod) & cIntVal(node.right, iv, rt, selfKey, selfTok, mod)
+			:divide -> cIntVal(node.left, iv, rt, selfKey, selfTok, mod) & cIntVal(node.right, iv, rt, selfKey, selfTok, mod)
+			:modulus -> cIntVal(node.left, iv, rt, selfKey, selfTok, mod) & cIntVal(node.right, iv, rt, selfKey, selfTok, mod)
+			_ -> false
+		}
+		:fnCall -> cIntValCall(node, iv, rt, selfKey, selfTok, mod)
+		:block -> if len(node.exprs) = 1 {
+			true -> cIntVal(node.exprs.0, iv, rt, selfKey, selfTok, mod)
+			_ -> false
+		}
+		_ -> false
+	}
+	fn cIntValCall(node, iv, rt, selfKey, selfTok, mod) if node.function {
+		? -> false
+		_ -> cIntValCall2(node, iv, rt, selfKey, selfTok, mod)
+	}
+	fn cIntValCall2(node, iv, rt, selfKey, selfTok, mod) if node.function.type {
+		:identifier -> {
+			cn := node.function.val
+			if lastDotIdx(cn, 0, -1) >= 0 {
+				true -> false
+				_ -> {
+					ck := resKey(mod, cn)
+					if ck = '' {
+						true -> false
+						_ -> if ck = selfKey {
+							true -> selfTok
+							_ -> if rt.(ck) {
+								? -> false
+								_ -> rt.(ck) = 1
+							}
+						}
+					}
+				}
+			}
+		}
+		_ -> false
+	}
+
+	// does any inner :function literal reference nm? (capture disqualifier)
+	fn cInnerCaptures(node, nm) if node {
+		? -> false
+		_ -> if node.type {
+			:identifier -> node.val = nm
+			:function -> if node.name = nm {
+				true -> true
+				_ -> cInnerCaptures(node.body, nm)
+			}
+			:binary -> cInnerCaptures(node.left, nm) | cInnerCaptures(node.right, nm)
+			:unary -> cInnerCaptures(node.right, nm)
+			:assignment -> cInnerCaptures(node.left, nm) | cInnerCaptures(node.right, nm)
+			:propertyAccess -> cInnerCaptures(node.left, nm) | cInnerCaptures(node.right, nm)
+			:fnCall -> cInnerCaptures(node.function, nm) | cInnerCapturesArgs1(node, nm)
+			:ifExpr -> cInnerCaptures(node.cond, nm) | cInnerCapturesBr1(node, nm)
+			:block -> cInnerCapturesBlk1(node, nm)
+			:list -> cInnerCapturesList1(node, nm)
+			:object -> cInnerCapturesObj1(node, nm)
+			_ -> false
+		}
+	}
+	fn cInnerCapturesArgs(node, nm, i) if i < len(node.args) {
+		true -> cInnerCaptures(node.args.(i), nm) | cInnerCapturesArgs(node, nm, i + 1)
+		_ -> false
+	}
+	fn cInnerCapturesArgs1(node, nm) { cInnerCapturesArgs(node, nm, 0) }
+	fn cInnerCapturesBr(node, nm, i) if i < len(node.branches) {
+		true -> cInnerCaptures(node.branches.(i).target, nm) | cInnerCaptures(node.branches.(i).body, nm) | cInnerCapturesBr(node, nm, i + 1)
+		_ -> false
+	}
+	fn cInnerCapturesBr1(node, nm) { cInnerCapturesBr(node, nm, 0) }
+	fn cInnerCapturesBlk(node, nm, i) if i < len(node.exprs) {
+		true -> cInnerCaptures(node.exprs.(i), nm) | cInnerCapturesBlk(node, nm, i + 1)
+		_ -> false
+	}
+	fn cInnerCapturesBlk1(node, nm) { cInnerCapturesBlk(node, nm, 0) }
+	fn cInnerCapturesList(node, nm, i) if i < len(node.elems) {
+		true -> cInnerCaptures(node.elems.(i), nm) | cInnerCapturesList(node, nm, i + 1)
+		_ -> false
+	}
+	fn cInnerCapturesList1(node, nm) { cInnerCapturesList(node, nm, 0) }
+	fn cInnerCapturesObj(node, nm, i) if i < len(node.entries) {
+		true -> cInnerCaptures(node.entries.(i).val, nm) | cInnerCapturesObj(node, nm, i + 1)
+		_ -> false
+	}
+	fn cInnerCapturesObj1(node, nm) { cInnerCapturesObj(node, nm, 0) }
+
+	// every assignment to nm has an int-valued RHS; nm is never the base of
+	// a property access.
+	fn cAllAssignsInt(node, nm, iv, rt, selfKey, selfTok, mod) if node {
+		? -> true
+		_ -> if node.type {
+			:assignment -> if node.left.type = :identifier {
+				true -> if node.left.val = nm {
+					true -> cIntVal(node.right, iv, rt, selfKey, selfTok, mod)
+					_ -> cAllAssignsInt2(node.left, node.right, nm, iv, rt, selfKey, selfTok, mod)
+				}
+				_ -> cAllAssignsInt2(node.left, node.right, nm, iv, rt, selfKey, selfTok, mod)
+			}
+			:propertyAccess -> if node.left.type = :identifier {
+				true -> if node.left.val = nm {
+					true -> false
+					_ -> cAllAssignsInt(node.left, nm, iv, rt, selfKey, selfTok, mod)
+				}
+				_ -> cAllAssignsInt(node.left, nm, iv, rt, selfKey, selfTok, mod)
+			}
+			:function -> true
+			:binary -> cAllAssignsInt(node.left, nm, iv, rt, selfKey, selfTok, mod) & cAllAssignsInt(node.right, nm, iv, rt, selfKey, selfTok, mod)
+			:unary -> cAllAssignsInt(node.right, nm, iv, rt, selfKey, selfTok, mod)
+			:fnCall -> cAllAssignsInt(node.function, nm, iv, rt, selfKey, selfTok, mod) & cAllAssignsIntArgs(node, nm, iv, rt, selfKey, selfTok, mod, 0)
+			:ifExpr -> cAllAssignsInt(node.cond, nm, iv, rt, selfKey, selfTok, mod) & cAllAssignsIntBr(node, nm, iv, rt, selfKey, selfTok, mod, 0)
+			:block -> cAllAssignsIntBlk(node, nm, iv, rt, selfKey, selfTok, mod, 0)
+			:list -> cAllAssignsIntList(node, nm, iv, rt, selfKey, selfTok, mod, 0)
+			:object -> cAllAssignsIntObj(node, nm, iv, rt, selfKey, selfTok, mod, 0)
+			_ -> true
+		}
+	}
+	fn cAllAssignsInt2(l, r, nm, iv, rt, sk, st, mod) {
+		cAllAssignsInt(l, nm, iv, rt, sk, st, mod) & cAllAssignsInt(r, nm, iv, rt, sk, st, mod)
+	}
+	fn cAllAssignsIntArgs(node, nm, iv, rt, sk, st, mod, i) if i < len(node.args) {
+		true -> cAllAssignsInt(node.args.(i), nm, iv, rt, sk, st, mod) & cAllAssignsIntArgs(node, nm, iv, rt, sk, st, mod, i + 1)
+		_ -> true
+	}
+	fn cAllAssignsIntBr(node, nm, iv, rt, sk, st, mod, i) if i < len(node.branches) {
+		true -> cAllAssignsInt(node.branches.(i).target, nm, iv, rt, sk, st, mod) & cAllAssignsInt(node.branches.(i).body, nm, iv, rt, sk, st, mod) & cAllAssignsIntBr(node, nm, iv, rt, sk, st, mod, i + 1)
+		_ -> true
+	}
+	fn cAllAssignsIntBlk(node, nm, iv, rt, sk, st, mod, i) if i < len(node.exprs) {
+		true -> cAllAssignsInt(node.exprs.(i), nm, iv, rt, sk, st, mod) & cAllAssignsIntBlk(node, nm, iv, rt, sk, st, mod, i + 1)
+		_ -> true
+	}
+	fn cAllAssignsIntList(node, nm, iv, rt, sk, st, mod, i) if i < len(node.elems) {
+		true -> cAllAssignsInt(node.elems.(i), nm, iv, rt, sk, st, mod) & cAllAssignsIntList(node, nm, iv, rt, sk, st, mod, i + 1)
+		_ -> true
+	}
+	fn cAllAssignsIntObj(node, nm, iv, rt, sk, st, mod, i) if i < len(node.entries) {
+		true -> cAllAssignsInt(node.entries.(i).val, nm, iv, rt, sk, st, mod) & cAllAssignsIntObj(node, nm, iv, rt, sk, st, mod, i + 1)
+		_ -> true
+	}
+
+	// per-fn int vars: params flagged int by the module fixpoint, plus
+	// locals proven by assignments (two passes for dependency order).
+	fn cIntVars(key, fnode, pt, rt, mod) {
+		params := if fnode.args {
+			? -> []
+			_ -> fnode.args
+		}
+		pflags := if pt.(key) {
+			? -> []
+			_ -> pt.(key)
+		}
+		iv := {}
+		cSeedIv(iv, params, pflags, 0)
+		allP := [true]
+		cAllPChk(allP, params, pflags, 0)
+		lnames := cLocalsOf(fnode)
+		cProveLocals(iv, fnode, lnames, rt, key, allP.(0), mod, 0)
+		cProveLocals(iv, fnode, lnames, rt, key, allP.(0), mod, 1)
+		iv
+	}
+	fn cSeedIv(iv, params, pflags, i) if i < len(params) {
+		true -> {
+			if i < len(pflags) {
+				true -> if pflags.(i) = 1 {
+					true -> iv.(params.(i)) <- true
+					_ -> ?
+				}
+				_ -> ?
+			}
+			cSeedIv(iv, params, pflags, i + 1)
+		}
+		_ -> ?
+	}
+	fn cAllPChk(allP, params, pflags, i) if i < len(params) {
+		true -> {
+			if i >= len(pflags) {
+				true -> allP.(0) <- false
+				_ -> if pflags.(i) != 1 {
+					true -> allP.(0) <- false
+					_ -> ?
+				}
+			}
+			cAllPChk(allP, params, pflags, i + 1)
+		}
+		_ -> ?
+	}
+	fn cLocalsOf(fnode) {
+		locs := {}
+		collectLocals(fnode.body, locs)
+		keys(locs)
+	}
+	fn cProveLocals(iv, fnode, lnames, rt, selfKey, allP, mod, pass) if pass < 2 {
+		true -> {
+			cProvOne(iv, fnode, lnames, rt, selfKey, allP, mod, 0)
+			cProveLocals(iv, fnode, lnames, rt, selfKey, allP, mod, pass + 1)
+		}
+		_ -> ?
+	}
+	fn cProvOne(iv, fnode, lnames, rt, selfKey, allP, mod, i) if i < len(lnames) {
+		true -> {
+			nm := lnames.(i)
+			if iv.(nm) {
+				? -> if cAllAssignsInt(fnode.body, nm, iv, rt, selfKey, allP, mod) {
+					true -> if cInnerCaptures(fnode.body, nm) {
+						true -> ?
+						_ -> iv.(nm) <- true
+					}
+					_ -> ?
+				}
+				_ -> ?
+			}
+			cProvOne(iv, fnode, lnames, rt, selfKey, allP, mod, i + 1)
+		}
+		_ -> ?
+	}
+
+	// returns-int: every branch body of the fn body int-valued.
+	fn cBodyInt(node, iv, rt, selfKey, selfTok, mod) if node.type {
+		:ifExpr -> cBodyIntBr(node, iv, rt, selfKey, selfTok, mod, 0)
+		:block -> if len(node.exprs) = 0 {
+			true -> false
+			_ -> cBodyInt(node.exprs.(len(node.exprs) - 1), iv, rt, selfKey, selfTok, mod)
+		}
+		:assignment -> cIntVal(node.right, iv, rt, selfKey, selfTok, mod)
+		:fnCall -> cIntVal(node, iv, rt, selfKey, selfTok, mod)
+		:binary -> cIntVal(node, iv, rt, selfKey, selfTok, mod)
+		:identifier -> cIntVal(node, iv, rt, selfKey, selfTok, mod)
+		:int -> true
+		_ -> false
+	}
+	fn cBodyIntBr(node, iv, rt, sk, st, mod, i) if i < len(node.branches) {
+		true -> cBodyInt(node.branches.(i).body, iv, rt, sk, st, mod) & cBodyIntBr(node, iv, rt, sk, st, mod, i + 1)
+		_ -> true
+	}
+
+	// raw match guard emission: when cond + every target are int-renderable,
+	// emit the if/else-if chain directly over int64 comparisons and return
+	// the result var; else '' (caller falls back to the boxed path).
+	fn cRawArms(node, ivx, cr, arms, armsOK, i) if i < len(node.branches) {
+		true -> {
+			br := node.branches.(i)
+			if br.target.type {
+				:empty -> arms.(len(arms)) <- ''
+				:bool -> if br.target.val {
+					true -> arms.(len(arms)) <- '(' + cr + ')'
+					_ -> arms.(len(arms)) <- '!(' + cr + ')'
+				}
+				_ -> {
+					t := cInt(br.target, ivx)
+					if t = '' {
+						true -> armsOK.(0) <- false
+						_ -> arms.(len(arms)) <- '((' + cr + ') == (' + t + '))'
+					}
+				}
+			}
+			cRawArms(node, ivx, cr, arms, armsOK, i + 1)
+		}
+		_ -> ?
+	}
+	fn cRawHead(condR, isFirst) if isFirst {
+		true -> if condR = '' {
+			true -> '{'
+			_ -> 'if (' + condR + ') {'
+		}
+		_ -> if condR = '' {
+			true -> 'else {'
+			_ -> 'else if (' + condR + ') {'
+		}
+	}
+	fn cRawIfEmit(node, env, out) {
+		ivx := env.('@intvars')
+		if ivx {
+			? -> ''
+			_ -> {
+				cr := cInt(node.cond, ivx)
+				if cr = '' {
+					true -> ''
+					_ -> {
+						armsOK := [true]
+						arms := []
+						cRawArms(node, ivx, cr, arms, armsOK, 0)
+						if armsOK.(0) {
+							true -> {
+								rvar := hoist('mg_val_t')
+								out.(len(out)) <- rvar + ' = mg_mknull();'
+								cRawArmsEmit(node, env, out, arms, rvar, 0, true)
+								rvar
+							}
+							_ -> ''
+						}
+					}
+				}
+			}
+		}
+	}
+	fn cRawArmsEmit(node, env, out, arms, rvar, i, isFirst) if i < len(node.branches) {
+		true -> {
+			br := node.branches.(i)
+			condR := arms.(i)
+			out.(len(out)) <- cRawHead(condR, isFirst)
+			out.(len(out)) <- rvar + ' = ' + cStmt(br.body, env, out) + ';'
+			out.(len(out)) <- '}'
+			cRawArmsEmit(node, env, out, arms, rvar, i + 1, false)
+		}
+		_ -> ?
+	}
+
+	// cTailB variant: arm bodies recurse through cTailB (loop lowering) in
+	// a scratch buffer — only appended to the real output when EVERY arm
+	// rendered tail-clean; returns true when the raw chain was emitted.
+	fn cRawIfEmitT(node, env, out, fnName, params, depth, looseSelf, hadW) {
+		ivx := env.('@intvars')
+		if ivx {
+			? -> false
+			_ -> {
+				cr := cInt(node.cond, ivx)
+				if cr = '' {
+					true -> false
+					_ -> {
+						armsOK := [true]
+						arms := []
+						cRawArms(node, ivx, cr, arms, armsOK, 0)
+						if armsOK.(0) {
+							true -> {
+								scratch := []
+								ok2 := [true]
+								cRawArmsEmitT(node, env, scratch, fnName, params, depth, looseSelf, arms, ok2, 0, true)
+								if ok2.(0) {
+									true -> {
+										cCopyLines(scratch, out, 0)
+										true
+									}
+									_ -> {
+										hadW.(0) <- false
+										false
+									}
+								}
+							}
+							_ -> false
+						}
+					}
+				}
+			}
+		}
+	}
+	fn cCopyLines(src, dst, i) if i < len(src) {
+		true -> {
+			dst.(len(dst)) <- src.(i)
+			cCopyLines(src, dst, i + 1)
+		}
+		_ -> ?
+	}
+	fn cRawArmsEmitT(node, env, out, fnName, params, depth, looseSelf, arms, ok2, i, isFirst) if i < len(node.branches) {
+		true -> {
+			br := node.branches.(i)
+			condR := arms.(i)
+			out.(len(out)) <- cRawHead(condR, isFirst)
+			t := cTailB(fnName, params, br.body, env, out, depth + 1, looseSelf)
+			if t = false {
+				true -> ok2.(0) <- false
+				_ -> ?
+			}
+			out.(len(out)) <- '}'
+			cRawArmsEmitT(node, env, out, fnName, params, depth, looseSelf, arms, ok2, i + 1, false)
+		}
+		_ -> ?
+	}
+
+	// module fixpoint: param-int flags + returns-int per user fn. Call
+	// sites are keyed by RESOLVED callee key and record the caller (full
+	// key), the caller's module scope and raw args, so arg int-ness is
+	// judged in the caller's own typing context. All helpers are direct
+	// children (host VM drops arrow-writes from fns nested >= 2 deep).
+	fn cTypeFixpoint() {
+		pt := {}
+		rt := {}
+		sites := {}
+		fn collectSites(node, ck, cm) if node {
+			? -> ?
+			_ -> if node.type {
+				:function -> ?
+				:fnCall -> if node.function {
+					? -> collectSitesArgs(node, ck, cm, 0)
+					_ -> if node.function.type {
+					:identifier -> {
+						cn := node.function.val
+						if lastDotIdx(cn, 0, -1) >= 0 {
+							true -> {
+								collectSites(node.function, ck, cm)
+								collectSitesArgs(node, ck, cm, 0)
+							}
+							_ -> {
+								calleeK := if cm {
+									'' -> cn
+									_ -> cm + '.' + cn
+								}
+								rkey := if st.fns.(calleeK) {
+									? -> if st.fns.(cn) {
+										? -> ''
+										_ -> cn
+									}
+									_ -> calleeK
+								}
+								if rkey = '' {
+									true -> ?
+									_ -> {
+										lst := if sites.(rkey) {
+											? -> []
+											_ -> sites.(rkey)
+										}
+										lst.(len(lst)) <- { caller: ck, cmod: cm, args: node.args }
+										sites.(rkey) <- lst
+									}
+								}
+								collectSitesArgs(node, ck, cm, 0)
+							}
+						}
+					}
+					_ -> {
+						collectSites(node.function, ck, cm)
+						collectSitesArgs(node, ck, cm, 0)
+					}
+				}
+				}
+				:binary -> {
+					collectSites(node.left, ck, cm)
+					collectSites(node.right, ck, cm)
+				}
+				:unary -> collectSites(node.right, ck, cm)
+				:assignment -> {
+					collectSites(node.left, ck, cm)
+					collectSites(node.right, ck, cm)
+				}
+				:propertyAccess -> {
+					collectSites(node.left, ck, cm)
+					collectSites(node.right, ck, cm)
+				}
+				:ifExpr -> {
+					collectSites(node.cond, ck, cm)
+					collectSitesBr(node, ck, cm, 0)
+				}
+				:block -> collectSitesBlk(node, ck, cm, 0)
+				:list -> collectSitesList(node, ck, cm, 0)
+				:object -> collectSitesObj(node, ck, cm, 0)
+				_ -> ?
+			}
+		}
+		fn collectSitesArgs(node, ck, cm, i) if i < len(node.args) {
+			true -> {
+				collectSites(node.args.(i), ck, cm)
+				collectSitesArgs(node, ck, cm, i + 1)
+			}
+			_ -> ?
+		}
+		fn collectSitesBr(node, ck, cm, i) if i < len(node.branches) {
+			true -> {
+				collectSites(node.branches.(i).target, ck, cm)
+				collectSites(node.branches.(i).body, ck, cm)
+				collectSitesBr(node, ck, cm, i + 1)
+			}
+			_ -> ?
+		}
+		fn collectSitesBlk(node, ck, cm, i) if i < len(node.exprs) {
+			true -> {
+				collectSites(node.exprs.(i), ck, cm)
+				collectSitesBlk(node, ck, cm, i + 1)
+			}
+			_ -> ?
+		}
+		fn collectSitesList(node, ck, cm, i) if i < len(node.elems) {
+			true -> {
+				collectSites(node.elems.(i), ck, cm)
+				collectSitesList(node, ck, cm, i + 1)
+			}
+			_ -> ?
+		}
+		fn collectSitesObj(node, ck, cm, i) if i < len(node.entries) {
+			true -> {
+				collectSites(node.entries.(i).val, ck, cm)
+				collectSitesObj(node, ck, cm, i + 1)
+			}
+			_ -> ?
+		}
+		fnKeys := keys(st.fns)
+		fn wf(i) if i < len(fnKeys) {
+			true -> {
+				k4 := fnKeys.(i)
+				if st.fns.(k4) {
+					? -> ?
+					_ -> {
+						st.curModule <- modOfKey(k4)
+						collectSites(st.fns.(k4).body, k4, modOfKey(k4))
+					}
+				}
+				wf(i + 1)
+			}
+			_ -> ?
+		}
+		wf(0)
+		st.curModule <- ''
+		fn wtop(i) if i < len(entryExprs) {
+			true -> {
+				if isFnDeclMark(entryExprs.(i)) {
+					true -> ?
+					_ -> if isImport(entryExprs.(i)) {
+						true -> ?
+						_ -> collectSites(entryExprs.(i), '', '')
+					}
+				}
+				wtop(i + 1)
+			}
+			_ -> ?
+		}
+		wtop(0)
+		// module bodies (the entry file itself becomes a module in bundle
+		// mode): top-level call sites resolve under the module's scope
+		fn mwtop(i) if i < len(st.moduleOrder) {
+			true -> {
+				mn := st.moduleOrder.(i)
+				collectSitesBlk(st.modules.(mn).body, mn, mn, 0)
+				mwtop(i + 1)
+			}
+			_ -> ?
+		}
+		mwtop(0)
+		// self sites are checked under the induction hypothesis that ALL
+		// of the callee's params are int: if every self-call arg is
+		// int-valued given that assumption and every external call site
+		// passes int args unconditionally, the flags hold by induction on
+		// recursion depth. ivOfPt (flags proven so far) stays available for
+		// non-self reasoning via callerIv.
+		fn ivHyp(params) {
+			ivx := {}
+			cHypSeed(ivx, params, 0)
+			ivx
+		}
+		fn cHypSeed(ivx, params, i) if i < len(params) {
+			true -> {
+				ivx.(params.(i)) <- true
+				cHypSeed(ivx, params, i + 1)
+			}
+			_ -> ?
+		}
+		fn callerIv(pt, rt, civs, ck) if ck {
+			'' -> {}
+			_ -> if civs.(ck) {
+				? -> {
+					cf := st.fns.(ck)
+					iv := if cf {
+						? -> {}
+						_ -> cIntVars(ck, cf, pt, rt, modOfKey(ck))
+					}
+					civs.(ck) <- iv
+					iv
+				}
+				_ -> civs.(ck)
+			}
+		}
+		fn callerAllP(pt, rt, civs, ck) if ck {
+			'' -> false
+			_ -> {
+				cf := st.fns.(ck)
+				cps := if cf {
+					? -> []
+					_ -> if cf.args {
+						? -> []
+						_ -> cf.args
+					}
+				}
+				civ := callerIv(pt, rt, civs, ck)
+				res := [len(cps) > 0]
+				cAllpScan(res, civ, cps, 0)
+				res.(0)
+			}
+		}
+		fn cAllpScan(res, civ, cps, i) if i < len(cps) {
+			true -> {
+				if civ.(cps.(i)) {
+					? -> res.(0) <- false
+					_ -> ?
+				}
+				cAllpScan(res, civ, cps, i + 1)
+			}
+			_ -> ?
+		}
+		fn pfScan(pt, rt, sites, k5, params, civs, sitesL, pi, allint, si) if si < len(sitesL) {
+			true -> {
+				site := sitesL.(si)
+				argsL := site.args
+				if pi < len(argsL) {
+					true -> {
+						isSelf := site.caller = k5
+						ivx := if isSelf {
+							true -> ivHyp(params)
+							_ -> callerIv(pt, rt, civs, site.caller)
+						}
+						sTok := if isSelf {
+							true -> true
+							_ -> callerAllP(pt, rt, civs, site.caller)
+						}
+						if cIntVal(argsL.(pi), ivx, rt, site.caller, sTok, site.cmod) {
+							true -> ?
+							_ -> allint.(0) <- false
+						}
+					}
+					_ -> allint.(0) <- false
+				}
+				pfScan(pt, rt, sites, k5, params, civs, sitesL, pi, allint, si + 1)
+			}
+			_ -> ?
+		}
+		fn pfSites(pt, rt, sites, ch, k5, params, civs, pi) if pi < len(params) {
+			true -> {
+				sitesL := sites.(k5)
+				if sitesL {
+					? -> ?
+					_ -> {
+						allint := [true]
+						pfScan(pt, rt, sites, k5, params, civs, sitesL, pi, allint, 0)
+						if allint.(0) {
+							true -> if pt.(k5).(pi) = 0 {
+								true -> {
+									pt.(k5).(pi) <- 1
+									ch.(0) <- true
+								}
+								_ -> ?
+							}
+							_ -> ?
+						}
+					}
+				}
+				pfSites(pt, rt, sites, ch, k5, params, civs, pi + 1)
+			}
+			_ -> ?
+		}
+		fn rtCheck(pt, rt, ch, k5, params) {
+			fnode := st.fns.(k5)
+			if rt.(k5) {
+				? -> {
+					cmod := modOfKey(k5)
+					ivf := cIntVars(k5, fnode, pt, rt, cmod)
+					allP := [len(params) > 0]
+					cAllpScan(allP, ivf, params, 0)
+					if cBodyInt(fnode.body, ivf, rt, k5, allP.(0), cmod) {
+						true -> {
+							rt.(k5) <- 1
+							ch.(0) <- true
+						}
+						_ -> ?
+					}
+				}
+				_ -> ?
+			}
+		}
+		fn typeOne(pt, rt, sites, ch, civs, k5) if st.fns.(k5) {
+			? -> ?
+			_ -> {
+			fnode := st.fns.(k5)
+			params := if fnode.args {
+				? -> []
+				_ -> fnode.args
+			}
+			if pt.(k5) {
+				? -> {
+					lst5 := []
+					cZflags(lst5, params, 0)
+					pt.(k5) <- lst5
+				}
+				_ -> ?
+			}
+			pfSites(pt, rt, sites, ch, k5, params, civs, 0)
+			rtCheck(pt, rt, ch, k5, params)
+			}
+		}
+		fn cZflags(lst, params, i) if i < len(params) {
+			true -> {
+				lst.(len(lst)) <- 0
+				cZflags(lst, params, i + 1)
+			}
+			_ -> ?
+		}
+		fn passFns(pt, rt, sites, ch, civs, i) if i < len(fnKeys) {
+			true -> {
+				typeOne(pt, rt, sites, ch, civs, fnKeys.(i))
+				passFns(pt, rt, sites, ch, civs, i + 1)
+			}
+			_ -> ?
+		}
+		fn rounds(n) if n < 4 {
+			true -> {
+				ch := [false]
+				civs := {}
+				passFns(pt, rt, sites, ch, civs, 0)
+				if ch.(0) {
+					true -> rounds(n + 1)
+					_ -> ?
+				}
+			}
+			_ -> ?
+		}
+		rounds(0)
+		st.intPT <- pt
+		st.intRT <- rt
 	}
 
 	fn emitBoxed(key) {
@@ -4021,6 +4916,10 @@ fn renderCBundle(bundleNode) {
 		_ -> ?
 	}
 	preReg(0)
+	// wave C1: int-typing fixpoint over every registered user fn — must run
+	// after registration (st.fns complete) and before ANY body emission
+	// (entry, thunks, boxed fns, closures)
+	cTypeFixpoint()
 	// register SoA bindings for every module + the entry BEFORE any C
 	// emission — boxed fn bodies consult st.soaBinds during emitBoxedAll
 	fn soaPre(i) if i < len(st.moduleOrder) {
