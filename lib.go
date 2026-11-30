@@ -316,6 +316,15 @@ var libjvmjavasubset string
 //go:embed lib/jvm-fp.oak
 var libjvmfp string
 
+//go:embed lib/jvm-graphics-font-metrics.oak
+var libjvmgraphicsfontmetrics string
+
+//go:embed lib/jvm-lanes.oak
+var libjvmlanes string
+
+//go:embed lib/jvm-shared-lanes.oak
+var libjvmsharedlanes string
+
 //go:embed lib/jvm-vm-libs.oak
 var libjvmvmlibs string
 
@@ -667,6 +676,9 @@ var libaudioaiff string
 //go:embed lib/audio-au.oak
 var libaudioau string
 
+//go:embed lib/audio-ulaw.oak
+var libaudioulaw string
+
 //go:embed lib/audio-raw.oak
 var libaudioraw string
 
@@ -846,6 +858,9 @@ var libavm1swftimelineprefix string
 //go:embed lib/avm1-swf-button-prefix.oak
 var libavm1swfbuttonprefix string
 
+//go:embed lib/avm1-root-timeline.oak
+var libavm1roottimeline string
+
 //go:embed lib/transpile-ui.oak
 var libtranspileui string
 
@@ -975,6 +990,9 @@ var stdlibs = map[string]string{
 	"jvm-java-input":                          libjvmjavainput,
 	"jvm-java-subset":                          libjvmjavasubset,
 	"jvm-fp":                           libjvmfp,
+	"jvm-graphics-font-metrics":      libjvmgraphicsfontmetrics,
+	"jvm-lanes":                 libjvmlanes,
+	"jvm-shared-lanes":          libjvmsharedlanes,
 	"jvm-vm-libs":                          libjvmvmlibs,
 	"codegen-go":                      libcodegengo,
 	"codegen-native":                  libcodegennative,
@@ -1083,6 +1101,7 @@ var stdlibs = map[string]string{
 	"audio-wav":                       libaudiowav,
 	"audio-aiff":                      libaudioaiff,
 	"audio-au":                        libaudioau,
+	"audio-ulaw":                      libaudioulaw,
 	"audio-raw":                       libaudioraw,
 	"audio-ogg":                       libaudioogg,
 	"video":                           libvideo,
@@ -1135,6 +1154,9 @@ var stdlibs = map[string]string{
 	"jvm-jar-write":                   libjvmjarwrite,
 	"jvm-java-input":                  libjvmjavainput,
 	"jvm-java-subset":                 libjvmjavasubset,
+	"jvm-graphics-font-metrics":     libjvmgraphicsfontmetrics,
+	"jvm-lanes":                    libjvmlanes,
+	"jvm-shared-lanes":             libjvmsharedlanes,
 	"jvm-vm-libs":                     libjvmvmlibs,
 	"midlet":                          libmidlet,
 	"midp-device-profile":             libmidpdeviceprofile,
@@ -1148,6 +1170,7 @@ var stdlibs = map[string]string{
 	"avm1-preloader":                  libavm1preloader,
 	"avm1-swf-timeline-prefix":        libavm1swftimelineprefix,
 	"avm1-swf-button-prefix":          libavm1swfbuttonprefix,
+	"avm1-root-timeline":              libavm1roottimeline,
 	"transpile-ui":                    libtranspileui,
 	"ui-core":                         libuicore,
 	"ui-sdk":                          libuisdk,

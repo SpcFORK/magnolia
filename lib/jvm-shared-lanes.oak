@@ -1,0 +1,451 @@
+// Multiple cooperative continuation lanes within ONE retained JVM state.
+// Trusted, single-host-thread scheduling only. This extends the bounded
+// handler-free, no-host-callback selected-method slice profile with an
+// implicit entry-receiver monitor for synchronized byte-buffer roots only.
+// Admitted nested synchronized methods may reenter this same monitor.
+// It is not Java Thread, a normal Applet lifecycle, or an audio service.
+std := import('std')
+str := import('str')
+vm := import('./applet-runtime.oak')
+fn _error(message) {type: :error, message: message}
+
+fn open(session) if type(session) != :object | session.kind != 'bounded-method' |
+    type(session.program) != :object | session.program.kind != 'method' |
+    type(session.state) != :object | type(session.object) != :object {
+    true -> _error('shared lanes require a retained selected-method VM')
+    _ -> {
+        state := session.state
+        hasMonitors? := keys(state.monitors |> std.default({})) |>
+            std.some(fn(key) state.monitors.(key) != ?)
+        if state.jvmLaneManaged? = true | state.jvmMultiOwner? = true |
+            state.error != ? | state.thrown != ? | state.systemExitZero = true |
+            !vm._int32?(session.object.refId) | session.object.refId < 1 |
+            state.depth != 0 | state.currentThreadRef != ? | state.currentTaskId != 0 |
+            state.sliceActive? = true | state.slicePaused? = true |
+            state.sliceRunning? = true | state.sliceContinue != ? |
+            state.jvmSharedByteBuffer != ? | state.jvmSharedRoot != ? | state.jvmSharedGraph? = true |
+            state.guiWorkerSlice? = true | session.program.midpProfile? = true |
+            session.program.audioProfile != ? | session.calls >= 32 | hasMonitors? {
+            true -> _error('shared lanes require an idle, healthy, exclusively owned ordinary method VM')
+            _ -> {
+                state.jvmLaneManaged? <- true
+                state.jvmMultiOwner? <- true
+                state.jvmMultiDriver? <- false
+                lanes := std.range(8) |> std.map(fn(_) ?)
+                nextLane := 1
+                nextTicket := 1
+                lanesExhausted? := false
+                ticketsExhausted? := false
+                cursor := 0
+                running? := false
+                closed? := false
+                poisoned? := false
+                fn findLane(handle) {
+                    found := ?
+                    lanes |> std.each(fn(lane) if lane != ? & lane.handle = handle -> found <- lane)
+                    found
+                }
+                fn freeLane() {
+                    slot := ?
+                    std.range(8) |> std.each(fn(i) if slot = ? & lanes.(i) = ? -> slot <- i)
+                    slot
+                }
+                fn freeJob(lane) {
+                    slot := ?
+                    std.range(8) |> std.each(fn(i) if slot = ? & lane.jobs.(i) = ? -> slot <- i)
+                    slot
+                }
+                fn oldestJob(lane) {
+                    slot := ?
+                    std.range(8) |> std.each(fn(i) if lane.jobs.(i) != ? {
+                        true -> if slot = ? {true -> slot <- i,
+                            _ -> if lane.jobs.(i).id < lane.jobs.(slot).id -> slot <- i}
+                    })
+                    slot
+                }
+                fn idleVM?() state.depth = 0 & state.currentThreadRef = ? &
+                    state.currentTaskId = 0 & state.sliceActive? != true & state.slicePaused? != true &
+                    state.sliceRunning? != true & state.sliceContinue = ? &
+                    state.jvmSharedByteBuffer = ? & state.jvmSharedRoot = ? & state.jvmSharedGraph? != true
+                fn syncRoot?(kind, name, receiver) if kind != :bytes {true -> false, _ -> {
+                    found := vm._findMethod(session.program, receiver.className, name, '([BII)I')
+                    found != ? & found.owner = receiver.className &
+                        found.method.synchronized? = true & found.method.static? != true
+                }}
+                fn blocked?(job) {
+                    held := state.monitors.(job.rootKey)
+                    job.sync? & held != ? & held.owner != job.taskId
+                }
+                // Every implicit lock belongs to one active synchronized
+                // job and to THAT job's captured receiver. Parked owners have
+                // exact saved recursion depths. No other monitor is admitted.
+                fn validHolder?(key, held) if held = ? {true -> true, _ ->
+                    vm._int32?(held.depth) & held.depth >= 1 & held.depth <= 64 &
+                    (lanes |> std.some(fn(lane) if lane = ? | lane.active = ? {
+                        true -> false
+                        _ -> {
+                            owner := lane.active
+                            owner.sync? & owner.taskId = held.owner & owner.rootKey = key &
+                                (if owner.cont != ? {
+                                    true -> owner.monitorDepth = held.depth & held.depth <= owner.depth
+                                    _ -> state.currentTaskId = owner.taskId & held.depth <= state.depth
+                                })
+                        }
+                    }))}
+                fn ledgerValid?() keys(state.monitors) |>
+                    std.every(fn(key) validHolder?(key, state.monitors.(key)))
+                fn validMonitor?(job) {
+                    held := state.monitors.(job.rootKey)
+                    owns? := held != ? & held.owner = job.taskId
+                    ledgerValid?() & (if job.sync? {true -> owns?, _ -> !owns?})
+                }
+                fn validFinished?(job) {
+                    ledgerValid?() & state.currentTaskId = job.taskId &
+                        !(keys(state.monitors) |> std.some(fn(key) {
+                            held := state.monitors.(key)
+                            held != ? & held.owner = job.taskId
+                        }))
+                }
+                // Only an allowance pause in the restricted slice profile is
+                // parkable. Frames and their operand/local stacks remain in
+                // the continuation closure; shared heap and step budget stay in state.
+                fn park(job) if state.sliceActive? != true | state.slicePaused? != true |
+                    state.sliceRunning? = true | state.sliceReason != 'allowance' |
+                    state.sliceHostYield? = true | state.currentThreadRef != ? |
+                    state.currentTaskId != job.taskId | !validMonitor?(job) |
+                    type(state.sliceContinue) != :function | state.depth < 1 |
+                    state.depth > state.maxDepth {
+                    true -> false
+                    _ -> {
+                        job.monitorDepth <- if job.sync? {true -> state.monitors.(job.rootKey).depth, _ -> 0}
+                        job.cont <- state.sliceContinue
+                        job.depth <- state.depth
+                        state.sliceContinue <- ?
+                        state.sliceActive? <- false
+                        state.slicePaused? <- false
+                        state.sliceReason <- ?
+                        state.sliceRemaining <- 0
+                        state.depth <- 0
+                        state.currentTaskId <- 0
+                        true
+                    }
+                }
+                fn restore(job) if !idleVM?() | type(job.cont) != :function |
+                    !validMonitor?(job) | type(job.depth) != :int | job.depth < 1 | job.depth > state.maxDepth {
+                    true -> false
+                    _ -> {
+                        state.sliceContinue <- job.cont
+                        state.depth <- job.depth
+                        state.currentTaskId <- job.taskId
+                        state.sliceActive? <- true
+                        state.slicePaused? <- true
+                        state.sliceReason <- 'allowance'
+                        job.cont <- ?
+                        true
+                    }
+                }
+                // Failure poisons the VM. Abandon only frames whose monitor
+                // ledger is verifiable; an unknown lock is retained/refused.
+                fn abandonAll() {
+                    dropped := 0
+                    invalid? := false
+                    lanes |> std.each(fn(lane) if lane != ? {
+                        true -> {
+                            if lane.active != ? {
+                                true -> if !validMonitor?(lane.active) {
+                                    true -> invalid? <- true
+                                    _ -> {
+                                        if lane.active.sync? -> state.monitors.(lane.active.rootKey) <- ?
+                                        lane.active <- ?
+                                        dropped <- dropped + 1
+                                    }
+                                }
+                            }
+                            std.range(8) |> std.each(fn(i) if lane.jobs.(i) != ? -> {
+                                lane.jobs.(i) <- ?, dropped <- dropped + 1
+                            })
+                        }
+                    })
+                    {count:dropped, invalid?:invalid?}
+                }
+                fn status(handle) if closed? | running? {
+                    true -> _error('shared scheduler is closed or busy')
+                    _ -> if lane := findLane(handle) {
+                        ? -> _error('unknown shared lane')
+                        _ -> {
+                            queued := 0
+                            lane.jobs |> std.each(fn(job) if job != ? -> queued <- queued + 1)
+                            {type: :ok, queued:queued, parked?:lane.active != ? & lane.active.cont != ?,
+                                depth:if lane.active != ? {true -> lane.active.depth, _ -> 0},
+                                failed?:poisoned?}
+                        }
+                    }
+                }
+                fn createLane() if closed? | running? | poisoned? |
+                    state.jvmMultiOwner? != true | lanesExhausted? {
+                    true -> _error('shared scheduler is closed, busy or failed')
+                    _ -> if slot := freeLane() {
+                        ? -> _error('shared lane limit exceeded')
+                        _ -> {
+                            handle := {id:nextLane}
+                            if nextLane = 2147483647 {true -> lanesExhausted? <- true,
+                                _ -> nextLane <- nextLane + 1}
+                            lanes.(slot) <- {handle:handle, active:?,
+                                jobs:std.range(8) |> std.map(fn(_) ?)}
+                            {type: :ok, lane:handle}
+                        }
+                    }
+                }
+                fn _submit(handle, name, kind, argument, receiver) if closed? | running? | poisoned? |
+                    state.jvmMultiOwner? != true | (kind = :int & !vm._int32?(argument)) {
+                    true -> _error('shared scheduler is closed, busy or failed')
+                    _ -> if lane := findLane(handle) {
+                        ? -> _error('unknown shared lane')
+                        _ -> if slot := freeJob(lane) {
+                            ? -> _error('shared lane queue full')
+                            _ -> if type(name) != :string | len(name) = 0 |
+                                name = '<init>' | name = '<clinit>' | ticketsExhausted? {
+                                true -> _error('invalid shared lane method')
+                                _ -> {
+                                    ticket := {id:nextTicket}
+                                    lane.jobs.(slot) <- {id:nextTicket, ticket:ticket, name:name,
+                                        taskId:0-nextTicket, sync?:syncRoot?(kind,name,receiver),
+                                        receiver:receiver, rootKey:'object:' + string(receiver.refId), kind:kind, argument:argument, buffer:?, cont:?, depth:0,
+                                        monitorDepth:0}
+                                    if nextTicket = 2147483647 {true -> ticketsExhausted? <- true,
+                                        _ -> nextTicket <- nextTicket + 1}
+                                    {type: :ok, ticket:ticket}
+                                }
+                            }
+                        }
+                    }
+                }
+                fn submit(handle, name) _submit(handle, name, :void, ?, session.object)
+                fn submitInt(handle, name, argument) _submit(handle, name, :int, argument, session.object)
+                // Immutable host byte string, copied to a fresh guest byte[]
+                // only after slice admission. No caller-owned guest reference.
+                fn submitBytes(handle, name, data, offset, count) if type(data) != :string |
+                    !vm._int32?(offset) | !vm._int32?(count) {
+                    true -> _error('byte job requires byte string and int32 range')
+                    _ -> if len(data) > 1024 | offset < 0 | offset > len(data) |
+                        count < 0 | count > len(data) - offset {
+                        true -> _error('byte job buffer or range exceeds bounds')
+                        _ -> _submit(handle, name, :bytes, {data:data, offset:offset, count:count}, session.object)
+                    }
+                }
+                // Capture a guest receiver through a declared reference field
+                // of the retained root. The field value remains a guest object;
+                // no host-created session/program alias or arbitrary ref input.
+                fn submitFieldBytes(handle, field, name, data, offset, count) if
+                    closed? | running? | poisoned? | state.jvmMultiOwner? != true |
+                    type(field) != :string | type(data) != :string |
+                    !vm._int32?(offset) | !vm._int32?(count) {
+                    true -> _error('invalid receiver-field byte job')
+                    _ -> if len(data) > 1024 | offset < 0 | offset > len(data) |
+                        count < 0 | count > len(data) - offset |
+                        !std.contains?(keys(session.program.classes.(session.program.entry).fields), field) {
+                        true -> _error('invalid declared receiver field or byte range')
+                        _ -> {
+                            parts := str.split(field, ':')
+                            if len(parts) != 2 {true -> _error('invalid receiver field descriptor'), _ -> {
+                                desc := parts.(1)
+                                if len(desc) < 3 | !str.startsWith?(desc,'L') | !str.endsWith?(desc,';') {
+                                    true -> _error('receiver field must have a guest reference type')
+                                    _ -> {
+                                        receiver := session.object.fields.(field)
+                                        declared := std.slice(desc,1,len(desc)-1)
+                                        if type(receiver) != :object {true -> _error('receiver field is null or invalid'), _ ->
+                                            if type(receiver.className) != :string |
+                                                session.program.classes.(receiver.className) = ? |
+                                                !vm._int32?(receiver.refId) | receiver.refId < 1 |
+                                                receiver.refId >= state.nextRefId |
+                                                !vm._isInstance(session.program,receiver,declared) {
+                                                true -> _error('receiver field is not an issued compatible guest object')
+                                                _ -> _submit(handle,name,:bytes,
+                                                    {data:data,offset:offset,count:count},receiver)
+                                            }
+                                        }
+                                    }
+                                }
+                            }}
+                        }
+                    }
+                }
+                fn pump(allowance) if closed? | running? | poisoned? |
+                    state.jvmMultiOwner? != true | type(allowance) != :int |
+                    allowance < 1 | allowance > 10000 | !idleVM?() {
+                    true -> _error('shared scheduler unavailable or invalid allowance')
+                    _ -> {
+                        chosen := ?
+                        sawBlocked? := false
+                        std.range(8) |> std.each(fn(n) {
+                            i := (cursor + n) % 8
+                            lane := lanes.(i)
+                            if lane != ? {
+                                true -> {
+                                    slot := oldestJob(lane)
+                                    job := if lane.active != ? {true -> lane.active,
+                                        _ -> if slot = ? {true -> ?, _ -> lane.jobs.(slot)}}
+                                    if job != ? {
+                                        true -> if blocked?(job) {true -> sawBlocked? <- true,
+                                            _ -> if chosen = ? -> chosen <- i}
+                                    }
+                                }
+                            }
+                        })
+                        if chosen = ? {
+                            true -> if sawBlocked? {true -> {type: :blocked}, _ -> {type: :idle}}
+                            _ -> {
+                                lane := lanes.(chosen)
+                                cursor <- (chosen + 1) % 8
+                                job := lane.active
+                                first? := job = ?
+                                if first? {
+                                    true -> {
+                                        slot := oldestJob(lane)
+                                        job <- lane.jobs.(slot)
+                                        lane.jobs.(slot) <- ?
+                                        lane.active <- job
+                                    }
+                                }
+                                if !first? & !restore(job) {
+                                    true -> {poisoned? <- true, _error('invalid parked frame state')}
+                                    _ -> {
+                                        if first? -> state.currentTaskId <- job.taskId
+                                        if !first? & job.kind = :bytes -> {
+                                            state.jvmSharedByteBuffer <- job.buffer
+                                            state.jvmSharedRoot <- job.receiver
+                                            state.jvmSharedGraph? <- job.graph? = true
+                                        }
+                                        running? <- true
+                                        state.jvmMultiDriver? <- true
+                                        result := if first? {
+                                            true -> if job.kind {
+                                                :int -> vm.startSharedIntMethodSlice(session,job.name,job.argument,allowance)
+                                                :bytes -> vm.startSharedReceiverByteMethodSlice(session,job.receiver,job.name,job.argument.data,
+                                                    job.argument.offset,job.argument.count,allowance)
+                                                _ -> vm.startMethodSlice(session,job.name,allowance)
+                                            }
+                                            _ -> vm.resumeMethodSlice(session,allowance)
+                                        }
+                                        if first? & job.kind = :bytes -> {
+                                            job.buffer <- result.buffer
+                                            job.graph? <- result.graph? = true
+                                        }
+                                        state.jvmMultiDriver? <- false
+                                        state.jvmSharedByteBuffer <- ?
+                                        state.jvmSharedRoot <- ?
+                                        state.jvmSharedGraph? <- false
+                                        running? <- false
+                                        parked? := if result.type = :paused {true -> park(job), _ -> true}
+                                        if !parked? | (result.type != :paused & !validFinished?(job)) {
+                                            true -> {poisoned? <- true, _error('unsafe VM pause or monitor cleanup; state retained')}
+                                            _ -> {
+                                                if result.type != :paused -> {
+                                                    state.currentTaskId <- 0
+                                                    lane.active <- ?
+                                                }
+                                                abandoned := 0
+                                                cleanupError? := false
+                                                if state.error != ? | state.thrown != ? {
+                                                    true -> {
+                                                        poisoned? <- true
+                                                        cleanup := abandonAll()
+                                                        abandoned <- cleanup.count
+                                                        cleanupError? <- cleanup.invalid?
+                                                    }
+                                                }
+                                                bytes := if result.type = :ok & job.kind = :bytes {
+                                                    true -> job.buffer.values |> std.map(fn(v) char(v & 255)) |> str.join('')
+                                                    _ -> ?
+                                                }
+                                                {type:result.type, lane:lane.handle, ticket:job.ticket,
+                                                    value:result.value, bytes:bytes, steps:result.steps,
+                                                    message:result.message, abandoned:abandoned, cleanupError?:cleanupError?}
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                fn stopActive(lane) if lane.active = ? {
+                    true -> {type: :ok, cancelled:0}
+                    _ -> if !restore(lane.active) {
+                        true -> _error('cannot restore parked frame for cancellation')
+                        _ -> {
+                            state.jvmMultiDriver? <- true
+                            result := vm.stopMethodSlice(session)
+                            state.jvmMultiDriver? <- false
+                            if result.type != :stopped {
+                                true -> {poisoned? <- true, _error('cannot safely cancel parked frame')}
+                                _ -> {
+                                        // restore() verified the complete parked monitor depth.
+                                        // Cancellation discards all of those frames, so release
+                                        // their entire implicit reentrant lock together.
+                                        if lane.active.sync? -> state.monitors.(lane.active.rootKey) <- ?
+                                    if state.error != ? {
+                                        true -> {poisoned? <- true, _error('cannot release cancelled root monitor')}
+                                        _ -> {state.currentTaskId <- 0, lane.active <- ?, {type: :ok, cancelled:1}}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                fn cancel(handle,ticket) if closed? | running? | poisoned? {
+                    true -> _error('shared scheduler is closed, busy or failed')
+                    _ -> if lane := findLane(handle) {
+                        ? -> _error('unknown shared lane')
+                        _ -> if lane.active != ? & lane.active.ticket = ticket {
+                            true -> {
+                                result := stopActive(lane)
+                                if result.type = :ok {true -> {type: :cancelled}, _ -> result}
+                            }
+                            _ -> {
+                                slot := ?
+                                std.range(8) |> std.each(fn(i) if lane.jobs.(i) != ? &
+                                    lane.jobs.(i).ticket = ticket -> slot <- i)
+                                if slot = ? {true -> _error('unknown or completed shared ticket'),
+                                    _ -> {lane.jobs.(slot) <- ?, {type: :cancelled}}}
+                            }
+                        }
+                    }
+                }
+                fn detach(handle) if closed? | running? {
+                    true -> _error('shared scheduler is closed or busy')
+                    _ -> if lane := findLane(handle) {
+                        ? -> _error('unknown shared lane')
+                        _ -> {
+                            result := stopActive(lane)
+                            if result.type != :ok {true -> result, _ -> {
+                                count := result.cancelled
+                                lane.jobs |> std.each(fn(job) if job != ? -> count <- count + 1)
+                                std.range(8) |> std.each(fn(i) if lanes.(i) != ? &
+                                    lanes.(i).handle = handle -> lanes.(i) <- ?)
+                                {type: :ok, cancelled:count}
+                            }}
+                        }
+                    }
+                }
+                fn close() if closed? | running? | !idleVM?() |
+                    (keys(state.monitors) |> std.some(fn(key) state.monitors.(key) != ?)) {
+                    true -> _error('shared scheduler is closed, VM not idle, or monitor held')
+                    _ -> if lanes |> std.some(fn(lane) lane != ?) {
+                        true -> _error('detach all shared lanes before closing')
+                        _ -> {
+                            closed? <- true
+                            state.jvmMultiOwner? <- false
+                            state.jvmMultiDriver? <- false
+                            state.jvmLaneManaged? <- false
+                            {type: :ok}
+                        }
+                    }
+                }
+                {type: :ok, value:{createLane:createLane, submit:submit, submitInt:submitInt,
+                    submitBytes:submitBytes, submitFieldBytes:submitFieldBytes, status:status, pump:pump, cancel:cancel, detach:detach, close:close}}
+            }
+        }
+    }
+}

@@ -6,16 +6,24 @@ import (
 	"testing"
 )
 
-// Application-specific media implementations must not become VM stdlibs.
-// Genuine JVM and AWT services remain independently available to class files.
+// Application-specific media implementations must not be auto-loaded as VM
+// stdlibs. They may be available on demand (importable by name) but must not
+// be in the auto-load list. Genuine JVM and AWT services remain independently
+// available to class files.
 func TestMediaSpecificImplementationsNotRegistered(t *testing.T) {
+	autoLoad := map[string]bool{}
+	for _, name := range stdlibAutoLoadOrder {
+		autoLoad[name] = true
+	}
 	for _, name := range []string{
 		"swf-as3-cws", "swf-as3-abc-pool", "swf-as3-abc-signatures",
 		"swf-as3-abc-structure", "swf-tag-scan", "swf-audio-timeline",
 		"swf-audio", "swf-stream-mp3", "runtime-js-mp3", "fliplay-control",
+		"avm1-preloader", "avm1-swf-timeline-prefix",
+		"avm1-swf-button-prefix", "avm1-root-timeline",
 	} {
-		if _, ok := stdlibs[name]; ok {
-			t.Errorf("application-specific media module registered in core: %s", name)
+		if autoLoad[name] {
+			t.Errorf("application-specific media module auto-loaded in core: %s", name)
 		}
 	}
 	runtime, err := os.ReadFile("lib/applet-runtime.oak")
