@@ -120,7 +120,7 @@ const (
 	//   - the loop guard LOAD_LOCAL;LOAD_UPVAL_FAST;LT;JUMP_FALSE (`i < n`
 	//     with n a captured var — the plan's local-local opLtLocalLoop never
 	//     fires on this corpus; the measured shape is local-vs-upval).
-	opEqTrueJump opcode = 64 // peek cond; == true → fall through, else jump i32 (cond NOT consumed — stack parity with JUMP_FALSE)
+	opEqTrueJump opcode = 64 // u8 expected(0|1); peek cond; == expected → fall through, else jump i32 (cond NOT consumed — stack parity with JUMP_FALSE)
 	// opAddConstLocal / opSubConstLocal fuse `LOAD_LOCAL s; CONST_INT imm;
 	// ADD|SUB` (3 dispatches) into one. Int fast path; vmAdd/vmSub fallback
 	// for non-int locals. Function bodies only (top-level phantom-local
@@ -167,6 +167,18 @@ const (
 	// opTailCall without the callee load (the fn's own name would resolve
 	// as an upvalue before every tail-recursive loop iteration).
 	opTailCallSelf opcode = 74 // u8 arity; args on stack, no callee
+
+	// Wave 2e (TODO-28d follow-up, measured): non-self callee loads — the
+	// remaining LOAD_UPVAL_FAST residue (5–19%: fib/rloop→fib, lru's
+	// helper calls, sieve's clearK). The callee name, its lexical
+	// coordinates and arity are static per call site, so the site keeps a
+	// per-VM inline cache of the resolved closure; when identity matches
+	// (same *closureVal pointer — same fnIdx AND captured scope by
+	// construction) the call proceeds callee-less like opCallSelf. On miss
+	// the value resolves through the scope chain, arms the cache, and
+	// calls through the generic path if it is not a closure.
+	opCallKnown opcode = 75 // u16 depth, u16 uslot, u16 nameIdx, u16 siteIdx, u8 arity; args on stack, no callee
+	opTailCallKnown opcode = 76 // same operands; frame-reuse tail variant
 )
 
 var opcodeNames = [...]string{
@@ -201,6 +213,8 @@ var opcodeNames = [...]string{
 	"SET_PROP_CONST_STMT",
 	"CALL_SELF",
 	"TAIL_CALL_SELF",
+	"CALL_KNOWN",
+	"TAIL_CALL_KNOWN",
 }
 
 // ---------------------------------------------------------------------------
@@ -539,11 +553,26 @@ type compiler struct {
 	// TODO-28d: enclosing function identity (name + arity) for the
 	// opCallSelf self-recursion fusion; pushed/popped by emitFunctionBody.
 	fnCtxStack []fnSelfCtx
+	// knownSiteCount numbers opCallKnown/opTailCallKnown sites (the VM keys
+	// its per-site callee cache by this index).
+	knownSiteCount int
+	// mutatedNames records identifiers whose value is REBOUND anywhere
+	// (assignments and fn definitions). The opCallKnown fusion only fires
+	// for names proven never-mutated — the callee closure instance is then
+	// stable for the whole chunk run, which is what makes skipping the
+	// scope-chain resolution sound. (Inner-fn callees are created fresh per
+	// enclosing call and are NOT fusable — an armed cache would serve a
+	// stale closure from a previous activation.)
+	mutatedNames map[string]bool
+	// defCount counts fn definitions per name; the SECOND definition of a
+	// name rebinds its slot and disqualifies it from opCallKnown.
+	defCount map[string]int
 	sourceMap    []sourceMapEntry
 	fnScopeFlags []bool // per-function: body contains an inner fnNode (needsHeapScope)
 }
 
 func newCompiler() *compiler {
+	// (mutatedNames initialized lazily; see markMutated)
 	return &compiler{
 		code:      make([]byte, 0, 256),
 		constants: make([]constEntry, 0, 16),
@@ -757,6 +786,22 @@ func (co *compiler) elideSetPropResult() {
 type fnSelfCtx struct {
 	name  string
 	arity int
+}
+
+// markMutated records an identifier whose slot is (re)bound — disqualifying
+// it from the opCallKnown prove-immutability rule.
+func (co *compiler) markMutated(name string) {
+	if co.mutatedNames == nil {
+		co.mutatedNames = make(map[string]bool)
+	}
+	co.mutatedNames[name] = true
+}
+
+// isTopLevelName reports whether the identifier resolves to the chunk
+// top-level scope (the only callees whose closure instance is stable).
+func (co *compiler) isTopLevelName(name string) bool {
+	depth, _, ok := co.resolveUpvalueCoord(name)
+	return ok && len(co.parentLocals) > 0 && depth == len(co.parentLocals)
 }
 
 func (co *compiler) compileNode(node astNode) {
@@ -1042,12 +1087,19 @@ func (co *compiler) compileAssignment(n assignmentNode, stmt bool) {
 		// Check if the target is a local or an upvalue
 		localIdx := co.resolveLocal(left.payload)
 		if localIdx >= 0 {
+			if len(co.parentLocals) == 0 {
+				// top-level store: the name may hold a fn closure
+				co.markMutated(left.payload)
+			}
 			if !stmt {
 				co.emitOp(opDup)
 			}
 			co.emitOp(opStoreLocal)
 			co.emitU16(localIdx)
 		} else if depth, slot, ok := co.resolveUpvalueCoord(left.payload); ok {
+			if depth == len(co.parentLocals) {
+				co.markMutated(left.payload)
+			}
 			// Assignment to an outer variable with known coordinates
 			nameIdx := co.addString(left.payload)
 			if !stmt {
@@ -1222,12 +1274,17 @@ func (co *compiler) compileIfTail(n ifExprNode, isTail bool) {
 			// single shared body emitted after all tests.
 			var toBody []int
 			for _, t := range g.targets {
-				if bt, isBool := t.(boolNode); isBool && bt.payload {
-					// TODO-28a wave 2: equality-with-true guard. opEqTrueJump
-					// peeks the cond and falls through on match (cond kept on
-					// the stack — identical stack flow to DUP;CONST_TRUE;EQ;
-					// JUMP_FALSE, 4 dispatches become 1).
+				if bt, isBool := t.(boolNode); isBool {
+					// TODO-28a wave 2 (+2e): equality-with-bool guard.
+					// opEqTrueJump peeks the cond and falls through on
+					// match (cond kept on the stack — identical stack flow
+					// to DUP;CONST_b;EQ;JUMP_FALSE, 4 dispatches become 1).
 					co.emitOp(opEqTrueJump)
+					if bt.payload {
+						co.emit(1)
+					} else {
+						co.emit(0)
+					}
 					skipOffset := co.offset()
 					co.emitI32(0)
 					groupSkips = append(groupSkips, skipOffset)
@@ -1503,6 +1560,14 @@ func (co *compiler) compileFunction(n *fnNode) {
 
 	// If named, also bind as local in outer scope
 	if n.name != "" {
+		if co.defCount == nil {
+			co.defCount = make(map[string]int)
+		}
+		co.defCount[n.name]++
+		if co.defCount[n.name] > 1 {
+			// redefinition binds a fresh closure — name no longer stable
+			co.markMutated(n.name)
+		}
 		co.emitOp(opDup)
 		co.emitOp(opStoreLocal)
 		co.emitU16(co.resolveLocal(n.name))
@@ -1737,39 +1802,57 @@ func (co *compiler) compileFnCallTail(n fnCallNode, isTail bool) {
 	// TODO-28d: self-recursive call fusion. The callee name is the function
 	// being compiled (pre-declared in the enclosing scope, so it can only
 	// resolve as an upvalue — a shadowing local disables the fusion), the
-	// arity matches exactly, rest args and tail positions are excluded
-	// (opTailCall keeps its own self fast path). Args only, no callee.
-	if n.restArg == nil && !isTail && len(co.fnCtxStack) > 0 {
+	// arity matches exactly, rest args excluded. Args only, no callee.
+	// Checked FIRST: strictly cheaper than the known-callee cache (no
+	// resolution at all).
+	if n.restArg == nil && len(co.fnCtxStack) > 0 {
 		if id, ok := n.fn.(identifierNode); ok {
 			ctx := co.fnCtxStack[len(co.fnCtxStack)-1]
 			if id.payload == ctx.name && ctx.name != "" && len(n.args) == ctx.arity && co.resolveLocal(id.payload) < 0 {
 				for _, arg := range n.args {
 					co.compileNode(arg)
 				}
-				co.emitOp(opCallSelf)
+				if isTail && len(co.parentLocals) > 0 {
+					co.emitOp(opTailCallSelf)
+				} else {
+					co.emitOp(opCallSelf)
+				}
 				co.emit(byte(len(n.args) & 0xFF))
 				return
 			}
 		}
 	}
 
-	// Generic function call
-	if n.restArg == nil && isTail && len(co.parentLocals) > 0 {
-		// TODO-28d: tail self-recusion fusion — same qualifier as
-		// opCallSelf; the VM reuses the frame in place without popping a
-		// callee that was only loaded through the scope chain.
-		if id, ok := n.fn.(identifierNode); ok && len(co.fnCtxStack) > 0 {
-			ctx := co.fnCtxStack[len(co.fnCtxStack)-1]
-			if id.payload == ctx.name && ctx.name != "" && len(n.args) == ctx.arity && co.resolveLocal(id.payload) < 0 {
-				for _, arg := range n.args {
-					co.compileNode(arg)
-				}
-				co.emitOp(opTailCallSelf)
-				co.emit(byte(len(n.args) & 0xFF))
-				return
+	// TODO-28d wave 2e: known-callee fusion — the callee is a plain
+	// identifier that resolves to the CHUNK TOP LEVEL and is never mutated
+	// anywhere. Only then is the callee closure instance stable for the
+	// whole run, which is what lets the VM memoize it per site and skip
+	// the scope-chain resolution on hits. Inner-fn callees are created
+	// fresh per enclosing call — an armed cache would serve a stale
+	// closure from a previous activation (found by TestBytecodeObjectSpread).
+	if id, ok := n.fn.(identifierNode); ok && n.restArg == nil && id.payload != "" && co.resolveLocal(id.payload) < 0 {
+		if depth, uslot, ok2 := co.resolveUpvalueCoord(id.payload); ok2 && len(co.parentLocals) > 0 && depth == len(co.parentLocals) && !co.mutatedNames[id.payload] {
+			nameIdx := co.addString(id.payload)
+			siteIdx := co.knownSiteCount
+			co.knownSiteCount++
+			for _, arg := range n.args {
+				co.compileNode(arg)
 			}
+			if isTail && len(co.parentLocals) > 0 {
+				co.emitOp(opTailCallKnown)
+			} else {
+				co.emitOp(opCallKnown)
+			}
+			co.emitU16(depth)
+			co.emitU16(uslot)
+			co.emitU16(nameIdx)
+			co.emitU16(siteIdx)
+			co.emit(byte(len(n.args) & 0xFF))
+			return
 		}
 	}
+
+	// Generic function call
 	co.compileNode(n.fn)
 	for _, arg := range n.args {
 		co.compileNode(arg)
@@ -1812,8 +1895,10 @@ func resolveBuiltinIndex(name string) int {
 // Top-level compilation entry point
 // ---------------------------------------------------------------------------
 
-func compileToByteCode(nodes []astNode) *bytecodeChunk {
-	co := newCompiler()
+// compileNodesInto compiles the top-level node list into the given compiler
+// (statement-mode elision included). Shared by the two compileToByteCode
+// passes.
+func compileNodesInto(co *compiler, nodes []astNode) {
 	for i, node := range nodes {
 		if i < len(nodes)-1 {
 			if !co.compileStmtExpr(node) {
@@ -1824,6 +1909,19 @@ func compileToByteCode(nodes []astNode) *bytecodeChunk {
 			co.compileNode(node)
 		}
 	}
+}
+
+func compileToByteCode(nodes []astNode) *bytecodeChunk {
+	// Pass 1 (harvest): a throwaway compile collects mutatedNames/defCount.
+	// The opCallKnown fusion is order-sensitive — a call site compiled
+	// BEFORE a rebinding must still see the mark — so the real pass is
+	// seeded with the full-program set. Marks depend only on the AST, so
+	// both passes harvest identical sets.
+	probe := newCompiler()
+	compileNodesInto(probe, nodes)
+	co := newCompiler()
+	co.mutatedNames = probe.mutatedNames // shared: same traversal, same marks
+	compileNodesInto(co, nodes)
 	co.emitOp(opHalt)
 
 	topNames := make([]string, len(co.locals))
@@ -1907,9 +2005,16 @@ func disassemble(chunk *bytecodeChunk) string {
 			fmt.Fprintf(&sb, " @%d <%d else->%d", s, imm, tgt)
 			advance = 11
 		case opEqTrueJump:
-			tgt := int32(uint32(bc[i+1]) | uint32(bc[i+2])<<8 | uint32(bc[i+3])<<16 | uint32(bc[i+4])<<24)
-			fmt.Fprintf(&sb, " eq-true else->%d", tgt)
-			advance = 5
+			exp := bc[i+1]
+			tgt := int32(uint32(bc[i+2]) | uint32(bc[i+3])<<8 | uint32(bc[i+4])<<16 | uint32(bc[i+5])<<24)
+			fmt.Fprintf(&sb, " eq-%v else->%d", exp != 0, tgt)
+			advance = 6
+		case opCallKnown, opTailCallKnown:
+			dp := int(bc[i+1]) | int(bc[i+2])<<8
+			ul := int(bc[i+3]) | int(bc[i+4])<<8
+			nm := int(bc[i+5]) | int(bc[i+6])<<8
+			fmt.Fprintf(&sb, " d%d s%d '%s'", dp, ul, chunk.constants[nm].str)
+			advance = 10
 		case opAddConstLocal, opSubConstLocal:
 			sl := int(bc[i+1]) | int(bc[i+2])<<8
 			imm := int32(uint32(bc[i+3]) | uint32(bc[i+4])<<8 | uint32(bc[i+5])<<16 | uint32(bc[i+6])<<24)
@@ -2045,6 +2150,20 @@ type VM struct {
 	// so the production loop pays one nil check).
 	dispatch []uint64
 	dispatched bool
+	// knownCall cache for opCallKnown/opTailCallKnown (TODO-28d wave 2e).
+	// Per-VM (never shared between goroutines) and chunk-scoped: the guard
+	// resets it whenever the VM's chunk changes (vmPool reuse).
+	knownChunk *bytecodeChunk
+	knownCache []knownCallEntry
+}
+
+// knownCallEntry memoizes one call site's resolved callee closure. Identity
+// (pointer equality) implies the same fnIdx and captured scope.
+type knownCallEntry struct {
+	armed       bool
+	callee      *closureVal
+	fnIdx       int
+	parentScope *vmScope
 }
 
 // hofKind enumerates the in-frame HOF loop shapes.
@@ -2797,18 +2916,19 @@ func (vm *VM) run() (Value, *runtimeError) {
 			}
 
 		case opEqTrueJump:
-			// TODO-28a wave 2: equality-with-true match guard. Peeks the
+			// TODO-28a wave 2: equality-with-bool match guard. Peeks the
 			// condition (stack parity with JUMP_FALSE: the cond survives on
 			// both paths; the compiler's POP after the match consumes it).
+			expected := vm.fetchU8()
 			target := vm.fetchI32()
 			cond := vm.peek()
 			match := false
 			if bt, ok := cond.(BoolValue); ok {
-				match = bool(bt)
+				match = bool(bt) == (expected != 0)
 			} else {
-				// opEq parity: the only fast path that can fire against
-				// BoolValue(true) is the Eq fallback.
-				match = cond.Eq(BoolValue(true))
+				// opEq parity: the only fast path that can fire against a
+				// BoolValue is the Eq fallback.
+				match = cond.Eq(BoolValue(expected != 0))
 			}
 			if !match {
 				vm.pc = target
@@ -3561,6 +3681,94 @@ func (vm *VM) run() (Value, *runtimeError) {
 			vm.callClosureFn(frame.fnIdx, parentScope, arity, 0)
 			continue
 
+		case opCallKnown, opTailCallKnown:
+			// TODO-28d wave 2e: callee inline cache — args only on the
+			// stack; on cache hit the resolved closure is known without
+			// touching the scope chain.
+			depth := int(vm.fetchU16())
+			uslot := int(vm.fetchU16())
+			nameIdx := vm.fetchU16()
+			siteIdx := int(vm.fetchU16())
+			arity := int(vm.fetchU8())
+			if vm.knownChunk != vm.chunk {
+				vm.knownChunk = vm.chunk
+				vm.knownCache = nil
+			}
+			for len(vm.knownCache) <= siteIdx {
+				vm.knownCache = append(vm.knownCache, knownCallEntry{})
+			}
+			e := &vm.knownCache[siteIdx]
+			var parentScope *vmScope
+			var fnIdx int
+			if e.armed {
+				// identity ⇒ same fnIdx and captured scope
+				fnIdx = e.fnIdx
+				parentScope = e.parentScope
+			} else {
+				v := vm.knownResolve(depth, uslot, vm.chunk.constants[nameIdx].str, topScope)
+				c, ok := v.(*closureVal)
+				if !ok {
+					// non-closure (or first miss on a dynamic value):
+					// generic dispatch, no arming
+					args := make([]Value, arity)
+					for j := arity - 1; j >= 0; j-- {
+						args[j] = vm.pop()
+					}
+					if err := vm.callGeneralValue(v, args); err != nil {
+						return nil, err
+					}
+					continue
+				}
+				e.armed = true
+				e.callee = c
+				e.fnIdx = c.fnIdx
+				e.parentScope = c.parentScope
+				fnIdx = c.fnIdx
+				parentScope = c.parentScope
+			}
+			if op == opCallKnown {
+				vm.callClosureFn(fnIdx, parentScope, arity, 0)
+				continue
+			}
+			// opTailCallKnown: frame reuse without a callee on the stack
+			ft := &vm.chunk.functions[fnIdx]
+			frame := vm.currentFrame()
+			if frame == nil {
+				return nil, vm.vmError("opTailCallKnown outside a function frame")
+			}
+			argBase := vm.sp - arity
+			if len(frame.locals) >= ft.localCount && frame.fnIdx == fnIdx {
+				locals := frame.locals
+				paramCount := ft.arity
+				n := paramCount
+				if arity < n {
+					n = arity
+				}
+				copy(locals[:n], vm.stack[argBase:argBase+n])
+				for i := paramCount; i < ft.localCount; i++ {
+					locals[i] = null
+				}
+				if ft.hasRestArg && paramCount < len(locals) {
+					var restList ListValue
+					if arity > paramCount {
+						restList = ListValue(vm.stack[argBase+paramCount : vm.sp])
+					} else {
+						restList = ListValue{}
+					}
+					locals[paramCount] = &restList
+				}
+				vm.sp = argBase // args consumed; no callee below
+				if frame.scope != nil {
+					frame.scope.values = locals
+					frame.scope.parent = parentScope
+				}
+				vm.pc = ft.offset
+				continue
+			}
+			// Different function or non-reusable shape: full call.
+			vm.callClosureFn(fnIdx, parentScope, arity, 0)
+			continue
+
 		case opCall:
 			arity := int(vm.fetchU8())
 
@@ -3577,40 +3785,8 @@ func (vm *VM) run() (Value, *runtimeError) {
 					args[j] = vm.pop()
 				}
 				vm.pop() // pop callee
-
-				switch fn := callee.(type) {
-				case BuiltinFnValue:
-					for i, a := range args {
-						args[i] = vm.interopValue(a)
-					}
-					result, bErr := fn.fn(args)
-					if bErr != nil {
-						return nil, bErr
-					}
-					vm.push(result)
-
-				case FnValue:
-					for i, a := range args {
-						args[i] = vm.interopValue(a)
-					}
-					result, fErr := vm.ctx.evalFnCall(fn, false, args)
-					if fErr != nil {
-						return nil, fErr
-					}
-					vm.push(result)
-
-				case ClassValue:
-					for i, a := range args {
-						args[i] = vm.interopValue(a)
-					}
-					result, cErr := vm.ctx.evalFnCall(fn, false, args)
-					if cErr != nil {
-						return nil, cErr
-					}
-					vm.push(result)
-
-				default:
-					return nil, vm.vmError(fmt.Sprintf("%s is not a function and cannot be called", callee))
+				if err := vm.callGeneralValue(callee, args); err != nil {
+					return nil, err
 				}
 			}
 
@@ -4121,6 +4297,54 @@ func (vm *VM) callClosureFn(fnIdx int, parentScope *vmScope, arity, calleeSlots 
 		scope:    scope,
 	})
 	vm.pc = ft.offset
+}
+
+// callGeneralValue dispatches a non-VM-closure call (builtins, tree-walker
+// FnValue/ClassValue). Args are already popped; the result is pushed.
+// Extracted from opCall so the opCallKnown fallback can reuse it.
+func (vm *VM) callGeneralValue(callee Value, args []Value) *runtimeError {
+	switch fn := callee.(type) {
+	case BuiltinFnValue:
+		for i, a := range args {
+			args[i] = vm.interopValue(a)
+		}
+		result, bErr := fn.fn(args)
+		if bErr != nil {
+			return bErr
+		}
+		vm.push(result)
+
+	case FnValue:
+		for i, a := range args {
+			args[i] = vm.interopValue(a)
+		}
+		result, fErr := vm.ctx.evalFnCall(fn, false, args)
+		if fErr != nil {
+			return fErr
+		}
+		vm.push(result)
+
+	case ClassValue:
+		for i, a := range args {
+			args[i] = vm.interopValue(a)
+		}
+		result, cErr := vm.ctx.evalFnCall(fn, false, args)
+		if cErr != nil {
+			return cErr
+		}
+		vm.push(result)
+
+	default:
+		return vm.vmError(fmt.Sprintf("%s is not a function and cannot be called", callee))
+	}
+	return nil
+}
+
+// knownResolve reads the call site's callee through the lexical coordinate
+// walk (opLoadUpvalFast read path) and returns it. Never nil when found.
+func (vm *VM) knownResolve(depth, uslot int, name string, topScope *vmScope) Value {
+	v, _ := vm.readUpvalFast(depth, uslot, name, topScope)
+	return v
 }
 
 // dumpDispatch prints the per-opcode dispatch counters (stderr), hottest

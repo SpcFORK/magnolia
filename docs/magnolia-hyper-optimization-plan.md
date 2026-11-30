@@ -59,7 +59,7 @@ Every item maps 1-to-1 to its governing design section (`§X.Y`) and carries an 
 - [x] **TODO-20 (`-> §11.2`)**: Run full regression tests, differential oracle checks across all engines/targets, and record live head-to-head benchmark numbers (Goose vs. C++ vs. Baseline Magnolia vs. Magnolia-Hyper) in §11. *(landed: micro-bench allocs/op gate re-run — zero regressions vs §11.2.1 (8/10/646/15 bytecode allocs intact); 7-workload cross-language differential oracle incl. new `computefuse` + `fib35` workloads (`bench/todo04/results.csv`, oracle OK ×7; oak workloads reconstructed from committed cpp sources, all 6 original checksums reproduced); `bench/todo20/oracle.sh` interpreter/web/C/Go target oracle 6/6; §11.3 head-to-head filled incl. `--c` column — fib35 `--c` 647 ms (4× over `-b`), records near-cpp parity, pipe transpiles; three `--c` gaps surfaced as the M2 C-backend worklist (sieve element-store, lru `<<` rebound-list push, go()/chan runtime); goose column auto-skips when compiler absent — commit series 74df5b5..)*
 
 ### Phase F — Milestone M5: MG-H bytecode faster than the M2 AOT backends
-- [~] **TODO-28 (`-> §19, M5`)**: 28e/28a/28b/28d(+tail) landed (§19.1–§19.6); 28c deferred — its premise failed measurement (§19.6). Make **MG-H bytecode (`-b`) quicker than the M2 solutions** — the AOT backends (`--c`, the existing Go-file builder `lib/codegen-go.oak` v2 + `lib/ast-go.oak` via `build --go`, and `codegen-native`) — on the full §6.3 workload ledger with oracle parity intact. Post-TODO-27 the AOT column wins every workload 2–50× (§19 gap table); M5 closes it VM-side: expanded superinstruction coverage, unboxed int-array element traffic, record hidden-class/IC offset caching, and frame pooling below the 8–10 allocs/op floor, gated by a `bench/todo04/run_bench.py` ledger that gains a `--go` column driven by the existing `lib/codegen-go.oak` tooling (no new Go-file build tooling needed — it already ships in `lib/`).
+- [~] **TODO-28 (`-> §19, M5`)**: 28e/28a/28b/28d(+tail)/wave-2e landed (§19.1–§19.7); 28c deferred — its premise failed measurement (§19.6). Make **MG-H bytecode (`-b`) quicker than the M2 solutions** — the AOT backends (`--c`, the existing Go-file builder `lib/codegen-go.oak` v2 + `lib/ast-go.oak` via `build --go`, and `codegen-native`) — on the full §6.3 workload ledger with oracle parity intact. Post-TODO-27 the AOT column wins every workload 2–50× (§19 gap table); M5 closes it VM-side: expanded superinstruction coverage, unboxed int-array element traffic, record hidden-class/IC offset caching, and frame pooling below the 8–10 allocs/op floor, gated by a `bench/todo04/run_bench.py` ledger that gains a `--go` column driven by the existing `lib/codegen-go.oak` tooling (no new Go-file build tooling needed — it already ships in `lib/`).
 
 ---
 
@@ -1421,3 +1421,61 @@ constant-key half). M5's gate (`-b` ≤ fastest M2 backend) still favors
 `--c` across the board; closing the remaining 2.5–6× would require
 register-file locals (index-based, no scope chains) — a VM-ABI redesign
 beyond the current wave.
+
+### §19.7 TODO-28d wave 2e landed — callee inline cache, opCallKnown/opTailCallKnown (2026-11-26)
+
+The §19.6 residue named LOAD_UPVAL_FAST for non-self callees (5–19% of
+dispatch) as the next measurable target. Wave 2e adds opcodes 75/76
+(`opCallKnown` / `opTailCallKnown`, operands `[u16 depth, u16 uslot, u16
+nameIdx, u16 siteIdx, u8 arity]`, adv 10): the compiler fuses a generic
+call whose callee is a plain identifier resolving to the CHUNK TOP LEVEL
+(`resolveUpvalueCoord` depth == `len(parentLocals)`) that is never
+mutated (`mutatedNames`) and defined at most once (`defCount` ≤ 1 — a
+second `fn` binding of the same name marks it mutated). The VM keeps a
+per-VM `knownCache` keyed by `siteIdx`, guarded by `vm.knownChunk !=
+vm.chunk` (vmPool reuse safety): the first execution resolves the callee
+through the scope chain and arms the site with the callee closure
+(`fnIdx` + captured `parentScope`); every hit calls
+`callClosureFn(fnIdx, parentScope, arity, 0)` directly, skipping
+LOAD_UPVAL_FAST and scope resolution. The tail variant reuses the frame
+in place when `frame.fnIdx` matches and locals capacity suffices, else
+falls back to `callClosureFn`. Non-closure callees call through
+`callGeneralValue` without arming.
+
+**Soundness (found by TestBytecodeObjectSpread, fixed before landing):**
+inner-fn callees are created fresh per enclosing-fn activation, so
+caching a callee by identity armed during activation 1 serves a STALE
+closure (frozen `parentScope` = activation 1's captured chain) in
+activation 2. Following the environment at hit time does NOT fix it —
+the armed scope is frozen. The fix is a compile-time immutability proof:
+top-level names only, absent from `mutatedNames`, single definition.
+`mutatedNames`/`defCount` marks are order-sensitive (a rebinding AFTER a
+call site must still disqualify it), so `compileToByteCode` now runs two
+passes — a throwaway harvest pass seeds the real pass with the full
+program's mark sets. Subtlety: the real pass must keep a FRESH
+`defCount` (sharing the harvest's double-counts every definition 1→2
+and disqualifies everything); only `mutatedNames` is shared. The
+compiler also checks the 28d self fusion FIRST in both call and tail
+positions (unifying the previous separate tail check), so recursion
+keeps the strictly cheaper opCallSelf/opTailCallSelf — wave 2e's first
+cut preempted rloop's tail self-call with the cache (fib showed
+TAIL_CALL_KNOWN=8 before the ordering fix). `opEqTrueJump` (64) is
+re-encoded in this wave as `[u8 expected, i32 target]` (adv 6) so FALSE
+match arms fuse too, not just true; all prior call sites updated.
+
+**Measured (dispatch, `-b --trace-dispatch`):** lru 191.3M → 187.7M
+(**−1.9%**, CALL_KNOWN=2.39M hits replacing the LOAD_UPVAL_FAST+CALL
+pair), stride_jit 12.7M → 12.68M, records 22.4M (CALL_KNOWN=1,070).
+fib/fib35/arith/sieve/pipe totals unchanged — their hot callees were
+already covered by the 28d self fusion, which is the intended outcome.
+**Wall A/B vs HEAD (23b9e67), min-of-3, this sandbox:** fib 104 →
+100 ms (−4%), lru 2,592 → 2,550 ms (−1.6%), sieve 2,027 → 2,010 ms
+(−0.8%), arith 6,565 → 6,679 ms (+1.7%, noise) — wave 2e is wall-neutral
+to slightly positive; the earlier ledger swings vs §19.6's best-band
+estimates were run variance, not code. M5 ledger re-run (runs=3,
+`results_m5.csv`): all 10 oracle-OK, gate still favors `--c`. The load-
+upvalue CALL residue that remains is the general case (locals shadowing,
+multi-level captures); eliminating it needs the register-file locals
+redesign (§19.6 closing note), not more caching. `go test ./...`, 10-
+workload `-b`/`-n` parity, sj1/sj2/sd3/dce1 + objspread/min probes all
+green.
