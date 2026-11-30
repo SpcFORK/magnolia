@@ -80,3 +80,21 @@ the ledger ≈ 3.5 min) — run them as background tasks, not inline.
 - `go build` exits 0 on some errors — always grep stderr.
 - Long-running commands must finish inside the tool timeout; use background
   tasks (start_process) for sweeps and ledgers.
+
+## 6. Goose (cross-language competitor) — optional column
+
+The TODO-04 matrix (`bench/todo04/run_bench.py`) includes a goose column
+(`GOOSE_BIN`, default `/tmp/ref/goose/build/goose`). Building the compiler:
+
+```bash
+git clone --depth 1 https://github.com/aardappel/goose.git /tmp/ref/goose
+pip install --break-system-packages cmake     # cmake is not preinstalled
+cd /tmp/ref/goose && cmake -B build -DCMAKE_BUILD_TYPE=Release \
+  && cmake --build build -j2                  # ~4 min on 2 cores
+```
+
+Ports live in `bench/todo04/goose/*.goose` (checksum-verified against the
+oak workloads). Notes: recursive fns must be declared `recursive fn`;
+prefer flat main-local code + `&` ref params over nested fns; `%` is
+Euclidean; the runner reads a `// REPS=N` comment from each source for
+per-rep normalization.

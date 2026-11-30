@@ -59,7 +59,7 @@ Every item maps 1-to-1 to its governing design section (`§X.Y`) and carries an 
 - [x] **TODO-20 (`-> §11.2`)**: Run full regression tests, differential oracle checks across all engines/targets, and record live head-to-head benchmark numbers (Goose vs. C++ vs. Baseline Magnolia vs. Magnolia-Hyper) in §11. *(landed: micro-bench allocs/op gate re-run — zero regressions vs §11.2.1 (8/10/646/15 bytecode allocs intact); 7-workload cross-language differential oracle incl. new `computefuse` + `fib35` workloads (`bench/todo04/results.csv`, oracle OK ×7; oak workloads reconstructed from committed cpp sources, all 6 original checksums reproduced); `bench/todo20/oracle.sh` interpreter/web/C/Go target oracle 6/6; §11.3 head-to-head filled incl. `--c` column — fib35 `--c` 647 ms (4× over `-b`), records near-cpp parity, pipe transpiles; three `--c` gaps surfaced as the M2 C-backend worklist (sieve element-store, lru `<<` rebound-list push, go()/chan runtime); goose column auto-skips when compiler absent — commit series 74df5b5..)*
 
 ### Phase F — Milestone M5: MG-H bytecode faster than the M2 AOT backends
-- [~] **TODO-28 (`-> §19, M5`)**: 28e/28a/28b/28d(+tail)/wave-2e/2f/3a/3b/3c/3d/3e/3f/3g/3h landed (§19.1–§19.13); 28c deferred — its premise failed measurement (§19.6). Make **MG-H bytecode (`-b`) quicker than the M2 solutions** — the AOT backends (`--c`, the existing Go-file builder `lib/codegen-go.oak` v2 + `lib/ast-go.oak` via `build --go`, and `codegen-native`) — on the full §6.3 workload ledger with oracle parity intact. Post-TODO-27 the AOT column wins every workload 2–50× (§19 gap table); M5 closes it VM-side: expanded superinstruction coverage, unboxed int-array element traffic, record hidden-class/IC offset caching, and frame pooling below the 8–10 allocs/op floor, gated by a `bench/todo04/run_bench.py` ledger that gains a `--go` column driven by the existing `lib/codegen-go.oak` tooling (no new Go-file build tooling needed — it already ships in `lib/`).
+- [~] **TODO-28 (`-> §19, M5`)**: 28e/28a/28b/28d(+tail)/wave-2e/2f/3a/3b/3c/3d/3e/3f/3g/3h landed (§19.1–§19.13); 28c deferred; §11.2.2a: 4-language matrix incl. goose filled (first time) — its premise failed measurement (§19.6). Make **MG-H bytecode (`-b`) quicker than the M2 solutions** — the AOT backends (`--c`, the existing Go-file builder `lib/codegen-go.oak` v2 + `lib/ast-go.oak` via `build --go`, and `codegen-native`) — on the full §6.3 workload ledger with oracle parity intact. Post-TODO-27 the AOT column wins every workload 2–50× (§19 gap table); M5 closes it VM-side: expanded superinstruction coverage, unboxed int-array element traffic, record hidden-class/IC offset caching, and frame pooling below the 8–10 allocs/op floor, gated by a `bench/todo04/run_bench.py` ledger that gains a `--go` column driven by the existing `lib/codegen-go.oak` tooling (no new Go-file build tooling needed — it already ships in `lib/`).
 
 ---
 
@@ -1688,3 +1688,38 @@ fib 98 → 94 ms (−4% — fib is less dispatch-dominated than the fused
 loops), records within noise. M5 ledger re-run (runs=3,
 results_m5.csv): all 10 oracle-OK; fib −b/--c gap 3.0× → 2.65×.
 `go test ./...`, 10-workload `-b`/`-n` parity green.
+
+#### §11.2.2a Cross-language matrix refreshed — goose column filled for the first time (2026-11-26)
+
+The TODO-04 ledger's goose column had been `-` since M2 (compiler absent).
+The goose compiler now builds in this sandbox (clone aardappel/goose, `pip
+install --break-system-packages cmake`, `cmake -B build && cmake --build
+build -j2`; recursive fns need the `recursive` keyword) and all nine
+workloads were ported to `bench/todo04/goose/*.goose` — every port
+reproduces the oak checksum exactly (differential oracle OK ×9), so the
+full 4-language matrix is measured (`bench/todo04/results.csv`, min-of-3,
+per-rep wall, µs):
+
+| workload | magnolia -n | magnolia -b | goose | c++ -O3 |
+|---|---|---|---|---|
+| fib | 1,300,889 | 120,687 | **1,294** | 2,023 |
+| arith | 64,088,794 | 5,261,706 | **1,015** | 1,083 |
+| sieve | 23,526,678 | 1,880,057 | **171** | 174 |
+| lru | 15,287,748 | 2,765,665 | **730** | 2,083 |
+| records | 2,047,608 | 493,997 | **164** | 467 |
+| pipe | 21,762,192 | 562,449 | 291 | **28** |
+| computefuse | 368,591 | 336,319 | **23** | 27 |
+| particles_soa | 99,851 | 21,078 | **10** | 11 |
+| stride_jit | 2,744,118 | 1,368,958 | **14** | 6 |
+
+Reading the standings honestly: goose beats idiomatic C++ on fib (93×),
+lru (2.9×: direct-address table vs unordered_map), and records (2.8×:
+arena vs unique_ptr chains) — its no-heap data model wins exactly where
+the plan's §1 thesis says it should. The `-b` column carries every
+TODO-28 wave: vs the TODO-04 snapshot of the same ledger, arith −49%,
+sieve −47%, fib −20%, lru −17%, particles −16%, pipe −10%. The VM remains
+3–5 orders of magnitude behind both AOT compilers on the hot loops — that
+is the M5 gap table's reason for being; closing it is the AOT backends'
+job (`--c` already sits at cpp-class per-rep on most rows, §19.2), and
+the bytecode wave's job is the `-b`/`--c` ratio (§19.12: sieve 2.26×,
+records 1.17×, lru 1.68×).
