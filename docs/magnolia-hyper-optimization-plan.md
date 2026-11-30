@@ -59,7 +59,7 @@ Every item maps 1-to-1 to its governing design section (`§X.Y`) and carries an 
 - [x] **TODO-20 (`-> §11.2`)**: Run full regression tests, differential oracle checks across all engines/targets, and record live head-to-head benchmark numbers (Goose vs. C++ vs. Baseline Magnolia vs. Magnolia-Hyper) in §11. *(landed: micro-bench allocs/op gate re-run — zero regressions vs §11.2.1 (8/10/646/15 bytecode allocs intact); 7-workload cross-language differential oracle incl. new `computefuse` + `fib35` workloads (`bench/todo04/results.csv`, oracle OK ×7; oak workloads reconstructed from committed cpp sources, all 6 original checksums reproduced); `bench/todo20/oracle.sh` interpreter/web/C/Go target oracle 6/6; §11.3 head-to-head filled incl. `--c` column — fib35 `--c` 647 ms (4× over `-b`), records near-cpp parity, pipe transpiles; three `--c` gaps surfaced as the M2 C-backend worklist (sieve element-store, lru `<<` rebound-list push, go()/chan runtime); goose column auto-skips when compiler absent — commit series 74df5b5..)*
 
 ### Phase F — Milestone M5: MG-H bytecode faster than the M2 AOT backends
-- [~] **TODO-28 (`-> §19, M5`)**: 28e/28a/28b/28d landed (§19.1–§19.5); 28c open. Make **MG-H bytecode (`-b`) quicker than the M2 solutions** — the AOT backends (`--c`, the existing Go-file builder `lib/codegen-go.oak` v2 + `lib/ast-go.oak` via `build --go`, and `codegen-native`) — on the full §6.3 workload ledger with oracle parity intact. Post-TODO-27 the AOT column wins every workload 2–50× (§19 gap table); M5 closes it VM-side: expanded superinstruction coverage, unboxed int-array element traffic, record hidden-class/IC offset caching, and frame pooling below the 8–10 allocs/op floor, gated by a `bench/todo04/run_bench.py` ledger that gains a `--go` column driven by the existing `lib/codegen-go.oak` tooling (no new Go-file build tooling needed — it already ships in `lib/`).
+- [~] **TODO-28 (`-> §19, M5`)**: 28e/28a/28b/28d(+tail) landed (§19.1–§19.6); 28c deferred — its premise failed measurement (§19.6). Make **MG-H bytecode (`-b`) quicker than the M2 solutions** — the AOT backends (`--c`, the existing Go-file builder `lib/codegen-go.oak` v2 + `lib/ast-go.oak` via `build --go`, and `codegen-native`) — on the full §6.3 workload ledger with oracle parity intact. Post-TODO-27 the AOT column wins every workload 2–50× (§19 gap table); M5 closes it VM-side: expanded superinstruction coverage, unboxed int-array element traffic, record hidden-class/IC offset caching, and frame pooling below the 8–10 allocs/op floor, gated by a `bench/todo04/run_bench.py` ledger that gains a `--go` column driven by the existing `lib/codegen-go.oak` tooling (no new Go-file build tooling needed — it already ships in `lib/`).
 
 ---
 
@@ -1376,3 +1376,48 @@ workload), CALL/RETURN frame push/pop themselves, lru's GET_PROP record
 field traffic (TODO-28c), sieve's `DUP;CONST_FALSE;EQ;JUMP_FALSE` fill
 guards (bool literal targets — opEqTrueJump covers only `true`). Next:
 TODO-28c (record shape/IC offset caching) — the last open M5 sub-TODO.
+
+### §19.6 TODO-28d completed — opTailCallSelf; TODO-28c deferred by measurement (2026-11-26)
+
+**opTailCallSelf (opcode 74)** completes the self-recursion wave: the
+profile showed opTailCall still pops a callee that the compiler loads
+through the upvalue scope chain on EVERY tail-recursive iteration — arith
+burned 50.0M LOAD_UPVAL_FAST purely for that. Same fusion qualifier as
+opCallSelf (name/arity/shadowing checks against `fnCtxStack`), same
+no-callee stack layout, and the VM's in-place frame-reuse fast path runs
+unconditionally (the closure identity comes from the current frame; a
+non-reusable frame shape falls back to `callClosureFn`). Merged into the
+TODO-28d commit series — dispatch totals: arith 450.0M → 400.0M (−11.1%),
+sieve 197.7M → 177.9M (−10%), stride_jit 13.7M → 12.7M (−7.4%); wall:
+arith 7,581k → 7,204k µs/rep (**−31% cumulative** vs the §19.2 baseline),
+sieve 2,417k → 2,268k (**−36% cumulative**). Oracle 10/10, `go test ./...`,
+oracle.sh 6/6.
+
+**TODO-28c deferred — the premise did not survive measurement.** The plan
+assumed lru/records are dominated by per-field Go-map traffic. The
+per-opcode counters put record field reads at GET_PROP 4.5% (lru) with
+`opGetPropConst` already direct-indexing the map with no key allocation —
+the real lru residue is LOAD_UPVAL_FAST for NON-self callees (14%), the
+multi-target match-guard POP/DUP/JUMP machinery, and frame push/pop, none
+of which a hidden-class offset cache addresses. A hidden-class layer would
+also require reshaping `ObjectValue` (a `map[string]Value` used across the
+tree-walker, all backends, and FFI bridges) for a ~4% slice — wrong
+risk/reward. Revisit only if a workload emerges whose profile is actually
+field-bound.
+
+**Cumulative -b wall vs the §19.2 baseline (min-of-3, µs/rep, best-band):**
+fib 154.8k → ~108k (**−30%**), fib35 2,567k → ~1,911k (**−26%**), arith
+10,439k → 7,204k (**−31%**), sieve 3,531k → 2,268k (**−36%**), records
+628k → ~460k (**−27%**), pipe 636k → ~578k (−9%), lru 3,443k → ~2,883k
+(−16%), stride_jit 1,476k → ~1,290–1,400k (−7 to −13%), particles_soa
+24.4k → ~23k, computefuse 336k → ~330k.
+
+Remaining measured residue in `-b`: LOAD_UPVAL_FAST for non-self callees
+(5–19% — would need callee-identity caching per call site), the
+multi-target match prologue in lru (POP/DUP/JUMP), CALL/RETURN frame
+machinery in fib35 (HOF-style inlining is the structural fix), and
+particles' GET_PROP chain (§19.4's opGetPropConst already covers the
+constant-key half). M5's gate (`-b` ≤ fastest M2 backend) still favors
+`--c` across the board; closing the remaining 2.5–6× would require
+register-file locals (index-based, no scope chains) — a VM-ABI redesign
+beyond the current wave.

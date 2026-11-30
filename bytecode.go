@@ -163,6 +163,10 @@ const (
 	// frame. Exact-arity, non-rest, non-tail (opTailCall already keeps its
 	// own self fast path).
 	opCallSelf opcode = 73 // u8 arity; args on stack, no callee
+	// opTailCallSelf is the tail counterpart: the frame-reuse fast path of
+	// opTailCall without the callee load (the fn's own name would resolve
+	// as an upvalue before every tail-recursive loop iteration).
+	opTailCallSelf opcode = 74 // u8 arity; args on stack, no callee
 )
 
 var opcodeNames = [...]string{
@@ -196,6 +200,7 @@ var opcodeNames = [...]string{
 	"SET_PROP_STMT",
 	"SET_PROP_CONST_STMT",
 	"CALL_SELF",
+	"TAIL_CALL_SELF",
 }
 
 // ---------------------------------------------------------------------------
@@ -1749,6 +1754,22 @@ func (co *compiler) compileFnCallTail(n fnCallNode, isTail bool) {
 	}
 
 	// Generic function call
+	if n.restArg == nil && isTail && len(co.parentLocals) > 0 {
+		// TODO-28d: tail self-recusion fusion — same qualifier as
+		// opCallSelf; the VM reuses the frame in place without popping a
+		// callee that was only loaded through the scope chain.
+		if id, ok := n.fn.(identifierNode); ok && len(co.fnCtxStack) > 0 {
+			ctx := co.fnCtxStack[len(co.fnCtxStack)-1]
+			if id.payload == ctx.name && ctx.name != "" && len(n.args) == ctx.arity && co.resolveLocal(id.payload) < 0 {
+				for _, arg := range n.args {
+					co.compileNode(arg)
+				}
+				co.emitOp(opTailCallSelf)
+				co.emit(byte(len(n.args) & 0xFF))
+				return
+			}
+		}
+	}
 	co.compileNode(n.fn)
 	for _, arg := range n.args {
 		co.compileNode(arg)
@@ -1946,7 +1967,7 @@ func disassemble(chunk *bytecodeChunk) string {
 			v := int(bc[i+1]) | int(bc[i+2])<<8
 			fmt.Fprintf(&sb, " fn#%d", v)
 			advance = 3
-		case opCall, opTailCall, opCallSpread, opCallSelf:
+		case opCall, opTailCall, opCallSpread, opCallSelf, opTailCallSelf:
 			fmt.Fprintf(&sb, " (%d args)", bc[i+1])
 			advance = 2
 		case opMakeList, opMakeObj:
@@ -3724,6 +3745,58 @@ func (vm *VM) run() (Value, *runtimeError) {
 			default:
 				return nil, vm.vmError(fmt.Sprintf("%s is not a function and cannot be called", callee))
 			}
+
+		case opTailCallSelf:
+			// TODO-28d wave 2d: tail self-call — frame reuse without a
+			// callee on the stack. Same in-place fast path as opTailCall's
+			// self-recursion branch, with the closure identity recovered
+			// from the current frame.
+			arity := int(vm.fetchU8())
+			argBase := vm.sp - arity
+			frame := vm.currentFrame()
+			if frame == nil {
+				return nil, vm.vmError("opTailCallSelf outside a function frame")
+			}
+			fnIdx := frame.fnIdx
+			ft := &vm.chunk.functions[fnIdx]
+			var parentScope *vmScope
+			if frame.scope != nil {
+				parentScope = frame.scope.parent
+			} else {
+				parentScope = frame.parentScope
+			}
+			if len(frame.locals) >= ft.localCount {
+				locals := frame.locals
+				paramCount := ft.arity
+				n := paramCount
+				if arity < n {
+					n = arity
+				}
+				copy(locals[:n], vm.stack[argBase:argBase+n])
+				for i := paramCount; i < ft.localCount; i++ {
+					locals[i] = null
+				}
+				if ft.hasRestArg && paramCount < len(locals) {
+					var restList ListValue
+					if arity > paramCount {
+						restList = ListValue(vm.stack[argBase+paramCount : vm.sp])
+					} else {
+						restList = ListValue{}
+					}
+					locals[paramCount] = &restList
+				}
+				vm.sp = argBase // args consumed; no callee below
+				if frame.scope != nil {
+					frame.scope.values = locals
+					frame.scope.parent = parentScope
+				}
+				vm.pc = ft.offset
+				continue
+			}
+			// Frame too small (rare non-reusable shape): fall back to a
+			// full call — correct, only loses the frame-reuse optimization.
+			vm.callClosureFn(fnIdx, parentScope, arity, 0)
+			continue
 
 		case opTailCall:
 			arity := int(vm.fetchU8())
