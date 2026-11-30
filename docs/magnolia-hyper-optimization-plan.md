@@ -59,7 +59,7 @@ Every item maps 1-to-1 to its governing design section (`§X.Y`) and carries an 
 - [x] **TODO-20 (`-> §11.2`)**: Run full regression tests, differential oracle checks across all engines/targets, and record live head-to-head benchmark numbers (Goose vs. C++ vs. Baseline Magnolia vs. Magnolia-Hyper) in §11. *(landed: micro-bench allocs/op gate re-run — zero regressions vs §11.2.1 (8/10/646/15 bytecode allocs intact); 7-workload cross-language differential oracle incl. new `computefuse` + `fib35` workloads (`bench/todo04/results.csv`, oracle OK ×7; oak workloads reconstructed from committed cpp sources, all 6 original checksums reproduced); `bench/todo20/oracle.sh` interpreter/web/C/Go target oracle 6/6; §11.3 head-to-head filled incl. `--c` column — fib35 `--c` 647 ms (4× over `-b`), records near-cpp parity, pipe transpiles; three `--c` gaps surfaced as the M2 C-backend worklist (sieve element-store, lru `<<` rebound-list push, go()/chan runtime); goose column auto-skips when compiler absent — commit series 74df5b5..)*
 
 ### Phase F — Milestone M5: MG-H bytecode faster than the M2 AOT backends
-- [~] **TODO-28 (`-> §19, M5`)**: 28e/28a/28b/28d(+tail)/wave-2e/2f/3a/3b/3c/3d/3e/3f/3g landed (§19.1–§19.12); 28c deferred — its premise failed measurement (§19.6). Make **MG-H bytecode (`-b`) quicker than the M2 solutions** — the AOT backends (`--c`, the existing Go-file builder `lib/codegen-go.oak` v2 + `lib/ast-go.oak` via `build --go`, and `codegen-native`) — on the full §6.3 workload ledger with oracle parity intact. Post-TODO-27 the AOT column wins every workload 2–50× (§19 gap table); M5 closes it VM-side: expanded superinstruction coverage, unboxed int-array element traffic, record hidden-class/IC offset caching, and frame pooling below the 8–10 allocs/op floor, gated by a `bench/todo04/run_bench.py` ledger that gains a `--go` column driven by the existing `lib/codegen-go.oak` tooling (no new Go-file build tooling needed — it already ships in `lib/`).
+- [~] **TODO-28 (`-> §19, M5`)**: 28e/28a/28b/28d(+tail)/wave-2e/2f/3a/3b/3c/3d/3e/3f/3g/3h landed (§19.1–§19.13); 28c deferred — its premise failed measurement (§19.6). Make **MG-H bytecode (`-b`) quicker than the M2 solutions** — the AOT backends (`--c`, the existing Go-file builder `lib/codegen-go.oak` v2 + `lib/ast-go.oak` via `build --go`, and `codegen-native`) — on the full §6.3 workload ledger with oracle parity intact. Post-TODO-27 the AOT column wins every workload 2–50× (§19 gap table); M5 closes it VM-side: expanded superinstruction coverage, unboxed int-array element traffic, record hidden-class/IC offset caching, and frame pooling below the 8–10 allocs/op floor, gated by a `bench/todo04/run_bench.py` ledger that gains a `--go` column driven by the existing `lib/codegen-go.oak` tooling (no new Go-file build tooling needed — it already ships in `lib/`).
 
 ---
 
@@ -1661,3 +1661,30 @@ all 10 oracle-OK; pipe −b/--c gap 3.4× → **2.64×**. `go test ./...`,
 10-workload `-b`/`-n` parity green. `docs/sandbox-env.md` added this
 commit: the Go-wheel provisioning + CLI/ledger recipe, for agents that
 otherwise conclude the environment "has no Go".
+
+### §19.13 TODO-28d wave 3h landed — non-tail self-call arg elision, opCallSelfElide (2026-11-26)
+
+Measured-first: fib's profile after 3g still showed two
+`SUB_CONST_LOCAL + CALL_SELF` pairs per call — its recursion is the
+naive DOUBLE form `fib(n-1) + fib(n-2)`, which is NOT tail, so wave
+3d/3g's frame-reuse elision never applied; records' `make(d-1)` sites
+were the same shape. Wave 3h generalizes the elision to NON-tail
+self-calls: **opCallSelfElide (85)** `[u8 arity, u8 idMask, u16
+decSlot (0xffff = none), i32 decImm]` (adv 9) — the compiler emits it
+under the exact 3d/3g soundness gate (identity args = bare identifiers
+resolving to their own param slot, ≤1 counter arg `locals[s]±imm`,
+every other arg `isPureCompileNode`-pure, arity ≤ 8) but with the
+non-tail call shape: the callee's fresh frame needs the values, so the
+VM rebuilds the full arg list — identity args copied from the caller's
+locals, the counter computed in-op (int fast path, vmSub fallback) —
+and pushes it before the same callClosureFn the generic opCallSelf
+uses. Replaces the `SUB/ADD_CONST_LOCAL + CALL_SELF` pair 2:1.
+
+**Measured (dispatch, `-b --trace-dispatch`):** fib 8.14M → **6.51M
+(−20%)** (CALL_SELF_ELIDE 1.63M — both recursion sites fused), records
+18.49M → **17.37M (−6.4%)**; arith/sieve unchanged (their self-calls
+were already tail-STEP'd). **Wall A/B vs HEAD (8d52583), min-of-3:**
+fib 98 → 94 ms (−4% — fib is less dispatch-dominated than the fused
+loops), records within noise. M5 ledger re-run (runs=3,
+results_m5.csv): all 10 oracle-OK; fib −b/--c gap 3.0× → 2.65×.
+`go test ./...`, 10-workload `-b`/`-n` parity green.

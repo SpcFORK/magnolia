@@ -191,6 +191,7 @@ const (
 	opModConstLocal    opcode = 82 // u16 slot, i32 imm → push locals[slot] %% imm
 	opAddTOSConst      opcode = 83 // i32 imm → pop TOS, push TOS + imm
 	opTailCallSelfStep opcode = 84 // u8 arity, u8 idMask, u16 decSlot, i32 decImm; arg[decSlot] = locals[decSlot]-decImm computed in-op
+	opCallSelfElide    opcode = 85 // u8 arity, u8 idMask, u16 decSlot(0xffff=none), i32 decImm; NON-tail: elided args copied from caller locals in-op
 )
 
 var opcodeNames = [...]string{
@@ -235,6 +236,7 @@ var opcodeNames = [...]string{
 	"MOD_CONST_LOCAL",
 	"ADD_TOS_CONST",
 	"TAIL_CALL_SELF_STEP",
+	"CALL_SELF_ELIDE",
 }
 
 // ---------------------------------------------------------------------------
@@ -2109,23 +2111,46 @@ func (co *compiler) compileFnCallTail(n fnCallNode, isTail bool) {
 						othersPure = false
 					}
 				}
-				if isTail && len(co.parentLocals) > 0 && len(n.args) <= 8 && (mask != 0 || decSlot >= 0) && othersPure {
+				if len(co.parentLocals) > 0 && len(n.args) <= 8 && (mask != 0 || decSlot >= 0) && othersPure {
 					for ai, arg := range n.args {
 						if mask&(1<<uint(ai)) != 0 || ai == decSlot {
 							continue
 						}
 						co.compileNode(arg)
 					}
-					if decSlot >= 0 {
-						co.emitOp(opTailCallSelfStep)
-						co.emit(byte(len(n.args) & 0xFF))
-						co.emit(byte(mask))
-						co.emitU16(decSlot)
-						co.emitI32(int(decImm))
+					if isTail {
+						// Frame-reuse variants: elided args are already in the
+						// frame's locals; the copy skips them.
+						if decSlot >= 0 {
+							co.emitOp(opTailCallSelfStep)
+							co.emit(byte(len(n.args) & 0xFF))
+							co.emit(byte(mask))
+							co.emitU16(decSlot)
+							co.emitI32(int(decImm))
+						} else {
+							co.emitOp(opTailCallSelfInplace)
+							co.emit(byte(len(n.args) & 0xFF))
+							co.emit(byte(mask))
+						}
 					} else {
-						co.emitOp(opTailCallSelfInplace)
+						// TODO-28d wave 3h: NON-tail self-call with elided
+						// args — the callee's fresh frame needs the values,
+						// so the VM rebuilds the full arg list from the
+						// caller's locals (identity args) and the in-op
+						// counter computation, without LOAD_LOCAL/
+						// ADD_CONST_LOCAL dispatches. Old order is preserved:
+						// all other args proved pure, so nothing could
+						// observe a locals rebound between positions.
+						co.emitOp(opCallSelfElide)
 						co.emit(byte(len(n.args) & 0xFF))
 						co.emit(byte(mask))
+						if decSlot >= 0 {
+							co.emitU16(decSlot)
+							co.emitI32(int(decImm))
+						} else {
+							co.emitU16(0xFFFF)
+							co.emitI32(0)
+						}
 					}
 					return
 				}
@@ -2410,6 +2435,9 @@ func disassemble(chunk *bytecodeChunk) string {
 			fmt.Fprintf(&sb, " TOS+%d", imm)
 			advance = 5
 		case opTailCallSelfStep:
+			fmt.Fprintf(&sb, " arity=%d mask=%#02x dec@%d imm=%d", bc[i+1], bc[i+2], int(bc[i+3])|int(bc[i+4])<<8, int32(uint32(bc[i+5])|uint32(bc[i+6])<<8|uint32(bc[i+7])<<16|uint32(bc[i+8])<<24))
+			advance = 9
+		case opCallSelfElide:
 			fmt.Fprintf(&sb, " arity=%d mask=%#02x dec@%d imm=%d", bc[i+1], bc[i+2], int(bc[i+3])|int(bc[i+4])<<8, int32(uint32(bc[i+5])|uint32(bc[i+6])<<8|uint32(bc[i+7])<<16|uint32(bc[i+8])<<24))
 			advance = 9
 		case opEqLocalConstJumpTrue:
@@ -4131,6 +4159,63 @@ func (vm *VM) run() (Value, *runtimeError) {
 				// Unreachable via the compiler (the fusion requires an
 				// enclosing function); keep a hard stop for safety.
 				return nil, vm.vmError("opCallSelf outside a function frame")
+			}
+			var parentScope *vmScope
+			if frame.scope != nil {
+				parentScope = frame.scope.parent
+			} else {
+				parentScope = frame.parentScope
+			}
+			vm.callClosureFn(frame.fnIdx, parentScope, arity, 0)
+			continue
+
+		case opCallSelfElide:
+			// TODO-28d wave 3h: non-tail self-call with elided args. The
+			// stack holds the pushed (non-elided) args in arg order; the
+			// VM rebuilds the full arg list — identity args copied from the
+			// caller's locals, the counter arg computed as
+			// locals[decSlot]-decImm (int fast path, vmSub fallback) — and
+			// pushes it before the full call. Same closure identity as
+			// opCallSelf.
+			arity := int(vm.fetchU8())
+			mask := int(vm.fetchU8())
+			decSlot := int(vm.fetchU16())
+			decImm := vm.fetchI32()
+			frame := vm.currentFrame()
+			if frame == nil {
+				return nil, vm.vmError("opCallSelfElide outside a function frame")
+			}
+			fl := frame.locals
+			pushedCount := 0
+			for i := 0; i < arity; i++ {
+				if mask&(1<<uint(i)) == 0 && i != decSlot {
+					pushedCount++
+				}
+			}
+			j := vm.sp - pushedCount
+			args := make([]Value, 0, arity)
+			for i := 0; i < arity; i++ {
+				var av Value = null
+				if i < len(fl) {
+					av = fl[i]
+				}
+				switch {
+				case mask&(1<<uint(i)) != 0:
+					args = append(args, av)
+				case i == decSlot:
+					if di, okInt := av.(IntValue); okInt {
+						args = append(args, makeIntValue(int64(di-IntValue(decImm))))
+					} else {
+						args = append(args, vmSub(av, makeIntValue(int64(decImm))))
+					}
+				default:
+					args = append(args, vm.stack[j])
+					j++
+				}
+			}
+			vm.sp -= pushedCount
+			for _, a := range args {
+				vm.push(a)
 			}
 			var parentScope *vmScope
 			if frame.scope != nil {
