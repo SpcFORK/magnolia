@@ -944,6 +944,10 @@ fn renderCBundle(bundleNode) {
 		curModule: ''
 		entryModule: ?
 		intCtx: { mod: '', selfKey: '', selfTok: false, rt: {}, pt: {}, env: {} }
+		rawFns: {}
+		rawOK: {}
+		rawTexts: {}
+		lastTailOK: true
 		exportAdapters: []
 		fnVals: {}
 		hoisted: []
@@ -3354,8 +3358,14 @@ fn renderCBundle(bundleNode) {
 						// directly (no boxed temp, no struct copy)
 						rawv := cIntIv(node, env)
 						if rawv = '' {
-							true -> out.(len(out)) <- 'return (' + cStmt(node, env, out) + ');'
-							_ -> out.(len(out)) <- 'return (mg_mkint(' + rawv + '));'
+							true -> if env.('@rawfn') {
+								true -> out.(len(out)) <- 'return (' + cStmt(node, env, out) + ').u.i;'
+								_ -> out.(len(out)) <- 'return (' + cStmt(node, env, out) + ');'
+							}
+							_ -> if env.('@rawfn') {
+								true -> out.(len(out)) <- 'return (' + rawv + ');'
+								_ -> out.(len(out)) <- 'return (mg_mkint(' + rawv + '));'
+							}
 						}
 						true
 					}
@@ -3387,8 +3397,14 @@ fn renderCBundle(bundleNode) {
 				// wave C2: tail-return raw fast path (see above)
 				rawv := cIntIv(node, env)
 				if rawv = '' {
-					true -> out.(len(out)) <- 'return (' + cStmt(node, env, out) + ');'
-					_ -> out.(len(out)) <- 'return (mg_mkint(' + rawv + '));'
+					true -> if env.('@rawfn') {
+						true -> out.(len(out)) <- 'return (' + cStmt(node, env, out) + ').u.i;'
+						_ -> out.(len(out)) <- 'return (' + cStmt(node, env, out) + ');'
+					}
+					_ -> if env.('@rawfn') {
+						true -> out.(len(out)) <- 'return (' + rawv + ');'
+						_ -> out.(len(out)) <- 'return (mg_mkint(' + rawv + '));'
+					}
 				}
 				true
 			}
@@ -3524,6 +3540,7 @@ fn renderCBundle(bundleNode) {
 		scratch := []
 		stmts := []
 		tailOK := cTailB(tailName, params, body, env, stmts, 0, looseSelf)
+		st.lastTailOK <- tailOK
 		if tailOK = false {
 			true -> {
 				st.hoisted <- []
@@ -3656,6 +3673,13 @@ fn renderCBundle(bundleNode) {
 		} + 'mg_mkint(' + raws.(i) + ')')
 		_ -> acc
 	}
+	fn cIntJoinBare(raws, i, acc) if i < len(raws) {
+		true -> cIntJoinBare(raws, i + 1, acc + if i {
+			0 -> ''
+			_ -> ', '
+		} + raws.(i))
+		_ -> acc
+	}
 	fn cIntCall(node, iv) {
 		if iv {
 			? -> ''
@@ -3701,17 +3725,22 @@ fn renderCBundle(bundleNode) {
 														_ -> ictx.rt.(rkey) = 1
 													}
 													if ptok.(0) & rtok {
-														true -> {
-															raws := []
-															allok := [true]
-															cIntCallArgs(node, iv, raws, allok, 0)
-															if allok.(0) {
-																true -> '__mg_' + cIdent(rkey) + '_bx(' + cIntJoinArgs(raws, 0, '') + ').u.i'
-																_ -> ''
-															}
-														}
-														_ -> ''
-													}
+	true -> {
+		raws := []
+		allok := [true]
+		cIntCallArgs(node, iv, raws, allok, 0)
+		if allok.(0) {
+			true -> if st.rawOK.(rkey) {
+				// wave C3: callee has a raw variant — plain int64
+				// args, int64 return, zero boxing at the boundary
+				? -> '__mg_' + cIdent(rkey) + '_bx(' + cIntJoinArgs(raws, 0, '') + ').u.i'
+				_ -> '__mg_' + cIdent(rkey) + '_raw(' + cIntJoinBare(raws, 0, '') + ')'
+			}
+			_ -> ''
+		}
+	}
+	_ -> ''
+}
 												}
 											}
 										}
@@ -4603,6 +4632,62 @@ fn renderCBundle(bundleNode) {
 		[fnDecl, cBoxedBody(key, params, node.body, {}, '', rsig), '}'] |> str.join('\n')
 	}
 
+	// wave C3: raw-signature variant — int64 params / int64 return for fns
+	// whose params are ALL fixpoint-proven int and whose returns are
+	// proven int. The body reuses the boxed codegen verbatim (sound by
+	// construction): boxed param vars are seeded from the int64 C params,
+	// shadows come up already synced, and the @rawfn env flag shapes tail
+	// returns (return rawint / return (<boxed>).u.i). Call sites in int
+	// contexts (cIntCall) prefer this variant — zero boxing at the call
+	// boundary. Rendered in a pre-pass; tail-lowering failures drop the
+	// variant (callers re-render with the boxed shape).
+	fn emitRawVariant(key) {
+		node := st.fns.(key)
+		prevMod := st.curModule
+		if st.modOf.(key) {
+			? -> ?
+			_ -> st.curModule <- st.modOf.(key)
+		}
+		params := if node.args {
+			? -> []
+			_ -> node.args
+		}
+		sig := 'static int64_t __mg_' + cIdent(key) + '_raw(' + rawParamList(params, 0, '') + ') {'
+		seeds := []
+		fn rseed(i) if i < len(params) {
+			true -> {
+				seeds.(len(seeds)) <- 'mg_val_t __mg_v_' + cIdent(params.(i)) + '; __mg_v_' + cIdent(params.(i)) + '.tag = MG_INT; __mg_v_' + cIdent(params.(i)) + '.u.i = __mgpi_' + cIdent(params.(i)) + ';'
+				rseed(i + 1)
+			}
+			_ -> ?
+		}
+		rseed(0)
+		body := cBoxedBody(key, params, node.body, { '@rawfn': true }, '', '')
+		st.curModule <- prevMod
+		lines := [sig]
+		fn rc(i) if i < len(seeds) {
+			true -> {
+				lines.(len(lines)) <- seeds.(i)
+				rc(i + 1)
+			}
+			_ -> ?
+		}
+		rc(0)
+		lines.(len(lines)) <- body
+		lines.(len(lines)) <- '}'
+		lines |> str.join('\n')
+	}
+
+	fn rawParamList(params, i, acc) if i < len(params) {
+		true -> rawParamList(params, i + 1, acc + if i {
+			0 -> ''
+			_ -> ', '
+		} + 'int64_t __mgpi_' + cIdent(params.(i)))
+		_ -> if acc = '' {
+			true -> 'void'
+			_ -> acc
+		}
+	}
 	fn declParams(n) if n {
 		0 -> 'void'
 		_ -> {
@@ -5193,6 +5278,89 @@ fn renderCBundle(bundleNode) {
 	}
 	ensureAll(0)
 
+	// wave C3 pre-pass: decide + render raw variants before protos so the
+	// proto list and all call-site shapes agree. Optimistic marking lets
+	// self/mutual recursion render raw; a body that fails tail lowering
+	// drops its variant and every candidate re-renders (structure alone
+	// decides tailOK, so this converges in <= 3 rounds).
+	fn rawCand(k) {
+		node := st.fns.(k)
+		if node {
+			? -> false
+			_ -> if node.restArg != '' {
+				true -> false
+				_ -> {
+					params := if node.args {
+						? -> []
+						_ -> node.args
+					}
+					ptflags := if st.intPT.(k) {
+						? -> []
+						_ -> st.intPT.(k)
+					}
+					ptok := [len(params) > 0]
+					cPtScan(ptflags, params, ptok, 0)
+					if ptok.(0) {
+						? -> false
+						_ -> if st.intRT.(k) {
+							? -> false
+							_ -> st.intRT.(k) = 1
+						}
+					}
+				}
+			}
+		}
+	}
+	fn rawPass(pi) if pi < 3 {
+		true -> {
+			retried := [false]
+			fn rp1(i) if i < len(st.boxedOrder) {
+				true -> {
+					k2 := st.boxedOrder.(i)
+					if rawCand(k2) {
+						true -> if st.rawOK.(k2) {
+							? -> {
+								st.rawOK.(k2) <- true
+								st.rawTexts.(k2) <- emitRawVariant(k2)
+								if st.lastTailOK {
+									true -> ?
+									_ -> {
+										st.rawOK.(k2) <- false
+										st.rawTexts.(k2) <- ''
+										retried.(0) <- true
+									}
+								}
+							}
+							// already OK from a previous round: re-render so
+							// dropped callees downgrade call shapes
+							_ -> {
+								st.rawTexts.(k2) <- emitRawVariant(k2)
+								if st.lastTailOK {
+									true -> ?
+									_ -> {
+										st.rawOK.(k2) <- false
+										st.rawTexts.(k2) <- ''
+										retried.(0) <- true
+									}
+								}
+							}
+						}
+						_ -> ?
+					}
+					rp1(i + 1)
+				}
+				_ -> ?
+			}
+			rp1(0)
+			if retried.(0) {
+				true -> rawPass(pi + 1)
+				_ -> ?
+			}
+		}
+		_ -> ?
+	}
+	rawPass(0)
+
 	protos := []
 	fn mkProto(i) if i < len(st.boxedOrder) {
 		true -> {
@@ -5207,6 +5375,17 @@ fn renderCBundle(bundleNode) {
 				_ -> 1
 			}
 			protos.(len(protos)) <- 'static mg_val_t __mg_' + cIdent(nm) + '_bx(' + declParams(nargs + nrs) + ');'
+			if st.rawOK.(nm) {
+				? -> ?
+				_ -> {
+					rnode := st.fns.(nm)
+					rparams := if rnode.args {
+						? -> []
+						_ -> rnode.args
+					}
+					protos.(len(protos)) <- 'static int64_t __mg_' + cIdent(nm) + '_raw(' + rawParamList(rparams, 0, '') + ');'
+				}
+			}
 			mkProto(i + 1)
 		}
 		_ -> ?
@@ -5214,7 +5393,10 @@ fn renderCBundle(bundleNode) {
 	mkProto(0)
 
 	fn emitBoxedAll(i, acc) if i < len(st.boxedOrder) {
-		true -> emitBoxedAll(i + 1, acc + emitBoxed(st.boxedOrder.(i)) + '\n\n')
+		true -> emitBoxedAll(i + 1, acc + emitBoxed(st.boxedOrder.(i)) + if st.rawOK.(st.boxedOrder.(i)) {
+			? -> '\n\n'
+			_ -> '\n\n' + st.rawTexts.(st.boxedOrder.(i)) + '\n\n'
+		})
 		_ -> acc
 	}
 
