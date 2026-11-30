@@ -59,7 +59,7 @@ Every item maps 1-to-1 to its governing design section (`§X.Y`) and carries an 
 - [x] **TODO-20 (`-> §11.2`)**: Run full regression tests, differential oracle checks across all engines/targets, and record live head-to-head benchmark numbers (Goose vs. C++ vs. Baseline Magnolia vs. Magnolia-Hyper) in §11. *(landed: micro-bench allocs/op gate re-run — zero regressions vs §11.2.1 (8/10/646/15 bytecode allocs intact); 7-workload cross-language differential oracle incl. new `computefuse` + `fib35` workloads (`bench/todo04/results.csv`, oracle OK ×7; oak workloads reconstructed from committed cpp sources, all 6 original checksums reproduced); `bench/todo20/oracle.sh` interpreter/web/C/Go target oracle 6/6; §11.3 head-to-head filled incl. `--c` column — fib35 `--c` 647 ms (4× over `-b`), records near-cpp parity, pipe transpiles; three `--c` gaps surfaced as the M2 C-backend worklist (sieve element-store, lru `<<` rebound-list push, go()/chan runtime); goose column auto-skips when compiler absent — commit series 74df5b5..)*
 
 ### Phase F — Milestone M5: MG-H bytecode faster than the M2 AOT backends
-- [~] **TODO-28 (`-> §19, M5`)**: 28e/28a/28b/28d(+tail)/wave-2e/2f landed (§19.1–§19.8); 28c deferred — its premise failed measurement (§19.6). Make **MG-H bytecode (`-b`) quicker than the M2 solutions** — the AOT backends (`--c`, the existing Go-file builder `lib/codegen-go.oak` v2 + `lib/ast-go.oak` via `build --go`, and `codegen-native`) — on the full §6.3 workload ledger with oracle parity intact. Post-TODO-27 the AOT column wins every workload 2–50× (§19 gap table); M5 closes it VM-side: expanded superinstruction coverage, unboxed int-array element traffic, record hidden-class/IC offset caching, and frame pooling below the 8–10 allocs/op floor, gated by a `bench/todo04/run_bench.py` ledger that gains a `--go` column driven by the existing `lib/codegen-go.oak` tooling (no new Go-file build tooling needed — it already ships in `lib/`).
+- [~] **TODO-28 (`-> §19, M5`)**: 28e/28a/28b/28d(+tail)/wave-2e/2f/3a/3b landed (§19.1–§19.9); 28c deferred — its premise failed measurement (§19.6). Make **MG-H bytecode (`-b`) quicker than the M2 solutions** — the AOT backends (`--c`, the existing Go-file builder `lib/codegen-go.oak` v2 + `lib/ast-go.oak` via `build --go`, and `codegen-native`) — on the full §6.3 workload ledger with oracle parity intact. Post-TODO-27 the AOT column wins every workload 2–50× (§19 gap table); M5 closes it VM-side: expanded superinstruction coverage, unboxed int-array element traffic, record hidden-class/IC offset caching, and frame pooling below the 8–10 allocs/op floor, gated by a `bench/todo04/run_bench.py` ledger that gains a `--go` column driven by the existing `lib/codegen-go.oak` tooling (no new Go-file build tooling needed — it already ships in `lib/`).
 
 ---
 
@@ -1510,3 +1510,43 @@ gate; remaining records profile is the CALL_SELF/RETURN/LOAD_LOCAL/JUMP
 call-return quartet (44%) — the HOF/inlining structural fix, not more
 superinstructions. `go test ./...`, 10-workload `-b`/`-n` parity, all
 probes green.
+
+### §19.9 TODO-28d waves 3a+3b landed — jump-to-next elision + tail-loop arg data-plane fusions (2026-11-26)
+
+Measured-first: after wave 2f the top residues were the match/if
+trailing JUMP (records 11%, lru 8.7% of dispatch) and tail-loop ARG
+RE-MATERIALIZATION — every tail-recursive iteration re-pushes args the
+frame-reuse path then copies back into the same locals (arith: 50M
+LOAD_LOCAL + 50M MUL_CONST_LOCAL + 50M CONST_INT + 50M MOD + 50M ADD +
+50M SUB_CONST_LOCAL for `go(i-1, acc + (i*3) % 1000007)` = 87.5% of the
+workload's dispatch; sieve: 53.3M LOAD_LOCAL at 30%).
+
+**Wave 3a — elide the last group's end-jump** (no new opcode): in
+`compileIfTail` the final group's trailing `opJump` is a jump-to-next
+when the group terminates in a wildcard (no parity pops follow it);
+eliding it removes one dispatch per match evaluation. records 20.17M →
+19.61M (−2.8%), lru 185.34M → 180.55M (−2.6%). fib35's JUMP (9.1%) is
+NOT elidable — it is the between-arms jump of the fused
+`opLtLocalJumpTrue` layout, not a trailing jump.
+
+**Wave 3b — two data-plane fusions for the arg-update expressions**
+(opcodes 77/78): `opMulModConstLocal` `[u16 slot, i32 mulK, i32 modK]`
+(adv 11) pushes `(locals[slot]*mulK)%modK` — the mod-loop idiom
+MUL_CONST_LOCAL;CONST_INT;MOD (3 dispatches) in one op, identical
+overflow semantics by construction; `opAddLocalTOS` `[u16 slot]` (adv 3)
+pushes `locals[slot] + pop()` — the accumulator update `acc + (...)`
+LOAD_LOCAL;ADD (2 dispatches) in one op, left-operand order preserved
+(non-commutative string concat safe), int/string fast paths + vmAdd
+fallback identical to opAdd. arith 400.0M → **250.0M (−37.5%)** — per
+`go` iteration: guard + MUL_MOD_CONST_LOCAL + ADD_LOCAL_TOS +
+SUB_CONST_LOCAL + TAIL_CALL_SELF = 5 dispatches (was 8). sieve 177.9M →
+168.25M (−5.4%, `k + j` arg updates), records/lru small.
+
+**Wall A/B vs HEAD (8f4c618), min-of-3, same-session paired runs:**
+arith 7,523 → 4,733 ms (**−37%** — the workload is dispatch-bound, wall
+tracks dispatch 1:1), sieve 2,265 → 2,091 ms (−7.7%), lru 2,803 →
+2,735 ms (−2.4%), records 497 → 450 ms (−9.5%; its honest metric is the
+−2.8% dispatch — the wall min-of-3 spread exceeds it on this noisy
+box). M5 ledger re-run (runs=3, `results_m5.csv`): all 10 oracle-OK;
+arith −b/--c gap 5.27× → **4.08×**. `go test ./...`, 10-workload
+`-b`/`-n` parity, probes green.

@@ -177,8 +177,11 @@ const (
 	// construction) the call proceeds callee-less like opCallSelf. On miss
 	// the value resolves through the scope chain, arms the cache, and
 	// calls through the generic path if it is not a closure.
-	opCallKnown opcode = 75 // u16 depth, u16 uslot, u16 nameIdx, u16 siteIdx, u8 arity; args on stack, no callee
+	opCallKnown     opcode = 75 // u16 depth, u16 uslot, u16 nameIdx, u16 siteIdx, u8 arity; args on stack, no callee
 	opTailCallKnown opcode = 76 // same operands; frame-reuse tail variant
+	// TODO-28d wave 3b: data-plane fusions for tail-loop arg updates.
+	opMulModConstLocal opcode = 77 // u16 slot, i32 mulK, i32 modK → push (locals[slot]*mulK)%modK
+	opAddLocalTOS      opcode = 78 // u16 slot → push locals[slot] + pop()
 )
 
 var opcodeNames = [...]string{
@@ -215,6 +218,8 @@ var opcodeNames = [...]string{
 	"TAIL_CALL_SELF",
 	"CALL_KNOWN",
 	"TAIL_CALL_KNOWN",
+	"MUL_MOD_CONST_LOCAL",
+	"ADD_LOCAL_TOS",
 }
 
 // ---------------------------------------------------------------------------
@@ -548,7 +553,7 @@ type compiler struct {
 	// skips the value push (and the loop skips the POP). compileNodeTail
 	// clears the flag on entry so only the DIRECT statement node opts in —
 	// nested expressions (call args, conditions, if-arm values) always push.
-	stmtFlag   bool
+	stmtFlag    bool
 	stmtNoValue bool
 	// TODO-28d: enclosing function identity (name + arity) for the
 	// opCallSelf self-recursion fusion; pushed/popped by emitFunctionBody.
@@ -566,7 +571,7 @@ type compiler struct {
 	mutatedNames map[string]bool
 	// defCount counts fn definitions per name; the SECOND definition of a
 	// name rebinds its slot and disqualifies it from opCallKnown.
-	defCount map[string]int
+	defCount     map[string]int
 	sourceMap    []sourceMapEntry
 	fnScopeFlags []bool // per-function: body contains an inner fnNode (needsHeapScope)
 }
@@ -926,6 +931,26 @@ func (co *compiler) compileNodeTail(node astNode, isTail bool) {
 		// dispatches) fuse into one op. Out-of-i32 immediates and non-local
 		// lefts stay on the generic path.
 		if co.parentLocals != nil {
+			// TODO-28d wave 3b: `(local * mulK) % modK` — the mod-loop idiom
+			// (arith). MUL_CONST_LOCAL;CONST_INT;MOD (3 dispatches) fuse into
+			// one op. Same overflow semantics as the two-step path.
+			if n.op == modulus {
+				if mul, ok2 := n.left.(binaryNode); ok2 && mul.op == times {
+					if mid, ok3 := mul.left.(identifierNode); ok3 {
+						if mslot := co.resolveLocal(mid.payload); mslot >= 0 {
+							if mk, ok4 := mul.right.(intNode); ok4 && mk.payload >= math.MinInt32 && mk.payload <= math.MaxInt32 {
+								if dk, ok5 := n.right.(intNode); ok5 && dk.payload >= math.MinInt32 && dk.payload <= math.MaxInt32 && dk.payload != 0 {
+									co.emitOp(opMulModConstLocal)
+									co.emitU16(mslot)
+									co.emitI32(int(mk.payload))
+									co.emitI32(int(dk.payload))
+									return
+								}
+							}
+						}
+					}
+				}
+			}
 			if id, ok := n.left.(identifierNode); ok {
 				if slot := co.resolveLocal(id.payload); slot >= 0 {
 					if lit, ok2 := n.right.(intNode); ok2 && lit.payload >= math.MinInt32 && lit.payload <= math.MaxInt32 {
@@ -947,6 +972,15 @@ func (co *compiler) compileNodeTail(node astNode, isTail bool) {
 							co.emitI32(int(lit.payload))
 							return
 						}
+					}
+					// TODO-28d wave 3b: `local + expr` accumulator (the tail-loop
+					// `acc + (...)` update) — compile the right side, then fuse the
+					// LOAD_LOCAL left operand into the ADD: 2 dispatches → 1.
+					if n.op == plus {
+						co.compileNode(n.right)
+						co.emitOp(opAddLocalTOS)
+						co.emitU16(slot)
+						return
 					}
 				}
 			}
@@ -1263,7 +1297,7 @@ func (co *compiler) compileIfTail(n ifExprNode, isTail bool) {
 		})
 	}
 
-	for _, g := range groups {
+	for gi, g := range groups {
 		var groupSkips []int
 		if g.hasWildcard {
 			// Default/wildcard branch: pop condition, execute body
@@ -1320,9 +1354,14 @@ func (co *compiler) compileIfTail(n ifExprNode, isTail bool) {
 			}
 			co.compileNodeTail(g.body, isTail)
 		}
-		co.emitOp(opJump)
-		endJumps = append(endJumps, co.offset())
-		co.emitI32(0)
+		// TODO-28d wave 3a: the LAST group's end-jump is a jump-to-next
+		// when the group terminates in a wildcard (no parity pops follow
+		// it) — eliding it removes one dispatch per match evaluation.
+		if !(gi == len(groups)-1 && g.hasWildcard) {
+			co.emitOp(opJump)
+			endJumps = append(endJumps, co.offset())
+			co.emitI32(0)
+		}
 		// Non-matching targets skip past this group's shared body and the
 		// group's end-jump; that position is only known now, after the body
 		// has been emitted.
@@ -2064,6 +2103,16 @@ func disassemble(chunk *bytecodeChunk) string {
 			imm := int32(uint32(bc[i+1]) | uint32(bc[i+2])<<8 | uint32(bc[i+3])<<16 | uint32(bc[i+4])<<24)
 			fmt.Fprintf(&sb, " %% %d", imm)
 			advance = 5
+		case opMulModConstLocal:
+			sl := int(bc[i+1]) | int(bc[i+2])<<8
+			mk := int32(uint32(bc[i+3]) | uint32(bc[i+4])<<8 | uint32(bc[i+5])<<16 | uint32(bc[i+6])<<24)
+			dk := int32(uint32(bc[i+7]) | uint32(bc[i+8])<<8 | uint32(bc[i+9])<<16 | uint32(bc[i+10])<<24)
+			fmt.Fprintf(&sb, " @%d *%d %% %d", sl, mk, dk)
+			advance = 11
+		case opAddLocalTOS:
+			sl := int(bc[i+1]) | int(bc[i+2])<<8
+			fmt.Fprintf(&sb, " @%d +TOS", sl)
+			advance = 3
 		case opEqLocalConstJumpTrue:
 			sl := int(bc[i+1]) | int(bc[i+2])<<8
 			imm := int32(uint32(bc[i+3]) | uint32(bc[i+4])<<8 | uint32(bc[i+5])<<16 | uint32(bc[i+6])<<24)
@@ -2136,11 +2185,11 @@ type closureVal struct {
 
 // callFrame represents a single function call on the call stack.
 type callFrame struct {
-	returnPC int     // where to resume after RETURN
-	baseSlot int     // base index on value stack for this frame's locals
-	fnIdx    int     // function template index (-1 for top-level)
-	locals   []Value // local variable slots
-	scope    *vmScope
+	returnPC  int     // where to resume after RETURN
+	baseSlot  int     // base index on value stack for this frame's locals
+	fnIdx     int     // function template index (-1 for top-level)
+	locals    []Value // local variable slots
+	scope     *vmScope
 	baseLocal int // slab window base (localSP at call entry); -1 for heap frames
 	// parentScope is the closure's captured scope for slab frames (whose own
 	// scope is nil). Name-based upvalue reads/writes resolve against it.
@@ -2171,7 +2220,7 @@ type VM struct {
 	hofStack []hofState
 	// dispatch counts per opcode when --trace-dispatch is set (nil = off,
 	// so the production loop pays one nil check).
-	dispatch []uint64
+	dispatch   []uint64
 	dispatched bool
 	// knownCall cache for opCallKnown/opTailCallKnown (TODO-28d wave 2e).
 	// Per-VM (never shared between goroutines) and chunk-scoped: the guard
@@ -3944,6 +3993,64 @@ func (vm *VM) run() (Value, *runtimeError) {
 			default:
 				return nil, vm.vmError(fmt.Sprintf("%s is not a function and cannot be called", callee))
 			}
+
+		case opMulModConstLocal:
+			// TODO-28d wave 3b: (locals[slot]*mulK)%modK in one dispatch.
+			slot := vm.fetchU16()
+			mulK := vm.fetchI32()
+			modK := vm.fetchI32()
+			var lv Value = null
+			frame := vm.currentFrame()
+			if frame != nil {
+				if slot < len(frame.locals) {
+					lv = frame.locals[slot]
+				}
+			} else if slot < len(topLocals) {
+				lv = topLocals[slot]
+			}
+			if li, ok := lv.(IntValue); ok {
+				vm.push(makeIntValue(int64((li * IntValue(mulK)) % IntValue(modK))))
+				break
+			}
+			muled := vmMul(lv, makeIntValue(int64(mulK)))
+			result, errReason := vmMod(muled, makeIntValue(int64(modK)))
+			if errReason != "" {
+				return nil, vm.vmError(errReason)
+			}
+			vm.push(result)
+
+		case opAddLocalTOS:
+			// TODO-28d wave 3b: locals[slot] + TOS in one dispatch (the
+			// accumulator update `acc + expr`; left-operand order preserved
+			// for non-commutative cases like string concat).
+			slot := vm.fetchU16()
+			right := vm.pop()
+			var lv Value = null
+			frame := vm.currentFrame()
+			if frame != nil {
+				if slot < len(frame.locals) {
+					lv = frame.locals[slot]
+				}
+			} else if slot < len(topLocals) {
+				lv = topLocals[slot]
+			}
+			if li, ok := lv.(IntValue); ok {
+				if ri, ok2 := right.(IntValue); ok2 {
+					vm.push(makeIntValue(int64(li + ri)))
+					break
+				}
+			}
+			if ls, ok := lv.(*StringValue); ok {
+				if rs, ok2 := right.(*StringValue); ok2 {
+					buf := make([]byte, 0, len(*ls)+len(*rs))
+					buf = append(buf, *ls...)
+					buf = append(buf, *rs...)
+					sv := StringValue(buf)
+					vm.push(&sv)
+					break
+				}
+			}
+			vm.push(vmAdd(lv, right))
 
 		case opTailCallSelf:
 			// TODO-28d wave 2d: tail self-call — frame reuse without a
