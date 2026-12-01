@@ -59,7 +59,7 @@ Every item maps 1-to-1 to its governing design section (`§X.Y`) and carries an 
 - [x] **TODO-20 (`-> §11.2`)**: Run full regression tests, differential oracle checks across all engines/targets, and record live head-to-head benchmark numbers (Goose vs. C++ vs. Baseline Magnolia vs. Magnolia-Hyper) in §11. *(landed: micro-bench allocs/op gate re-run — zero regressions vs §11.2.1 (8/10/646/15 bytecode allocs intact); 7-workload cross-language differential oracle incl. new `computefuse` + `fib35` workloads (`bench/todo04/results.csv`, oracle OK ×7; oak workloads reconstructed from committed cpp sources, all 6 original checksums reproduced); `bench/todo20/oracle.sh` interpreter/web/C/Go target oracle 6/6; §11.3 head-to-head filled incl. `--c` column — fib35 `--c` 647 ms (4× over `-b`), records near-cpp parity, pipe transpiles; three `--c` gaps surfaced as the M2 C-backend worklist (sieve element-store, lru `<<` rebound-list push, go()/chan runtime); goose column auto-skips when compiler absent — commit series 74df5b5..)*
 
 ### Phase F — Milestone M5: MG-H bytecode faster than the M2 AOT backends
-- [~] **TODO-28 (`-> §19, M5`)**: 28e/28a/28b/28d(+tail)/wave-2e/2f/3a/3b/3c/3d/3e/3f/3g/3h landed (§19.1–§19.13); 28c deferred; wave C1+C2+C3+C4 landed — typed raw-int `--c` codegen (§19.14–§19.17: raw-call chains, raw-signature variants, inline list fast paths; fib -b/--c gap 46.7×, fib35 100.7×, arith 104.1×, sieve 3.8×); §11.2.2a: 4-language matrix incl. goose filled (first time) — its premise failed measurement (§19.6). Make **MG-H bytecode (`-b`) quicker than the M2 solutions** — the AOT backends (`--c`, the existing Go-file builder `lib/codegen-go.oak` v2 + `lib/ast-go.oak` via `build --go`, and `codegen-native`) — on the full §6.3 workload ledger with oracle parity intact. Post-TODO-27 the AOT column wins every workload 2–50× (§19 gap table); M5 closes it VM-side: expanded superinstruction coverage, unboxed int-array element traffic, record hidden-class/IC offset caching, and frame pooling below the 8–10 allocs/op floor, gated by a `bench/todo04/run_bench.py` ledger that gains a `--go` column driven by the existing `lib/codegen-go.oak` tooling (no new Go-file build tooling needed — it already ships in `lib/`).
+- [~] **TODO-28 (`-> §19, M5`)**: 28e/28a/28b/28d(+tail)/wave-2e/2f/3a/3b/3c/3d/3e/3f/3g/3h landed (§19.1–§19.13); 28c deferred; wave C1+C2+C3+C4+C5 landed — typed raw-int `--c` codegen (§19.14–§19.18: raw-call chains, raw-signature variants, inline list fast paths, rt induction + value-form call args + inline object-field reads; fib -b/--c gap 46.7×, fib35 100.7×, arith 104.1×, sieve 3.8×, records -17%); §11.2.2a: 4-language matrix incl. goose filled (first time) — its premise failed measurement (§19.6). Make **MG-H bytecode (`-b`) quicker than the M2 solutions** — the AOT backends (`--c`, the existing Go-file builder `lib/codegen-go.oak` v2 + `lib/ast-go.oak` via `build --go`, and `codegen-native`) — on the full §6.3 workload ledger with oracle parity intact. Post-TODO-27 the AOT column wins every workload 2–50× (§19 gap table); M5 closes it VM-side: expanded superinstruction coverage, unboxed int-array element traffic, record hidden-class/IC offset caching, and frame pooling below the 8–10 allocs/op floor, gated by a `bench/todo04/run_bench.py` ledger that gains a `--go` column driven by the existing `lib/codegen-go.oak` tooling (no new Go-file build tooling needed — it already ships in `lib/`).
 
 ---
 
@@ -1922,3 +1922,55 @@ pipe 2.3×, lru 1.6×, records 1.3× behind `-b`. The remaining rows are
 object/record-field traffic (records, lru) and HOF chain plumbing
 (pipe) — the next structural lever is Auto-SoA field-offset synthesis
 (TODO-21b) and float typing, both C5+ scope.
+
+### §19.18 Wave C5 landed — rt induction, value-form call args, inline object-field reads (2026-11-26)
+
+Three levers targeting the object/record-bound rows (records 1.3×,
+lru 1.6×, pipe 2.3×):
+
+1. **rt induction hypothesis** — `rtCheck` now proves a fn's returns int
+   by trusting its OWN recursive calls (`cBodyInt` on the body with
+   self-calls trusted int while the returns proof is in progress).
+   Sound: at maximum recursion depth no self-call executes, so the
+   trusted-till-proven circularity is grounded. This unlocks rt=1 for
+   object/record-parameter fns whose recursion is int-tailed (records'
+   `check` is now rt-proven with an untyped record param).
+
+2. **Value-form call args (`cIntV`)** — a new renderer produces C text
+   for an `mg_val_t`: propertyAccess uses the inline read; calls try the
+   bare-int form (wrapped in `mg_mkint`) then fall back to a boxed call
+   whose args are themselves value-form (int args unboxed where
+   provable — `make_bx(mg_mkint(d - 1))` instead of a strdup'd temp);
+   everything else falls back to the boxed statement renderer. The
+   int-context call arm keeps `.u.i` (sound by the returns proof);
+   wantVal=false call sites are unchanged. Soundness guard: the
+   propertyAccess value arm requires the container to be a plain
+   non-int-shadowed env var and bails when there is no statement stream
+   (`emitBoxedCall` renders args with `out = null`).
+
+3. **Inline object-field reads** — the static-key read path
+   (`obj.field`) now tries the value-form inline first: a guarded
+   `if (v.tag == MG_OBJ) { r = mg_obj_get(v.u.o, "k"); } else { ...generic
+   strdup/mg_at fallback... }` — the hot map case pays one hash lookup
+   on the literal key with no strdup, no `mg_val_t` key construction,
+   no tag-dispatch helper call; every other container keeps the
+   bit-for-bit generic path.
+
+A wave-C5 guard-chain experiment (kind-2/kind-3 raw conds over
+value-form and identifier conds) was **removed**: Oak flattens
+`_ -> if ...` chains into the parent's branch list, and the raw chain
+emitters render sibling `else`-ifs — structurally wrong C for nested
+ifs (computefuse's `_isBoolExpr` caught it: double-else). cRawCond is
+kind-1 (int conds, C3-proven) only. Two parser/lowerer facts recorded
+for future waves: `if cond {` blocks REQUIRE arrow arms (bare
+statements inside are a parse error), and member-write `<-` with an
+if-expr RHS does not parse (bind through a temp local first).
+
+**Measured:** records `--c` 339 → **283 ms** (same-machine A/B
+min-of-5: 341 → 283, -17%; 2 inline `mg_obj_get` sites in `check_bx`),
+lru 1647 → 1587 ms (-3.6%, within noise), all other rows within noise.
+M5 ledger runs=3: all 10 oracle-OK; `go test ./...` green; 10-workload
+`-n`==`-b`==`--c` parity. The remaining object-row lever is Auto-SoA
+field-offset synthesis (TODO-21b): records' cost is now dominated by
+per-node map construction (`mg_obj_lit` + hash insert per key) and the
+two hash lookups per `check` — struct-of-arrays storage removes both.

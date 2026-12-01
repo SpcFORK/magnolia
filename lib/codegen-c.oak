@@ -2814,7 +2814,7 @@ fn renderCBundle(bundleNode) {
 		:binary -> if env.('@intvars') {
 			? -> cBinBoxed(node, env, out)
 			_ -> {
-				rawx := cInt(node, env.('@intvars'))
+				rawx := cInt(node, env.('@intvars'), env, out, false)
 				if rawx = '' {
 					true -> cBinBoxed(node, env, out)
 					_ -> {
@@ -2842,6 +2842,15 @@ fn renderCBundle(bundleNode) {
 			_ -> {
 			// static key (identifier right) or dynamic key (any expr)
 			l := cStmt(node.left, env, out)
+			// wave C5: static-key read tries the inline value form first —
+			// guarded MG_OBJ hash lookup on the literal key (no strdup),
+			// identical semantics via mg_at otherwise
+			vi := if node.right.type = :identifier {
+				true -> cInt(node, env.('@intvars'), env, out, true)
+				_ -> ''
+			}
+			if vi = '' {
+				true -> {
 			// wave C4: dynamic list index with a raw-int index and a plain
 			// C-variable container renders inline — no helper ABI (the
 			// struct-by-value copies dominate list-hot loops like sieve)
@@ -2871,6 +2880,9 @@ fn renderCBundle(bundleNode) {
 					}
 					'mg_at(' + l + ', ' + k + ')'
 				}
+			}
+				}
+				_ -> vi
 			}
 			}
 		}
@@ -3334,7 +3346,7 @@ fn renderCBundle(bundleNode) {
 						rawArgs := []
 						fn ra(i) if i < len(node.args) {
 							true -> {
-								rawArgs.(len(rawArgs)) <- cTailRawArg(node, env.('@intvars'), i)
+								rawArgs.(len(rawArgs)) <- cTailRawArg(node, env.('@intvars'), env, out, i)
 								ra(i + 1)
 							}
 							_ -> ?
@@ -3401,7 +3413,7 @@ fn renderCBundle(bundleNode) {
 						// wave C2: tail-return raw fast path — when the value
 						// renders as a raw int64 expr, return mg_mkint(raw)
 						// directly (no boxed temp, no struct copy)
-						rawv := cIntIv(node, env)
+						rawv := cIntIv(node, env, out)
 						if rawv = '' {
 							true -> if env.('@rawfn') {
 								true -> out.(len(out)) <- 'return (' + cStmt(node, env, out) + ').u.i;'
@@ -3440,7 +3452,7 @@ fn renderCBundle(bundleNode) {
 			}
 			_ -> {
 				// wave C2: tail-return raw fast path (see above)
-				rawv := cIntIv(node, env)
+				rawv := cIntIv(node, env, out)
 				if rawv = '' {
 					true -> if env.('@rawfn') {
 						true -> out.(len(out)) <- 'return (' + cStmt(node, env, out) + ').u.i;'
@@ -3638,7 +3650,7 @@ fn renderCBundle(bundleNode) {
 
 	// raw-int renderer: a C int64 expression string, or '' when not
 	// provably int. Pure/emission-free — callers may probe freely.
-	fn cInt(node, iv) if node.type {
+	fn cInt(node, iv, env, out, wantVal) if node.type {
 		:int -> if node.val > 2147483647 | node.val < -2147483648 {
 			true -> string(node.val) + 'LL'
 			_ -> string(node.val)
@@ -3649,7 +3661,7 @@ fn renderCBundle(bundleNode) {
 		}
 		:unary -> if node.op = :minus {
 			true -> {
-				s := cInt(node.right, iv)
+				s := cInt(node.right, iv, env, out, false)
 				if s = '' {
 					true -> ''
 					_ -> '(-(' + s + '))'
@@ -3658,15 +3670,15 @@ fn renderCBundle(bundleNode) {
 			_ -> ''
 		}
 		:block -> if len(node.exprs) = 1 {
-			true -> cInt(node.exprs.0, iv)
+			true -> cInt(node.exprs.0, iv, env, out, false)
 			_ -> ''
 		}
 		:binary -> {
-			l := cInt(node.left, iv)
+			l := cInt(node.left, iv, env, out, false)
 			if l = '' {
 				true -> ''
 				_ -> {
-					r := cInt(node.right, iv)
+					r := cInt(node.right, iv, env, out, false)
 					if r = '' {
 						true -> ''
 						_ -> if node.op {
@@ -3691,23 +3703,109 @@ fn renderCBundle(bundleNode) {
 				}
 			}
 		}
-		:fnCall -> cIntCall(node, iv)
+		:propertyAccess -> if wantVal {
+			true -> if out {
+				? -> ''
+				_ -> if node.right.type = :identifier {
+			// wave C5: static object-field read as a VALUE form — inline
+			// MG_OBJ case (hash lookup on the literal key), boxed helper
+			// fallback keeps every other shape bit-for-bit
+			true -> if node.left.type = :identifier {
+				true -> if env.(node.left.val) {
+					? -> ''
+					_ -> if iv.(node.left.val) {
+						? -> {
+							lv := env.(node.left.val)
+							rT := tmp(out, 'mg_val_t')
+							p := tmp(out, 'char*')
+							out.(len(out)) <- 'if (' + lv + '.tag == MG_OBJ) { ' + rT + ' = mg_obj_get(' + lv + '.u.o, ' + cStringLit(node.right.val) + '); } else { ' + p + ' = strdup(' + cStringLit(node.right.val) + '); ' + rT + ' = mg_at(' + lv + ', mg_mkstr(' + p + ', (int64_t)strlen(' + p + '))); }'
+							rT
+						}
+						_ -> ''
+					}
+				}
+				_ -> ''
+			}
+			_ -> if len(node.right.exprs) = 1 {
+				// wave C5: dynamic list index as a VALUE form (mirrors the
+				// C4 cStmt inline — bounds-checked data read, helper fallback)
+				true -> if node.left.type = :identifier {
+					true -> if env.(node.left.val) {
+						? -> ''
+						_ -> {
+							kri := cInt(node.right.exprs.0, iv, env, out, false)
+							if kri = '' {
+								true -> ''
+								_ -> {
+									lv := env.(node.left.val)
+									kT := tmp(out, 'int64_t')
+									out.(len(out)) <- kT + ' = ' + kri + ';'
+									rT := tmp(out, 'mg_val_t')
+									out.(len(out)) <- 'if (' + lv + '.tag == MG_LIST) { ' + rT + ' = (' + kT + ' >= 0 && ' + kT + ' < ' + lv + '.u.l->len) ? ' + lv + '.u.l->data[' + kT + '] : mg_mknull(); } else ' + rT + ' = mg_at(' + lv + ', mg_mkint(' + kT + '));'
+									rT
+								}
+							}
+						}
+					}
+					_ -> ''
+				}
+				_ -> ''
+			}
+			}
+		}
+			_ -> ''
+		}
+		:fnCall -> cIntCall(node, iv, env, out, wantVal)
 		_ -> ''
 	}
 
+	// wave C5: value-form rendering — C text for an mg_val_t expr.
+	// propertyAccess: inline read; fnCall: bare-int form wrapped in
+	// mg_mkint, else boxed-with-value-args; simple int exprs render
+	// bare and wrap; anything else falls back to the boxed renderer.
+	// Returns '' only when even cStmt cannot render the node.
+	fn cIntV(node, iv, env, out) if node.type {
+		:propertyAccess -> {
+			v := cInt(node, iv, env, out, true)
+			if v = '' {
+				true -> cStmt(node, env, out)
+				_ -> v
+			}
+		}
+		:fnCall -> {
+			b := cInt(node, iv, env, out, false)
+			if b = '' {
+				true -> {
+					v2 := cInt(node, iv, env, out, true)
+					if v2 = '' {
+						true -> cStmt(node, env, out)
+						_ -> v2
+					}
+				}
+				_ -> 'mg_mkint(' + b + ')'
+			}
+		}
+		_ -> {
+			b2 := cInt(node, iv, env, out, false)
+			if b2 = '' {
+				true -> cStmt(node, env, out)
+				_ -> 'mg_mkint(' + b2 + ')'
+			}
+		}
+	}
 	// wave C2: int-returning user calls render raw when the callee's
 	// params are ALL fixpoint-proven int, its returns are proven int, the
 	// arity matches exactly (no rest), the name is not env-shadowed, and
 	// every arg renders raw. Renders F_bx(mg_mkint(a), ...).u.i so raw
 	// chains survive around call results (fib's acc + fib(n-1) + fib(n-2)).
-	fn cIntCallArgs(node, iv, raws, allok, i) if i < len(node.args) {
+	fn cIntCallArgs(node, iv, env, out, raws, allok, i) if i < len(node.args) {
 		true -> {
-			a := cInt(node.args.(i), iv)
+			a := cInt(node.args.(i), iv, env, out, false)
 			if a = '' {
 				true -> allok.(0) <- false
 				_ -> raws.(len(raws)) <- a
 			}
-			cIntCallArgs(node, iv, raws, allok, i + 1)
+			cIntCallArgs(node, iv, env, out, raws, allok, i + 1)
 		}
 		_ -> ?
 	}
@@ -3725,7 +3823,14 @@ fn renderCBundle(bundleNode) {
 		} + raws.(i))
 		_ -> acc
 	}
-	fn cIntCall(node, iv) {
+	fn cJoinStr(lst, i, acc) if i < len(lst) {
+		true -> cJoinStr(lst, i + 1, acc + if i {
+			0 -> ''
+			_ -> ', '
+		} + lst.(i))
+		_ -> acc
+	}
+	fn cIntCall(node, iv, env, out, wantVal) {
 		if iv {
 			? -> ''
 			_ -> if node.function.type = :identifier {
@@ -3769,23 +3874,66 @@ fn renderCBundle(bundleNode) {
 														? -> false
 														_ -> ictx.rt.(rkey) = 1
 													}
-													if ptok.(0) & rtok {
-	true -> {
-		raws := []
-		allok := [true]
-		cIntCallArgs(node, iv, raws, allok, 0)
-		if allok.(0) {
-			true -> if st.rawOK.(rkey) {
-				// wave C3: callee has a raw variant — plain int64
-				// args, int64 return, zero boxing at the boundary
-				? -> '__mg_' + cIdent(rkey) + '_bx(' + cIntJoinArgs(raws, 0, '') + ').u.i'
-				_ -> '__mg_' + cIdent(rkey) + '_raw(' + cIntJoinBare(raws, 0, '') + ')'
-			}
-			_ -> ''
-		}
-	}
-	_ -> ''
-}
+													if rtok {
+														true -> if ptok.(0) {
+															true -> {
+																raws := []
+																allok := [true]
+																cIntCallArgs(node, iv, env, out, raws, allok, 0)
+																if allok.(0) {
+																	true -> if st.rawOK.(rkey) {
+																		// wave C3: callee has a raw variant — plain int64
+																		// args, int64 return, zero boxing at the boundary
+																		? -> '__mg_' + cIdent(rkey) + '_bx(' + cIntJoinArgs(raws, 0, '') + ').u.i'
+																		_ -> '__mg_' + cIdent(rkey) + '_raw(' + cIntJoinBare(raws, 0, '') + ')'
+																	}
+																	_ -> ''
+																}
+															}
+															_ -> {
+																// wave C5: rt-proven unbox — args stay boxed (cStmt), the
+																// result is int by the returns proof so .u.i is sound
+																argsC := []
+																fn ca2(j) if j < len(node.args) {
+																	true -> {
+																		argsC.(len(argsC)) <- cIntV(node.args.(j), iv, env, out)
+																		ca2(j + 1)
+																	}
+																	_ -> ?
+																}
+																ca2(0)
+																if wantVal {
+																	true -> '__mg_' + cIdent(rkey) + '_bx(' + cJoinStr(argsC, 0, '') + ')'
+																	_ -> '__mg_' + cIdent(rkey) + '_bx(' + cJoinStr(argsC, 0, '') + ').u.i'
+																}
+															}
+														}
+														_ -> if wantVal {
+															true -> {
+																// wave C5: not rt-proven (object-returning) — boxed call with
+																// value-form args; int args unboxed where provable
+																argsV := []
+																allokV := [true]
+																fn cav(j) if j < len(node.args) {
+																	true -> {
+																		ta := cIntV(node.args.(j), iv, env, out)
+																		if ta = '' {
+																			true -> allokV.(0) <- false
+																			_ -> argsV.(len(argsV)) <- ta
+																		}
+																		cav(j + 1)
+																	}
+																	_ -> ?
+																}
+																cav(0)
+																if allokV.(0) {
+																	true -> '__mg_' + cIdent(rkey) + '_bx(' + cJoinStr(argsV, 0, '') + ')'
+																	_ -> ''
+																}
+															}
+															_ -> ''
+														}
+													}
 												}
 											}
 										}
@@ -4142,24 +4290,46 @@ fn renderCBundle(bundleNode) {
 	// raw match guard emission: when cond + every target are int-renderable,
 	// emit the if/else-if chain directly over int64 comparisons and return
 	// the result var; else '' (caller falls back to the boxed path).
-	fn cRawArms(node, ivx, cr, arms, armsOK, i) if i < len(node.branches) {
+	// wave C5: truthiness of a VALUE-form cond (mirrors the host isTruthy:
+	// bool -> itself, null -> false, int 0 -> false, everything else true)
+	fn cTruthy(v) {
+		'(' + v + '.tag == MG_BOOL ? ' + v + '.u.i : (' + v + '.tag == MG_INT ? ' + v + '.u.i != 0 : ' + v + '.tag != MG_NULLV))'
+	}
+	// condKind: 1 = int64 expr (C truthiness + int compares), 2 = mg_val_t
+	// value form (truthy + null-tag checks only), 3 = identifier boxed var
+	// (same as 2). Targets: :empty wildcard, :bool truthy, :null tag check,
+	// int-compare only for kind 1.
+	fn cRawArms(node, ivx, cr, condKind, env, out, arms, armsOK, i) if i < len(node.branches) {
 		true -> {
 			br := node.branches.(i)
 			if br.target.type {
 				:empty -> arms.(len(arms)) <- ''
 				:bool -> if br.target.val {
-					true -> arms.(len(arms)) <- '(' + cr + ')'
-					_ -> arms.(len(arms)) <- '!(' + cr + ')'
-				}
-				_ -> {
-					t := cInt(br.target, ivx)
-					if t = '' {
-						true -> armsOK.(0) <- false
-						_ -> arms.(len(arms)) <- '((' + cr + ') == (' + t + '))'
+					true -> arms.(len(arms)) <- if condKind = 1 {
+						true -> '(' + cr + ')'
+						_ -> cTruthy(cr)
+					}
+					_ -> arms.(len(arms)) <- if condKind = 1 {
+						true -> '!(' + cr + ')'
+						_ -> '!' + cTruthy(cr)
 					}
 				}
+				:null -> if condKind = 1 {
+					true -> arms.(len(arms)) <- '0'
+					_ -> arms.(len(arms)) <- '(' + cr + '.tag == MG_NULLV)'
+				}
+				_ -> if condKind = 1 {
+					true -> {
+						t := cInt(br.target, ivx, env, out, false)
+						if t = '' {
+							true -> armsOK.(0) <- false
+							_ -> arms.(len(arms)) <- '((' + cr + ') == (' + t + '))'
+						}
+					}
+					_ -> armsOK.(0) <- false
+				}
 			}
-			cRawArms(node, ivx, cr, arms, armsOK, i + 1)
+			cRawArms(node, ivx, cr, condKind, env, out, arms, armsOK, i + 1)
 		}
 		_ -> ?
 	}
@@ -4173,18 +4343,37 @@ fn renderCBundle(bundleNode) {
 			_ -> 'else if (' + condR + ') {'
 		}
 	}
+	// wave C5: cond resolution — int-renderable (kind 1), value-form via
+	// the propertyAccess arm (kind 2), or a plain identifier's boxed var
+	// (kind 3: truthy/null-match guard chains over record conds)
+	fn cRawCond(node, env, out, ivx) {
+		// wave C5: kind 1 only — int-renderable conds. Value-form (kind 2)
+		// and identifier (kind 3) guard chains hit multi-level flattened
+		// branch lists (`_ -> if ...` chains) that cRawArmsEmit renders as
+		// sibling else-ifs — structurally wrong C. The C3 int path stays.
+		res := { cr: '', kind: 0 }
+		cr := cInt(node.cond, ivx, env, out, false)
+		if cr != '' {
+			true -> {
+				res.cr <- cr
+				res.kind <- 1
+			}
+			_ -> ?
+		}
+		res
+	}
 	fn cRawIfEmit(node, env, out) {
 		ivx := env.('@intvars')
 		if ivx {
 			? -> ''
 			_ -> {
-				cr := cInt(node.cond, ivx)
-				if cr = '' {
+				rc := cRawCond(node, env, out, ivx)
+				if rc.kind = 0 {
 					true -> ''
 					_ -> {
 						armsOK := [true]
 						arms := []
-						cRawArms(node, ivx, cr, arms, armsOK, 0)
+						cRawArms(node, ivx, rc.cr, rc.kind, env, out, arms, armsOK, 0)
 						if armsOK.(0) {
 							true -> {
 								rvar := hoist('mg_val_t')
@@ -4219,13 +4408,13 @@ fn renderCBundle(bundleNode) {
 		if ivx {
 			? -> false
 			_ -> {
-				cr := cInt(node.cond, ivx)
-				if cr = '' {
+				rc := cRawCond(node, env, out, ivx)
+				if rc.kind = 0 {
 					true -> false
 					_ -> {
 						armsOK := [true]
 						arms := []
-						cRawArms(node, ivx, cr, arms, armsOK, 0)
+						cRawArms(node, ivx, rc.cr, rc.kind, env, out, arms, armsOK, 0)
 						if armsOK.(0) {
 							true -> {
 								scratch := []
@@ -4251,16 +4440,16 @@ fn renderCBundle(bundleNode) {
 	}
 	// wave C2: cInt guarded on the iv map being live ('' when this fn has
 	// no int typing — keeps call sites terse)
-	fn cIntIv(node, env) if env.('@intvars') {
+	fn cIntIv(node, env, out) if env.('@intvars') {
 		? -> ''
-		_ -> cInt(node, env.('@intvars'))
+		_ -> cInt(node, env.('@intvars'), env, out, false)
 	}
 	// wave C2: per-arg raw render for self-tail-call arg rebinds — '' when
 	// the arg must go through the boxed temp path
-	fn cTailRawArg(node, iv, i) if iv {
+	fn cTailRawArg(node, iv, env, out, i) if iv {
 		? -> ''
 		_ -> if i < len(node.args) {
-			true -> cInt(node.args.(i), iv)
+			true -> cInt(node.args.(i), iv, env, out, false)
 			_ -> ''
 		}
 	}
@@ -4570,9 +4759,12 @@ fn renderCBundle(bundleNode) {
 				? -> {
 					cmod := modOfKey(k5)
 					ivf := cIntVars(k5, fnode, pt, rt, cmod)
-					allP := [len(params) > 0]
-					cAllpScan(allP, ivf, params, 0)
-					if cBodyInt(fnode.body, ivf, rt, k5, allP.(0), cmod) {
+					// wave C5: rt induction hypothesis — self-calls are trusted
+					// int while proving returns (sound: at max recursion depth
+					// no self-call executes, so every returned value is int by
+					// the static proof; non-terminating activations return
+					// nothing). Unlocks rt for object/record-param fns (check).
+					if cBodyInt(fnode.body, ivf, rt, k5, true, cmod) {
 						true -> {
 							rt.(k5) <- 1
 							ch.(0) <- true
