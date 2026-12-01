@@ -46,7 +46,7 @@ typedef mg_val_t (*mg_fn_t)(void* env, mg_val_t* args, int nargs);
 
 struct mg_val { uint8_t tag; union { int64_t i; double d; int b; uint32_t a; struct { char* p; int64_t n; } s; mg_list_t* l; mg_obj_t* o; mg_closure_t* c; struct mg_chan* ch; struct mg_soa* soa; } u; };
 struct mg_list { int64_t len, cap; mg_val_t* data; };
-struct mg_obj { int64_t len, cap; char** keys; mg_val_t* vals; uint64_t* hidx; int64_t hmask; };
+struct mg_obj { int64_t len, cap; char** keys; mg_val_t* vals; uint64_t* hidx; int64_t hmask; int packed; };
 struct mg_closure { mg_fn_t fp; void* env; };
 
 static mg_val_t mg_mkint(int64_t v) { mg_val_t r; r.tag = MG_INT; r.u.i = v; return r; }
@@ -74,7 +74,7 @@ static mg_obj_t* mg_obj_new(void) {
     o->len = 0; o->cap = 8;
     o->keys = (char**)malloc(8 * sizeof(char*));
     o->vals = (mg_val_t*)malloc(8 * sizeof(mg_val_t));
-    o->hidx = 0; o->hmask = 0;
+    o->hidx = 0; o->hmask = 0; o->packed = 0;
     return o;
 }
 /* O(1) object keys: FNV-1a hash + open addressing (slot = entry idx + 1).
@@ -122,6 +122,14 @@ static mg_val_t mg_obj_get(mg_obj_t* o, const char* k) {
     return mg_mknull();
 }
 static void mg_obj_set(mg_obj_t* o, const char* k, mg_val_t v) {
+    if (o->packed) {
+        /* wave C6: literal-built objects pack keys+vals into one malloc;
+           unpack to the generic layout before any mutation */
+        char** nk = (char**)malloc((size_t)o->cap * sizeof(char*));
+        mg_val_t* nv = (mg_val_t*)malloc((size_t)o->cap * sizeof(mg_val_t));
+        for (int64_t q = 0; q < o->len; q++) { nk[q] = o->keys[q]; nv[q] = o->vals[q]; }
+        o->keys = nk; o->vals = nv; o->packed = 0;
+    }
     int64_t i = mg_obj_idx(o, k);
     if (i >= 0) { o->vals[i] = v; return; }
     if (o->len == o->cap) {
@@ -142,6 +150,19 @@ static void mg_obj_set(mg_obj_t* o, const char* k, mg_val_t v) {
     }
 }
 static mg_val_t mg_mkobj(mg_obj_t* o) { mg_val_t r; r.tag = MG_OBJ; r.u.o = o; return r; }
+/* wave C6: all-literal-key object construction — keys are static string
+   literals (program lifetime, safe to store directly), the key/value
+   storage is ONE packed malloc, no per-key strdup/hash work. cap stays
+   >= 8 so the generic growth path (mg_obj_set unpack) still works. */
+static mg_val_t mg_obj_litk(int np, const char** ks, mg_val_t* vs) {
+    int cap = np > 8 ? np : 8;
+    mg_obj_t* o = (mg_obj_t*)malloc(sizeof(mg_obj_t) + (size_t)cap * (sizeof(char*) + sizeof(mg_val_t)));
+    o->len = np; o->cap = cap; o->hidx = 0; o->hmask = 0; o->packed = 1;
+    o->keys = (char**)((char*)o + sizeof(mg_obj_t));
+    o->vals = (mg_val_t*)(o->keys + cap);
+    for (int i = 0; i < np; i++) { o->keys[i] = (char*)ks[i]; o->vals[i] = vs[i]; }
+    return mg_mkobj(o);
+}
 struct mg_soa { int64_t len; int nf; char** keys; double** cols; int* isint; };
 static mg_val_t mg_mksoa(mg_soa_t* s) { mg_val_t r; r.tag = MG_SOA; r.u.soa = s; return r; }
 static double mg_to_d(mg_val_t v) { return v.tag == MG_FLOAT ? v.u.d : (v.tag == MG_INT ? (double)v.u.i : 0.0); }
@@ -938,6 +959,8 @@ fn renderCBundle(bundleNode) {
 		wrapCount: 0
 		atomNames: []
 		tmpCount: 0
+		kvN: 0
+		icN: 0
 		modules: {}
 		moduleOrder: []
 		modOf: {}
@@ -3148,9 +3171,14 @@ fn renderCBundle(bundleNode) {
 			// hoist value exprs first (they may need statements)
 			valExprs := []
 			keys := []
+			allLit := [true]
 			fn ev(i) if i < n {
 				true -> {
 					kn := node.entries.(i).key
+					if kn.type != :identifier & kn.type != :string {
+						true -> allLit.(0) <- false
+						_ -> ?
+					}
 					kt := if kn.type {
 						:identifier -> kn.val
 						:string -> kn.val
@@ -3163,21 +3191,63 @@ fn renderCBundle(bundleNode) {
 				_ -> ?
 			}
 			ev(0)
-			arr := tmp(out, 'mg_val_t*')
-			out.(len(out)) <- arr + ' = (mg_val_t*)malloc(' + string(if n {
-				0 -> 1
-				_ -> n * 2
-			}) + ' * sizeof(mg_val_t));'
-			fn fill(i) if i < n {
-				true -> {
-					out.(len(out)) <- arr + '[' + string(i * 2) + '] = mg_mkstrc(' + keys.(i) + ');'
-					out.(len(out)) <- arr + '[' + string(i * 2 + 1) + '] = ' + valExprs.(i) + ';'
-					fill(i + 1)
+			if n > 0 {
+				true -> if allLit.(0) {
+					// wave C6: all-literal keys — static per-site key array +
+					// stack vals + one packed malloc (mg_obj_litk); no kv
+					// temp malloc, no per-key mg_mkstrc/strdup/hash insert
+					true -> {
+						st.kvN <- st.kvN + 1
+						kn2 := '__mg_kv' + string(st.kvN)
+						kk := '__mg_k' + string(st.kvN)
+						out.(len(out)) <- 'mg_val_t ' + kn2 + '[' + string(n) + '];'
+						fn fillk(i) if i < n {
+							true -> {
+								out.(len(out)) <- kn2 + '[' + string(i) + '] = ' + valExprs.(i) + ';'
+								fillk(i + 1)
+							}
+							_ -> ?
+						}
+						fillk(0)
+						out.(len(out)) <- 'static const char* ' + kk + '[' + string(n) + '] = { ' + cJoinStr(keys, 0, '') + ' };'
+						'mg_obj_litk(' + string(n) + ', ' + kk + ', ' + kn2 + ')'
+					}
+					_ -> {
+						arr := tmp(out, 'mg_val_t*')
+						out.(len(out)) <- arr + ' = (mg_val_t*)malloc(' + string(if n {
+							0 -> 1
+							_ -> n * 2
+						}) + ' * sizeof(mg_val_t));'
+						fn fill(i) if i < n {
+							true -> {
+								out.(len(out)) <- arr + '[' + string(i * 2) + '] = mg_mkstrc(' + keys.(i) + ');'
+								out.(len(out)) <- arr + '[' + string(i * 2 + 1) + '] = ' + valExprs.(i) + ';'
+								fill(i + 1)
+							}
+							_ -> ?
+						}
+						fill(0)
+						'mg_obj_lit(' + string(n * 2) + ', ' + arr + ')'
+					}
 				}
-				_ -> ?
+				_ -> {
+					arr := tmp(out, 'mg_val_t*')
+					out.(len(out)) <- arr + ' = (mg_val_t*)malloc(' + string(if n {
+						0 -> 1
+						_ -> n * 2
+					}) + ' * sizeof(mg_val_t));'
+					fn fill0(i) if i < n {
+						true -> {
+							out.(len(out)) <- arr + '[' + string(i * 2) + '] = mg_mkstrc(' + keys.(i) + ');'
+							out.(len(out)) <- arr + '[' + string(i * 2 + 1) + '] = ' + valExprs.(i) + ';'
+							fill0(i + 1)
+						}
+						_ -> ?
+					}
+					fill0(0)
+					'mg_obj_lit(' + string(n * 2) + ', ' + arr + ')'
+				}
 			}
-			fill(0)
-			'mg_obj_lit(' + string(n * 2) + ', ' + arr + ')'
 		}
 		:list -> {
 			elems := if node.elems {
@@ -3718,7 +3788,13 @@ fn renderCBundle(bundleNode) {
 							lv := env.(node.left.val)
 							rT := tmp(out, 'mg_val_t')
 							p := tmp(out, 'char*')
-							out.(len(out)) <- 'if (' + lv + '.tag == MG_OBJ) { ' + rT + ' = mg_obj_get(' + lv + '.u.o, ' + cStringLit(node.right.val) + '); } else { ' + p + ' = strdup(' + cStringLit(node.right.val) + '); ' + rT + ' = mg_at(' + lv + ', mg_mkstr(' + p + ', (int64_t)strlen(' + p + '))); }'
+							// wave C6: per-site monomorphic inline cache — a static
+							// slot validated by strcmp each hit; hash-rep objects
+							// (hidx != 0), short objects, and non-obj containers all
+							// fall to the generic lookup, so semantics are unchanged
+							st.icN <- st.icN + 1
+							ic := string(st.icN)
+							out.(len(out)) <- '{ static int __mg_ic_' + ic + ' = -1; if (' + lv + '.tag == MG_OBJ && ' + lv + '.u.o->hidx == 0 && __mg_ic_' + ic + ' >= 0 && __mg_ic_' + ic + ' < ' + lv + '.u.o->len && strcmp(' + lv + '.u.o->keys[__mg_ic_' + ic + '], ' + cStringLit(node.right.val) + ') == 0) { ' + rT + ' = ' + lv + '.u.o->vals[__mg_ic_' + ic + ']; } else if (' + lv + '.tag == MG_OBJ) { int64_t __mg_ix_' + ic + ' = mg_obj_idx(' + lv + '.u.o, ' + cStringLit(node.right.val) + '); if (__mg_ix_' + ic + ' >= 0) { __mg_ic_' + ic + ' = (int)__mg_ix_' + ic + '; ' + rT + ' = ' + lv + '.u.o->vals[__mg_ix_' + ic + ']; } else ' + rT + ' = mg_mknull(); } else { ' + p + ' = strdup(' + cStringLit(node.right.val) + '); ' + rT + ' = mg_at(' + lv + ', mg_mkstr(' + p + ', (int64_t)strlen(' + p + '))); } }'
 							rT
 						}
 						_ -> ''

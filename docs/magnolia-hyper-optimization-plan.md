@@ -59,7 +59,7 @@ Every item maps 1-to-1 to its governing design section (`§X.Y`) and carries an 
 - [x] **TODO-20 (`-> §11.2`)**: Run full regression tests, differential oracle checks across all engines/targets, and record live head-to-head benchmark numbers (Goose vs. C++ vs. Baseline Magnolia vs. Magnolia-Hyper) in §11. *(landed: micro-bench allocs/op gate re-run — zero regressions vs §11.2.1 (8/10/646/15 bytecode allocs intact); 7-workload cross-language differential oracle incl. new `computefuse` + `fib35` workloads (`bench/todo04/results.csv`, oracle OK ×7; oak workloads reconstructed from committed cpp sources, all 6 original checksums reproduced); `bench/todo20/oracle.sh` interpreter/web/C/Go target oracle 6/6; §11.3 head-to-head filled incl. `--c` column — fib35 `--c` 647 ms (4× over `-b`), records near-cpp parity, pipe transpiles; three `--c` gaps surfaced as the M2 C-backend worklist (sieve element-store, lru `<<` rebound-list push, go()/chan runtime); goose column auto-skips when compiler absent — commit series 74df5b5..)*
 
 ### Phase F — Milestone M5: MG-H bytecode faster than the M2 AOT backends
-- [~] **TODO-28 (`-> §19, M5`)**: 28e/28a/28b/28d(+tail)/wave-2e/2f/3a/3b/3c/3d/3e/3f/3g/3h landed (§19.1–§19.13); 28c deferred; wave C1+C2+C3+C4+C5 landed — typed raw-int `--c` codegen (§19.14–§19.18: raw-call chains, raw-signature variants, inline list fast paths, rt induction + value-form call args + inline object-field reads; fib -b/--c gap 46.7×, fib35 100.7×, arith 104.1×, sieve 3.8×, records -17%); §11.2.2a: 4-language matrix incl. goose filled (first time) — its premise failed measurement (§19.6). Make **MG-H bytecode (`-b`) quicker than the M2 solutions** — the AOT backends (`--c`, the existing Go-file builder `lib/codegen-go.oak` v2 + `lib/ast-go.oak` via `build --go`, and `codegen-native`) — on the full §6.3 workload ledger with oracle parity intact. Post-TODO-27 the AOT column wins every workload 2–50× (§19 gap table); M5 closes it VM-side: expanded superinstruction coverage, unboxed int-array element traffic, record hidden-class/IC offset caching, and frame pooling below the 8–10 allocs/op floor, gated by a `bench/todo04/run_bench.py` ledger that gains a `--go` column driven by the existing `lib/codegen-go.oak` tooling (no new Go-file build tooling needed — it already ships in `lib/`).
+- [~] **TODO-28 (`-> §19, M5`)**: 28e/28a/28b/28d(+tail)/wave-2e/2f/3a/3b/3c/3d/3e/3f/3g/3h landed (§19.1–§19.13); 28c deferred; wave C1+C2+C3+C4+C5+C6 landed — typed raw-int `--c` codegen (§19.14–§19.19: raw-call chains, raw-signature variants, inline list fast paths, rt induction + value-form call args + inline object-field reads, packed record construction + per-site field-read ICs; fib -b/--c gap 46.1×, fib35 112.2×, arith 97.8×, records -64%, lru -21%); §11.2.2a: 4-language matrix incl. goose filled (first time) — its premise failed measurement (§19.6). Make **MG-H bytecode (`-b`) quicker than the M2 solutions** — the AOT backends (`--c`, the existing Go-file builder `lib/codegen-go.oak` v2 + `lib/ast-go.oak` via `build --go`, and `codegen-native`) — on the full §6.3 workload ledger with oracle parity intact. Post-TODO-27 the AOT column wins every workload 2–50× (§19 gap table); M5 closes it VM-side: expanded superinstruction coverage, unboxed int-array element traffic, record hidden-class/IC offset caching, and frame pooling below the 8–10 allocs/op floor, gated by a `bench/todo04/run_bench.py` ledger that gains a `--go` column driven by the existing `lib/codegen-go.oak` tooling (no new Go-file build tooling needed — it already ships in `lib/`).
 
 ---
 
@@ -1974,3 +1974,40 @@ M5 ledger runs=3: all 10 oracle-OK; `go test ./...` green; 10-workload
 field-offset synthesis (TODO-21b): records' cost is now dominated by
 per-node map construction (`mg_obj_lit` + hash insert per key) and the
 two hash lookups per `check` — struct-of-arrays storage removes both.
+
+### §19.19 Wave C6 landed — packed record construction, per-site field-read inline caches (2026-11-26)
+
+TODO-21b scoped down to what the profile justified: records' post-C5 cost
+was ~8 mallocs per constructed node (kv temp array, 2 key `mg_mkstrc`,
+obj + keys + vals arrays, 2 key strdups) plus 2 linear-scan lookups per
+`check`. Two levers, both prototyped directly on the generated C before
+implementation (V1 construction: 283 → 114 ms; V1+V2 reads: → 105 ms):
+
+1. **Packed literal construction (`mg_obj_litk`)** — object literals
+   whose keys are ALL identifier/string constants emit a per-site
+   `static const char* __mg_k_N[] = {...}` (program-lifetime key
+   pointers, no per-node strdup/mkstrc), a stack `mg_val_t` vals array
+   (no kv malloc), and one packed allocation
+   (`sizeof(mg_obj_t) + cap*(key+val)` with keys/vals pointing into the
+   tail). `mg_obj_t` gains a `packed` flag; `mg_obj_set` unpacks to the
+   generic layout before any mutation, so dynamic key addition, clone,
+   equality, and rehash are untouched. cap stays ≥ 8 so the growth path
+   still applies. Dynamic-key literals keep the generic `mg_obj_lit`.
+
+2. **Per-site monomorphic field-read IC** — static `obj.field` reads
+   emit a `static int __mg_ic_N = -1` slot cache validated by `strcmp`
+   on every hit (`hidx == 0 && slot < len && strcmp(keys[slot], k) == 0`
+   → direct `vals[slot]`); hash-representation objects, short objects,
+   missing keys, and non-obj containers all fall to the generic
+   `mg_obj_idx`/`mg_at` paths, so semantics are bit-for-bit. Recursion
+   is safe: the slot is validated before the read, and the read result
+   is consumed before any nested execution can update the cache.
+
+**Measured** (same-machine A/B min-of-5, C5 21c27a8 vs C6): records
+277 → **100 ms (-64%, 2.8×)**, lru 1443 → **1139 ms (-21%)**, sieve
+437 → 392 ms (-10%), pipe 183 → 179 ms (noise). M5 ledger runs=3: all
+10 oracle-OK; `go test ./...` green; 10-workload `-n`==`-b`==`--c`
+parity. `-b`/`--c` gap: records 1.5× → 3.4×, lru 1.5× → 2.0×. Remaining
+object-row cost is now the boxed recursive-call machinery and list
+traffic in lru — intra-procedural inlining stays out of scope; float
+typing (pipe) and global int shadows remain open for C7.
