@@ -59,7 +59,7 @@ Every item maps 1-to-1 to its governing design section (`§X.Y`) and carries an 
 - [x] **TODO-20 (`-> §11.2`)**: Run full regression tests, differential oracle checks across all engines/targets, and record live head-to-head benchmark numbers (Goose vs. C++ vs. Baseline Magnolia vs. Magnolia-Hyper) in §11. *(landed: micro-bench allocs/op gate re-run — zero regressions vs §11.2.1 (8/10/646/15 bytecode allocs intact); 7-workload cross-language differential oracle incl. new `computefuse` + `fib35` workloads (`bench/todo04/results.csv`, oracle OK ×7; oak workloads reconstructed from committed cpp sources, all 6 original checksums reproduced); `bench/todo20/oracle.sh` interpreter/web/C/Go target oracle 6/6; §11.3 head-to-head filled incl. `--c` column — fib35 `--c` 647 ms (4× over `-b`), records near-cpp parity, pipe transpiles; three `--c` gaps surfaced as the M2 C-backend worklist (sieve element-store, lru `<<` rebound-list push, go()/chan runtime); goose column auto-skips when compiler absent — commit series 74df5b5..)*
 
 ### Phase F — Milestone M5: MG-H bytecode faster than the M2 AOT backends
-- [~] **TODO-28 (`-> §19, M5`)**: 28e/28a/28b/28d(+tail)/wave-2e/2f/3a/3b/3c/3d/3e/3f/3g/3h landed (§19.1–§19.13); 28c deferred; wave C1+C2+C3+C4+C5+C6 landed — typed raw-int `--c` codegen (§19.14–§19.19: raw-call chains, raw-signature variants, inline list fast paths, rt induction + value-form call args + inline object-field reads, packed record construction + per-site field-read ICs; fib -b/--c gap 46.1×, fib35 112.2×, arith 97.8×, records -64%, lru -21%); §11.2.2a: 4-language matrix incl. goose filled (first time) — its premise failed measurement (§19.6). Make **MG-H bytecode (`-b`) quicker than the M2 solutions** — the AOT backends (`--c`, the existing Go-file builder `lib/codegen-go.oak` v2 + `lib/ast-go.oak` via `build --go`, and `codegen-native`) — on the full §6.3 workload ledger with oracle parity intact. Post-TODO-27 the AOT column wins every workload 2–50× (§19 gap table); M5 closes it VM-side: expanded superinstruction coverage, unboxed int-array element traffic, record hidden-class/IC offset caching, and frame pooling below the 8–10 allocs/op floor, gated by a `bench/todo04/run_bench.py` ledger that gains a `--go` column driven by the existing `lib/codegen-go.oak` tooling (no new Go-file build tooling needed — it already ships in `lib/`).
+- [~] **TODO-28 (`-> §19, M5`)**: 28e/28a/28b/28d(+tail)/wave-2e/2f/3a/3b/3c/3d/3e/3f/3g/3h landed (§19.1–§19.13); 28c deferred; wave C1+C2+C3+C4+C5+C6+C7 landed — typed raw-int `--c` codegen (§19.14–§19.20: raw-call chains, raw-signature variants, inline list fast paths, rt induction + value-form call args + inline object-field reads, packed record construction + per-site field-read ICs, dotted HOF chain fusion + chained-access ICs + inline static-key writes; fib -b/--c gap 46.8×, fib35 112.7×, arith 95×, pipe -55%, lru -51%, records -64% cumulative); §11.2.2a: 4-language matrix incl. goose filled (first time) — its premise failed measurement (§19.6). Make **MG-H bytecode (`-b`) quicker than the M2 solutions** — the AOT backends (`--c`, the existing Go-file builder `lib/codegen-go.oak` v2 + `lib/ast-go.oak` via `build --go`, and `codegen-native`) — on the full §6.3 workload ledger with oracle parity intact. Post-TODO-27 the AOT column wins every workload 2–50× (§19 gap table); M5 closes it VM-side: expanded superinstruction coverage, unboxed int-array element traffic, record hidden-class/IC offset caching, and frame pooling below the 8–10 allocs/op floor, gated by a `bench/todo04/run_bench.py` ledger that gains a `--go` column driven by the existing `lib/codegen-go.oak` tooling (no new Go-file build tooling needed — it already ships in `lib/`).
 
 ---
 
@@ -2011,3 +2011,61 @@ parity. `-b`/`--c` gap: records 1.5× → 3.4×, lru 1.5× → 2.0×. Remaining
 object-row cost is now the boxed recursive-call machinery and list
 traffic in lru — intra-procedural inlining stays out of scope; float
 typing (pipe) and global int shadows remain open for C7.
+
+### §19.20 Wave C7 landed — dotted HOF chain fusion, chained-access field ICs, inline static-key writes (2026-11-26)
+
+Three levers against the two remaining mid-gap rows (pipe 2.2×, lru 2.0×),
+each prototyped or traced on the generated C first:
+
+1. **Dotted `std.*` HOF chain fusion** — `collectChain`/`emitChain` already
+   fused bare `map/filter/reduce` calls into one C loop with the callback
+   bodies inlined; dotted `std.map(...)` calls never reached them (they
+   went to `emitMethodCall` dynamic dispatch). The :fnCall branch now
+   tries chain collection for dotted calls: guards are computed as a flat
+   `&` chain of precomputed flag variables (right is a plain identifier
+   naming a HOF, exact arity, left is an identifier NOT locally shadowed
+   via env, literal callback) — anything else keeps dynamic dispatch.
+   pipe's `xs |> std.map(f) |> std.filter(g) |> std.reduce(0, h)` now
+   compiles to ONE loop over the range with zero intermediate lists and
+   zero closure calls per element. The isRange fast path had a LATENT BUG
+   this exposed: for 3-arg `range(lo, hi, step)` the loop bound was taken
+   from `args.(na - 1)` — the STEP — silently producing 1-element lists
+   (stride_jit printed a self-consistent wrong checksum). Fixed to
+   `args.1`.
+
+2. **Chained-access field-read ICs** — C6's monomorphic IC only fired
+   when the container was a plain env var; lru's `slots.(nd).p` (list
+   index → field) paid `mg_at(mg_at(slots, nd), mkstr(strdup("p")))` per
+   access. The generic read path now materializes any `(`-bearing
+   container once, then applies the same strcmp-validated static-slot IC
+   (generic `mg_obj_idx`/`mg_at` kept for hash-rep objects, misses, and
+   non-obj containers). Lesson recorded: the generic branch's `k` is a
+   KEY for the `mg_at(l, k)` wrap — the IC arm must be the WHOLE read
+   (first attempt returned the field value as the key: `mg_at(container,
+   field_value)` — wrong checksums on lru until restructured).
+
+3. **Inline static-key writes** — `slots.(p).n <- nx` emitted
+   `mg_set_at(container, mkstr(strdup("n")), v)`. Static-key write targets
+   now materialize the container once, evaluate the RHS before the
+   branch, and store directly through `mg_obj_idx`/`mg_obj_set` (the
+   same functions the helper runs — insert path included); non-obj
+   containers keep `mg_set_at`.
+
+Parser/lowerer findings this wave: if-EXPRESSION arms whose body contains
+a multi-line if-expression make the FOLLOWING arm mis-parse unless its
+body is braced (`_ -> { ? }`), and deeply nested if-expr chains break in
+several shapes — compute compound guards as flat `&` chains of
+precomputed flag variables (every operand must be safe to evaluate
+unconditionally: `&` does NOT short-circuit across helper-call
+boundaries). `? ->` matches NULL: a not-shadowed test is
+`if env.(name) { ? -> true _ -> false }` (inverted once this wave).
+
+**Measured** (same-machine A/B min-of-5, C6 38c6e6b vs C7): pipe
+184 → **82 ms (-55%)**, lru 980 → **483 ms (-51%)**; sieve/records/stride
+generated C is byte-identical or near-identical (differences within run
+variance). M5 ledger runs=3: all 10 oracle-OK; `go test ./...` green;
+10-workload `-n`==`-b`==`--c` parity. `-b`/`--c` gap: pipe 5.4×, lru
+3.7×, sieve 3.4×, records 3.5×. Remaining levers: unboxed list-element
+storage (sieve is memory-bound on 16-byte tagged values), element/int
+typing of callback bodies (pipe's inlined bodies still box per-element
+math), float typing, global int shadows.

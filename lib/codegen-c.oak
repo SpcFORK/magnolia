@@ -2006,8 +2006,11 @@ fn renderCBundle(bundleNode) {
 					true -> cStmt(subj.args.0, env, out)
 					_ -> 'mg_mkint(0)'
 				}
-				hi := if na > 0 {
-					true -> cStmt(subj.args.(na - 1), env, out)
+				// wave C7 fix: hi is the SECOND arg — range(lo, hi[, step]);
+				// args.(na - 1) picked the STEP for 3-arg ranges (latent bug,
+				// exposed when dotted std.range chains started fusing)
+				hi := if na > 1 {
+					true -> cStmt(subj.args.1, env, out)
 					_ -> 'mg_mkint(0)'
 				}
 				stepExpr := if na > 2 {
@@ -2892,16 +2895,33 @@ fn renderCBundle(bundleNode) {
 						'mg_at(' + l + ', ' + k + ')'
 					}
 				}
-				_ -> {
-					k := if node.right.type {
-						:identifier -> {
-							p := tmp(out, 'char*')
-							out.(len(out)) <- p + ' = strdup(' + cStringLit(node.right.val) + ');'
-							'mg_mkstr(' + p + ', (int64_t)strlen(' + p + '))'
+				_ -> if node.right.type = :identifier {
+					// wave C7: per-site monomorphic IC on ANY container expr
+					// (chained access like slots.(nd).p included) — the container
+					// is materialized once, the slot validated by strcmp each
+					// hit; hash-rep objects, short objects, misses, and non-obj
+					// containers keep the generic path. This IS the whole read
+					// (the generic wrap below is bypassed).
+					true -> {
+						lv2 := if str.contains?(l, '(') {
+							true -> {
+								ot := tmp(out, 'mg_val_t')
+								out.(len(out)) <- ot + ' = ' + l + ';'
+								ot
+							}
+							_ -> l
 						}
-						_ -> cStmt(node.right, env, out)
+						st.icN <- st.icN + 1
+						ic := string(st.icN)
+						rT2 := tmp(out, 'mg_val_t')
+						p := tmp(out, 'char*')
+						out.(len(out)) <- '{ static int __mg_ic_' + ic + ' = -1; if (' + lv2 + '.tag == MG_OBJ && ' + lv2 + '.u.o->hidx == 0 && __mg_ic_' + ic + ' >= 0 && __mg_ic_' + ic + ' < ' + lv2 + '.u.o->len && strcmp(' + lv2 + '.u.o->keys[__mg_ic_' + ic + '], ' + cStringLit(node.right.val) + ') == 0) { ' + rT2 + ' = ' + lv2 + '.u.o->vals[__mg_ic_' + ic + ']; } else if (' + lv2 + '.tag == MG_OBJ) { int64_t __mg_ix_' + ic + ' = mg_obj_idx(' + lv2 + '.u.o, ' + cStringLit(node.right.val) + '); if (__mg_ix_' + ic + ' >= 0) { __mg_ic_' + ic + ' = (int)__mg_ix_' + ic + '; ' + rT2 + ' = ' + lv2 + '.u.o->vals[__mg_ix_' + ic + ']; } else ' + rT2 + ' = mg_mknull(); } else { ' + p + ' = strdup(' + cStringLit(node.right.val) + '); ' + rT2 + ' = mg_at(' + lv2 + ', mg_mkstr(' + p + ', (int64_t)strlen(' + p + '))); } }'
+						rT2
 					}
-					'mg_at(' + l + ', ' + k + ')'
+					_ -> {
+						k := cStmt(node.right, env, out)
+						'mg_at(' + l + ', ' + k + ')'
+					}
 				}
 			}
 				}
@@ -2914,7 +2934,49 @@ fn renderCBundle(bundleNode) {
 			// object value. Previously the callee was resolved by its LAST
 			// segment (gpus.available vs gpu.available collided -> the fn
 			// called itself -> gcc turned it into an infinite loop)
-			true -> emitMethodCall(node, env, out)
+			// wave C7: dotted std.* HOF calls fuse exactly like bare ones —
+			// collectChain keys on the LAST segment. Guards: left is a plain
+			// identifier NOT locally shadowed (else the dot really is dynamic
+			// dispatch), HOF name, exact arity, literal callback (collectChain
+			// returns ? otherwise) — anything else keeps emitMethodCall.
+			true -> {
+				// wave C7: dotted std.* HOF calls fuse exactly like bare ones —
+				// collectChain keys on the LAST segment. Guards (each computed
+				// as a plain flag so nothing nests): right is a plain identifier
+				// naming a HOF, exact arity, left is an unshadowed identifier
+				// (else the dot really is dynamic dispatch), literal callback
+				// (collectChain returns ? otherwise) — anything else keeps
+				// emitMethodCall.
+				rv := node.function.right.type = :identifier
+				isH := if rv {
+					true -> isHofName(node.function.right.val)
+					_ -> false
+				}
+				na := if node.args {
+					? -> 0
+					_ -> len(node.args)
+				}
+				isL := node.function.left.type = :identifier
+				ns := if isL {
+					true -> {
+						// env hit = a local C var shadows the module binding
+						if env.(node.function.left.val) {
+							? -> true
+							_ -> false
+						}
+					}
+					_ -> { false }
+				}
+				dch := if rv & isH & (na = hofArityOp(node.function.right.val)) & isL & ns {
+					true -> collectChain(node)
+					_ -> ?
+				}
+				dres := if dch {
+					? -> emitMethodCall(node, env, out)
+					_ -> emitChain(dch, env, out)
+				}
+				dres
+			}
 			_ -> {
 			name := calleeName(node)
 			if name = '' {
@@ -3085,17 +3147,34 @@ fn renderCBundle(bundleNode) {
 								rhs
 							}
 						}
-						_ -> {
-							k := if node.left.right.type {
-								:identifier -> {
-									p := tmp(out, 'char*')
-									out.(len(out)) <- p + ' = strdup(' + cStringLit(node.left.right.val) + ');'
-									'mg_mkstr(' + p + ', (int64_t)strlen(' + p + '))'
+						_ -> if node.left.right.type = :identifier {
+							// wave C7: inline static-key object write — direct slot
+							// store via the same mg_obj_idx/mg_obj_set the helper
+							// would run, no strdup'd key, no helper ABI; container
+							// materialized once, RHS evaluated before the branch;
+							// non-obj containers keep the generic mg_set_at
+							true -> {
+								vT := tmp(out, 'mg_val_t')
+								out.(len(out)) <- vT + ' = ' + rhs + ';'
+								ov := if str.contains?(o, '(') {
+									true -> {
+										ot := tmp(out, 'mg_val_t')
+										out.(len(out)) <- ot + ' = ' + o + ';'
+										ot
+									}
+									_ -> o
 								}
-								_ -> cStmt(node.left.right, env, out)
+								st.icN <- st.icN + 1
+								ic := string(st.icN)
+								rv3 := tmp(out, 'mg_val_t')
+								out.(len(out)) <- '{ static int __mg_ic_' + ic + ' = -1; if (' + ov + '.tag == MG_OBJ) { int64_t __mg_ix_' + ic + ' = (' + ov + '.u.o->hidx == 0 && __mg_ic_' + ic + ' >= 0 && __mg_ic_' + ic + ' < ' + ov + '.u.o->len && strcmp(' + ov + '.u.o->keys[__mg_ic_' + ic + '], ' + cStringLit(node.left.right.val) + ') == 0) ? __mg_ic_' + ic + ' : mg_obj_idx(' + ov + '.u.o, ' + cStringLit(node.left.right.val) + '); if (__mg_ix_' + ic + ' >= 0) { __mg_ic_' + ic + ' = (int)__mg_ix_' + ic + '; ' + ov + '.u.o->vals[__mg_ix_' + ic + '] = ' + vT + '; } else mg_obj_set(' + ov + '.u.o, ' + cStringLit(node.left.right.val) + ', ' + vT + '); } else { char* __mg_wk_' + ic + ' = strdup(' + cStringLit(node.left.right.val) + '); mg_set_at(' + ov + ', mg_mkstr(__mg_wk_' + ic + ', (int64_t)strlen(__mg_wk_' + ic + ')), ' + vT + '); } } ' + rv3 + ' = ' + vT + ';'
+								rv3
 							}
-							out.(len(out)) <- 'mg_set_at(' + o + ', ' + k + ', ' + rhs + ');'
-							rhs
+							_ -> {
+								k := cStmt(node.left.right, env, out)
+								out.(len(out)) <- 'mg_set_at(' + o + ', ' + k + ', ' + rhs + ');'
+								rhs
+							}
 						}
 					}
 				}
