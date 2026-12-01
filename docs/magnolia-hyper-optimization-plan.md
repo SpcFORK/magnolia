@@ -59,7 +59,7 @@ Every item maps 1-to-1 to its governing design section (`§X.Y`) and carries an 
 - [x] **TODO-20 (`-> §11.2`)**: Run full regression tests, differential oracle checks across all engines/targets, and record live head-to-head benchmark numbers (Goose vs. C++ vs. Baseline Magnolia vs. Magnolia-Hyper) in §11. *(landed: micro-bench allocs/op gate re-run — zero regressions vs §11.2.1 (8/10/646/15 bytecode allocs intact); 7-workload cross-language differential oracle incl. new `computefuse` + `fib35` workloads (`bench/todo04/results.csv`, oracle OK ×7; oak workloads reconstructed from committed cpp sources, all 6 original checksums reproduced); `bench/todo20/oracle.sh` interpreter/web/C/Go target oracle 6/6; §11.3 head-to-head filled incl. `--c` column — fib35 `--c` 647 ms (4× over `-b`), records near-cpp parity, pipe transpiles; three `--c` gaps surfaced as the M2 C-backend worklist (sieve element-store, lru `<<` rebound-list push, go()/chan runtime); goose column auto-skips when compiler absent — commit series 74df5b5..)*
 
 ### Phase F — Milestone M5: MG-H bytecode faster than the M2 AOT backends
-- [~] **TODO-28 (`-> §19, M5`)**: 28e/28a/28b/28d(+tail)/wave-2e/2f/3a/3b/3c/3d/3e/3f/3g/3h landed (§19.1–§19.13); 28c deferred; wave C1+C2+C3+C4+C5+C6+C7 landed — typed raw-int `--c` codegen (§19.14–§19.20: raw-call chains, raw-signature variants, inline list fast paths, rt induction + value-form call args + inline object-field reads, packed record construction + per-site field-read ICs, dotted HOF chain fusion + chained-access ICs + inline static-key writes; fib -b/--c gap 46.8×, fib35 112.7×, arith 95×, pipe -55%, lru -51%, records -64% cumulative); §11.2.2a: 4-language matrix incl. goose filled (first time) — its premise failed measurement (§19.6). Make **MG-H bytecode (`-b`) quicker than the M2 solutions** — the AOT backends (`--c`, the existing Go-file builder `lib/codegen-go.oak` v2 + `lib/ast-go.oak` via `build --go`, and `codegen-native`) — on the full §6.3 workload ledger with oracle parity intact. Post-TODO-27 the AOT column wins every workload 2–50× (§19 gap table); M5 closes it VM-side: expanded superinstruction coverage, unboxed int-array element traffic, record hidden-class/IC offset caching, and frame pooling below the 8–10 allocs/op floor, gated by a `bench/todo04/run_bench.py` ledger that gains a `--go` column driven by the existing `lib/codegen-go.oak` tooling (no new Go-file build tooling needed — it already ships in `lib/`).
+- [~] **TODO-28 (`-> §19, M5`)**: 28e/28a/28b/28d(+tail)/wave-2e/2f/3a/3b/3c/3d/3e/3f/3g/3h landed (§19.1–§19.13); 28c deferred; wave C1+C2+C3+C4+C5+C6+C7+C8 landed — typed raw-int `--c` codegen (§19.14–§19.21: raw-call chains, raw-signature variants, inline list fast paths, rt induction + value-form call args + inline object-field reads, packed record construction + per-site field-read ICs, dotted HOF chain fusion + chained-access ICs + inline static-key writes, global int shadows; fib -b/--c gap 54×, fib35 114×, sieve -29% wave, pipe -55%, lru -51%, records -64% cumulative); §11.2.2a: 4-language matrix incl. goose filled (first time) — its premise failed measurement (§19.6). Make **MG-H bytecode (`-b`) quicker than the M2 solutions** — the AOT backends (`--c`, the existing Go-file builder `lib/codegen-go.oak` v2 + `lib/ast-go.oak` via `build --go`, and `codegen-native`) — on the full §6.3 workload ledger with oracle parity intact. Post-TODO-27 the AOT column wins every workload 2–50× (§19 gap table); M5 closes it VM-side: expanded superinstruction coverage, unboxed int-array element traffic, record hidden-class/IC offset caching, and frame pooling below the 8–10 allocs/op floor, gated by a `bench/todo04/run_bench.py` ledger that gains a `--go` column driven by the existing `lib/codegen-go.oak` tooling (no new Go-file build tooling needed — it already ships in `lib/`).
 
 ---
 
@@ -2069,3 +2069,45 @@ variance). M5 ledger runs=3: all 10 oracle-OK; `go test ./...` green;
 storage (sieve is memory-bound on 16-byte tagged values), element/int
 typing of callback bodies (pipe's inlined bodies still box per-element
 math), float typing, global int shadows.
+
+### §19.21 Wave C8 landed — global int shadows (2026-11-26)
+
+The last typing item from the C5 open list: globals whose EVERY write site
+renders raw-int now join the int context. A proof pass (2–3 rounds, after
+the param fixpoint, before any emission) walks every write of every
+registered global — module bodies, entry statements, and all fn bodies —
+and requires each RHS to render via `cInt` in its own typing context
+(fn-local proven vars included; self-referential reads allowed: starting
+from an int init, int-shaped writes keep the invariant). Disqualifiers:
+non-int-shaped RHS (`head <- nx` with nx unproven), fn-name collisions,
+destructuring aliases, fns that localize the name. Proven globals get a
+file-scope `static int64_t __mgi_g` shadow: reads in raw contexts render
+the shadow, every write (init + re-assignment) syncs it after the boxed
+store. The write-sync rule unified the C1 local-shadow sync and the C8
+global sync: emit iff iv-hit, or global-proven with no env binding.
+
+Effect: `k < n` style conds against const/counters render raw → the C3
+kind-1 guard chains fire in the hottest loops (sieve's `fill/clearK/
+outer/countup` all become raw-int loops).
+
+Debug lessons recorded: a print with an INLINE if-expr as a call argument
+does not parse (pre-compute flat flags — same class as the C7 finding);
+a crashing proof pass leaves `st.intGlobals` PARTIALLY populated and the
+build still completes (Oak runtime errors abort the fn, not the bundle —
+the partial state was used: sound here only because the crashed round's
+entries had passed their module-level checks, but the guard is now fixed:
+null `st.fns` values are skipped and the proof always runs to
+completion). The original C1 sync arm's `? -> ?` is on the env-NULL side
+(it syncs env-BOUND locals) — merging globals into the iv initially made
+global writes take that path and skip; the unified rule fixes both.
+
+**Measured** (same-machine A/B min-of-5, C7 8c3936c vs C8): sieve
+417 → **297 ms (-29%)**, stride_jit 106 → 95 ms (-10%), lru 633 → 595 ms
+(-6%), records/pipe/fib/arith unchanged (no qualifying globals in their
+hot paths — records noise-level delta). M5 ledger runs=3: all 10
+oracle-OK; `go test ./...` green; 10-workload `-n`==`-b`==`--c` parity.
+`-b`/`--c` gap: sieve 3.4× → 6.4× (the -b column regressed relative to
+same-session noise; cross-session ledger noise ~16% documented — A/B is
+the trusted metric). Remaining levers: unboxed list-element storage
+(sieve still memory-bound on 16-byte tagged values), element/int typing
+of inlined HOF callback bodies, float typing.

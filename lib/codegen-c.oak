@@ -961,6 +961,7 @@ fn renderCBundle(bundleNode) {
 		tmpCount: 0
 		kvN: 0
 		icN: 0
+		intGlobals: {}
 		modules: {}
 		moduleOrder: []
 		modOf: {}
@@ -3110,16 +3111,30 @@ fn renderCBundle(bundleNode) {
 						_ -> env.(node.left.val)
 					}
 					out.(len(out)) <- tgt + ' = ' + rhs + ';'
-					// wave C1: keep the raw int64 shadow in sync so raw
-					// arithmetic reads fresh values
-					if env.('@intvars') {
-						? -> ?
+					// wave C1/C8: keep int64 shadows in sync — C1: proven-int
+					// LOCALS (env-bound, iv-hit); C8: proven-int GLOBALS
+					// (file-scope __mgi_ shadow, env-null writes). One rule:
+					// sync iff iv-hit, or global-proven with no env binding.
+					isG9 := if st.intGlobals.(node.left.val) {
+						? -> false
+						_ -> true
+					}
+					envN9 := if env.(node.left.val) {
+						? -> true
+						_ -> false
+					}
+					ivH9 := if env.('@intvars') {
+						? -> false
 						_ -> if env.('@intvars').(node.left.val) {
-							? -> ?
-							_ -> if env.(node.left.val) {
-								? -> ?
-								_ -> out.(len(out)) <- '__mgi_' + cIdent(node.left.val) + ' = ' + tgt + '.u.i;'
-							}
+							? -> false
+							_ -> true
+						}
+					}
+					if ivH9 {
+						true -> out.(len(out)) <- '__mgi_' + cIdent(node.left.val) + ' = ' + tgt + '.u.i;'
+						_ -> if isG9 & envN9 {
+							true -> out.(len(out)) <- '__mgi_' + cIdent(node.left.val) + ' = ' + tgt + '.u.i;'
+							_ -> ?
 						}
 					}
 					rhs
@@ -3693,6 +3708,33 @@ fn renderCBundle(bundleNode) {
 				? -> {}
 				_ -> cIntVars(fnName, fnode0, st.intPT, st.intRT, modOfKey(fnName))
 			}
+		}
+		// wave C8: proven-int globals join the raw-int context — reads
+		// render the file-scope __mgi_ shadow (synced on every write).
+		// Params/locals keep their meaning: their names are never merged.
+		if st.intGlobals != {} {
+			true -> {
+				gk9 := keys(st.intGlobals)
+				fn gi9(i) if i < len(gk9) {
+					true -> {
+						g9 := gk9.(i)
+						if ivx2.(g9) {
+							? -> if giInList(params, g9, 0) {
+								true -> ?
+								_ -> if locs.(g9) {
+									true -> ?
+									_ -> ivx2.(g9) <- true
+								}
+							}
+							_ -> ?
+						}
+						gi9(i + 1)
+					}
+					_ -> ?
+				}
+				gi9(0)
+			}
+			_ -> ?
 		}
 		env.('@intvars') <- ivx2
 		// wave C2: cInt call rendering context — the lexical module scope
@@ -4981,6 +5023,249 @@ fn renderCBundle(bundleNode) {
 		st.intRT <- rt
 	}
 
+	// wave C8: global int shadows — a module global qualifies when EVERY
+	// write site (init + re-assignment, anywhere in the bundle) renders
+	// raw-int in its own typing context. Self-referential reads are
+	// allowed (starting from an int init, int-shaped writes keep the
+	// invariant). Proven globals get a file-scope int64 shadow (__mgi_g)
+	// synced on every write; raw-context reads use the shadow directly.
+	// Fns that localize the name are skipped (their g is a different var);
+	// fns sharing a name with the global never qualify it.
+	fn giInList(lst, nm, i) if i < len(lst) {
+		true -> if lst.(i) = nm {
+			true -> true
+			_ -> giInList(lst, nm, i + 1)
+		}
+		_ -> false
+	}
+	fn giMergeIv(dst, src, i) if i < len(keys(src)) {
+		true -> {
+			k3 := keys(src).(i)
+			if dst.(k3) {
+				? -> dst.(k3) <- true
+				_ -> ?
+			}
+			giMergeIv(dst, src, i + 1)
+		}
+		_ -> ?
+	}
+	fn giScanArgs(node, g, iv, ok, i) if i < len(node.args) {
+		true -> {
+			giScan(node.args.(i), g, iv, ok)
+			giScanArgs(node, g, iv, ok, i + 1)
+		}
+		_ -> ?
+	}
+	fn giScanBr(node, g, iv, ok, i) if i < len(node.branches) {
+		true -> {
+			giScan(node.branches.(i).target, g, iv, ok)
+			giScan(node.branches.(i).body, g, iv, ok)
+			giScanBr(node, g, iv, ok, i + 1)
+		}
+		_ -> ?
+	}
+	fn giScanBlk(node, g, iv, ok, i) if i < len(node.exprs) {
+		true -> {
+			giScan(node.exprs.(i), g, iv, ok)
+			giScanBlk(node, g, iv, ok, i + 1)
+		}
+		_ -> ?
+	}
+	fn giScanList(node, g, iv, ok, i) if i < len(node.elems) {
+		true -> {
+			giScan(node.elems.(i), g, iv, ok)
+			giScanList(node, g, iv, ok, i + 1)
+		}
+		_ -> ?
+	}
+	fn giScanObj(node, g, iv, ok, i) if i < len(node.entries) {
+		true -> {
+			giScan(node.entries.(i).val, g, iv, ok)
+			giScanObj(node, g, iv, ok, i + 1)
+		}
+		_ -> ?
+	}
+	fn giDestr(left, g, ok, i) if i < len(left.entries) {
+		true -> {
+			isId := left.entries.(i).val.type = :identifier
+			isG := if isId {
+				true -> left.entries.(i).val.val = g
+				_ -> { false }
+			}
+			if isId & isG {
+				true -> ok.(0) <- false
+				_ -> ?
+			}
+			giDestr(left, g, ok, i + 1)
+		}
+		_ -> ?
+	}
+	fn giScan(node, g, iv, ok) if node {
+		? -> ?
+		_ -> if node.type {
+			:assignment -> if node.left.type {
+				:identifier -> if node.left.val = g {
+					true -> {
+						sout := []
+						senv := { '@intvars': iv }
+						r3 := cInt(node.right, iv, senv, sout, false)
+						if r3 = '' {
+							true -> ok.(0) <- false
+							_ -> ?
+						}
+					}
+					_ -> giScan(node.right, g, iv, ok)
+				}
+				:object -> {
+					// destructuring write: an alias bound to g is a write we
+					// cannot shape-check — disqualify
+					giDestr(node.left, g, ok, 0)
+					giScan(node.right, g, iv, ok)
+				}
+				_ -> {
+					giScan(node.left, g, iv, ok)
+					giScan(node.right, g, iv, ok)
+				}
+			}
+			:function -> if node.name {
+				// named fns are separate st.fns entries with their own scan
+				'' -> giScan(node.body, g, iv, ok)
+				_ -> ?
+			}
+			:binary -> {
+				giScan(node.left, g, iv, ok)
+				giScan(node.right, g, iv, ok)
+			}
+			:unary -> giScan(node.right, g, iv, ok)
+			:propertyAccess -> {
+				giScan(node.left, g, iv, ok)
+				giScan(node.right, g, iv, ok)
+			}
+			:fnCall -> {
+				giScan(node.function, g, iv, ok)
+				giScanArgs(node, g, iv, ok, 0)
+			}
+			:ifExpr -> {
+				giScan(node.cond, g, iv, ok)
+				giScanBr(node, g, iv, ok, 0)
+			}
+			:block -> giScanBlk(node, g, iv, ok, 0)
+			:list -> giScanList(node, g, iv, ok, 0)
+			:object -> giScanObj(node, g, iv, ok, 0)
+			_ -> ?
+		}
+	}
+	fn giScanFn(fk5, g, fivs, ok) {
+		// st.fns can hold null values (registration gaps) — skip them
+		fnode := st.fns.(fk5)
+		if fnode {
+			? -> ?
+			_ -> {
+				params5 := if fnode.args {
+					? -> []
+					_ -> fnode.args
+				}
+				loc5 := cLocalsOf(fnode)
+				if giInList(params5, g, 0) {
+					true -> ?
+					_ -> if giInList(loc5, g, 0) {
+						// this fn's g is a param/local — its writes never hit
+						// the global, and no sync is owed
+						true -> ?
+						_ -> {
+							if fivs.(fk5) {
+								? -> fivs.(fk5) <- cIntVars(fk5, fnode, st.intPT, st.intRT, modOfKey(fk5))
+								_ -> ?
+							}
+							fiv := std.clone(fivs.(fk5))
+							iv0 := std.clone(st.intGlobals)
+							iv0.(g) <- true
+							giMergeIv(fiv, iv0, 0)
+							giScan(fnode.body, g, fiv, ok)
+						}
+					}
+				}
+			}
+		}
+	}
+	fn giAllSites(g, entryExprs, fivs, ok) {
+		ivS := std.clone(st.intGlobals)
+		ivS.(g) <- true
+		fn giMod(j) if j < len(st.moduleOrder) {
+			true -> {
+				giScan(st.modules.(st.moduleOrder.(j)).body, g, ivS, ok)
+				giMod(j + 1)
+			}
+			_ -> ?
+		}
+		fn giEnt(j) if j < len(entryExprs) {
+			true -> {
+				giScan(entryExprs.(j), g, ivS, ok)
+				giEnt(j + 1)
+			}
+			_ -> ?
+		}
+		fn giFns(j) if j < len(keys(st.fns)) {
+			true -> {
+				giScanFn(keys(st.fns).(j), g, fivs, ok)
+				giFns(j + 1)
+			}
+			_ -> ?
+		}
+		giMod(0)
+		giEnt(0)
+		giFns(0)
+	}
+	fn giOne(i, gk, entryExprs, fivs, chg) if i < len(gk) {
+		true -> {
+			g := gk.(i)
+			if st.intGlobals.(g) {
+				true -> ?
+				_ -> if st.fns.(g) {
+					true -> ?
+					_ -> {
+						ok := [true]
+						giAllSites(g, entryExprs, fivs, ok)
+						if ok.(0) {
+							true -> {
+								st.intGlobals.(g) <- true
+								chg.(0) <- true
+							}
+							_ -> ?
+						}
+					}
+				}
+			}
+			giOne(i + 1, gk, entryExprs, fivs, chg)
+		}
+		_ -> ?
+	}
+	fn giRound(n, entryExprs, fivs) if n < 3 {
+		true -> {
+			chg := [false]
+			giOne(0, keys(st.globals), entryExprs, fivs, chg)
+			if chg.(0) {
+				true -> giRound(n + 1, entryExprs, fivs)
+				_ -> ?
+			}
+		}
+		_ -> ?
+	}
+	fn cGlobalIntProof(entryExprs) {
+		st.intGlobals <- {}
+		fivs := {}
+		giRound(0, entryExprs, fivs)
+		// file-scope int64 shadows, initialized to 0 defensively
+		gk8 := keys(st.intGlobals)
+		fn gd8(i) if i < len(gk8) {
+			true -> {
+				st.globalDecls.(len(st.globalDecls)) <- 'static int64_t __mgi_' + cIdent(gk8.(i)) + ' = 0;'
+				gd8(i + 1)
+			}
+			_ -> ?
+		}
+		gd8(0)
+	}
 	fn emitBoxed(key) {
 		node := st.fns.(key)
 		prevMod := st.curModule
@@ -5644,6 +5929,8 @@ fn renderCBundle(bundleNode) {
 	// after registration (st.fns complete) and before ANY body emission
 	// (entry, thunks, boxed fns, closures)
 	cTypeFixpoint()
+	// wave C8: global int-shadow proof — must run before ANY body emission
+	cGlobalIntProof(entryExprs)
 	// register SoA bindings for every module + the entry BEFORE any C
 	// emission — boxed fn bodies consult st.soaBinds during emitBoxedAll
 	fn soaPre(i) if i < len(st.moduleOrder) {
