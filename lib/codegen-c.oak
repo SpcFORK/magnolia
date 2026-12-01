@@ -962,6 +962,7 @@ fn renderCBundle(bundleNode) {
 		kvN: 0
 		icN: 0
 		intGlobals: {}
+		intListGlobals: {}
 		modules: {}
 		moduleOrder: []
 		modOf: {}
@@ -1958,6 +1959,7 @@ fn renderCBundle(bundleNode) {
 		// pre-pass: reduce accumulators are loop-carried — hoist their
 		// declarations and seed assignments BEFORE the loop
 		accVar2 := ?
+		sv9 := ?
 		fn preR(i) if i < len(chain) {
 			true -> {
 				if chain.(i).op = 'reduce' {
@@ -1998,6 +2000,41 @@ fn renderCBundle(bundleNode) {
 			:fnCall -> calleeName(subj) = 'range'
 			_ -> false
 		}
+		// wave C9: element typing — for range subjects every element is
+		// mg_mkint(iterVar), int by construction; for identifier subjects
+		// marked as int-list globals (C9 proof) the elements are likewise
+		// int by construction. Either way the whole chain can render as
+		// raw int64 (all-or-nothing; dry-run in scratch, boxed path
+		// untouched on any failure). The raw reduce accumulator must exist
+		// before the loop: seed must be bare-int.
+		subElInt := isRange
+		if !isRange {
+			true -> if subj.type = :identifier {
+				true -> {
+					nsh := if env.(subj.val) {
+						? -> true
+						_ -> false
+					}
+					mkIL := if st.intListGlobals.(subj.val) {
+						? -> false
+						_ -> true
+					}
+					if nsh {
+						true -> subElInt <- mkIL
+						_ -> ?
+					}
+				}
+				_ -> ?
+			}
+			_ -> ?
+		}
+		// wave C9: raw reduce needs a bare-int seed; dry-run it pre-loop and
+		// declare __mgc9_acc before the loop header (loop-carried accumulator)
+		okSeed := [true]
+		if subElInt {
+			true -> c9PreSeed(chain, env, out, okSeed)
+			_ -> ?
+		}
 		iterVar := '__i0'
 		elemVar := '__e0'
 		if isRange {
@@ -2029,11 +2066,11 @@ fn renderCBundle(bundleNode) {
 			}
 			_ -> {
 				sx := cStmt(subj, env, out)
-				sv := hoist('mg_val_t')
-				out.(len(out)) <- sv + ' = ' + sx + ';'
-				out.(len(out)) <- 'if ((' + sv + ').tag == MG_LIST) {'
-				out.(len(out)) <- 'for (int64_t ' + iterVar + ' = 0; ' + iterVar + ' < (' + sv + ').u.l->len; ' + iterVar + '++) {'
-				out.(len(out)) <- 'mg_val_t ' + elemVar + ' = (' + sv + ').u.l->data[' + iterVar + '];'
+				sv9 <- hoist('mg_val_t')
+				out.(len(out)) <- sv9 + ' = ' + sx + ';'
+				out.(len(out)) <- 'if ((' + sv9 + ').tag == MG_LIST) {'
+				out.(len(out)) <- 'for (int64_t ' + iterVar + ' = 0; ' + iterVar + ' < (' + sv9 + ').u.l->len; ' + iterVar + '++) {'
+				out.(len(out)) <- 'mg_val_t ' + elemVar + ' = (' + sv9 + ').u.l->data[' + iterVar + '];'
 			}
 		}
 		// stages: chain is innermost-first; stage i's input = output of i-1
@@ -2101,10 +2138,42 @@ fn renderCBundle(bundleNode) {
 			}
 			_ -> ?
 		}
-		stage(0)
+		// wave C9: attempt the all-raw chain; rawLines holds the whole loop
+		// body (stage blocks with per-stage braces + guard/loop closes)
+		// wave C9: attempt the all-raw chain. All state lives in rinfo; every
+		// arrow write goes through c9L/c9O/c9Set mutator children so the
+		// write itself executes at fn-body depth 1 (host-VM discipline).
+		rinfo := {ok: subElInt & okSeed.(0), nf: 0, cur: iterVar, lines: [], tail: 1}
+		if !isRange {
+			true -> if subElInt {
+				true -> c9O(rinfo, 'cur', '((' + sv9 + ').u.l->data[' + iterVar + ']).u.i')
+				_ -> ?
+			}
+			_ -> ?
+		}
+		if !isRange {
+			true -> c9O(rinfo, 'tail', 2)
+			_ -> ?
+		}
+		if rinfo.ok {
+			true -> c9RawChain(chain, env, rinfo, iterVar, outList, 0)
+			_ -> ?
+		}
+		if rinfo.ok {
+			true -> {
+				c9CloseAll(rinfo, 0)
+				c9AppAll(rinfo.lines, out, 0)
+			}
+			_ -> ?
+		}
+		if rinfo.ok {
+			true -> ?
+			_ -> stage(0)
+		}
 		// brace accounting: openBraces tracks every '{' emitChain opened
 		// (the iteration loop, the list-subject guard, and each non-final
-		// filter guard) and closeB closes them all at the end
+		// filter guard); the boxed path closes them via closeB — the raw
+		// path appended its own closes to rawLines
 		openBraces := 1
 		if isRange {
 			true -> ?
@@ -2131,13 +2200,15 @@ fn renderCBundle(bundleNode) {
 			}
 			_ -> ?
 		}
-		closeB(0)
-		if finalOp {
-			'reduce' -> accVar2
-			'map' -> 'mg_mklist(' + outList + ')'
-			'filter' -> 'mg_mklist(' + outList + ')'
-			_ -> 'mg_mknull()'
+		if rinfo.ok {
+			true -> ?
+			_ -> closeB(0)
 		}
+		rres := if rinfo.ok {
+			true -> c9ResRaw(finalOp, outList)
+			_ -> c9ResBoxed(finalOp, outList, accVar2)
+		}
+		rres
 	}
 
 	// ---- Auto-AoS->SoA synthesis (§5.3 / TODO-21b) ----
@@ -5266,6 +5337,506 @@ fn renderCBundle(bundleNode) {
 		}
 		gd8(0)
 	}
+	// wave C9: int-list globals — a global whose ONLY assignment is an
+	// init whose RHS is a fused map/filter chain over std.range with
+	// every callback raw-int-renderable produces an all-int list; chains
+	// over it can read elements as raw int64 (.u.i) soundly. Flat-flag
+	// style throughout (multi-line if-expr arms + a following arm are a
+	// parser trap; ? -> ? arms are avoided entirely).
+	// wave C9 mutators: every list write in the C9 machinery goes through
+	// one of these children so the arrow write itself always executes at
+	// fn-body depth 1 — the host VM drops or duplicates arrow writes that
+	// sit deeper than arm-depth 2 at the call site (observed: hit counts
+	// doubling, marking writes vanishing).
+	fn c9L(lines, s) {
+		lines.(len(lines)) <- s
+	}
+	fn c9Inc(cell) {
+		cell.(0) <- cell.(0) + 1
+	}
+	fn c9Set(cell, v) {
+		cell.(0) <- v
+	}
+	fn c9MarkG(g) {
+		st.intListGlobals.(g) <- true
+	}
+	fn c9O(obj, k, v) {
+		obj.(k) <- v
+	}
+	fn c9AppAll(lines, dst, i) if i < len(lines) {
+		true -> {
+			c9L(dst, lines.(i))
+			c9AppAll(lines, dst, i + 1)
+		}
+		_ -> ?
+	}
+	fn c9CloseAll(rinfo, i) if i < rinfo.nf + rinfo.tail {
+		true -> {
+			c9L(rinfo.lines, '}')
+			c9CloseAll(rinfo, i + 1)
+		}
+		_ -> ?
+	}
+	fn c9PreSeed(chain, env, out, okSeed) {
+		seen9 := {}
+		c9PreS(chain, env, out, okSeed, seen9, 0)
+	}
+	fn c9PreS(chain, env, out, okSeed, seen9, j) if j < len(chain) {
+		true -> {
+			names9 := if chain.(j).cb.args {
+				? -> []
+				_ -> chain.(j).cb.args
+			}
+			hasP := len(names9) > 0
+			if hasP {
+				true -> c9PreP(chain, env, out, okSeed, seen9, names9, 0)
+				_ -> ?
+			}
+			isRed := chain.(j).op = 'reduce'
+			if isRed {
+				true -> {
+					sd9 := cInt(chain.(j).seed, {}, env, [], false)
+					hasSd := sd9 != ''
+					if hasSd {
+						true -> c9L(out, 'int64_t __mgc9_acc = ' + sd9 + ';')
+						_ -> c9Set(okSeed, false)
+					}
+				}
+				_ -> ?
+			}
+			c9PreS(chain, env, out, okSeed, seen9, j + 1)
+		}
+		_ -> ?
+	}
+	fn c9PreP(chain, env, out, okSeed, seen9, names9, k) if k < len(names9) {
+		true -> {
+			pn := names9.(k)
+			shadowed := if env.(pn) {
+				? -> false
+				_ -> true
+			}
+			if shadowed {
+				true -> c9Set(okSeed, false)
+				_ -> if seen9.(pn) {
+					? -> {
+						c9O(seen9, pn, true)
+						c9L(out, 'int64_t __mgi_' + cIdent(pn) + ';')
+					}
+					_ -> ?
+				}
+			}
+			c9PreP(chain, env, out, okSeed, seen9, names9, k + 1)
+		}
+		_ -> ?
+	}
+	fn c9RawChain(chain, env, rinfo, iterVar, outList, i) if i < len(chain) {
+		true -> {
+			s9 := chain.(i)
+			names9 := if s9.cb.args {
+				? -> []
+				_ -> s9.cb.args
+			}
+			badN := (len(names9) = 0) | (len(names9) > 3)
+			badO := s9.op != 'map' & s9.op != 'filter' & s9.op != 'reduce'
+			isBad := badN | badO
+			if isBad {
+				true -> c9O(rinfo, 'ok', false)
+				_ -> c9OneStage(chain, i, env, rinfo, iterVar, outList, names9, s9)
+			}
+			goOn := rinfo.ok
+			if goOn {
+				true -> c9RawChain(chain, env, rinfo, iterVar, outList, i + 1)
+				_ -> ?
+			}
+		}
+		_ -> ?
+	}
+	fn c9OneStage(chain, i, env, rinfo, iterVar, outList, names9, s9) {
+		iv9 := {}
+		c9O(iv9, names9.0, true)
+		if len(names9) > 1 {
+			true -> c9O(iv9, names9.1, true)
+			_ -> ?
+		}
+		if len(names9) > 2 {
+			true -> c9O(iv9, names9.2, true)
+			_ -> ?
+		}
+		scr9 := []
+		b9 := cInt(s9.cb.body, iv9, env, scr9, false)
+		gotB := b9 != ''
+		if gotB {
+			true -> c9EmitStage(chain, i, s9, names9, b9, scr9, rinfo, iterVar, outList)
+			_ -> c9O(rinfo, 'ok', false)
+		}
+	}
+	fn c9Decl2(lines, s9, rinfo, iterVar, names9) {
+		isRed := s9.op = 'reduce'
+		v2 := if isRed {
+			true -> rinfo.cur
+			_ -> iterVar
+		}
+		c9L(lines, '__mgi_' + cIdent(names9.1) + ' = ' + v2 + ';')
+	}
+	fn c9ResRaw(finalOp, outList) if finalOp {
+		'reduce' -> 'mg_mkint(__mgc9_acc)'
+		'map' -> 'mg_mklist(' + outList + ')'
+		'filter' -> 'mg_mklist(' + outList + ')'
+		_ -> 'mg_mknull()'
+	}
+	fn c9ResBoxed(finalOp, outList, accVar2) if finalOp {
+		'reduce' -> accVar2
+		'map' -> 'mg_mklist(' + outList + ')'
+		'filter' -> 'mg_mklist(' + outList + ')'
+		_ -> 'mg_mknull()'
+	}
+	fn c9EmitStage(chain, i, s9, names9, b9, scr9, rinfo, iterVar, outList) {
+		lines := rinfo.lines
+		isLast := i = len(chain) - 1
+		isMap := s9.op = 'map'
+		isFil := s9.op = 'filter'
+		isRed := s9.op = 'reduce'
+		if isRed {
+			true -> c9L(lines, '__mgi_' + cIdent(names9.0) + ' = __mgc9_acc;')
+			_ -> c9L(lines, '__mgi_' + cIdent(names9.0) + ' = ' + rinfo.cur + ';')
+		}
+		if len(names9) > 1 {
+			true -> c9Decl2(lines, s9, rinfo, iterVar, names9)
+			_ -> ?
+		}
+		if len(names9) > 2 {
+			true -> c9L(lines, '__mgi_' + cIdent(names9.2) + ' = ' + iterVar + ';')
+			_ -> ?
+		}
+		c9AppAll(scr9, lines, 0)
+		if isMap {
+			true -> {
+				c9O(rinfo, 'cur', b9)
+				if isLast {
+					true -> c9L(lines, 'mg_list_push(' + outList + ', mg_mkint(' + b9 + '));')
+					_ -> ?
+				}
+			}
+			_ -> ?
+		}
+		if isFil {
+			true -> {
+				c9L(lines, 'if (' + b9 + ') {')
+				if isLast {
+					true -> {
+						c9L(lines, 'mg_list_push(' + outList + ', mg_mkint(' + rinfo.cur + '));')
+						c9L(lines, '}')
+					}
+					_ -> c9O(rinfo, 'nf', rinfo.nf + 1)
+				}
+			}
+			_ -> ?
+		}
+		if isRed {
+			true -> c9L(lines, '__mgc9_acc = ' + b9 + ';')
+			_ -> ?
+		}
+	}
+	fn cilCount(node, g, cnt) if node {
+		? -> ?
+		_ -> if node.type {
+			:assignment -> {
+				isA := node.left.type = :identifier
+				isG := if isA {
+					true -> node.left.val = g
+					_ -> false
+				}
+				if isG {
+					true -> c9Inc(cnt)
+					_ -> ?
+				}
+				cilCount(node.right, g, cnt)
+			}
+			:function -> {
+				named := if node.name {
+					'' -> false
+					_ -> true
+				}
+				if named {
+					true -> ?
+					_ -> cilCount(node.body, g, cnt)
+				}
+			}
+			:binary -> {
+				cilCount(node.left, g, cnt)
+				cilCount(node.right, g, cnt)
+			}
+			:unary -> cilCount(node.right, g, cnt)
+			:propertyAccess -> {
+				cilCount(node.left, g, cnt)
+				cilCount(node.right, g, cnt)
+			}
+			:fnCall -> {
+				cilCount(node.function, g, cnt)
+				cilCountArgs(node, g, cnt, 0)
+			}
+			:ifExpr -> {
+				cilCount(node.cond, g, cnt)
+				cilCountBr(node, g, cnt, 0)
+			}
+			:block -> cilCountBlk(node, g, cnt, 0)
+			:list -> cilCountLst(node, g, cnt, 0)
+			:object -> cilCountObj(node, g, cnt, 0)
+			_ -> ?
+		}
+	}
+	fn cilCountArgs(node, g, cnt, i) if i < len(node.args) {
+		true -> {
+			cilCount(node.args.(i), g, cnt)
+			cilCountArgs(node, g, cnt, i + 1)
+		}
+		_ -> ?
+	}
+	fn cilCountBr(node, g, cnt, i) if i < len(node.branches) {
+		true -> {
+			cilCount(node.branches.(i).target, g, cnt)
+			cilCount(node.branches.(i).body, g, cnt)
+			cilCountBr(node, g, cnt, i + 1)
+		}
+		_ -> ?
+	}
+	fn cilCountBlk(node, g, cnt, i) if i < len(node.exprs) {
+		true -> {
+			cilCount(node.exprs.(i), g, cnt)
+			cilCountBlk(node, g, cnt, i + 1)
+		}
+		_ -> ?
+	}
+	fn cilCountLst(node, g, cnt, i) if i < len(node.elems) {
+		true -> {
+			cilCount(node.elems.(i), g, cnt)
+			cilCountLst(node, g, cnt, i + 1)
+		}
+		_ -> ?
+	}
+	fn cilCountObj(node, g, cnt, i) if i < len(node.entries) {
+		true -> {
+			cilCount(node.entries.(i).val, g, cnt)
+			cilCountObj(node, g, cnt, i + 1)
+		}
+		_ -> ?
+	}
+	fn cilStageRaw(st9, env) {
+		// one chain stage: cb must have 1-2 params and render raw-int.
+		// Depth discipline: writes at arm-depth <= 2 only (the host VM
+		// drops deeper arrow-writes).
+		nm9 := if st9.cb.args {
+			? -> []
+			_ -> st9.cb.args
+		}
+		okx := (len(nm9) > 0) & (len(nm9) < 3)
+		bbT := ['']
+		if okx {
+			true -> {
+				ivj := {}
+				ivj.(nm9.(0)) <- true
+				ej := {}
+				ej.(nm9.(0)) <- '__mgi_' + cIdent(nm9.(0))
+				n1 := if len(nm9) > 1 {
+					true -> nm9.(1)
+					_ -> ''
+				}
+				has1 := len(nm9) > 1
+				if has1 {
+					true -> {
+						ivj.(n1) <- true
+						ej.(n1) <- '__i0'
+					}
+					_ -> ?
+				}
+				scc := []
+				bbT.(0) <- cInt(st9.cb.body, ivj, ej, scc, false)
+			}
+			_ -> ?
+		}
+		okx & (bbT.(0) != '')
+	}
+	fn cilChainRaw(node, env) {
+		// fused map/filter chain over std.range, all cbs raw-int? All
+		// flags precomputed; the only writes sit at arm-depth <= 2.
+		isC := node.type = :fnCall
+		ch9 := if isC {
+			true -> collectChain(node)
+			_ -> ?
+		}
+		hasCh := if ch9 {
+			? -> false
+			_ -> true
+		}
+		ns := if hasCh {
+			true -> len(ch9)
+			_ -> 0
+		}
+		sj := if hasCh {
+			true -> ch9.(0).subject
+			_ -> ?
+		}
+		sjC := if hasCh {
+			true -> sj.type = :fnCall
+			_ -> false
+		}
+		isRng := if sjC {
+			true -> calleeName(sj) = 'range'
+			_ -> false
+		}
+		okA := [hasCh & sjC & isRng]
+		fn cs9(j) if j < ns {
+			true -> {
+				st9 := ch9.(j)
+				isMF := st9.op = 'map'
+				isFl := st9.op = 'filter'
+				r1 := if isMF {
+					true -> cilStageRaw(st9, env)
+					_ -> false
+				}
+				r2 := if isFl {
+					true -> cilStageRaw(st9, env)
+					_ -> false
+				}
+				okA.(0) <- okA.(0) & ((isMF & r1) | (isFl & r2))
+				cs9(j + 1)
+			}
+			_ -> ?
+		}
+		if okA.(0) {
+			true -> {
+				cs9(0)
+			}
+			_ -> ?
+		}
+		okA.(0)
+	}
+	fn cilMods(g, cnt, init9, j) if j < len(st.moduleOrder) {
+		true -> {
+			mb := st.modules.(st.moduleOrder.(j)).body
+			hasMb := if mb {
+				? -> false
+				_ -> true
+			}
+			if hasMb {
+				true -> cilScanBlk(mb, g, cnt, init9, 0)
+				_ -> ?
+			}
+			cilMods(g, cnt, init9, j + 1)
+		}
+		_ -> ?
+	}
+	fn cilScanBlk(mb, g, cnt, init9, k) if k < len(mb.exprs) {
+		true -> {
+			e := mb.exprs.(k)
+			hasE := if e {
+				? -> false
+				_ -> true
+			}
+			if hasE {
+				true -> cilOneExpr(e, g, cnt, init9, k)
+				_ -> ?
+			}
+			cilScanBlk(mb, g, cnt, init9, k + 1)
+		}
+		_ -> ?
+	}
+	fn cilOneExpr(e, g, cnt, init9, k) {
+		isAs := e.type = :assignment
+		isId := if isAs {
+			true -> e.left.type = :identifier
+			_ -> false
+		}
+		isHit := if isId {
+			true -> e.left.val = g
+			_ -> false
+		}
+		if isHit {
+			true -> {
+				c9Inc(cnt)
+				c9Set(init9, e)
+			}
+			_ -> ?
+		}
+		cilCount(e.right, g, cnt)
+	}
+	fn cilEnt(exs, g, cnt, init9, j) if j < len(exs) {
+		true -> {
+			e := exs.(j)
+			hasE := if e {
+				? -> false
+				_ -> true
+			}
+			if hasE {
+				true -> cilOneExpr(e, g, cnt, init9, 100 + j)
+				_ -> ?
+			}
+			cilEnt(exs, g, cnt, init9, j + 1)
+		}
+		_ -> ?
+	}
+	fn cilOne9(g, entryExprs) {
+		cnt := [0]
+		init9 := [?]
+		cilMods(g, cnt, init9, 0)
+		cilEnt(entryExprs, g, cnt, init9, 0)
+		oneA := cnt.(0) = 1
+		hasI := if init9.(0) {
+			? -> false
+			_ -> true
+		}
+		go9 := oneA & hasI
+		chR := [false]
+		if go9 {
+			true -> cilQual9(g, init9, chR)
+			_ -> ?
+		}
+		if chR.(0) {
+			true -> c9MarkG(g)
+			_ -> ?
+		}
+		
+	}
+	fn cilQual9(g, init9, chR) {
+		rhs9 := init9.(0).right
+		isFC9 := rhs9.type = :fnCall
+		cnB9 := calleeName(rhs9)
+		isBare9 := if isFC9 {
+			true -> cnB9 = 'range'
+			_ -> false
+		}
+		ch9 := if isBare9 {
+			true -> true
+			_ -> cilChainRaw(rhs9, {})
+		}
+		c9Set(chR, ch9)
+	}
+	fn cIntListProof(entryExprs, out) {
+		st.intListGlobals <- {}
+		gk := keys(st.globals)
+		fn cip(i) if i < len(gk) {
+			true -> {
+				g := gk.(i)
+				isFn := if st.fns.(g) {
+					? -> true
+					_ -> false
+				}
+				if isFn {
+					true -> {
+						cilOne9(g, entryExprs)
+						mk9 := if st.intListGlobals.(g) {
+							? -> 0
+							_ -> 1
+						}
+					}
+					_ -> ?
+				}
+				cip(i + 1)
+			}
+			_ -> ?
+		}
+		cip(0)
+	}
 	fn emitBoxed(key) {
 		node := st.fns.(key)
 		prevMod := st.curModule
@@ -5931,6 +6502,8 @@ fn renderCBundle(bundleNode) {
 	cTypeFixpoint()
 	// wave C8: global int-shadow proof — must run before ANY body emission
 	cGlobalIntProof(entryExprs)
+	// wave C9: int-list global marking (consumed by emitChain)
+	cIntListProof(entryExprs, out)
 	// register SoA bindings for every module + the entry BEFORE any C
 	// emission — boxed fn bodies consult st.soaBinds during emitBoxedAll
 	fn soaPre(i) if i < len(st.moduleOrder) {

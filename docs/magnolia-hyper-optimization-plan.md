@@ -2111,3 +2111,64 @@ same-session noise; cross-session ledger noise ~16% documented — A/B is
 the trusted metric). Remaining levers: unboxed list-element storage
 (sieve still memory-bound on 16-byte tagged values), element/int typing
 of inlined HOF callback bodies, float typing.
+
+### 19.22 — wave C9: element-int typing of fused HOF chains
+
+The last typing lever from §19.21's open list: the C7 fused chain loop
+still carried every element through a boxed `mg_val_t` (`__e0`), so
+`xs |> std.map(fn(x) x * 2 + 1) |> std.filter(fn(v) v % 3 = 0) |>
+std.reduce(0, fn(a, b) a + b)` boxed three times per element. Wave C9
+types the whole chain as int when it can be PROVEN safe:
+
+**Qualification (`cIntListProof`, pre-emission).** For every module
+global `g` (null `st.fns` entries skipped): exactly ONE assignment to
+`g` across all module bodies (recursive count walker covers call args,
+branches, blocks, list/object literals and nested RHS); the RHS must be
+either a fused map/filter chain whose subject is `std.range(...)` with
+every callback raw-int (`cilStageRaw` dry-runs each body via `cInt`), or
+a BARE `std.range(...)` call — `collectChain` rejects bare-range
+subjects, so bare-range inits are accepted directly (an int-list by
+construction). Proven globals are marked in `st.intListGlobals`.
+
+**Emission (`emitChain`).** When the chain subject is an identifier
+bound to a marked global and not locally shadowed (`subElInt`), the
+all-raw path renders: pre-loop `int64_t __mgc9_acc = <seed>;` for any
+reduce (seed must dry-run bare-int, else the whole chain falls back) and
+`int64_t __mgi_p;` for every distinct callback param name (an env-hit on
+a param name — a shadowed local — aborts to boxed, avoiding a
+redeclaration clash with the C1/C8 `__mgi_` shadows). Inside the loop,
+each stage emits plain ASSIGNMENTS (`__mgi_x = <rawCur>;`, reduce:
+`__mgi_a = __mgc9_acc; __mgi_b = <rawCur>;` then `__mgc9_acc = <body>;`)
+— cInt renders identifiers as fixed `__mgi_<name>` text, so decls must
+use those exact names; stage-suffixed names are unreachable. map/filter
+final stages push `mg_mkint(<raw>)` into the shared loop-carried
+out-list; non-final filter guards stay open across later stages and are
+closed (+ loop, + list-subject guard) after the chain. `cInt` failure on
+any stage flips `rinfo.ok` and the boxed fused loop emits as before
+(all-or-nothing).
+
+**Host-VM arm-depth discipline (the wave's core lesson).** Arrow writes
+(`x.(k) <- v`) sitting deeper than arm-depth 2 at their call site are
+executed UNDEFINED-ly by the host VM — dropped OR duplicated (a hit
+counter ran 2–4×, a marking write vanished, a cell flipped without its
+writer running — each depending on unrelated surrounding edits). All C9
+machinery now routes EVERY list/object write through tiny renderCBundle
+child mutators (`c9L` append, `c9O` member-set, `c9Set`/`c9Inc` cells)
+where the write sits at fn-body depth 1; helpers are hoisted flat
+children, never nested fns. Debug prints inside depth-2 nested fns are
+equally unreliable — emitted-C comment writes are the deterministic
+channel. (Also: cilScanBlk must null-guard module-body exprs — imported
+lib modules carry `?` entries that crash unguarded `.type` reads.)
+
+**Measured** (same-machine A/B min-of-5, C8 0e4edcb vs C9): pipe 109 →
+**6 ms (-94%)** (the 200-rep map/filter/reduce chain over a 20k
+std.range is now a single raw-int loop; 18× vs the §19.20 baseline of
+184 ms), sieve 301 → 299 ms, stride_jit 95 → 95 ms, lru 590 → 587 ms,
+arith 54 → 52 ms, computefuse 28 → 27 ms, fib/fib35/records/
+particles_soa unchanged — no regressions; only pipe's chain qualifies
+today (the other workloads' chains run over non-marked lists or
+non-int callbacks and keep the boxed fused loop). M5 ledger runs=3: all
+10 oracle-OK; `go test ./...` green; 10-workload `-n`==`-b`==`--c`
+checksum parity. Remaining levers: unboxed list-element storage,
+float typing, bare-range init fusion (the init list itself is still
+boxed-built).
