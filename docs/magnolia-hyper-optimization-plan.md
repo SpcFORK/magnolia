@@ -2253,3 +2253,53 @@ regressions in any workload. Remaining levers (C-series close-out):
 unboxed list-element storage, float typing, bare-range init fusion,
 identifier-index list-write inlining (C4 guard), mg_val_eq bool-cond
 raw typing, void `_raw` variants for `?`-returning fns.
+
+### 19.24 — wave C11: inline literal match-target tag tests (mg_val_eq elimination)
+
+After C10, the sieve emission's remaining per-element cost was the boxed
+if-dispatch: `if sieve.(k) { true -> ... }` rendered the cond read, a
+`mg_mkbool(1)` target temp, and a `mg_val_eq` call per iteration (5M
+calls/rep across countup/outer × 50 reps); lru's `if p >= 0` chain paid
+the same tax on boxed comparison results (`mg_cmp_ge(...)` →
+`mg_val_eq(res, mkbool(1))`), and computefuse carried 240 such sites.
+
+**The transform.** Oak `if` branches match by VALUE EQUALITY
+(`opMatchJump` = `tos.Eq(pattern)` — NOT truthiness), so the C emitter's
+`mg_val_eq(cvar, mkbool(B))` for a literal bool target is exactly the
+deep-eq contract. Since the emitter controls both sides, the call inlines
+bit-for-bit as a tag+word test with no proof obligations:
+
+    (cvar.tag == MG_BOOL && cvar.u.b == 1)   // target literal true
+    (cvar.tag == MG_INT && cvar.u.i == N)    // target literal N
+
+`c11LitCond(tnode, cvar)` returns the test for :bool/:int literal targets
+('' otherwise). Both ifExpr dispatch sites (cStmt's boxed arm renderer and
+cTailB's loop-lowered variant) grow a `litC` list parallel to `tgts`:
+preT records the literal test next to the existing temp hoist (the temp
+itself stays — dead after -O2); the arm emitter falls back to the
+mg_val_eq text when the entry is '' (non-literal target) or ? (host-VM
+dropped write — the C9 paranoia case), so behavior degrades to the old
+path, never to broken C. cBinBoxed's :eq/:neq arms get the same inline
+when one operand is a bool/int literal and the other's rendered text is
+side-effect-free (`!str.contains?(l, '(')` — the C4 plain-var convention),
+wrapped in `mg_mkbool(...)` because binary ops yield VALUES.
+
+**Two bugs caught by the differential gate mid-wave** (both invisible to
+the Oak parse probe — the C parity sweep is the real oracle): (1) the
+fallback guard was written inverted — `? ->` matches NULL only, so
+non-literal targets with '' entries emitted `if () {` (gcc rejected
+records/lru/computefuse); fixed with both an `= ''` and a `?` guard
+reassigning via `<-`. (2) the first cBinBoxed inline yielded a bare C int
+assigned to an `mg_val_t` temp (gcc rejected computefuse's
+`__mg_compute__evalBin_bx`); fixed with the mkbool wrap.
+
+**Measured** (same-machine A/B min-of-5, C10 5ca8673 vs C11, gcc -O2):
+sieve 94 → **40 ms (-57%)**, fib35 18 → 14 ms (-22%), lru 502 → 488 ms
+(-3%); arith/records/pipe/computefuse/particles_soa/stride_jit/fib flat
+within noise — no regressions. Cumulative vs base fc4f08c: pipe -97%,
+sieve **-90%** (417 → 40 ms), lru -50%, stride -15%. M5 ledger runs=3:
+all 10 oracle-OK; `go test ./...` green; 10-workload
+`-n`==`-b`==`--c` checksum parity. Remaining levers: unboxed
+list-element storage (sieve is now compute/branch-bound, not
+dispatch-bound), float typing, bare-range init fusion, void `_raw`
+variants for `?`-returning fns.

@@ -2861,8 +2861,28 @@ fn renderCBundle(bundleNode) {
 				out.(len(out)) <- pv + ' = mg_shl(' + l + ', ' + r + ');'
 				pv
 				}
-				:eq -> 'mg_eq(' + l + ', ' + r + ')'
-				:neq -> 'mg_neq(' + l + ', ' + r + ')'
+				:eq -> {
+					// wave C11: eq against a bool/int literal operand inlines the
+					// tag case (left rendered text must be side-effect-free - no '(')
+					lt := if !str.contains?(l, '(') {
+						true -> c11LitCond(node.right, l)
+						_ -> ''
+					}
+					if lt != '' {
+						true -> 'mg_mkbool(' + lt + ')'
+						_ -> 'mg_eq(' + l + ', ' + r + ')'
+					}
+				}
+				:neq -> {
+					lt := if !str.contains?(l, '(') {
+						true -> c11LitCond(node.right, l)
+						_ -> ''
+					}
+					if lt != '' {
+						true -> 'mg_mkbool(!(' + lt + '))'
+						_ -> 'mg_neq(' + l + ', ' + r + ')'
+					}
+				}
 				:less -> 'mg_cmp_lt(' + l + ', ' + r + ')'
 				:greater -> 'mg_cmp_gt(' + l + ', ' + r + ')'
 				:leq -> 'mg_cmp_le(' + l + ', ' + r + ')'
@@ -3102,12 +3122,17 @@ fn renderCBundle(bundleNode) {
 			// not land between the if/else-if chain (C forbids it and the
 			// chain would break). tgts.(i) is '' for :empty targets.
 			tgts := []
+			litC := []
 			fn preT(i) if i < len(node.branches) {
 				true -> {
 					br := node.branches.(i)
 					if br.target.type {
-						:empty -> tgts.(len(tgts)) <- ''
+						:empty -> {
+							tgts.(len(tgts)) <- ''
+							litC.(len(litC)) <- ''
+						}
 						_ -> {
+							litC.(len(litC)) <- c11LitCond(br.target, cvar)
 							t := hoist('mg_val_t')
 							out.(len(out)) <- t + ' = ' + cStmt(br.target, env, out) + ';'
 							tgts.(len(tgts)) <- t
@@ -3133,9 +3158,18 @@ fn renderCBundle(bundleNode) {
 							out.(len(out)) <- '}'
 						}
 						_ -> {
+							ct := litC.(i)
+							if ct = '' {
+								true -> ct <- 'mg_val_eq(' + cvar + ', ' + tgts.(i) + ')'
+								_ -> ?
+							}
+							if ct {
+								? -> ct <- 'mg_val_eq(' + cvar + ', ' + tgts.(i) + ')'
+								_ -> ?
+							}
 							out.(len(out)) <- if isFirst {
-								true -> 'if (mg_val_eq(' + cvar + ', ' + tgts.(i) + ')) {'
-								_ -> 'else if (mg_val_eq(' + cvar + ', ' + tgts.(i) + ')) {'
+								true -> 'if (' + ct + ') {'
+								_ -> 'else if (' + ct + ') {'
 							}
 							out.(len(out)) <- rvar + ' = ' + cStmt(br.body, env, out) + ';'
 							out.(len(out)) <- '}'
@@ -3495,12 +3529,17 @@ fn renderCBundle(bundleNode) {
 				// target statements must NOT land between the if/else-if
 				// chain (C forbids statements there and the chain breaks)
 				tgts := []
+				litC := []
 				fn preT(i) if i < len(node.branches) {
 					true -> {
 						br := node.branches.(i)
 						if br.target.type {
-							:empty -> tgts.(len(tgts)) <- ''
+							:empty -> {
+								tgts.(len(tgts)) <- ''
+								litC.(len(litC)) <- ''
+							}
 							_ -> {
+								litC.(len(litC)) <- c11LitCond(br.target, cvar)
 								t := hoist('mg_val_t')
 								out.(len(out)) <- t + ' = ' + cStmt(br.target, env, out) + ';'
 								tgts.(len(tgts)) <- t
@@ -3528,9 +3567,18 @@ fn renderCBundle(bundleNode) {
 								}
 							}
 							_ -> {
+								ct := litC.(i)
+								if ct = '' {
+									true -> ct <- 'mg_val_eq(' + cvar + ', ' + tgts.(i) + ')'
+									_ -> ?
+								}
+								if ct {
+									? -> ct <- 'mg_val_eq(' + cvar + ', ' + tgts.(i) + ')'
+									_ -> ?
+								}
 								out.(len(out)) <- if isFirst {
-									true -> 'if (mg_val_eq(' + cvar + ', ' + tgts.(i) + ')) {'
-									_ -> 'else if (mg_val_eq(' + cvar + ', ' + tgts.(i) + ')) {'
+									true -> 'if (' + ct + ') {'
+									_ -> 'else if (' + ct + ') {'
 								}
 								t := cTailB(fnName, params, br.body, env, out, depth + 1, looseSelf)
 								out.(len(out)) <- '}'
@@ -4614,6 +4662,20 @@ fn renderCBundle(bundleNode) {
 	// wave C5: cond resolution — int-renderable (kind 1), value-form via
 	// the propertyAccess arm (kind 2), or a plain identifier's boxed var
 	// (kind 3: truthy/null-match guard chains over record conds)
+	// wave C11: literal match-target tag tests. A bool/int literal in an
+	// ifExpr dispatch (or an eq/neq against a literal operand) inlines
+	// mg_val_eq's tag case as a direct tag+word test - no helper call, no
+	// target-temp materialization. Semantics are bit-for-bit the call's:
+	// mg_val_eq for MG_BOOL/MG_INT is exactly this compare; any other tag
+	// (and any non-literal target, which returns '') keeps the generic path.
+	fn c11LitCond(tnode, cvar) if tnode.type {
+		:bool -> if tnode.val {
+			true -> '(' + cvar + '.tag == MG_BOOL && ' + cvar + '.u.b == 1)'
+			_ -> '(' + cvar + '.tag == MG_BOOL && ' + cvar + '.u.b == 0)'
+		}
+		:int -> '(' + cvar + '.tag == MG_INT && ' + cvar + '.u.i == ' + string(tnode.val) + ')'
+		_ -> ''
+	}
 	fn cRawCond(node, env, out, ivx) {
 		// wave C5: kind 1 only — int-renderable conds. Value-form (kind 2)
 		// and identifier (kind 3) guard chains hit multi-level flattened
