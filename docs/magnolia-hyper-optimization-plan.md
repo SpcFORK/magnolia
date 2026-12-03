@@ -2172,3 +2172,84 @@ non-int callbacks and keep the boxed fused loop). M5 ledger runs=3: all
 checksum parity. Remaining levers: unboxed list-element storage,
 float typing, bare-range init fusion (the init list itself is still
 boxed-built).
+
+### 19.23 — wave C10: hoist capture-free named nested fns to module scope
+
+The C-series closing lever for closure-bound hot loops. A named `fn`
+declared INSIDE another fn's body compiles through the closure path: the
+emitter wraps it in a capturing closure (`mg_cb`-shaped `__mgfnvclo`
+statics), binds it to a local C var, and every call site dispatches
+through `mg_callguard` — and if the enclosing fn re-enters (the loop
+body), the closure value is re-created each iteration. The sieve
+workload's inner `fn reset(k)` sits inside `reps`'s else-arm and rebinds
+nothing (params only, body touches module globals `n`/`sieve`), yet it
+cost a boxed closure dispatch per element per rep: 5M `mg_callguard`
+dispatches across 50 reps. The manual control experiment (moving `reset`
+to module scope in the source, /tmp/sieve_mod.oak) measured 350 → 122 ms
+(-65%) with the checksum unchanged — the lever, if automated, pays.
+
+**Why Go, not Oak (the wave's core lesson).** The first three attempts
+implemented the pass in Oak (lib/codegen-c.oak, ~26 flat helper fns) and
+failed on host-VM semantics: candidate collection visited only the first
+~8 AST nodes even with every loop helper as a flat renderCBundle child
+(the C9 arm-depth discipline GENERALIZES — flat helper tail-recursion
+also dies mid-walk at render-time stack depth, while the same recursion
+pattern runs 500 iterations when entered shallower). A 500-iteration
+probe flat child succeeded while the walker over the same bundle stalled
+at node 8 — invisible drops with no error, no partial state. The pass is
+a pure AST transform, so it moved to Go: `c10hoist.go` + host builtin
+`___c10_hoist` (registered in `LoadBuiltins`), called from runOak's
+per-module pmap worker on the optimized program block, gated to
+`Target = 'c'`:
+
+    optd <- astOptimize.optimizeProgram(optd, lowerTail)
+    if Target = 'c' { true -> optd <- ___c10_hoist(optd), _ -> ? }
+
+Go recursion is deterministic and unbounded; the Oak codegen-c file is
+untouched. Exclusive ownership per pmap worker means no Value locks.
+
+**Eligibility (all must hold).** Candidate = named `fn` decl (name ≠ '')
+that is a DIRECT child of a block exprs list with ≥1 enclosing fn:
+(1) body contains no fn/class nodes at any depth (no lambdas, no nested
+fns — anything with inner fns stays a closure); (2) body references no
+identifier bound in an intermediate enclosing fn (params ∪ restArg ∪
+:=-locals, collected fn-scoped per Oak semantics) — module-global refs
+are FINE (the fn re-parents into that same module scope; the sieve
+experiment proved the emitter resolves bare globals inside module fns);
+(3) name is fresh — not a module-scope name (top-level fn/class decls +
+assignment-LHS identifiers incl. imports), not bound in an enclosing
+scope, not written anywhere in the module as an assignment-LHS identifier
+(`:=` and `<-` alike — reassignment would clobber the module binding),
+not a host builtin (full `LoadFunc` registry embedded as `c10Builtins`),
+unique among hoisted candidates (duplicate names: none hoist); (4)
+fixpoint: every body reference that is not own/enclosing/module/builtin
+must be the name of ANOTHER candidate being hoisted in the same round —
+sibling calls (`A` calling nested sibling `B`) survive only if both
+hoist, iterated to stability. Self-recursion (`reset` calling `reset`)
+is exempt from both checks by construction: refs to the candidate's own
+name resolve to the module registration after the move.
+
+**Transform.** Mark each eligible fnode (`__c10_rm` sentinel key — Values
+are uncomparable interfaces, so removal is a mark-sweep over all block
+exprs lists, in-place single-owner filter), then PREPEND the fnodes to
+the module program block's exprs (decl order = registration order;
+flatten registers them into st.fns before any call site renders, and
+boxedKey resolves bare for the entry module). The original nested decl
+vanishes from its parent body, so emitLocalDecl never runs for it and
+call sites resolve through st.fns to the boxed module fn directly —
+line-level proof in the emitted C: `__mg_..._reset_bx(mg_mkint(0))`
+direct call, `reset` present in the module registry key list,
+`mgcbf` closure count 0 (was 4).
+
+**Measured** (same-machine A/B min-of-5, C8 0e4edcb vs C10, gcc -O2):
+sieve 342 → **118 ms (-66%)** — matches the 122 ms manual experiment,
+confirming full capture of the lever; pipe 117 → 5 ms, stride_jit
+107 → 94 ms (C9's wins retained); lru 572 → 560, arith 46 → 44 (noise);
+fib/fib35/records/computefuse/particles_soa unchanged. M5 ledger runs=3:
+all 10 oracle-OK; `go test ./...` green; 10-workload
+`-n`==`-b`==`--c` checksum parity (the transform is C-target-only and
+interp/bytecode never see it, so parity is the semantic gate). No
+regressions in any workload. Remaining levers (C-series close-out):
+unboxed list-element storage, float typing, bare-range init fusion,
+identifier-index list-write inlining (C4 guard), mg_val_eq bool-cond
+raw typing, void `_raw` variants for `?`-returning fns.

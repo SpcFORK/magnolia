@@ -156,6 +156,9 @@ func (c *Context) LoadBuiltins() {
 
 	// language and runtime APIs
 	c.LoadFunc("___runtime_lib", c.rtLib)
+	// AST pass for the C codegen: wave C10 hoists capture-free named nested
+	// functions to module scope before rendering (plan §19.23)
+	c.LoadFunc("___c10_hoist", c.oakC10Hoist)
 	c.LoadFunc("___runtime_lib?", c.rtIsLib)
 	c.LoadFunc("___runtime_gc", c.rtGC)
 	c.LoadFunc("___runtime_mem", c.rtMem)
