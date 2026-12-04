@@ -1062,6 +1062,16 @@ fn _tvTailBody(node, rec, tnames) if node.type {
 							true -> ok <- false
 							_ -> ?
 						}
+						_ -> if e.type = :function {
+							true -> if tnames.(e.name) {
+								? -> ok <- false
+								_ -> ?
+							}
+							_ -> if !_tstmtOK(e, rec, tnames) {
+								true -> ok <- false
+								_ -> ?
+							}
+						}
 						_ -> if !_tstmtOK(e, rec, tnames) {
 							true -> ok <- false
 							_ -> ?
@@ -1074,6 +1084,8 @@ fn _tvTailBody(node, rec, tnames) if node.type {
 		scan(0)
 		ok
 	}
+	:null -> true
+	:empty -> true
 	_ -> if _isSelfCall(node, rec) {
 		true -> _tvArgsOK(node.args, rec, tnames)
 		_ -> _tvOK(node, rec, tnames, false)
@@ -1111,7 +1123,10 @@ fn _tvOK(node, rec, tnames, cmp?) if node.type {
 	:int -> !cmp?
 	:bool -> cmp?
 	:identifier -> if rec.bindings.(node.val) {
-		? -> false
+		? -> if rec.cm {
+			? -> false
+			_ -> rec.cm.(node.val) != ?
+		}
 		_ -> if rec.bindings.(node.val).type = :int {
 			true -> true
 			_ -> rec.bindings.(node.val).kind = :param & rec.bindings.(node.val).type = :unknown
@@ -1131,8 +1146,27 @@ fn _tvOK(node, rec, tnames, cmp?) if node.type {
 	:unary -> node.op = :minus & !cmp? & _tvOK(node.right, rec, tnames, false)
 	:fnCall -> if node.function.type = :identifier & node.function.val != ? {
 		true -> if tnames.(node.function.val) {
-			? -> node.function.val = rec.name // self-recursion is fine
+			? -> if node.function.val = rec.name {
+				true -> _tvArgsOK(node.args, rec, tnames)
+				_ -> false
+			}
 			_ -> _tvArgsOK(node.args, rec, tnames)
+		}
+		_ -> false
+	}
+	:propertyAccess -> if node.right.type = :identifier {
+		false
+		_ -> if node.left.type = :identifier {
+			true -> if rec.mir {
+				? -> false
+				_ -> if rec.mir.(node.left.val) {
+					? -> false
+					'bool' -> cmp? & _tvOK(node.right, rec, tnames, false)
+					'int' -> !cmp? & _tvOK(node.right, rec, tnames, false)
+					_ -> false
+				}
+			}
+			_ -> false
 		}
 		_ -> false
 	}
@@ -1226,14 +1260,48 @@ fn _tblkOK(node, rec, tnames) {
 	}
 }
 
+fn g12WrOK(e, rec, tnames) if e.type {
+	:bool -> true
+	:block -> if len(e.exprs) = 1 {
+		true -> g12WrOK(e.exprs.(0), rec, tnames)
+		_ -> false
+	}
+	:binary -> if e.op {
+		:eq -> _tvOK(e.left, rec, tnames, true) & _tvOK(e.right, rec, tnames, false)
+		:neq -> _tvOK(e.left, rec, tnames, true) & _tvOK(e.right, rec, tnames, false)
+		:less -> _tvOK(e.left, rec, tnames, true) & _tvOK(e.right, rec, tnames, false)
+		:greater -> _tvOK(e.left, rec, tnames, true) & _tvOK(e.right, rec, tnames, false)
+		:leq -> _tvOK(e.left, rec, tnames, true) & _tvOK(e.right, rec, tnames, false)
+		:geq -> _tvOK(e.left, rec, tnames, true) & _tvOK(e.right, rec, tnames, false)
+		_ -> false
+	}
+	_ -> false
+}
+
 fn _tstmtOK(node, rec, tnames) if node.type {
-	:assignment -> if node.left.type = :identifier & node.local? {
-		true -> if rec.bindings.(node.left.val) {
-			? -> false
-			_ -> rec.bindings.(node.left.val).type = :int & _tvOK(node.right, rec, tnames, false)
+	:assignment -> if node.left.type {
+		:identifier -> if node.local? {
+			true -> if rec.bindings.(node.left.val) {
+				? -> false
+				_ -> rec.bindings.(node.left.val).type = :int & _tvOK(node.right, rec, tnames, false)
+			}
+			_ -> false
+		}
+		:propertyAccess -> if node.left.left.type = :identifier & node.left.right.type != :identifier {
+			true -> if rec.mir {
+				? -> false
+				_ -> if rec.mir.(node.left.left.val) {
+					? -> false
+					'bool' -> g12WrOK(node.right, rec, tnames) & _tvOK(node.left.right, rec, tnames, false)
+					'int' -> _tvOK(node.right, rec, tnames, false) & _tvOK(node.left.right, rec, tnames, false)
+					_ -> false
+				}
+			}
+			_ -> false
 		}
 		_ -> false
 	}
+	:fnCall -> _tvOK(node, rec, tnames, false)
 	_ -> false
 }
 
@@ -1244,7 +1312,7 @@ fn _typedFnOK(rec, tnames) {
 	// int64 in the companion (the _tvOK param provision), and any body the
 	// typed renderer cannot express fails the go build visibly (all-or-
 	// nothing), never silently mis-types
-	ok := (rec.returns = :int) | (rec.returns = :unknown)
+	ok := (rec.returns = :int) | (rec.returns = :unknown) | (rec.returns = :null)
 	if rec.node.restArg {
 		?, '' -> ?
 		_ -> ok <- false
@@ -1302,7 +1370,9 @@ fn _typedFnOK(rec, tnames) {
 	}
 	if ok {
 		true -> if !_tvOK(rec.node.body, rec, tnames, false) {
-			true -> ok <- false
+			true -> {
+				ok <- false
+			}
 			_ -> ?
 		}
 		_ -> ?
@@ -1312,20 +1382,665 @@ fn _typedFnOK(rec, tnames) {
 
 // computeTypedSet runs the fixpoint: repeatedly admit fns whose bodies only
 // call already-typed fns. Returns {names: {}, recs: {}}.
-fn computeTypedSet(mirOut) {
+// ---------------------------------------------------------------------------
+// wave C13: list-global mirror runtime (sync-on-write, bounds-checked reads)
+G12MirrorHelpers := [
+	'func __oak_go_mi_ix(v OakValue) int {',
+	'\tswitch t := v.(type) {',
+	'\tcase int:',
+	'\t\treturn t',
+	'\tcase int64:',
+	'\t\treturn int(t)',
+	'\tcase float64:',
+	'\t\treturn int(t)',
+	'\t}',
+	'\treturn -1',
+	'}',
+	'func __oak_go_mi_bsync(v OakValue) []bool {',
+	'\tif l, ok := v.(OakList); ok {',
+	'\t\tm := make([]bool, len(l))',
+	'\t\tfor i, e := range l {',
+	'\t\t\tif b, ok2 := e.(bool); ok2 { m[i] = b }',
+	'\t\t}',
+	'\t\treturn m',
+	'\t}',
+	'\treturn nil',
+	'}',
+	'func __oak_go_mi_isync(v OakValue) []int64 {',
+	'\tif l, ok := v.(OakList); ok {',
+	'\t\tm := make([]int64, len(l))',
+	'\t\tfor i, e := range l {',
+	'\t\t\tswitch t := e.(type) {',
+	'\t\t\tcase int:',
+	'\t\t\t\tm[i] = int64(t)',
+	'\t\t\tcase int64:',
+	'\t\t\t\tm[i] = t',
+	'\t\t\t}',
+	'\t\t}',
+	'\t\treturn m',
+	'\t}',
+	'\treturn nil',
+	'}',
+	'func __oak_go_mi_bat(m []bool, i OakValue) OakValue {',
+	'\tif ii := __oak_go_mi_ix(i); ii >= 0 && ii < len(m) {',
+	'\t\treturn m[ii]',
+	'\t}',
+	'\treturn nil',
+	'}',
+	'func __oak_go_mi_iat(m []int64, i OakValue) OakValue {',
+	'\tif ii := __oak_go_mi_ix(i); ii >= 0 && ii < len(m) {',
+	'\t\treturn int(m[ii])',
+	'\t}',
+	'\treturn nil',
+	'}',
+	'func __oak_go_mi_bset(m []bool, i OakValue, v OakValue, box OakValue) OakValue {',
+	'\tif ii := __oak_go_mi_ix(i); ii >= 0 && ii < len(m) {',
+	'\t\tif b, ok := v.(bool); ok {',
+	'\t\t\tm[ii] = b',
+	'\t\t}',
+	'\t}',
+	'\treturn __oak_setv(box, i, v)',
+	'}',
+	'func __oak_go_mi_iset(m []int64, i OakValue, v OakValue, box OakValue) OakValue {',
+	'\tif ii := __oak_go_mi_ix(i); ii >= 0 && ii < len(m) {',
+	'\t\tswitch t := v.(type) {',
+	'\t\tcase int:',
+	'\t\t\tm[ii] = int64(t)',
+	'\t\tcase int64:',
+	'\t\t\tm[ii] = t',
+	'\t\t}',
+	'\t}',
+	'\treturn __oak_setv(box, i, v)',
+	'}',
+]
+
+// wave C13: typed list-global mirrors — Go port of the C12a C-mirror proof.
+// A module-global list whose builder threads one param through `<<` appends
+// of a single literal element type (or a std.range|>std.map int chain) gets
+// a native Go slice mirror __mg_gm_<name>: writes keep mirror + boxed list
+// in sync, reads index the mirror, companions access it natively.
+// ---------------------------------------------------------------------------
+
+fn g12Inc(cell) {
+	cell.(0) <- cell.(0) + 1
+}
+
+fn g12CmpTy(e) if g12ElTy(e.left) = 'int' {
+	true -> if g12ElTy(e.right) = 'int' {
+		true -> 'bool'
+		_ -> ''
+	}
+	_ -> ''
+}
+
+fn g12ArithTy(e) if g12ElTy(e.left) = 'int' {
+	true -> if g12ElTy(e.right) = 'int' {
+		true -> 'int'
+		_ -> ''
+	}
+	_ -> ''
+}
+
+fn g12ElTy(e) if e.type {
+	:int -> 'int'
+	:bool -> 'bool'
+	:block -> if len(e.exprs) = 1 {
+		true -> g12ElTy(e.exprs.(0))
+		_ -> ''
+	}
+	:binary -> if e.op {
+		:eq -> g12CmpTy(e)
+		:neq -> g12CmpTy(e)
+		:less -> g12CmpTy(e)
+		:greater -> g12CmpTy(e)
+		:leq -> g12CmpTy(e)
+		:geq -> g12CmpTy(e)
+		:plus -> g12ArithTy(e)
+		:minus -> g12ArithTy(e)
+		:times -> g12ArithTy(e)
+		:divide -> g12ArithTy(e)
+		:modulus -> g12ArithTy(e)
+		_ -> ''
+	}
+	_ -> ''
+}
+
+fn g12ArgsP(args, p, extN, ty, ok, i) if args {
+	? -> ?
+	_ -> if i < len(args) {
+		true -> {
+			g12ScanP(args.(i), p, extN, ty, ok)
+			g12ArgsP(args, p, extN, ty, ok, i + 1)
+		}
+		_ -> ?
+	}
+}
+
+fn g12ElemsP(es, p, extN, ty, ok, i) if es {
+	? -> ?
+	_ -> if i < len(es) {
+		true -> {
+			g12ScanP(es.(i), p, extN, ty, ok)
+			g12ElemsP(es, p, extN, ty, ok, i + 1)
+		}
+		_ -> ?
+	}
+}
+
+fn g12ExprsP(es, p, extN, ty, ok, i) if es {
+	? -> ?
+	_ -> if i < len(es) {
+		true -> {
+			g12ScanP(es.(i), p, extN, ty, ok)
+			g12ExprsP(es, p, extN, ty, ok, i + 1)
+		}
+		_ -> ?
+	}
+}
+
+fn g12BrP(brs, p, extN, ty, ok, i) if i < len(brs) {
+	true -> {
+		br := brs.(i)
+		if br.body.type = :identifier {
+			true -> if br.body.val != p {
+				true -> g12Set(ok, false)
+				_ -> ?
+			}
+			_ -> g12ScanP(br.body, p, extN, ty, ok)
+		}
+		g12ScanP(br.target, p, extN, ty, ok)
+		g12BrP(brs, p, extN, ty, ok, i + 1)
+	}
+	_ -> ?
+}
+
+// g12ScanP walks a builder-fn body for one param p: every use must be a
+// `p << elem` append (consistent elem type), a pass-through arg, or the
+// bare base-case return of a match-arm body. Anything else kills admission.
+fn g12ScanP(node, p, extN, ty, ok) if node.type {
+	:function -> ?
+	:class -> ?
+	:binary -> if node.op = :pushArrow {
+		true -> if node.left.type = :identifier {
+			true -> if node.left.val = p {
+				true -> {
+					et := g12ElTy(node.right)
+					if et = '' {
+						true -> g12Set(ok, false)
+						_ -> ?
+					}
+					if ty.(0) {
+						? -> g12Set(ty, et)
+						_ -> if ty.(0) != et {
+							true -> g12Set(ok, false)
+							_ -> ?
+						}
+					}
+					g12Inc(extN)
+					g12ScanP(node.right, p, extN, ty, ok)
+				}
+				_ -> {
+					g12ScanP(node.left, p, extN, ty, ok)
+					g12ScanP(node.right, p, extN, ty, ok)
+				}
+			}
+			_ -> {
+				g12ScanP(node.left, p, extN, ty, ok)
+				g12ScanP(node.right, p, extN, ty, ok)
+			}
+		}
+		_ -> {
+			g12ScanP(node.left, p, extN, ty, ok)
+			g12ScanP(node.right, p, extN, ty, ok)
+		}
+	}
+	:ifExpr -> {
+		g12ScanP(node.cond, p, extN, ty, ok)
+		g12BrP(node.branches, p, extN, ty, ok, 0)
+	}
+	:assignment -> {
+		g12ScanP(node.left, p, extN, ty, ok)
+		g12ScanP(node.right, p, extN, ty, ok)
+	}
+	:propertyAccess -> {
+		g12ScanP(node.left, p, extN, ty, ok)
+		g12ScanP(node.right, p, extN, ty, ok)
+	}
+	:fnCall -> if node.function {
+		? -> ?
+		_ -> {
+			g12ScanP(node.function, p, extN, ty, ok)
+			g12ArgsP(node.args, p, extN, ty, ok, 0)
+		}
+	}
+	:block -> g12ExprsP(node.exprs, p, extN, ty, ok, 0)
+	:list -> g12ElemsP(node.elems, p, extN, ty, ok, 0)
+	:identifier -> if node.val = p {
+		true -> g12Set(ok, false)
+		_ -> ?
+	}
+	_ -> ?
+}
+
+// g12Bad reports a use of global g that would break mirror sync: a rebind
+// (assignment left / pushArrow left), an alias escape (bare identifier in
+// any position except the container slot of a propertyAccess), or a shadow.
+fn g12HbE(es, g, i) if es {
+	? -> false
+	_ -> if i < len(es) {
+		true -> g12HasBare(es.(i), g) | g12HbE(es, g, i + 1)
+		_ -> false
+	}
+}
+
+fn g12HbA(as, g, i) if as {
+	? -> false
+	_ -> if i < len(as) {
+		true -> g12HasBare(as.(i), g) | g12HbA(as, g, i + 1)
+		_ -> false
+	}
+}
+
+fn g12HbBr(brs, g, i) if brs {
+	? -> false
+	_ -> if i < len(brs) {
+		true -> g12HasBare(brs.(i).target, g) | g12HasBare(brs.(i).body, g) | g12HbBr(brs, g, i + 1)
+		_ -> false
+	}
+}
+
+fn g12HbO(es, g, i) if es {
+	? -> false
+	_ -> if i < len(es) {
+		true -> g12HasBare(es.(i).val, g) | g12HbO(es, g, i + 1)
+		_ -> false
+	}
+}
+
+// g12HasBare: any bare identifier g in the subtree (alias search for
+// assignment rights — x := sieve would let writes bypass the mirror)
+fn g12HasBare(node, g) if node {
+	? -> false
+	_ -> if node.type {
+		:identifier -> node.val = g
+		:propertyAccess -> if node.left.type = :identifier & node.left.val = g {
+			true -> g12HasBare(node.right, g)
+			_ -> g12HasBare(node.left, g) | g12HasBare(node.right, g)
+		}
+		:function -> false
+		:block -> g12HbE(node.exprs, g, 0)
+		:ifExpr -> g12HasBare(node.cond, g) | g12HbBr(node.branches, g, 0)
+		:assignment -> g12HasBare(node.left, g) | g12HasBare(node.right, g)
+		:binary -> g12HasBare(node.left, g) | g12HasBare(node.right, g)
+		:unary -> g12HasBare(node.right, g)
+		:fnCall -> if node.function {
+			? -> g12HbA(node.args, g, 0)
+			_ -> g12HasBare(node.function, g) | g12HbA(node.args, g, 0)
+		}
+		:list -> g12HbE(node.elems, g, 0)
+		:object -> g12HbO(node.entries, g, 0)
+		_ -> false
+	}
+}
+
+fn g12BadE(es, g, i) if es {
+	? -> false
+	_ -> if i < len(es) {
+		true -> g12Bad(es.(i), g) | g12BadE(es, g, i + 1)
+		_ -> false
+	}
+}
+
+fn g12BadBr(brs, g, i) if brs {
+	? -> false
+	_ -> if i < len(brs) {
+		true -> g12Bad(brs.(i).target, g) | g12Bad(brs.(i).body, g) | g12BadBr(brs, g, i + 1)
+		_ -> false
+	}
+}
+
+fn g12BadO(es, g, i) if es {
+	? -> false
+	_ -> if i < len(es) {
+		true -> g12Bad(es.(i).val, g) | g12BadO(es, g, i + 1)
+		_ -> false
+	}
+}
+
+// g12Bad: structural escape sites only — bare reads (incl. the module
+// export object's name: name entries) are safe because the boxed list
+// stays synced; rebinds, pushes, direct call args, and shadows are not.
+fn g12Bad(node, g) if node {
+	? -> false
+	_ -> if node.type {
+		:identifier -> false
+		:propertyAccess -> if node.left.type = :identifier & node.left.val = g {
+			true -> g12Bad(node.right, g)
+			_ -> g12Bad(node.left, g) | g12Bad(node.right, g)
+		}
+		:function -> if node.name = g {
+			true -> true
+			_ -> g12Bad(node.body, g)
+		}
+		:block -> g12BadE(node.exprs, g, 0)
+		:ifExpr -> g12Bad(node.cond, g) | g12BadBr(node.branches, g, 0)
+		:assignment -> if node.left.type = :identifier {
+			true -> node.left.val = g
+			_ -> g12Bad(node.left, g) | g12HasBare(node.right, g)
+		}
+		:binary -> if node.op = :pushArrow {
+			true -> if node.left.type = :identifier {
+				true -> node.left.val = g
+				_ -> g12Bad(node.left, g) | g12Bad(node.right, g)
+			}
+			_ -> g12Bad(node.left, g) | g12Bad(node.right, g)
+		}
+		_ -> if node.type = :unary {
+			true -> g12Bad(node.right, g)
+			_ -> if node.type = :fnCall {
+				true -> if node.function {
+					? -> g12HbA(node.args, g, 0)
+					_ -> g12Bad(node.function, g) | g12HbA(node.args, g, 0)
+				}
+				_ -> if node.type = :list {
+					true -> g12BadE(node.elems, g, 0)
+					_ -> false
+				}
+			}
+		}
+	}
+}
+
+fn g12Intish(e) if e.type {
+	:int -> true
+	:identifier -> true
+	:block -> if len(e.exprs) = 1 {
+		true -> g12Intish(e.exprs.(0))
+		_ -> false
+	}
+	:binary -> if e.op {
+		:plus -> g12Intish(e.left) & g12Intish(e.right)
+		:minus -> g12Intish(e.left) & g12Intish(e.right)
+		:times -> g12Intish(e.left) & g12Intish(e.right)
+		:divide -> g12Intish(e.left) & g12Intish(e.right)
+		:modulus -> g12Intish(e.left) & g12Intish(e.right)
+		_ -> false
+	}
+	_ -> false
+}
+
+// g12LinkFn checks one pipe link: std.map over an int-producing fn (or
+// std.filter, which preserves the int element type).
+fn g12LinkFn(node) if node.type = :fnCall {
+	true -> if node.function.type = :propertyAccess & node.function.left.type = :identifier & node.function.left.val = 'std' & node.function.right.type = :identifier {
+		true -> if node.function.right.val = 'map' & len(node.args) > 0 & node.args.(0).type = :function {
+			true -> if g12ElTy(node.args.(0).body) = 'int' {
+				true -> 'int'
+				_ -> ''
+			}
+			_ -> if node.function.right.val = 'filter' {
+				true -> 'int'
+				_ -> ''
+			}
+		}
+		_ -> ''
+	}
+	_ -> ''
+}
+
+// g12LinkTy types a chain tail: std.range(...) base or a |> chain over it.
+fn g12LinkTy(node) if node.type {
+	:binary -> if node.op = :pipe {
+		true -> if g12LinkTy(node.left) != '' {
+			true -> g12LinkFn(node.right)
+			_ -> ''
+		}
+		_ -> ''
+	}
+	:fnCall -> if node.function.type = :propertyAccess & node.function.left.type = :identifier & node.function.left.val = 'std' & node.function.right.type = :identifier & node.function.right.val = 'range' {
+		true -> {
+			ok := [true]
+			fn ra(cell, i) if i < len(node.args) {
+				true -> {
+					if !g12Intish(node.args.(i)) {
+						true -> g12Set(cell, false)
+						_ -> ?
+					}
+					ra(cell, i + 1)
+				}
+				_ -> ?
+			}
+			ra(ok, 0)
+			if ok.(0) {
+				true -> 'int'
+				_ -> ''
+			}
+		}
+		_ -> ''
+	}
+	_ -> ''
+}
+
+// g12Consts: int-constant module globals (single `name := <int literal>`
+// init) — companions inline the literal since package scope cannot see
+// closure-local module vars
+fn g12Consts(topAll) {
+	cm := {}
+	if topAll {
+		? -> ?
+		_ -> {
+			stc := {cnts: {}, vals: {}}
+			fn scanC(s2, i) if i < len(topAll) {
+				true -> {
+					e := topAll.(i)
+					if e.type = :assignment & e.left.type = :identifier {
+						true -> {
+							if s2.cnts.(e.left.val) {
+								? -> s2.cnts.(e.left.val) <- 1
+								_ -> s2.cnts.(e.left.val) <- s2.cnts.(e.left.val) + 1
+							}
+							if e.right.type = :int {
+								true -> s2.vals.(e.left.val) <- e.right.val
+								_ -> ?
+							}
+						}
+						_ -> ?
+					}
+					scanC(s2, i + 1)
+				}
+				_ -> ?
+			}
+			scanC(stc, 0)
+			fn wireC(t, i, ks) if i < len(ks) {
+				true -> {
+					if stc.cnts.(ks.(i)) = 1 {
+						true -> t.(ks.(i)) <- stc.vals.(ks.(i))
+						_ -> ?
+					}
+					wireC(t, i + 1, ks)
+				}
+				_ -> ?
+			}
+			wireC(cm, 0, stc.vals |> keys())
+		}
+	}
+	cm
+}
+
+fn g12CalleeNm(c) if c.type = :fnCall {
+	true -> if c.function.type = :identifier {
+		true -> c.function.val
+		_ -> ''
+	}
+	_ -> ''
+}
+
+// g12Proof computes {globalName: 'int'|'bool'} for mirrorable list globals.
+fn g12Proof(topAll) {
+	mm := {}
+	if topAll {
+		? -> ?
+		_ -> {
+			st13 := {cnts: {}, inits: {}}
+			fn scanTop(st2, i) if i < len(topAll) {
+				true -> {
+					e := topAll.(i)
+					if e.type = :assignment & e.left.type = :identifier {
+						true -> {
+							if st2.cnts.(e.left.val) {
+								? -> st2.cnts.(e.left.val) <- 1
+								_ -> st2.cnts.(e.left.val) <- st2.cnts.(e.left.val) + 1
+							}
+							if e.right.type = :fnCall {
+								true -> {
+									st2.inits.(e.left.val) <- e
+								}
+								_ -> ?
+							}
+						}
+						_ -> ?
+					}
+					scanTop(st2, i + 1)
+				}
+				_ -> ?
+			}
+			scanTop(st13, 0)
+			fn findFn(exs, fname, hit, i) if i < len(exs) {
+				true -> {
+					e := exs.(i)
+					if e.type = :function {
+						true -> if e.name = fname {
+							true -> hit.(0) <- e
+							_ -> ?
+						}
+						_ -> ?
+					}
+					findFn(exs, fname, hit, i + 1)
+				}
+				_ -> ?
+			}
+			fn tryP(fnode, callNode, j, found, outTy) if j < len(fnode.args) {
+				true -> {
+					if j < len(callNode.args) {
+						true -> if callNode.args.(j).type = :list {
+							true -> if len(callNode.args.(j).elems) = 0 {
+								true -> {
+									ok := [true]
+									extN := [0]
+									ty := [?]
+								g12ScanP(fnode.body, fnode.args.(j), extN, ty, ok)
+									if ok.(0) {
+										true -> if extN.(0) > 0 {
+											true -> if ty.(0) {
+												? -> ?
+												'' -> ?
+												_ -> {
+													g12Set(found, true)
+													g12Set(outTy, ty.(0))
+												}
+											}
+											_ -> ?
+										}
+										_ -> ?
+									}
+								}
+							}
+						}
+					}
+					tryP(fnode, callNode, j + 1, found, outTy)
+				}
+				_ -> ?
+			}
+			fn qual(nm, initNode, outTy) {
+				cn := g12CalleeNm(initNode.right)
+				if cn != '' {
+					true -> {
+						hit := [?]
+						findFn(topAll, cn, hit, 0)
+						if hit.(0) {
+							? -> ?
+							_ -> if hit.(0).args {
+								? -> ?
+								_ -> tryP(hit.(0), initNode.right, 0, [false], outTy)
+							}
+						}
+					}
+					_ -> ?
+				}
+				if outTy.(0) = '' {
+					true -> if g12LinkTy(initNode.right) != '' {
+						true -> g12Set(outTy, g12LinkTy(initNode.right))
+						_ -> ?
+					}
+					_ -> ?
+				}
+			}
+			fn badTop(nm, initNode) {
+				bad := [false]
+				fn wt(i) if i < len(topAll) {
+					true -> {
+						e := topAll.(i)
+						if e = initNode {
+							true -> ?
+							_ -> if g12Bad(e, nm) {
+								true -> {
+									g12Set(bad, true)
+								}
+								_ -> ?
+							}
+						}
+						wt(i + 1)
+					}
+					_ -> ?
+				}
+				wt(0)
+				bad.(0)
+			}
+			fn wire(target, i, ks) if i < len(ks) {
+				true -> {
+					nm := ks.(i)
+					if st13.cnts.(nm) = 1 {
+						true -> {
+							outTy := ['']
+							qual(nm, st13.inits.(nm), outTy)
+							if outTy.(0) != '' {
+								true -> if !badTop(nm, st13.inits.(nm)) {
+									true -> target.(nm) <- outTy.(0)
+									_ -> ?
+								}
+								_ -> ?
+							}
+						}
+						_ -> ?
+					}
+					wire(target, i + 1, ks)
+				}
+				_ -> ?
+			}
+			wire(mm, 0, st13.inits |> keys())
+		}
+	}
+	mm
+}
+
+fn computeTypedSet(mirOut, mm, cm) {
 	res := {names: {}, recs: {}}
 	if mirOut {
 		? -> res
 		_ -> {
 			// 1-deep helpers with explicit state params — nested captured
 			// member stores are silently dropped by the host VM
-			fn admit(st, nm) if _typedFnOK(mirOut.functions.(nm), st.names) {
-				true -> {
-					st.names.(nm) <- true
-					st.recs.(nm) <- mirOut.functions.(nm)
-					true
+			fn admit(st, nm) {
+				r := mirOut.functions.(nm)
+				w := {name: r.name, params: r.params, bindings: r.bindings, node: r.node, returns: r.returns, mir: mm, cm: cm}
+				if _typedFnOK(w, st.names) {
+					true -> {
+						st.names.(nm) <- true
+						st.recs.(nm) <- w
+						true
+					}
+					_ -> false
 				}
-				_ -> false
 			}
 			fn scan(st, names, i, changed) if i < len(names) {
 				true -> {
@@ -1363,7 +2078,16 @@ fn computeTypedSet(mirOut) {
 // renderTVal renders a typed int64 value expression.
 fn renderTVal(node, rec) if node.type {
 	:int -> string(node.val)
-	:identifier -> goIdent(node.val)
+	:identifier -> if rec.bindings.(node.val) {
+		? -> if rec.cm {
+			? -> '0'
+			_ -> if rec.cm.(node.val) != ? {
+				true -> string(rec.cm.(node.val))
+				_ -> '0'
+			}
+		}
+		_ -> goIdent(node.val)
+	}
 	:binary -> if node.op {
 		:plus -> '(' + renderTVal(node.left, rec) + ' + ' + renderTVal(node.right, rec) + ')'
 		:minus -> '(' + renderTVal(node.left, rec) + ' - ' + renderTVal(node.right, rec) + ')'
@@ -1381,6 +2105,17 @@ fn renderTVal(node, rec) if node.type {
 				_ -> '0'
 			}
 			_ -> '(' + renderTVal(node.left, rec) + ' % ' + renderTVal(node.right, rec) + ')'
+		}
+		_ -> '0'
+	}
+	// wave C13: int-mirror global reads index the native slice directly
+	:propertyAccess -> if node.left.type = :identifier {
+		true -> if rec.mir {
+			? -> '0'
+			_ -> if rec.mir.(node.left.val) = 'int' {
+				true -> '__mg_gm_' + goIdent(node.left.val) + '[' + renderTVal(node.right, rec) + ']'
+				_ -> '0'
+			}
 		}
 		_ -> '0'
 	}
@@ -1431,6 +2166,16 @@ fn renderTCond(node, rec) if node.type {
 	}
 	:bool -> if node.val {
 		true -> 'true'
+		_ -> 'false'
+	}
+	:propertyAccess -> if node.left.type = :identifier {
+		true -> if rec.mir {
+			? -> 'false'
+			_ -> if rec.mir.(node.left.val) = 'bool' {
+				true -> '__mg_gm_' + goIdent(node.left.val) + '[' + renderTVal(node.right, rec) + ']'
+				_ -> 'false'
+			}
+		}
 		_ -> 'false'
 	}
 	_ -> 'false'
@@ -1530,9 +2275,43 @@ fn renderTTail(node, rec, out) if node.type {
 	}
 }
 
-// renderTStmt renders a non-tail statement (int assignments only).
+// g12BoolR renders a bool-mirror write RHS (bool literal or int comparison)
+fn g12BoolR(e, rec) if e.type {
+	:bool -> if e.val {
+		true -> 'true'
+		_ -> 'false'
+	}
+	:block -> if len(e.exprs) = 1 {
+		true -> g12BoolR(e.exprs.(0), rec)
+		_ -> 'false'
+	}
+	:binary -> renderTCond(e, rec)
+	_ -> 'false'
+}
+
+// renderTStmt renders a non-tail statement: int assignments, mirror writes,
+// and calls to admitted companions (value discarded, effects kept).
 fn renderTStmt(node, rec, out) if node.type {
-	:assignment -> out << goIdent(node.left.val) + ' = ' + renderTVal(node.right, rec)
+	:assignment -> if node.left.type {
+		:identifier -> out << goIdent(node.left.val) + ' = ' + renderTVal(node.right, rec)
+		:propertyAccess -> if node.left.left.type = :identifier {
+			true -> if rec.mir {
+				? -> out << goIdent(node.left.val) + ' = ' + renderTVal(node.right, rec)
+				_ -> if rec.mir.(node.left.left.val) {
+					? -> out << goIdent(node.left.val) + ' = ' + renderTVal(node.right, rec)
+					'int' -> out << '__mg_gm_' + goIdent(node.left.left.val) + '[' + renderTVal(node.left.right, rec) + '] = ' + renderTVal(node.right, rec)
+					'bool' -> out << '__mg_gm_' + goIdent(node.left.left.val) + '[' + renderTVal(node.left.right, rec) + '] = ' + g12BoolR(node.right, rec)
+					_ -> out << goIdent(node.left.val) + ' = ' + renderTVal(node.right, rec)
+				}
+			}
+			_ -> out << goIdent(node.left.val) + ' = ' + renderTVal(node.right, rec)
+		}
+		_ -> ?
+	}
+	:fnCall -> if node.function.type = :identifier & node.function.val != ? {
+		true -> out << '__mg_fast_' + goIdent(node.function.val) + '(' + (node.args |> map(fn(a) renderTVal(a, rec)) |> join(', ')) + ')'
+		_ -> ?
+	}
 	_ -> ?
 }
 
@@ -1575,7 +2354,10 @@ fn renderTypedCompanion(rec) {
 	fn locals(i) if i < len(bnames) {
 		true -> {
 			if paramSet.(bnames.(i)) {
-				? -> out << '\tvar ' + goIdent(bnames.(i)) + ' int64'
+				? -> {
+					out << '\tvar ' + goIdent(bnames.(i)) + ' int64'
+					out << '\t_ = ' + goIdent(bnames.(i))
+				}
 				_ -> ?
 			}
 			locals(i + 1)
@@ -1594,12 +2376,13 @@ fn renderTypedCompanion(rec) {
 // ---------------------------------------------------------------------------
 
 fn renderGoBundle(bundleNode) {
-	output := GoRuntimePreambleFull
+	output := GoRuntimePreambleFull + (G12MirrorHelpers |> join('\n')) + '\n'
 
 	// --- TODO-15 v2: MIR-typed fast companions -----------------------------
 	// Collect user-module body nodes (runtime libs are native stubs) and run
 	// the MIR analysis to find int-only functions worth monomorphizing.
 	mirNodes := []
+	topAll := []
 	fn appendAll(dst, xs, i) if xs {
 		? -> ?
 		_ -> if i < len(xs) {
@@ -1618,9 +2401,14 @@ fn renderGoBundle(bundleNode) {
 				if e.type = :fnCall & e.function.type = :identifier & e.function.val = '__oak_modularize' {
 					true -> if len(e.args) > 1 & e.args.(0).type = :string & !isGoRuntimeLib(e.args.(0).val) {
 						true -> if e.args.(1).type = :function & e.args.(1).body.type = :block & e.args.(1).body.exprs != ? {
-							true -> appendAll(mirNodes, e.args.(1).body.exprs, 0)
+							true -> {
+								appendAll(mirNodes, e.args.(1).body.exprs, 0)
+								appendAll(topAll, e.args.(1).body.exprs, 0)
+							}
 						}
+						_ -> appendAll(topAll, [e], 0)
 					}
+					_ -> appendAll(topAll, [e], 0)
 				}
 				gatherInto(exprs, i + 1)
 			}
@@ -1632,7 +2420,23 @@ fn renderGoBundle(bundleNode) {
 		_ -> ?
 	}
 	mirOut12 := mir.analyze(mirNodes)
-	typedSet := computeTypedSet(mirOut12)
+	mm12 := g12Proof(topAll)
+	cm12 := g12Consts(topAll)
+	typedSet := computeTypedSet(mirOut12, mm12, cm12)
+	fn d13p(i, ks) if i < len(ks) {
+		true -> {
+			d13p(i + 1, ks)
+		}
+		_ -> ?
+	}
+	d13p(0, mm12 |> keys())
+	fn d13t(i, ks) if i < len(ks) {
+		true -> {
+			d13t(i + 1, ks)
+		}
+		_ -> ?
+	}
+	d13t(0, typedSet.names |> keys())
 	typedNames := typedSet.names
 	typedRecs := typedSet.recs
 	// emit the monomorphized companions right after the preamble
@@ -1644,6 +2448,19 @@ fn renderGoBundle(bundleNode) {
 		true -> output <- output + companion(0, keys(typedRecs), '')
 		_ -> ?
 	}
+	// wave C13: native slice mirrors for proven list globals
+	fn mdecl(i, ks, acc) if i < len(ks) {
+		true -> {
+			nm := goIdent(ks.(i))
+			mt := mm12.(ks.(i))
+			if mt = 'int' {
+				true -> mdecl(i + 1, ks, acc + 'var __mg_gm_' + nm + ' []int64\n')
+				_ -> mdecl(i + 1, ks, acc + 'var __mg_gm_' + nm + ' []bool\n')
+			}
+		}
+		_ -> acc
+	}
+	output <- output + mdecl(0, mm12 |> keys(), '')
 
 	// ---- build-time jit.specialize lowering (TODO-28e; mirrors the C
 	// backend's TODO-26 pre-pass) ------------------------------------------
@@ -2142,6 +2959,15 @@ fn renderGoBundle(bundleNode) {
 					container := renderNode(node.left.left)
 					if node.left.right.type = :identifier {
 						true -> '__oak_set(' + container + ', ' + goStr(node.left.right.val) + ', ' + renderNode(node.right) + ')'
+						_ -> if node.left.left.type = :identifier {
+							true -> if mm12.(node.left.left.val) {
+								? -> '__oak_setv(' + container + ', ' + renderNode(node.left.right) + ', ' + renderNode(node.right) + ')'
+								'bool' -> '__oak_go_mi_bset(__mg_gm_' + goIdent(node.left.left.val) + ', ' + renderNode(node.left.right) + ', ' + renderNode(node.right) + ', ' + container + ')'
+								'int' -> '__oak_go_mi_iset(__mg_gm_' + goIdent(node.left.left.val) + ', ' + renderNode(node.left.right) + ', ' + renderNode(node.right) + ', ' + container + ')'
+								_ -> '__oak_setv(' + container + ', ' + renderNode(node.left.right) + ', ' + renderNode(node.right) + ')'
+							}
+							_ -> '__oak_setv(' + container + ', ' + renderNode(node.left.right) + ', ' + renderNode(node.right) + ')'
+						}
 						_ -> '__oak_setv(' + container + ', ' + renderNode(node.left.right) + ', ' + renderNode(node.right) + ')'
 					}
 				}
@@ -2192,6 +3018,15 @@ fn renderGoBundle(bundleNode) {
 					rightStr := renderNode(node.right)
 					if node.local? {
 						true -> leftStr + ' := ' + rightStr
+						_ -> if node.left.type = :identifier {
+							true -> if mm12.(node.left.val) {
+								? -> leftStr + ' = ' + rightStr
+								'bool' -> 'func() OakValue { ' + leftStr + ' = ' + rightStr + '; __mg_gm_' + goIdent(node.left.val) + ' = __oak_go_mi_bsync(' + leftStr + '); return ' + leftStr + ' }()'
+								'int' -> 'func() OakValue { ' + leftStr + ' = ' + rightStr + '; __mg_gm_' + goIdent(node.left.val) + ' = __oak_go_mi_isync(' + leftStr + '); return ' + leftStr + ' }()'
+								_ -> leftStr + ' = ' + rightStr
+							}
+							_ -> leftStr + ' = ' + rightStr
+						}
 						_ -> leftStr + ' = ' + rightStr
 					}
 				}
@@ -2199,6 +3034,15 @@ fn renderGoBundle(bundleNode) {
 
 			:propertyAccess -> if node.right.type {
 				:identifier -> '__oak_acc(' + renderNode(node.left) + ', ' + goStr(node.right.val) + ')'
+				_ -> if node.left.type = :identifier {
+					true -> if mm12.(node.left.val) {
+						? -> '__oak_acc(' + renderNode(node.left) + ', ' + renderNode(node.right) + ')'
+						'bool' -> '__oak_go_mi_bat(__mg_gm_' + goIdent(node.left.val) + ', ' + renderNode(node.right) + ')'
+						'int' -> '__oak_go_mi_iat(__mg_gm_' + goIdent(node.left.val) + ', ' + renderNode(node.right) + ')'
+						_ -> '__oak_acc(' + renderNode(node.left) + ', ' + renderNode(node.right) + ')'
+					}
+					_ -> '__oak_acc(' + renderNode(node.left) + ', ' + renderNode(node.right) + ')'
+				}
 				_ -> '__oak_acc(' + renderNode(node.left) + ', ' + renderNode(node.right) + ')'
 			}
 

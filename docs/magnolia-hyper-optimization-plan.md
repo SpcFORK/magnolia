@@ -2373,3 +2373,54 @@ unboxing on the C12a mirror pattern). All 10 go bundles compile and match
 interp checksums; 66-file `--go` smoke = baseline fail-set (13 pre-
 existing, applet regression found and fixed); `go test ./...` green;
 sweep 10/10.
+
+### 19.27 — wave C13: Go typed list-global mirrors (sieve -98.3%)
+
+The C12a mirror pattern ports to the Go bundle backend. g12Proof (codegen-
+go.oak) scans module-body top-level exprs for globals initialized by a
+builder fn whose body threads one param through `<<` appends of a single
+literal element type (the c12ScanP/c12BrP walk: bare-param base-case arms
+OK, everything else rejects), or by a `std.range |> std.map/filter` int
+chain; a g12Bad escape walk rejects rebinds, `<<`-pushes, direct call-arg
+passes, shadows, and assignment-right aliases (bare reads — including the
+module export object's `name: name` entries — are safe because the boxed
+list stays synced). Registered globals get a package-level `[]bool`/
+`[]int64` mirror `__mg_gm_<name>` plus runtime helpers (sync-on-write,
+bounds-checked reads): the boxed init assignment renders as an IIFE that
+assigns then `__oak_go_mi_bsync/isync`s; dynamic `g.(i)` reads/writes go
+through `__oak_go_mi_bat/iat/bset/iset` (mirror + boxed kept in lockstep —
+stronger than the C side's init-once sync).
+
+Companions access mirrors natively: `_tvOK` grows a `:propertyAccess` arm
+(bool mirror reads only in cond position, int mirror in value position)
+and `_tstmtOK` admits mirror writes (bool RHS = literal/comparison via
+g12WrOK) plus call statements to admitted fns; renderTVal/renderTCond/
+renderTStmt render direct slice indexing. Two admission widenings were
+required: MIR types void fns `returns = :null` (now admitted — tails
+render `return 0`, boxed callers ignore it), and int-constant module
+globals (`n := 100000`, single init) are inlined as untyped literals via
+a cm registry, since companions cannot see closure-local module vars.
+Nested fns (sieve's `reset` inside `reps`) already get their own MIR
+records; the _tvTailBody block scan allows `:function` statements whose
+name is already admitted (their top-level companion provides the body).
+The C12b `? -> node.function.val = rec.name` unknown-callee arm was
+unsound (any foreign call passed as "self-recursion" and mutated the
+AST node) — replaced with a proper self-call check + _tvArgsOK.
+
+**Host-VM traps hit mid-wave** (all previously known, all re-confirmed):
+captured member stores in nested fns are silently dropped (state must
+thread through params — scanTop/wire/wireC take st/target params), and
+g12Set is a depth-1 CELL mutator, not a map setter (`st.inits.k <- v`
+direct stores work, `g12Set(map, k, v)` does not).
+
+**Measured** (M5 runs=3, same machine): sieve go-column 4474278 →
+**74642 us (-98.3%)**, oracle `sieve=9592` ✓; all other workloads and
+backends flat within noise (fill/reps correctly stay dynamic — fill is
+builder-only, reps calls companions via the __oak_fast_int_args trick).
+All 10 go bundles compile + match interp checksums; `go test ./...`
+green; C sweep `-n`==`-b`==`--c` 10/10; 66-file `--go` smoke = baseline
+fail-set (13 pre-existing). Remaining Go-front gaps: pipe 0.99s, lru
+1.97s, stride 1.20s, records 0.30s — all need record/HOF-shape work
+(list mirrors don't apply; stride's hot fns read bare non-constant
+globals s/d/t which companions cannot see without package-level
+promotion).
