@@ -2424,3 +2424,63 @@ fail-set (13 pre-existing). Remaining Go-front gaps: pipe 0.99s, lru
 (list mirrors don't apply; stride's hot fns read bare non-constant
 globals s/d/t which companions cannot see without package-level
 promotion).
+
+### 19.28 — wave C14: stride_jit companion family — bit ops, desugared-pipe
+mirrors, scalar-global promotion (stride -39.3%)
+
+stride_jit's hot path needed three more Go-bundle admission mechanisms
+beyond C13's list mirrors. First, the kernel is bit-arithmetic
+(`(x*d + ((x>>s)&1)*t) & 65535`) — `_tvOK`/renderTVal gain `:rshift/:and/
+:or/:xor` binary arms mapped to Go `>>/&/|/^` on int64. Second, the
+dataset global comes from a desugared pipe: Oak lowers `xs |> std.map(f)`
+to `std.map(xs, f)`, so the C13 link-typer (`g12LinkTy`/`g12ElTyP`,
+rewritten to walk `:fnCall` chains with a recursive element-type prover
+`g12CmpTyP`/`g12ArithTyP`) matches the `std.range(...)` source through the
+substituted call form; `xs` registers as an int-list mirror. Third, the
+scalar globals `s/d/t` (and `n/passes`) are read by companions — package-
+level promotion: `g12Scalars` collects single-init non-fnCall int-derived
+globals (escape walkers `g12BadS/g12BadSA/g12BadSBr` reject rebinds,
+shadows, and assignment-LHS uses through :ifExpr bodies), and each
+registered name gets `var __mg_gv_<name> int64` + an init-site
+`__oak_go_mi_gisync` sync. Companion reads fall back through bindings →
+const-cm → gv in BOTH the gate (`_tvOK` :identifier) and the renderer
+(`renderTVal`); writes are still rejected (companion write-through is
+future work — stride only reads scalars inside companions).
+
+Two proof-infrastructure fixes were required. computeTypedSet's fixpoint
+base returned `?` instead of `changed`, collapsing it to a single order-
+lucky pass; and the typed set is decided per ENTRY module only — scanning
+top-level exprs of all modules let foreign `fn n/first/min` records trip
+shadow checks (entryTop picks the first `__oak_modularize` whose name
+contains '/', which is where bundle entry modules live; they are never in
+the MIR top-level list).
+
+Debugging the last rejection (gsum) surfaced two latent gate bugs worth
+recording. (1) MIR normalizes `xs.(i)` index positions to bare
+`identifier` nodes even for computed sub-expressions, so the
+`right.type = :identifier → reject` rule (written to exclude `obj.field`)
+rejected every mirror index read with a variable index; since mirror
+containers are always lists, the identifier-right exclusion is dropped in
+both the read gate and the mirror-write gate. (2) The identifier fallback
+checked `if rec.cm { ...cm hit... } else gv` — a NON-EMPTY cm (n/passes)
+short-circuited gv, so `s/d/t` reads failed the gate even with gv wired;
+both arms now probe cm then gv. Also: computeTypedSet was called with a
+4th gv argument its 3-param signature silently dropped (rec.gv was nil at
+gate time) — the signature now takes gv. One-shot MIR-tree and record-map
+dumps (T16/D14M prints) were used to isolate these; all diagnostics
+stripped before commit.
+
+**Measured** (M5 runs=3, same machine): stride go-column 1203621 →
+**731117 us (-39.3%)**, oracle `stride=125035100` ✓ (interp 125035100 ✓,
+self-check prints stride=, not BAD). The widening also admits more fns in
+other workloads (`xs.(i)` variable-index reads): lru 1965212 → 1438713,
+pipe 988219 → 813035, particles 15601 → 10637, arith 68751 → 39825, sieve
+74642 → 62103, records 295907 → 249473, computefuse 51819 → 43697 (min-
+of-3; some drift is machine noise, all oracle-OK). All 10 go bundles
+compile + checksum-match interp; `go test ./...` green; 66-file `--go`
+smoke = baseline build-fail set (13 pre-existing: ast-ir, build,
+data-formats, go-native, go, gui-fonts, gui-lighting, gui-raster, gui,
+mermaid, obj, std, ui-surface). Remaining Go-front gaps: lru 1.44s (C-side
+record/SoA unboxing), pipe 0.81s, records 0.25s, stride 0.73s (psum's
+spec.call stays dynamic by design — the mock-jit interface is the
+benchmark's subject).
