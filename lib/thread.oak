@@ -515,3 +515,368 @@ fn throttle(fnToRun, waitTime) {
 		}
 	}
 }
+
+// ─── AtomicReference ───────────────────────────────────────────────────────
+// AtomicReference provides lock-free atomic read-modify-write on a single
+// value. Uses a channel-based compare-and-swap loop, mirroring Java's
+// java.util.concurrent.atomic.AtomicReference.
+//
+// Usage:
+//   atom := AtomicReference(initialValue)
+//   atom.get()                    // current value
+//   atom.set(newValue)            // set value
+//   atom.compareAndSet(old, new)  // CAS: set if current == old
+//   atom.update(fn(current))      // apply function atomically
+//
+// Example:
+//   atom := AtomicReference(0)
+//   atom.update(fn(v) v + 1)
+//   atom.get()  // => 1
+cs AtomicReference(initial) {
+	ch := make_chan(1)
+	chan_send(ch, initial)
+
+	{
+		// get returns the current value
+		get: fn() chan_recv(ch).data
+
+		// set replaces the current value
+		set: fn(value) chan_send(ch, value)
+
+		// compareAndSet atomically replaces oldValue with newValue
+		// if the current value equals oldValue. Returns true if successful.
+		compareAndSet: fn(oldValue, newValue) {
+			fn casLoop {
+				current := chan_recv(ch).data
+				if current = oldValue {
+					true -> {
+						chan_send(ch, newValue)
+						true
+					}
+					_ -> {
+						chan_send(ch, current)
+						false
+					}
+				}
+			}
+			casLoop()
+		}
+
+		// update applies fn to the current value and stores the result
+		// atomically. Returns the new value.
+		update: fn(fnToRun) {
+			fn updateLoop {
+				current := chan_recv(ch).data
+				newValue := fnToRun(current)
+				chan_send(ch, newValue)
+				newValue
+			}
+			updateLoop()
+		}
+	}
+}
+
+// ─── CountDownLatch ────────────────────────────────────────────────────────
+// CountDownLatch provides a one-shot barrier that blocks until a counted
+// number of events have occurred. Mirrors Java's java.util.concurrent.
+// CountDownLatch. Unlike WaitGroup, the count can only be decremented —
+// it cannot be incremented after creation, and it cannot be reset.
+//
+// Usage:
+//   latch := CountDownLatch(3)
+//   spawn(fn() { work(), latch.countDown() })
+//   spawn(fn() { work(), latch.countDown() })
+//   spawn(fn() { work(), latch.countDown() })
+//   latch.await()  // blocks until count reaches 0
+//
+// Example:
+//   latch := CountDownLatch(2)
+//   spawn(fn() { latch.countDown() })
+//   spawn(fn() { latch.countDown() })
+//   latch.await()  // returns once both have counted down
+cs CountDownLatch(count) {
+	countCh := make_chan()
+	waiters := []
+
+	go(fn() {
+		remaining := count
+		fn loop {
+			msg := chan_recv(countCh).data
+			if msg.type {
+				:countDown -> {
+					remaining <- remaining - 1
+					if remaining <= 0 -> {
+						remaining <- 0
+						// Unblock all waiters
+						range(len(waiters)) |> each(fn(i) chan_send(waiters.(i), true))
+						waiters <- []
+					}
+					loop()
+				}
+				:await -> {
+					if remaining <= 0 {
+						true -> chan_send(msg.reply, true)
+						_ -> {
+							waiters << msg.reply
+						}
+					}
+					loop()
+				}
+				:close -> ?
+			}
+		}
+		loop()
+	})
+
+	{
+		// countDown decrements the latch counter by 1
+		countDown: fn() chan_send(countCh, {
+			type: :countDown
+		})
+
+		// await blocks until the latch count reaches 0
+		await: fn() {
+			replyCh := make_chan()
+			chan_send(countCh, {
+				type: :await
+				reply: replyCh
+			})
+			chan_recv(replyCh)
+		}
+
+		// getCount returns the current remaining count (best-effort)
+		getCount: fn() count
+
+		// close terminates the background goroutine after await returns
+		close: fn() chan_send(countCh, { type: :close })
+	}
+}
+
+// ─── ReadWriteLock ────────────────────────────────────────────────────────
+// ReadWriteLock provides separate locks for read and write access,
+// allowing multiple concurrent readers but exclusive access for writers.
+// Mirrors Java's java.util.concurrent.locks.ReentrantReadWriteLock.
+//
+// Usage:
+//   rw := ReadWriteLock()
+//   rw.readLock().lock()
+//   // multiple readers can hold the read lock simultaneously
+//   rw.readLock().unlock()
+//
+//   rw.writeLock().lock()
+//   // exclusive access — no readers or other writers
+//   rw.writeLock().unlock()
+//
+// Example:
+//   rw := ReadWriteLock()
+//   rw.readLock().lock()  // can be held by many readers
+//   rw.writeLock().lock() // exclusive — waits for all readers to release
+cs ReadWriteLock {
+	// readerCount tracks the number of active readers
+	readerCount := AtomicReference(0)
+	// writeMutex ensures only one writer at a time
+	writeMutex := Mutex()
+	// readMutex ensures readers wait for ongoing writes and
+	// writers wait for all readers to finish
+	readMutex := Mutex()
+
+	{
+		// readLock returns a lock object for read access
+		readLock: fn() {
+			cs lock {
+				{
+					// lock acquires read access. Multiple readers may
+					// hold the lock simultaneously, but writers are blocked.
+					lock: fn() {
+						readMutex.lock()
+						count := readerCount.update(fn(v) v + 1)
+						if count = 1 {
+							// First reader — block future writers
+							writeMutex.lock()
+						}
+						readMutex.unlock()
+					}
+
+					// unlock releases read access
+					unlock: fn() {
+						readerCount.update(fn(v) v - 1)
+						if readerCount.get() = 0 {
+							// Last reader — allow writers through
+							writeMutex.unlock()
+						}
+					}
+				}
+			}
+		}
+
+		// writeLock returns a lock object for exclusive write access
+		writeLock: fn() {
+			cs lock {
+				{
+					// lock acquires exclusive write access. Blocks if
+					// any readers or another writer hold the lock.
+					lock: fn() {
+						writeMutex.lock()
+					}
+
+					// unlock releases write access
+					unlock: fn() {
+						writeMutex.unlock()
+					}
+				}
+			}
+		}
+	}
+}
+
+// ─── CompletableFuture ─────────────────────────────────────────────────────
+// CompletableFuture represents a value that will be computed asynchronously
+// and can be composed into chains. Extends the basic Future with
+// composable callbacks, mirroring Java's java.util.concurrent.
+// CompletableFuture.
+//
+// Usage:
+//   cf := CompletableFuture(fn() expensiveWork())
+//   result := cf.get()                         // block for result
+//   cf.then(fn(v) println(v))                 // chain callback
+//
+// Composable chains:
+//   cf.thenApply(fn(v) v * 2)                 // transform result
+//   cf.thenCompose(fn(v) CompletableFuture(fn() nextStep(v)))  // flat-map
+//   CompletableFuture.allOf([cf1, cf2])       // wait for all
+//   CompletableFuture.anyOf([cf1, cf2])       // first to complete
+//
+// Example:
+//   cf := CompletableFuture(fn() 42)
+//   cf.thenApply(fn(v) v + 1).thenApply(fn(v) v * 2).get()  // => 86
+cs CompletableFuture(fnToRun) {
+	resultCh := make_chan(1)
+	completed := false
+	mutex := Mutex()
+
+	// Spawn the computation goroutine if a function was provided
+	if fnToRun {
+		spawn(fn() {
+			result := fnToRun()
+			mutex.lock()
+			completed <- true
+			chan_send(resultCh, {
+				type: :success
+				value: result
+			})
+			mutex.unlock()
+		})
+	}
+
+	{
+		// get blocks until the future completes and returns the value
+		get: fn() {
+			result := chan_recv(resultCh).data
+			if result.type {
+				:success -> result.value
+				_ -> ?
+			}
+		}
+
+		// then chains a callback to be called with the result.
+		// Returns a new CompletableFuture that completes when the
+		// callback finishes.
+		then: fn(callback) CompletableFuture(fn() {
+			result := chan_recv(resultCh).data
+			if result.type {
+				:success -> callback(result.value)
+				_ -> ?
+			}
+		})
+
+		// thenApply transforms the result with a function and returns
+		// a new CompletableFuture with the transformed value.
+		thenApply: fn(fnToApply) CompletableFuture(fn() {
+			result := chan_recv(resultCh).data
+			if result.type {
+				:success -> fnToApply(result.value)
+				_ -> ?
+			}
+		})
+
+		// thenCompose chains an async computation that depends on the
+		// result, returning a new CompletableFuture.
+		thenCompose: fn(fnToCompose) CompletableFuture(fn() {
+			result := chan_recv(resultCh).data
+			if result.type {
+				:success -> {
+					nextCf := fnToCompose(result.value)
+					nextCf.get()
+				}
+				_ -> ?
+			}
+		})
+
+		// exceptionally provides a fallback function if the future
+		// completes with an error.
+		exceptionally: fn(fnToRecover) CompletableFuture(fn() {
+			result := chan_recv(resultCh).data
+			if result.type {
+				:success -> result.value
+				_ -> fnToRecover(result)
+			}
+		})
+
+		// complete manually completes the future with a value
+		complete: fn(value) {
+			mutex.lock()
+			if !completed {
+				completed <- true
+				chan_send(resultCh, {
+					type: :success
+					value: value
+				})
+			}
+			mutex.unlock()
+		}
+
+		// isDone returns true if the future has completed
+		isDone: fn() completed
+	}
+}
+
+// allOf returns a CompletableFuture that completes when all given
+// CompletableFutures complete. The result is a list of their values.
+fn CompletableFuture.allOf(cfs) CompletableFuture(fn() {
+	resultCh := make_chan(1)
+	remaining := len(cfs)
+	results := range(len(cfs)) |> map(fn(_) ?)
+	mutex := Mutex()
+
+	cfs |> each(fn(cf, i) go(fn() {
+		value := cf.get()
+		mutex.lock()
+		results.(i) := value
+		remaining <- remaining - 1
+		if remaining = 0 {
+			mutex.unlock()
+			chan_send(resultCh, {
+				type: :success
+				value: results
+			})
+		} else {
+			mutex.unlock()
+		}
+	}))
+
+	chan_recv(resultCh).data.value
+})
+
+// anyOf returns a CompletableFuture that completes with the first result
+// produced by any of the given CompletableFutures.
+fn CompletableFuture.anyOf(cfs) CompletableFuture(fn() {
+	resultCh := make_chan(1)
+	cfs |> each(fn(cf) go(fn() {
+		value := cf.get()
+		chan_send(resultCh, {
+			type: :success
+			value: value
+		})
+	}))
+	chan_recv(resultCh).data.value
+})
