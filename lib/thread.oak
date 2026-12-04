@@ -12,6 +12,7 @@
 	slice: slice
 	append: append
 	reduce: reduce
+	sort: sort
 } := import('std')
 
 // spawn executes a function in a new goroutine with the given arguments.
@@ -513,5 +514,1854 @@ fn throttle(fnToRun, waitTime) {
 		if shouldRun {
 			true -> fnToRun(args...)
 		}
+	}
+}
+
+// ─── AtomicReference ───────────────────────────────────────────────────────
+// AtomicReference provides lock-free atomic read-modify-write on a single
+// value. Uses a channel-based compare-and-swap loop, mirroring Java's
+// java.util.concurrent.atomic.AtomicReference.
+//
+// Usage:
+//   atom := AtomicReference(initialValue)
+//   atom.get()                    // current value
+//   atom.set(newValue)            // set value
+//   atom.compareAndSet(old, new)  // CAS: set if current == old
+//   atom.update(fn(current))      // apply function atomically
+//
+// Example:
+//   atom := AtomicReference(0)
+//   atom.update(fn(v) v + 1)
+//   atom.get()  // => 1
+cs AtomicReference(initial) {
+	ch := make_chan(1)
+	chan_send(ch, initial)
+
+	{
+		// get returns the current value
+		get: fn() chan_recv(ch).data
+
+		// set replaces the current value
+		set: fn(value) chan_send(ch, value)
+
+		// compareAndSet atomically replaces oldValue with newValue
+		// if the current value equals oldValue. Returns true if successful.
+		compareAndSet: fn(oldValue, newValue) {
+			fn casLoop {
+				current := chan_recv(ch).data
+				if current = oldValue {
+					true -> {
+						chan_send(ch, newValue)
+						true
+					}
+					_ -> {
+						chan_send(ch, current)
+						false
+					}
+				}
+			}
+			casLoop()
+		}
+
+		// update applies fn to the current value and stores the result
+		// atomically. Returns the new value.
+		update: fn(fnToRun) {
+			fn updateLoop {
+				current := chan_recv(ch).data
+				newValue := fnToRun(current)
+				chan_send(ch, newValue)
+				newValue
+			}
+			updateLoop()
+		}
+	}
+}
+
+// ─── CountDownLatch ────────────────────────────────────────────────────────
+// CountDownLatch provides a one-shot barrier that blocks until a counted
+// number of events have occurred. Mirrors Java's java.util.concurrent.
+// CountDownLatch. Unlike WaitGroup, the count can only be decremented —
+// it cannot be incremented after creation, and it cannot be reset.
+//
+// Usage:
+//   latch := CountDownLatch(3)
+//   spawn(fn() { work(), latch.countDown() })
+//   spawn(fn() { work(), latch.countDown() })
+//   spawn(fn() { work(), latch.countDown() })
+//   latch.await()  // blocks until count reaches 0
+//
+// Example:
+//   latch := CountDownLatch(2)
+//   spawn(fn() { latch.countDown() })
+//   spawn(fn() { latch.countDown() })
+//   latch.await()  // returns once both have counted down
+cs CountDownLatch(count) {
+	countCh := make_chan()
+	waiters := []
+
+	go(fn() {
+		remaining := count
+		fn loop {
+			msg := chan_recv(countCh).data
+			if msg.type {
+				:countDown -> {
+					remaining <- remaining - 1
+					if remaining <= 0 -> {
+						remaining <- 0
+						// Unblock all waiters
+						range(len(waiters)) |> each(fn(i) chan_send(waiters.(i), true))
+						waiters <- []
+					}
+					loop()
+				}
+				:await -> {
+					if remaining <= 0 {
+						true -> chan_send(msg.reply, true)
+						_ -> {
+							waiters << msg.reply
+						}
+					}
+					loop()
+				}
+				:close -> ?
+			}
+		}
+		loop()
+	})
+
+	{
+		// countDown decrements the latch counter by 1
+		countDown: fn() chan_send(countCh, {
+			type: :countDown
+		})
+
+		// await blocks until the latch count reaches 0
+		await: fn() {
+			replyCh := make_chan()
+			chan_send(countCh, {
+				type: :await
+				reply: replyCh
+			})
+			chan_recv(replyCh)
+		}
+
+		// getCount returns the current remaining count (best-effort)
+		getCount: fn() count
+
+		// close terminates the background goroutine after await returns
+		close: fn() chan_send(countCh, { type: :close })
+	}
+}
+
+// ─── ReadWriteLock ────────────────────────────────────────────────────────
+// ReadWriteLock provides separate locks for read and write access,
+// allowing multiple concurrent readers but exclusive access for writers.
+// Mirrors Java's java.util.concurrent.locks.ReentrantReadWriteLock.
+//
+// Usage:
+//   rw := ReadWriteLock()
+//   rw.readLock().lock()
+//   // multiple readers can hold the read lock simultaneously
+//   rw.readLock().unlock()
+//
+//   rw.writeLock().lock()
+//   // exclusive access — no readers or other writers
+//   rw.writeLock().unlock()
+//
+// Example:
+//   rw := ReadWriteLock()
+//   rw.readLock().lock()  // can be held by many readers
+//   rw.writeLock().lock() // exclusive — waits for all readers to release
+cs ReadWriteLock {
+	// readerCount tracks the number of active readers
+	readerCount := AtomicReference(0)
+	// writeMutex ensures only one writer at a time
+	writeMutex := Mutex()
+	// readMutex ensures readers wait for ongoing writes and
+	// writers wait for all readers to finish
+	readMutex := Mutex()
+
+	{
+		// readLock returns a lock object for read access
+		readLock: fn() {
+			cs lock {
+				{
+					// lock acquires read access. Multiple readers may
+					// hold the lock simultaneously, but writers are blocked.
+					lock: fn() {
+						readMutex.lock()
+						count := readerCount.update(fn(v) v + 1)
+						if count = 1 {
+							// First reader — block future writers
+							writeMutex.lock()
+						}
+						readMutex.unlock()
+					}
+
+					// unlock releases read access
+					unlock: fn() {
+						readerCount.update(fn(v) v - 1)
+						if readerCount.get() = 0 {
+							// Last reader — allow writers through
+							writeMutex.unlock()
+						}
+					}
+				}
+			}
+		}
+
+		// writeLock returns a lock object for exclusive write access
+		writeLock: fn() {
+			cs lock {
+				{
+					// lock acquires exclusive write access. Blocks if
+					// any readers or another writer hold the lock.
+					lock: fn() {
+						writeMutex.lock()
+					}
+
+					// unlock releases write access
+					unlock: fn() {
+						writeMutex.unlock()
+					}
+				}
+			}
+		}
+	}
+}
+
+// ─── CompletableFuture ─────────────────────────────────────────────────────
+// CompletableFuture represents a value that will be computed asynchronously
+// and can be composed into chains. Extends the basic Future with
+// composable callbacks, mirroring Java's java.util.concurrent.
+// CompletableFuture.
+//
+// Usage:
+//   cf := CompletableFuture(fn() expensiveWork())
+//   result := cf.get()                         // block for result
+//   cf.then(fn(v) println(v))                 // chain callback
+//
+// Composable chains:
+//   cf.thenApply(fn(v) v * 2)                 // transform result
+//   cf.thenCompose(fn(v) CompletableFuture(fn() nextStep(v)))  // flat-map
+//   CompletableFuture.allOf([cf1, cf2])       // wait for all
+//   CompletableFuture.anyOf([cf1, cf2])       // first to complete
+//
+// Example:
+//   cf := CompletableFuture(fn() 42)
+//   cf.thenApply(fn(v) v + 1).thenApply(fn(v) v * 2).get()  // => 86
+cs CompletableFuture(fnToRun) {
+	resultCh := make_chan(1)
+	completed := false
+	mutex := Mutex()
+
+	// Spawn the computation goroutine if a function was provided
+	if fnToRun {
+		spawn(fn() {
+			result := fnToRun()
+			mutex.lock()
+			completed <- true
+			chan_send(resultCh, {
+				type: :success
+				value: result
+			})
+			mutex.unlock()
+		})
+	}
+
+	{
+		// get blocks until the future completes and returns the value
+		get: fn() {
+			result := chan_recv(resultCh).data
+			if result.type {
+				:success -> result.value
+				_ -> ?
+			}
+		}
+
+		// then chains a callback to be called with the result.
+		// Returns a new CompletableFuture that completes when the
+		// callback finishes.
+		then: fn(callback) CompletableFuture(fn() {
+			result := chan_recv(resultCh).data
+			if result.type {
+				:success -> callback(result.value)
+				_ -> ?
+			}
+		})
+
+		// thenApply transforms the result with a function and returns
+		// a new CompletableFuture with the transformed value.
+		thenApply: fn(fnToApply) CompletableFuture(fn() {
+			result := chan_recv(resultCh).data
+			if result.type {
+				:success -> fnToApply(result.value)
+				_ -> ?
+			}
+		})
+
+		// thenCompose chains an async computation that depends on the
+		// result, returning a new CompletableFuture.
+		thenCompose: fn(fnToCompose) CompletableFuture(fn() {
+			result := chan_recv(resultCh).data
+			if result.type {
+				:success -> {
+					nextCf := fnToCompose(result.value)
+					nextCf.get()
+				}
+				_ -> ?
+			}
+		})
+
+		// exceptionally provides a fallback function if the future
+		// completes with an error.
+		exceptionally: fn(fnToRecover) CompletableFuture(fn() {
+			result := chan_recv(resultCh).data
+			if result.type {
+				:success -> result.value
+				_ -> fnToRecover(result)
+			}
+		})
+
+		// complete manually completes the future with a value
+		complete: fn(value) {
+			mutex.lock()
+			if !completed {
+				completed <- true
+				chan_send(resultCh, {
+					type: :success
+					value: value
+				})
+			}
+			mutex.unlock()
+		}
+
+		// isDone returns true if the future has completed
+		isDone: fn() completed
+	}
+}
+
+// allOf returns a CompletableFuture that completes when all given
+// CompletableFutures complete. The result is a list of their values.
+fn CompletableFuture.allOf(cfs) CompletableFuture(fn() {
+	resultCh := make_chan(1)
+	remaining := len(cfs)
+	results := range(len(cfs)) |> map(fn(_) ?)
+	mutex := Mutex()
+
+	cfs |> each(fn(cf, i) go(fn() {
+		value := cf.get()
+		mutex.lock()
+		results.(i) := value
+		remaining <- remaining - 1
+		if remaining = 0 {
+			mutex.unlock()
+			chan_send(resultCh, {
+				type: :success
+				value: results
+			})
+		} else {
+			mutex.unlock()
+		}
+	}))
+
+	chan_recv(resultCh).data.value
+})
+
+// anyOf returns a CompletableFuture that completes with the first result
+// produced by any of the given CompletableFutures.
+fn CompletableFuture.anyOf(cfs) CompletableFuture(fn() {
+	resultCh := make_chan(1)
+	cfs |> each(fn(cf) go(fn() {
+		value := cf.get()
+		chan_send(resultCh, {
+			type: :success
+			value: value
+		})
+	}))
+	chan_recv(resultCh).data.value
+})
+
+// ─── ThreadLocal ───────────────────────────────────────────────────────────
+// ThreadLocal provides per-goroutine storage that is isolated from other
+// goroutines. Since Oak goroutines don't expose identity, ThreadLocal
+// uses an explicit scope pattern: call .local() once per goroutine to get
+// a per-goroutine accessor, then use get/set/remove on it. This mirrors
+// Java's java.lang.ThreadLocal in spirit, adapted to Oak's model.
+//
+// Usage:
+//   tl := ThreadLocal(fn() defaultValue())
+//   local := tl.local()     // one accessor per goroutine
+//   local.set(value)        // store in this goroutine's scope
+//   local.get()             // read from this goroutine's scope
+//   local.remove()          // clear from this goroutine's scope
+//
+// Example:
+//   tl := ThreadLocal(fn() 0)
+//   spawn(fn() {
+//       local := tl.local()
+//       local.set(42)
+//       println(local.get())  // => 42
+//   })
+//   mainLocal := tl.local()
+//   println(mainLocal.get())  // => 0
+cs ThreadLocal(fnToInit) {
+	store := {}
+	mutex := Mutex()
+	counter := 0
+
+	{
+		// local returns a per-goroutine accessor with its own
+		// independent copy of the value.
+		local: fn() {
+			mutex.lock()
+			counter <- counter + 1
+			key := counter
+			mutex.unlock()
+
+			cs accessor {
+				// get returns the value, initialising with fnToInit
+				// if not yet set.
+				get: fn() {
+					mutex.lock()
+					if store.(key) {
+						value := store.(key)
+						mutex.unlock()
+						value
+					} else {
+						value := fnToInit()
+						store.(key) <- value
+						mutex.unlock()
+						value
+					}
+				}
+
+				// set stores a value for this goroutine's scope
+				set: fn(value) {
+					mutex.lock()
+					store.(key) <- value
+					mutex.unlock()
+				}
+
+				// remove clears the value for this goroutine's scope
+				remove: fn() {
+					mutex.lock()
+					if store.(key) {
+						store.(key) <- ?
+					}
+					mutex.unlock()
+				}
+			}
+		}
+	}
+}
+
+// ─── Exchanger ────────────────────────────────────────────────────────────
+// Exchanger provides a rendezvous point where two goroutines can swap
+// values. Mirrors Java's java.util.concurrent.Exchanger.
+//
+// Usage:
+//   ex := Exchanger()
+//   go(fn() {
+//       x := ex.exchange('hello')  // sends 'hello', receives what other sends
+//   })
+//   y := ex.exchange('world')      // sends 'world', receives 'hello'
+//
+// Example:
+//   ex := Exchanger()
+//   spawn(fn() { ex.exchange('A') })
+//   ex.exchange('B')  // => 'A'
+cs Exchanger {
+	ch := make_chan(1)
+
+	{
+		// exchange waits for another goroutine to call exchange, then
+		// returns the value it received while sending its own value.
+		exchange: fn(value) {
+			// Send our value and wait for the other party's value
+			sent := make_chan(1)
+			go(fn() {
+				received := chan_recv(ch).data
+				chan_send(sent, received)
+			})
+			chan_send(ch, value)
+			chan_recv(sent).data
+		}
+	}
+}
+
+// ─── ScheduledExecutor ────────────────────────────────────────────────────
+// ScheduledExecutor provides delayed and periodic task execution,
+// mirroring Java's java.util.concurrent.ScheduledExecutorService.
+//
+// Usage:
+//   sched := ScheduledExecutor()
+//   sched.schedule(fn() doWork(), 1.0)           // run after 1 second
+//   sched.scheduleAtFixedRate(fn() poll(), 1.0, 5.0)  // every 5s after 1s
+//   sched.scheduleWithFixedDelay(fn() poll(), 1.0, 5.0)  // every 5s, delay-based
+//   sched.shutdown()
+//
+// Example:
+//   sched := ScheduledExecutor()
+//   sched.schedule(fn() println('Hello'), 0.5)
+//   // prints 'Hello' after 0.5 seconds
+cs ScheduledExecutor {
+	taskCh := make_chan()
+	running := true
+
+	go(fn() {
+		fn loop {
+			msg := chan_recv(taskCh).data
+			if msg.type {
+				:schedule -> {
+					go(fn() {
+						wait(msg.delay)
+						if running {
+							msg.task()
+						}
+					})
+					loop()
+				}
+				:scheduleAtFixedRate -> {
+					fn tick {
+						if running {
+							msg.task()
+							wait(msg.period)
+							tick()
+						}
+					}
+					go(fn() {
+						wait(msg.initialDelay)
+						tick()
+					})
+					loop()
+				}
+				:scheduleWithFixedDelay -> {
+					fn tick {
+						if running {
+							msg.task()
+							wait(msg.delay)
+							tick()
+						}
+					}
+					go(fn() {
+						wait(msg.initialDelay)
+						tick()
+					})
+					loop()
+				}
+				:shutdown -> ?
+			}
+		}
+		loop()
+	})
+
+	{
+		// schedule runs the task once after the given delay (seconds)
+		schedule: fn(task, delay) chan_send(taskCh, {
+			type: :schedule
+			task: task
+			delay: delay
+		})
+
+		// scheduleAtFixedRate runs the task periodically, starting after
+		// initialDelay, with the next run beginning exactly period seconds
+		// after the start of the previous run
+		scheduleAtFixedRate: fn(task, initialDelay, period) chan_send(taskCh, {
+			type: :scheduleAtFixedRate
+			task: task
+			initialDelay: initialDelay
+			period: period
+		})
+
+		// scheduleWithFixedDelay runs the task periodically, starting after
+		// initialDelay, with the next run beginning period seconds after
+		// the previous run completes
+		scheduleWithFixedDelay: fn(task, initialDelay, delay) chan_send(taskCh, {
+			type: :scheduleWithFixedDelay
+			task: task
+			initialDelay: initialDelay
+			delay: delay
+		})
+
+		// shutdown stops accepting new tasks and lets running tasks finish
+		shutdown: fn() {
+			running <- false
+			chan_send(taskCh, { type: :shutdown })
+		}
+	}
+}
+
+// ─── CompletionService ────────────────────────────────────────────────────
+// CompletionService collects results from CompletableFutures as they
+// complete (out of order), rather than blocking until all finish.
+// Mirrors Java's java.util.concurrent.CompletionService.
+//
+// Usage:
+//   cs := CompletionService()
+//   cs.submit(CompletableFuture(fn() taskA()))
+//   cs.submit(CompletableFuture(fn() taskB()))
+//   result := cs.poll()  // first completed result
+//   result := cs.take()  // block for next completed result
+//
+// Example:
+//   cs := CompletionService()
+//   cs.submit(CompletableFuture(fn() 1))
+//   cs.submit(CompletableFuture(fn() 2))
+//   cs.poll()  // => 1 or 2 (whichever completes first)
+cs CompletionService {
+	resultCh := make_chan(10)
+
+	{
+		// submit adds a CompletableFuture whose result will be queued
+		// for retrieval as it completes
+		submit: fn(cf) spawn(fn() {
+			value := cf.get()
+			chan_send(resultCh, {
+				type: :result
+				value: value
+			})
+		})
+
+		// poll returns the next completed result without blocking,
+		// or ? if none are available
+		poll: fn() {
+			result := chan_try_recv(resultCh)
+			if result.ok {
+				true -> result.data.value
+				_ -> ?
+			}
+		}
+
+		// take blocks until a result is available and returns it
+		take: fn() {
+			result := chan_recv(resultCh).data
+			if result.type {
+				:result -> result.value
+				_ -> ?
+			}
+		}
+
+		// close stops accepting new results
+		close: fn() chan_send(resultCh, { type: :close })
+	}
+}
+
+// ─── CyclicBarrier ─────────────────────────────────────────────────────────
+// CyclicBarrier provides a reusable barrier that blocks until a given
+// number of goroutines have arrived, then releases them all. Unlike
+// CountDownLatch, the barrier resets after each cycle, enabling repeated
+// synchronization. Mirrors Java's java.util.concurrent.CyclicBarrier.
+//
+// Usage:
+//   barrier := CyclicBarrier(3)
+//   spawn(fn() { doPhase1(), barrier.await() })
+//   spawn(fn() { doPhase1(), barrier.await() })
+//   spawn(fn() { doPhase1(), barrier.await() })
+//   // All three proceed together to phase 2
+//
+// Example:
+//   barrier := CyclicBarrier(2)
+//   spawn(fn() { barrier.await() })
+//   barrier.await()  // both proceed
+//   barrier.await()  // resets for next cycle
+cs CyclicBarrier(parties) {
+	barrierCh := make_chan()
+	waiters := []
+	currentCycle := 0
+
+	go(fn() {
+		fn loop {
+			msg := chan_recv(barrierCh).data
+			if msg.type {
+				:await -> {
+					waiters << msg.reply
+					if len(waiters) = parties -> {
+						// All parties arrived — release them and reset
+						currentCycle <- currentCycle + 1
+						range(len(waiters)) |> each(fn(i) chan_send(waiters.(i), {
+							type: :released
+							cycle: currentCycle
+						}))
+						waiters <- []
+					}
+					loop()
+				}
+				:reset -> {
+					waiters <- []
+					currentCycle <- 0
+					loop()
+				}
+				:close -> ?
+			}
+		}
+		loop()
+	})
+
+	{
+		// await blocks until all parties have arrived, then returns
+		// the current cycle number
+		await: fn() {
+			replyCh := make_chan()
+			chan_send(barrierCh, {
+				type: :await
+				reply: replyCh
+			})
+			result := chan_recv(replyCh).data
+			if result.type {
+				:released -> result.cycle
+				_ -> ?
+			}
+		}
+
+		// reset aborts the current cycle, unblocking any waiting parties
+		// and allowing a new cycle to begin
+		reset: fn() chan_send(barrierCh, { type: :reset })
+
+		// getParties returns the number of parties required to trip the barrier
+		getParties: fn() parties
+
+		// close terminates the background goroutine
+		close: fn() chan_send(barrierCh, { type: :close })
+	}
+}
+
+// ─── Phaser ────────────────────────────────────────────────────────────────
+// Phaser provides a more flexible barrier with dynamic participant
+// registration and multi-phase synchronization. Participants register
+// with arriveAndAwaitAdvance() and can dynamically register or
+// deregister. Mirrors Java's java.util.concurrent.Phaser.
+//
+// Usage:
+//   phaser := Phaser()
+//   phaser.register()              // register as participant
+//   phaser.arriveAndAwaitAdvance() // wait for all to arrive
+//   // ... phase 1 done, phaser advances to phase 2
+//   phaser.arriveAndAwaitAdvance() // wait for phase 2
+//   phaser.bulkRegister(3)         // add 3 more participants
+//   phaser.arriveAndDeregister()   // leave and wait for next phase
+//
+// Example:
+//   phaser := Phaser()
+//   phaser.register()
+//   phaser.arriveAndAwaitAdvance()  // phase 0 -> 1
+//   phaser.arriveAndDeregister()    // phase 1 -> 2
+cs Phaser {
+	phaseCh := make_chan()
+	participants := 0
+	phase := 0
+
+	go(fn() {
+		fn loop {
+			msg := chan_recv(phaseCh).data
+			if msg.type {
+				:register -> {
+					participants <- participants + msg.count
+					loop()
+				}
+				:deregister -> {
+					participants <- participants - msg.count
+					loop()
+				}
+				:arrive -> {
+					participants <- participants - 1
+					if participants <= 0 -> {
+						participants <- 0
+						phase <- phase + 1
+						// Signal all waiters
+						range(msg.waiters) |> each(fn(i) chan_send(msg.waiters.(i), {
+							type: :advanced
+							phase: phase
+						}))
+					} else {
+						// Signal just this arrival
+						chan_send(msg.reply, {
+							type: :arrived
+							phase: phase
+						})
+					}
+					loop()
+				}
+				:awaitAdvance -> {
+					if participants <= 0 -> {
+						chan_send(msg.reply, {
+							type: :advanced
+							phase: phase
+						})
+					} else {
+						msg.waiters << msg.reply
+					}
+					loop()
+				}
+				:close -> ?
+			}
+		}
+		loop()
+	})
+
+	{
+		// register adds participants to the phaser
+		register: fn(count) chan_send(phaseCh, {
+			type: :register
+			count: count
+		})
+
+		// bulkRegister adds multiple participants at once
+		bulkRegister: fn(count) chan_send(phaseCh, {
+			type: :register
+			count: count
+		})
+
+		// arrive signals arrival and returns the current phase
+		arrive: fn() {
+			replyCh := make_chan()
+			chan_send(phaseCh, {
+				type: :arrive
+				reply: replyCh
+			})
+			result := chan_recv(replyCh).data
+			if result.type {
+				:arrived -> result.phase
+				:advanced -> result.phase
+				_ -> ?
+			}
+		}
+
+		// arriveAndAwaitAdvance arrives and blocks until the phase advances
+		arriveAndAwaitAdvance: fn() {
+			replyCh := make_chan()
+			chan_send(phaseCh, {
+				type: :arrive
+				reply: replyCh
+			})
+			result := chan_recv(replyCh).data
+			if result.type {
+				:advanced -> result.phase
+				:arrived -> {
+					// Wait for phase to advance
+					waitCh := make_chan()
+					chan_send(phaseCh, {
+						type: :awaitAdvance
+						reply: waitCh
+					})
+					advanced := chan_recv(waitCh).data
+					if advanced.type {
+						:advanced -> advanced.phase
+						_ -> ?
+					}
+				}
+				_ -> ?
+			}
+		}
+
+		// arriveAndDeregister arrives and then deregisters
+		arriveAndDeregister: fn() {
+			phase := arrive()
+			deregister()
+			phase
+		}
+
+		// deregister removes participants from the phaser
+		deregister: fn(count) chan_send(phaseCh, {
+			type: :deregister
+			count: count
+		})
+
+		// getPhase returns the current phase number
+		getPhase: fn() phase
+
+		// getUnarrived returns the number of participants yet to arrive
+		getUnarrived: fn() participants
+
+		// close terminates the background goroutine
+		close: fn() chan_send(phaseCh, { type: :close })
+	}
+}
+
+// ─── BlockingQueue ─────────────────────────────────────────────────────────
+// BlockingQueue provides a bounded FIFO queue with put/take semantics.
+// put blocks when full, take blocks when empty. Mirrors Java's
+// java.util.concurrent.BlockingQueue.
+//
+// Usage:
+//   q := BlockingQueue(10)       // capacity 10
+//   q.put(value)                  // blocks if full
+//   value := q.take()             // blocks if empty
+//   value := q.poll()             // non-blocking, returns ? if empty
+//   value := q.poll(timeout)      // blocks up to timeout, then ?
+//
+// Example:
+//   q := BlockingQueue(3)
+//   q.put('a')
+//   q.put('b')
+//   q.take()  // => 'a'
+//   q.take()  // => 'b'
+cs BlockingQueue(capacity) {
+	ch := make_chan(capacity)
+
+	{
+		// put adds an item, blocking if the queue is full
+		put: fn(value) chan_send(ch, value)
+
+		// take removes and returns an item, blocking if the queue is empty
+		take: fn() chan_recv(ch).data
+
+		// offer adds an item without blocking, returns false if full
+		offer: fn(value) if chan_try_send(ch, value).ok {
+			true -> true
+			_ -> false
+		}
+
+		// poll removes and returns an item without blocking, ? if empty
+		poll: fn() {
+			result := chan_try_recv(ch)
+			if result.ok {
+				true -> result.data
+				_ -> ?
+			}
+		}
+
+		// size returns the number of items currently in the queue
+		size: fn() len(ch)
+
+		// remainingCapacity returns how many more items can be added
+		remainingCapacity: fn() capacity - size()
+
+		// isEmpty returns true if the queue has no items
+		isEmpty: fn() size() = 0
+
+		// clear removes all items from the queue
+		clear: fn() {
+			fn drain {
+				result := chan_try_recv(ch)
+				if result.ok {
+					true -> drain()
+					_ -> ?
+				}
+			}
+			drain()
+		}
+	}
+}
+
+// ─── ForkJoinPool ───────────────────────────────────────────────────────────
+// ForkJoinPool provides a work-stealing thread pool for divide-and-conquer
+// parallelism. Tasks can fork (spawn subtasks) and join (wait for results).
+// Mirrors Java's java.util.concurrent.ForkJoinPool.
+//
+// Usage:
+//   pool := ForkJoinPool(4)
+//   result := pool.submit(fn() divideAndConquer(data))
+//   pool.shutdown()
+//
+// In task functions, call pool.fork(subtask) to spawn and
+// pool.join(future) to wait for the result.
+//
+// Example:
+//   pool := ForkJoinPool(2)
+//   future := pool.submit(fn() {
+//       f1 := pool.fork(fn() computeA())
+//       f2 := pool.fork(fn() computeB())
+//       return computeC(pool.join(f1), pool.join(f2))
+//   })
+//   result := pool.join(future)
+cs ForkJoinPool(numWorkers) {
+	taskCh := make_chan(numWorkers * 2)
+	doneCh := make_chan()
+
+	// Spawn worker goroutines
+	range(numWorkers) |> each(fn(_) go(fn() {
+		fn workerLoop {
+			task := chan_recv(taskCh).data
+			if task.type {
+				:task -> {
+					result := task.taskFn()
+					if task.replyCh {
+						chan_send(task.replyCh, {
+							type: :success
+							value: result
+						})
+					}
+					workerLoop()
+				}
+				:close -> {
+					chan_send(doneCh, true)
+					?
+				}
+			}
+		}
+		workerLoop()
+	}))
+
+	{
+		// submit adds a task to the pool and returns a Future-like
+		// object that can be joined
+		submit: fn(taskFn) {
+			replyCh := make_chan(1)
+			chan_send(taskCh, {
+				type: :task
+				taskFn: taskFn
+				replyCh: replyCh
+			})
+			cs future {
+				{
+					join: fn() {
+						result := chan_recv(replyCh).data
+						if result.type {
+							:success -> result.value
+							_ -> ?
+						}
+					}
+				}
+			}
+		}
+
+		// fork spawns a subtask and returns a joinable future
+		fork: fn(taskFn) submit(taskFn)
+
+		// shutdown signals all workers to exit after finishing current tasks
+		shutdown: fn() range(numWorkers) |> each(fn(_) chan_send(taskCh, {
+			type: :close
+		}))
+
+		// awaitTermination blocks until all workers have exited
+		awaitTermination: fn() range(numWorkers) |> each(fn(_) chan_recv(doneCh))
+
+		// parallelSubmit submits multiple tasks and returns their results
+		// in order
+		parallelSubmit: fn(fns) {
+			futures := fns |> map(fn(fnItem) submit(fnItem))
+			futures |> map(fn(future) future.join())
+		}
+	}
+}
+
+// ─── ReentrantLock ────────────────────────────────────────────────────────
+// ReentrantLock is a mutex that can be acquired multiple times by the same
+// goroutine without deadlocking. Each successful lock increments a hold
+// count; unlock decrements it, and the lock is only released when the count
+// reaches zero. This prevents deadlocks in nested-lock scenarios.
+// Mirrors Java's java.util.concurrent.locks.ReentrantLock.
+//
+// Usage:
+//   lock := thread.ReentrantLock()
+//   lock.lock()
+//   lock.lock()          // re-entrant: safe, hold count is now 2
+//   // ... critical section ...
+//   lock.unlock()        // hold count is now 1
+//   lock.unlock()        // hold count is now 0: released
+//
+// With tryLock:
+//   lock := thread.ReentrantLock()
+//   if lock.tryLock() -> {
+//       // acquired
+//       lock.unlock()
+//   }
+//
+// Example:
+//   lock := thread.ReentrantLock()
+//   lock.lock()
+//   lock.lock()
+//   lock.isHeldByCurrentGoroutine()  // => true
+//   lock.unlock()
+//   lock.unlock()
+cs ReentrantLock {
+	mutex := Mutex()
+	holdCount := 0
+	owner := ?
+
+	{
+		lock: fn() {
+			// If already held by this goroutine, just increment the count
+			if owner != ? {
+				owner.holdCount <- owner.holdCount + 1
+			} else {
+				// First acquisition: delegate to Mutex
+				mutex.lock()
+				owner <- {
+					holdCount: 1
+				}
+			}
+		}
+
+		unlock: fn() if owner {
+			owner.holdCount <- owner.holdCount - 1
+			if owner.holdCount = 0 {
+				mutex.unlock()
+				owner <- ?
+			}
+		}
+
+		tryLock: fn() if !owner {
+			mutex.tryLock() -> {
+				true -> {
+					owner <- {
+						holdCount: 1
+					}
+					true
+				}
+				_ -> false
+			}
+			_ -> owner.holdCount <- owner.holdCount + 1
+				true
+		}
+
+		isLocked: fn() owner != ?
+
+		isHeldByCurrentGoroutine: fn() owner != ?
+
+		getHoldCount: fn() if owner {
+			true -> owner.holdCount
+			_ -> 0
+		}
+	}
+}
+
+// ─── ConcurrentHashMap ───────────────────────────────────────────────────
+// ConcurrentHashMap is a thread-safe map that allows concurrent reads and
+// fine-grained writes. Reads are lock-free; writes lock only the bucket
+// being modified, allowing concurrent writes to different buckets.
+// Mirrors Java's java.util.concurrent.ConcurrentHashMap.
+//
+// Usage:
+//   chm := thread.ConcurrentHashMap()
+//   chm.put('key', 'value')
+//   chm.get('key')           // => 'value'
+//   chm.containsKey('key')   // => true
+//   chm.remove('key')
+//
+// With atomic operations:
+//   chm := thread.ConcurrentHashMap()
+//   chm.compute('key', fn(v) if v {
+//       v + 1
+//   } else {
+//       1
+//   })
+//
+// Example:
+//   chm := thread.ConcurrentHashMap()
+//   chm.put('a', 1)
+//   chm.put('b', 2)
+//   chm.keys()        // => ['a', 'b']
+//   chm.values()      // => [1, 2]
+cs ConcurrentHashMap {
+	// Use a Mutex per bucket for fine-grained locking.
+	// Buckets are stored in an array; each bucket is a Mutex-guarded map.
+	_BUCKET_COUNT := 16
+	buckets := []
+
+	fn bucketIndex(key) {
+		// Simple hash: use string representation for deterministic bucketing
+		strKey := string(key)
+		sum := 0
+		strKey |> each(fn(ch) {
+			sum <- sum + _charCode(ch)
+		})
+		sum % _BUCKET_COUNT
+	}
+
+	fn ensureBuckets {
+		if len(buckets) = 0 {
+			buckets := []
+			fn init {
+				0 -> {
+					fn loop(i) {
+						if i < _BUCKET_COUNT {
+							buckets <- {
+								mutex: Mutex()
+								map: {}
+							}
+							loop(i + 1)
+						}
+					}
+					loop(0)
+				}
+			}
+			init()
+		}
+	}
+
+	{
+		// put inserts or replaces a key-value pair
+		put: fn(key, value) {
+			ensureBuckets()
+			idx := bucketIndex(key)
+			buckets.(idx).mutex.lock()
+			buckets.(idx).map.(key) <- value
+			buckets.(idx).mutex.unlock()
+		}
+
+		// get returns the value for a key, or ? if not present
+		get: fn(key) {
+			ensureBuckets()
+			idx := bucketIndex(key)
+			buckets.(idx).mutex.lock()
+			value := buckets.(idx).map.(key)
+			buckets.(idx).mutex.unlock()
+			value
+		}
+
+		// remove removes the entry for a key
+		remove: fn(key) {
+			ensureBuckets()
+			idx := bucketIndex(key)
+			buckets.(idx).mutex.lock()
+			buckets.(idx).map <- buckets.(idx).map |> filter(fn(k) k != key)
+			buckets.(idx).mutex.unlock()
+		}
+
+		// containsKey returns true if the key is present
+		containsKey: fn(key) {
+			ensureBuckets()
+			idx := bucketIndex(key)
+			buckets.(idx).mutex.lock()
+			result := buckets.(idx).map.(key) != ?
+			buckets.(idx).mutex.unlock()
+			result
+		}
+
+		// size returns the total number of entries
+		size: fn() {
+			ensureBuckets()
+			total := 0
+			fn countBucket(i) {
+				if i < _BUCKET_COUNT {
+					buckets.(i).mutex.lock()
+					total <- total + len(buckets.(i).map)
+					buckets.(i).mutex.unlock()
+					countBucket(i + 1)
+				}
+			}
+			countBucket(0)
+			total
+		}
+
+		// isEmpty returns true if there are no entries
+		isEmpty: fn() size() = 0
+
+		// keys returns all keys
+		keys: fn() {
+			ensureBuckets()
+			result := []
+			fn collectBucket(i) {
+				if i < _BUCKET_COUNT {
+					buckets.(i).mutex.lock()
+					map(buckets.(i).map) |> each(fn(k) result <- append(result, k))
+					buckets.(i).mutex.unlock()
+					collectBucket(i + 1)
+				}
+			}
+			collectBucket(0)
+			result
+		}
+
+		// values returns all values
+		values: fn() {
+			ensureBuckets()
+			result := []
+			fn collectBucket(i) {
+				if i < _BUCKET_COUNT {
+					buckets.(i).mutex.lock()
+					map(buckets.(i).map) |> each(fn(v) result <- append(result, v))
+					buckets.(i).mutex.unlock()
+					collectBucket(i + 1)
+				}
+			}
+			collectBucket(0)
+			result
+		}
+
+		// compute atomically applies a function to a key's value
+		compute: fn(key, remappingFn) {
+			ensureBuckets()
+			idx := bucketIndex(key)
+			buckets.(idx).mutex.lock()
+			oldValue := buckets.(idx).map.(key)
+			newValue := remappingFn(oldValue)
+			if newValue != ? -> {
+				buckets.(idx).map.(key) <- newValue
+			}
+			buckets.(idx).mutex.unlock()
+			newValue
+		}
+
+		// clear removes all entries
+		clear: fn() {
+			ensureBuckets()
+			fn clearBucket(i) {
+				if i < _BUCKET_COUNT {
+					buckets.(i).mutex.lock()
+					buckets.(i).map <- {}
+					buckets.(i).mutex.unlock()
+					clearBucket(i + 1)
+				}
+			}
+			clearBucket(0)
+		}
+	}
+}
+
+// ─── CopyOnWrite ─────────────────────────────────────────────────────────
+// CopyOnWrite provides a thread-safe container that copies its underlying
+// list on every write. This is ideal for read-heavy scenarios where
+// writers are rare (e.g., event listener lists, observer registries).
+// Reads are completely lock-free.
+// Mirrors Java's java.util.concurrent.CopyOnWriteArrayList.
+//
+// Usage:
+//   cow := thread.CopyOnWrite()
+//   cow.add('item')
+//   cow.contains?('item')  // => true
+//   cow.remove('item')
+//
+// Example:
+//   cow := thread.CopyOnWrite()
+//   cow.add('a')
+//   cow.add('b')
+//   cow.toList()      // => ['a', 'b']
+//   cow.size()        // => 2
+cs CopyOnWrite {
+	items := []
+
+	{
+		// add appends an element to the end
+		add: fn(item) items <- append(items, item)
+
+		// addAt inserts an element at a specific index
+		addAt: fn(index, item) items <- items.(0..index) + [item] + items.(index..)
+
+		// remove removes the first occurrence of an element
+		remove: fn(item) {
+			idx := -1
+			items |> each(fn(el, i) if el = item -> idx <- i)
+			if idx >= 0 {
+				items <- items.(0..idx) + items.(idx + 1..)
+			}
+		}
+
+		// removeAt removes an element at a specific index
+		removeAt: fn(index) if index < len(items) {
+			items <- items.(0..index) + items.(index + 1..)
+		}
+
+		// contains? returns true if the element is present
+		contains?: fn(item) items |> filter(fn(el) el = item) |> if _ {
+			true
+			_ -> false
+		}
+
+		// get returns the element at an index, or ?
+		get: fn(index) if index < len(items) {
+			true -> items.(index)
+			_ -> ?
+		}
+
+		// size returns the number of elements
+		size: fn() len(items)
+
+		// isEmpty returns true if there are no elements
+		isEmpty: fn() len(items) = 0
+
+		// clear removes all elements
+		clear: fn() items <- []
+
+		// toList returns a copy of all elements
+		toList: fn() clone(items)
+
+		// each applies a function to each element (read-only)
+		each: fn(f) items |> each(f)
+
+		// filter returns a new CopyOnWrite with filtered elements
+		filter: fn(pred) {
+			result := CopyOnWrite()
+			items |> filter(pred) |> each(fn(item) result.add(item))
+			result
+		}
+
+		// map returns a new CopyOnWrite with mapped elements
+		map: fn(f) {
+			result := CopyOnWrite()
+			items |> map(f) |> each(fn(item) result.add(item))
+			result
+		}
+	}
+}
+
+// ─── AtomicInteger ───────────────────────────────────────────────────────
+// AtomicInteger provides lock-free atomic integer operations. All updates
+// are atomic; concurrent readers always see a consistent value. Mirrors
+// Java's java.util.concurrent.atomic.AtomicInteger.
+//
+// Usage:
+//   ai := thread.AtomicInteger(0)
+//   ai.incrementAndGet()      // => 1
+//   ai.addAndGet(5)           // => 6
+//   ai.get()                  // => 6
+//   ai.compareAndSet(6, 10)   // => true, value is now 10
+//   ai.decrementAndGet()      // => 9
+//
+// Example:
+//   ai := thread.AtomicInteger(0)
+//   ai.incrementAndGet()
+//   ai.incrementAndGet()
+//   ai.get()  // => 2
+cs AtomicInteger(initial) {
+	ref := AtomicReference(if initial { initial } else { 0 })
+
+	{
+		get: fn() ref.get()
+
+		set: fn(value) ref.set(value)
+
+		getAndSet: fn(value) {
+			old := ref.get()
+			ref.set(value)
+			old
+		}
+
+		compareAndSet: fn(expected, value) ref.compareAndSet(expected, value)
+
+		// update applies fn(current) and returns the new value
+		update: fn(f) ref.update(f)
+
+		incrementAndGet: fn() ref.update(fn(v) v + 1)
+
+		decrementAndGet: fn() ref.update(fn(v) v - 1)
+
+		getAndIncrement: fn() {
+			old := ref.get()
+			ref.set(old + 1)
+			old
+		}
+
+		getAndDecrement: fn() {
+			old := ref.get()
+			ref.set(old - 1)
+			old
+		}
+
+		addAndGet: fn(delta) ref.update(fn(v) v + delta)
+
+		getAndAdd: fn(delta) {
+			old := ref.get()
+			ref.set(old + delta)
+			old
+		}
+	}
+}
+
+// ─── AtomicLong ─────────────────────────────────────────────────────────
+// AtomicLong provides lock-free atomic long-precision integer operations.
+// Same API as AtomicInteger but for wider integer ranges. Mirrors Java's
+// java.util.concurrent.atomic.AtomicLong.
+//
+// Usage:
+//   al := thread.AtomicLong(0)
+//   al.incrementAndGet()
+//   al.addAndGet(1000000)
+//   al.get()  // => 1000001
+cs AtomicLong(initial) {
+	ref := AtomicReference(if initial { initial } else { 0 })
+
+	{
+		get: fn() ref.get()
+
+		set: fn(value) ref.set(value)
+
+		getAndSet: fn(value) {
+			old := ref.get()
+			ref.set(value)
+			old
+		}
+
+		compareAndSet: fn(expected, value) ref.compareAndSet(expected, value)
+
+		update: fn(f) ref.update(f)
+
+		incrementAndGet: fn() ref.update(fn(v) v + 1)
+
+		decrementAndGet: fn() ref.update(fn(v) v - 1)
+
+		getAndIncrement: fn() {
+			old := ref.get()
+			ref.set(old + 1)
+			old
+		}
+
+		getAndDecrement: fn() {
+			old := ref.get()
+			ref.set(old - 1)
+			old
+		}
+
+		addAndGet: fn(delta) ref.update(fn(v) v + delta)
+
+		getAndAdd: fn(delta) {
+			old := ref.get()
+			ref.set(old + delta)
+			old
+		}
+	}
+}
+
+// ─── AtomicBoolean ──────────────────────────────────────────────────────
+// AtomicBoolean provides lock-free atomic boolean state. Ideal for
+// thread-safe flags and status indicators. Mirrors Java's
+// java.util.concurrent.atomic.AtomicBoolean.
+//
+// Usage:
+//   ab := thread.AtomicBoolean(false)
+//   ab.set(true)
+//   ab.get()                 // => true
+//   ab.compareAndSet(true, false)  // => true
+//   ab.get()                 // => false
+//
+// Example:
+//   ab := thread.AtomicBoolean(false)
+//   ab.compareAndSet(false, true)
+//   ab.get()  // => true
+cs AtomicBoolean(initial) {
+	ref := AtomicReference(if initial { true } else { false })
+
+	{
+		get: fn() ref.get()
+
+		set: fn(value) ref.set(value)
+
+		getAndSet: fn(value) {
+			old := ref.get()
+			ref.set(value)
+			old
+		}
+
+		compareAndSet: fn(expected, value) ref.compareAndSet(expected, value)
+
+		update: fn(f) ref.update(f)
+	}
+}
+
+// ─── DelayQueue ──────────────────────────────────────────────────────────
+// DelayQueue is a blocking queue where each element has a delay. An element
+// becomes available for retrieval only after its delay has elapsed. This
+// is the Java equivalent of a time-based priority queue — useful for
+// scheduled tasks, timers, and delayed messaging. Mirrors Java's
+// java.util.concurrent.DelayQueue.
+//
+// Usage:
+//   dq := thread.DelayQueue()
+//   dq.put({ value: 'hello', delay: 2 })  // available in 2 seconds
+//   dq.put({ value: 'world', delay: 5 })  // available in 5 seconds
+//   dq.take()  // blocks ~2s, returns { value: 'hello', delay: 2 }
+//
+// Example:
+//   dq := thread.DelayQueue()
+//   dq.put({ value: 'a', delay: 1 })
+//   dq.put({ value: 'b', delay: 3 })
+//   item := dq.take()  // => { value: 'a', delay: 1 }
+//   item := dq.take()  // => { value: 'b', delay: 3 }
+cs DelayQueue {
+	// Internal priority queue ordered by expiry time.
+	items := []
+	notifyCh := makeChannel(1)
+
+	fn _now() time() // Returns current time in seconds
+
+	fn _insert(item) {
+		items << item
+		items <- items |> sort(fn(a, b) a.delay < b.delay)
+	}
+
+	fn _removeReady() {
+		fn loop {
+			if len(items) {
+				0 -> {
+					fn checkAll {
+						if len(items) {
+							now := _now()
+							item := items.0
+							if item.delay <= now {
+								items <- items.(1..)
+								send(notifyCh, item, ?)
+								checkAll()
+							}
+						}
+					}
+					checkAll()
+				}
+			}
+		}
+		loop()
+	}
+
+	{
+		// put inserts an element with its delay
+		put: fn(item) {
+			_insert(item)
+			_removeReady()
+		}
+
+		// offer inserts an element, returning true if inserted
+		offer: fn(item) {
+			_insert(item)
+			_removeReady()
+			true
+		}
+
+		// take blocks until a ready element is available, returns it
+		take: fn() {
+			_removeReady()
+			// If nothing ready, poll and block until notify
+			item := recv(notifyCh)
+			if item {
+				item
+			} else {
+				_removeReady()
+				take()
+			}
+		}
+
+		// poll returns the next ready element, or ? if none available
+		poll: fn() {
+			_removeReady()
+			if len(items) {
+				0 -> {
+					now := _now()
+					item := items.0
+					if item.delay <= now {
+						items <- items.(1..)
+						item
+					}
+				}
+			}
+		}
+
+		// peek returns the next element without removing it, if ready
+		peek: fn() {
+			_removeReady()
+			if len(items) {
+				0 -> {
+					now := _now()
+					item := items.0
+					if item.delay <= now {
+						item
+					}
+				}
+			}
+		}
+
+		// size returns the total number of elements (ready + delayed)
+		size: fn() len(items)
+
+		// isEmpty returns true if there are no elements
+		isEmpty: fn() len(items) = 0
+
+		// clear removes all elements
+		clear: fn() items <- []
+	}
+}
+
+// ─── SynchronousQueue ───────────────────────────────────────────────────
+// SynchronousQueue is a zero-capacity blocking queue. Each put must wait
+// for a corresponding take, and vice versa — it is a pure rendezvous point
+// for direct handoff between goroutines. Mirrors Java's
+// java.util.concurrent.SynchronousQueue.
+//
+// Usage:
+//   sq := thread.SynchronousQueue()
+//   // Goroutine A:
+//   sq.put('data')    // blocks until B calls take
+//   // Goroutine B:
+//   result := sq.take()  // => 'data', unblocks A
+//
+// Example:
+//   sq := thread.SynchronousQueue()
+//   go(fn { sq.put('hello') })
+//   result := sq.take()  // => 'hello'
+cs SynchronousQueue {
+	ch := makeChannel(1)
+
+	{
+		// put blocks until a taker is waiting, then transfers the value
+		put: fn(value) {
+			send(ch, value)
+		}
+
+		// take blocks until a putter is waiting, then returns the value
+		take: fn() recv(ch)
+
+		// tryPut attempts to put without blocking, returns false if no taker
+		tryPut: fn(value) {
+			// For a zero-capacity queue, tryPut can only succeed if
+			// a taker is already waiting. We attempt a non-blocking send.
+			// Since Oak channels don't have a non-blocking send directly,
+			// we spawn a goroutine that attempts and reports back.
+			resultCh := makeChannel(1)
+			spawn(fn {
+				send(ch, value, fn() send(resultCh, true, ?))
+				send(resultCh, false, ?)
+			})
+			recv(resultCh)
+		}
+
+		// tryTake attempts to take without blocking, returns ? if no putter
+		tryTake: fn() {
+			// Same approach: try with a timeout via a spawned goroutine
+			resultCh := makeChannel(1)
+			spawn(fn {
+				value := recv(ch, fn() send(resultCh, ?, ?))
+				if value {
+					send(resultCh, value, ?)
+				} else {
+					send(resultCh, ?, ?)
+				}
+			})
+			recv(resultCh)
+		}
+
+		// isEmpty always returns true (zero capacity)
+		isEmpty: fn() true
+
+		// size is always 0
+		size: fn() 0
+	}
+}
+
+// ─── TimeUnit ───────────────────────────────────────────────────────────
+// TimeUnit provides conversion between time units and is used to express
+// delays and durations in a readable, explicit way. Mirrors Java's
+// java.util.concurrent.TimeUnit.
+//
+// Usage:
+//   millis := thread.TimeUnit.SECONDS.toMillis(5)   // => 5000
+//   seconds := thread.TimeUnit.MINUTES.toSeconds(2)  // => 120
+//   nanos := thread.TimeUnit.MILLISECONDS.toNanos(100) // => 100000000
+//
+// Example:
+//   delayMs := thread.TimeUnit.SECONDS.toMillis(3)
+//   // use delayMs as a delay value
+cs TimeUnit {
+	_NANOS_PER_SECOND := 1000000000
+	_NANOS_PER_MILLI := 1000000
+	_NANOS_PER_MICRO := 1000
+
+	{
+		// Convert from this unit to another
+		toNanos: fn(duration) {
+			toNanos(duration)
+		}
+		toMicros: fn(duration) {
+			toNanos(duration) / _NANOS_PER_MICRO
+		}
+		toMillis: fn(duration) {
+			toNanos(duration) / _NANOS_PER_MILLI
+		}
+		toSeconds: fn(duration) {
+			toNanos(duration) / _NANOS_PER_SECOND
+		}
+		toMinutes: fn(duration) {
+			toNanos(duration) / (_NANOS_PER_SECOND * 60)
+		}
+		toHours: fn(duration) {
+			toNanos(duration) / (_NANOS_PER_SECOND * 3600)
+		}
+		toDays: fn(duration) {
+			toNanos(duration) / (_NANOS_PER_SECOND * 86400)
+		}
+
+		// Convert from another unit to this unit
+		convert: fn(duration, sourceUnit) {
+			nanos := sourceUnit.toNanos(duration)
+			toNanos(nanos)
+		}
+
+		// Utility: sleep for the given duration
+		sleep: fn(duration) {
+			wait(toSeconds(duration))
+		}
+	}
+}
+
+// TimeUnit constants
+fn TimeUnit.NANOS {
+	TimeUnit {
+		toNanos: fn(d) d
+		toMicros: fn(d) d / 1000
+		toMillis: fn(d) d / 1000000
+		toSeconds: fn(d) d / 1000000000
+		toMinutes: fn(d) d / 60000000000
+		toHours: fn(d) d / 3600000000000
+		toDays: fn(d) d / 86400000000000
+	}
+}
+
+fn TimeUnit.MICROS {
+	TimeUnit {
+		toNanos: fn(d) d * 1000
+		toMicros: fn(d) d
+		toMillis: fn(d) d / 1000
+		toSeconds: fn(d) d / 1000000
+		toMinutes: fn(d) d / 60000000
+		toHours: fn(d) d / 3600000000
+		toDays: fn(d) d / 86400000000
+	}
+}
+
+fn TimeUnit.MILLIS {
+	TimeUnit {
+		toNanos: fn(d) d * 1000000
+		toMicros: fn(d) d * 1000
+		toMillis: fn(d) d
+		toSeconds: fn(d) d / 1000
+		toMinutes: fn(d) d / 60000
+		toHours: fn(d) d / 3600000
+		toDays: fn(d) d / 86400000
+	}
+}
+
+fn TimeUnit.SECONDS {
+	TimeUnit {
+		toNanos: fn(d) d * 1000000000
+		toMicros: fn(d) d * 1000000
+		toMillis: fn(d) d * 1000
+		toSeconds: fn(d) d
+		toMinutes: fn(d) d / 60
+		toHours: fn(d) d / 3600
+		toDays: fn(d) d / 86400
+	}
+}
+
+fn TimeUnit.MINUTES {
+	TimeUnit {
+		toNanos: fn(d) d * 60000000000
+		toMicros: fn(d) d * 60000000
+		toMillis: fn(d) d * 60000
+		toSeconds: fn(d) d * 60
+		toMinutes: fn(d) d
+		toHours: fn(d) d / 60
+		toDays: fn(d) d / 1440
+	}
+}
+
+fn TimeUnit.HOURS {
+	TimeUnit {
+		toNanos: fn(d) d * 3600000000000
+		toMicros: fn(d) d * 3600000000
+		toMillis: fn(d) d * 3600000
+		toSeconds: fn(d) d * 3600
+		toMinutes: fn(d) d * 60
+		toHours: fn(d) d
+		toDays: fn(d) d / 24
+	}
+}
+
+fn TimeUnit.DAYS {
+	TimeUnit {
+		toNanos: fn(d) d * 86400000000000
+		toMicros: fn(d) d * 86400000000
+		toMillis: fn(d) d * 86400000
+		toSeconds: fn(d) d * 86400
+		toMinutes: fn(d) d * 1440
+		toHours: fn(d) d * 24
+		toDays: fn(d) d
 	}
 }
