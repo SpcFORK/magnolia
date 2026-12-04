@@ -2529,3 +2529,48 @@ drift); 10/10 go bundles checksum-match interp; `go test ./...` green;
 Remaining Go-front gaps: lru 1.46s (record/SoA unboxing), records
 0.26s, stride 0.65s (spec.call stays dynamic — porting §17's
 jit.specialize lowering to the object-entry shape is future work).
+
+### 19.30 — wave C16: object-method companions + propertyAccess-call
+admission (stride -98.5%, now 8.4x FASTER than the C backend)
+
+stride's psum loop (50 passes x 20k `spec.call(xs.(i))` dispatches) was
+the last boxed hot path. The C16 port of §17's jit.specialize lowering
+to the Go bundle: object-literal methods with literal single-expression
+int-pure bodies become typed companions — a g16 scan walks entry-top
+`name := {...}` assignments, proves each 1-param method body with
+`_tvOK` under a synthetic rec (param :int, gv/cm reads allowed), and
+seeds `computeTypedSet` with `obj__key`-keyed records BEFORE the
+fixpoint so callers gate against them; the companion renderer emits
+`__mg_fast_spec__call(x int64)` from the post-specRewrite substituted
+kernel body. `_tvOK`/renderTVal `:fnCall` arms accept
+`obj.method(...)` (propertyAccess-function calls) via the same key;
+non-admitted methods keep the boxed `__oak_acc(spec, "call")` path.
+
+Pipeline reordering: the specRewrite pass (defs + entry-top invocation)
+moved ABOVE the MIR/gather stage so the rewritten object literal is what
+entryTop scans — required for the g16 proof to see the substituted
+kernel instead of the jit.specialize string. renderTVal now emits
+`int64(...)` for int literals and cm constants: bare literals in tail
+rebinds (`__mg_tmpK := 0`) typed as Go `int` and failed assignment to
+int64 params.
+
+Host-VM capture trap (new variant): after the 124-line reorder,
+g15Als's guard `len(entryTop12)` read ? from a captured renderGoBundle
+local that verifiably held the list — deep captures of shifted local
+slots are unreliable. Fix: the shared proof context (entryTop/mm/cm/gv/
+typedNames/typedRecs/alias+init maps) is now MODULE-LEVEL state
+(mgET12/mgMM12/... rebound with `<-` from renderGoBundle, read through
+the module env from any depth), and g16Scan threads its target map as a
+direct param — recursive self-calls MUST re-pass every threaded arg
+(the first run crashed on `m16` being ? in the recursion).
+
+**Measured** (M5 runs=3, same machine): stride go-column 648392 →
+**9809 us (-98.5%)**, oracle `stride=125035100` ✓ — the go backend now
+BEATS the C backend (82603 us) by 8.4x on stride: the whole benchmark
+(gen loop + 50 psum passes) runs as straight-line int64 companion code
+with boxed boundaries only at the initial calls and the final compare.
+pipe 5042 → 6207 (noise band), all other workloads flat; 10/10 go
+bundles checksum-match interp; `go test ./...` green; 66-file `--go`
+smoke = baseline build-fail set (13 pre-existing). Remaining Go-front
+gaps: lru 1.39s (record/SoA unboxing), records 0.28s, pipe 6.2ms
+(1.8x C).

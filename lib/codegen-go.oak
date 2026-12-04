@@ -1155,7 +1155,13 @@ fn _tvOK(node, rec, tnames, cmp?) if node.type {
 			}
 			_ -> _tvArgsOK(node.args, rec, tnames)
 		}
-		_ -> false
+		_ -> if node.function.type = :propertyAccess & node.function.left.type = :identifier & node.function.right.type = :identifier {
+			true -> if tnames.(node.function.left.val + '__' + node.function.right.val) {
+				? -> false
+				_ -> _tvArgsOK(node.args, rec, tnames)
+			}
+			_ -> false
+		}
 	}
 	:propertyAccess -> if node.left.type = :identifier {
 		true -> if rec.mir {
@@ -2297,8 +2303,19 @@ fn g12Proof(topAll) {
 	mm
 }
 
-fn computeTypedSet(mirOut, mm, cm, gv) {
+fn computeTypedSet(mirOut, mm, cm, gv, methods) {
 	res := {names: {}, recs: {}}
+	// wave C16: object-method companions (e.g. spec.call) seed the set so
+	// propertyAccess-fn calls gate against them during the fixpoint
+	fn seed16(i, ks) if i < len(ks) {
+		true -> {
+			res.names.(ks.(i)) <- true
+			res.recs.(ks.(i)) <- methods.(ks.(i))
+			seed16(i + 1, ks)
+		}
+		_ -> ?
+	}
+	seed16(0, methods |> keys())
 	if mirOut {
 		? -> res
 		_ -> {
@@ -2351,10 +2368,10 @@ fn computeTypedSet(mirOut, mm, cm, gv) {
 
 // renderTVal renders a typed int64 value expression.
 fn renderTVal(node, rec) if node.type {
-	:int -> string(node.val)
+	:int -> 'int64(' + string(node.val) + ')'
 	:identifier -> if rec.bindings.(node.val) {
 		? -> if rec.cm.(node.val) != ? {
-			true -> string(rec.cm.(node.val))
+			true -> 'int64(' + string(rec.cm.(node.val)) + ')'
 			_ -> if rec.gv {
 				? -> '0'
 				_ -> if rec.gv.(node.val) != ? {
@@ -2418,7 +2435,10 @@ fn renderTVal(node, rec) if node.type {
 	}
 	:fnCall -> if node.function.type = :identifier & node.function.val != ? {
 		true -> '__mg_fast_' + goIdent(node.function.val) + '(' + (node.args |> map(fn(a) renderTVal(a, rec)) |> join(', ')) + ')'
-		_ -> '0'
+		_ -> if node.function.type = :propertyAccess & node.function.left.type = :identifier & node.function.right.type = :identifier {
+			true -> '__mg_fast_' + goIdent(node.function.left.val + '__' + node.function.right.val) + '(' + (node.args |> map(fn(a) renderTVal(a, rec)) |> join(', ')) + ')'
+			_ -> '0'
+		}
 	}
 	_ -> '0'
 }
@@ -2656,105 +2676,25 @@ fn renderTypedCompanion(rec) {
 // renderGoBundle -- main entry point called by the build system
 // ---------------------------------------------------------------------------
 
+// wave C15/C16 shared proof context — module-level so nested renderer
+// fns never capture renderGoBundle locals (host-VM capture drops deep
+// reads of shifted local slots)
+mgET12 := []
+mgMM12 := {}
+mgCM12 := {}
+mgGV12 := {}
+mgTypedNames := {}
+mgTypedRecs := {}
+mgStdAls15 := []
+mgInits15 := {}
+mgM16 := {}
+
 fn renderGoBundle(bundleNode) {
 	output := GoRuntimePreambleFull + (G12MirrorHelpers |> join('\n')) + '\n'
 
 	// --- TODO-15 v2: MIR-typed fast companions -----------------------------
 	// Collect user-module body nodes (runtime libs are native stubs) and run
 	// the MIR analysis to find int-only functions worth monomorphizing.
-	mirNodes := []
-	topAll := []
-	fn appendAll(dst, xs, i) if xs {
-		? -> ?
-		_ -> if i < len(xs) {
-			true -> {
-				dst.(len(dst)) <- xs.(i)
-				appendAll(dst, xs, i + 1)
-			}
-			_ -> ?
-		}
-	}
-	fn gatherInto(exprs, i) if exprs {
-		? -> ?
-		_ -> if i < len(exprs) {
-			true -> {
-				e := exprs.(i)
-				if e.type = :fnCall & e.function.type = :identifier & e.function.val = '__oak_modularize' {
-					true -> if len(e.args) > 1 & e.args.(0).type = :string & !isGoRuntimeLib(e.args.(0).val) {
-						true -> if e.args.(1).type = :function & e.args.(1).body.type = :block & e.args.(1).body.exprs != ? {
-							true -> {
-								appendAll(mirNodes, e.args.(1).body.exprs, 0)
-								appendAll(topAll, e.args.(1).body.exprs, 0)
-							}
-						}
-						_ -> appendAll(topAll, [e], 0)
-					}
-					_ -> appendAll(topAll, [e], 0)
-				}
-				gatherInto(exprs, i + 1)
-			}
-			_ -> ?
-		}
-	}
-	if bundleNode.type = :block & bundleNode.exprs != ? {
-		true -> gatherInto(bundleNode.exprs, 0)
-		_ -> ?
-	}
-	mirOut12 := mir.analyze(mirNodes)
-	// global proofs scope to the ENTRY module body only — foreign module
-	// globals/fn-names must not poison the candidate scans (cross-module
-	// name collisions are normal)
-	fn entryTop(i) if bundleNode.type = :block & i < len(bundleNode.exprs) {
-		true -> {
-			e := bundleNode.exprs.(i)
-			if e.type = :fnCall & e.function.type = :identifier & e.function.val = '__oak_modularize' {
-				true -> if len(e.args) > 1 & e.args.(0).type = :string & strContains?(e.args.(0).val, '/') {
-					true -> if e.args.(1).type = :function & e.args.(1).body.type = :block & e.args.(1).body.exprs != ? {
-						true -> e.args.(1).body.exprs
-						_ -> entryTop(i + 1)
-					}
-					_ -> entryTop(i + 1)
-				}
-				_ -> entryTop(i + 1)
-			}
-		}
-		_ -> []
-	}
-	entryTop12 := entryTop(0)
-	mm12 := g12Proof(entryTop12)
-	cm12 := g12Consts(entryTop12)
-	gv12 := g12Scalars(entryTop12, mm12)
-	typedSet := computeTypedSet(mirOut12, mm12, cm12, gv12)
-	typedNames := typedSet.names
-	typedRecs := typedSet.recs
-	// emit the monomorphized companions right after the preamble
-	fn companion(i, ns, acc) if i < len(ns) {
-		true -> companion(i + 1, ns, acc + renderTypedCompanion(typedRecs.(ns.(i))) + '\n')
-		_ -> acc
-	}
-	if env().('MGO_NO_FAST') = ? {
-		true -> output <- output + companion(0, keys(typedRecs), '')
-		_ -> ?
-	}
-	// wave C13: native slice mirrors for proven list globals
-	fn mdecl(i, ks, acc) if i < len(ks) {
-		true -> {
-			nm := goIdent(ks.(i))
-			mt := mm12.(ks.(i))
-			if mt = 'int' {
-				true -> mdecl(i + 1, ks, acc + 'var __mg_gm_' + nm + ' []int64\n')
-				_ -> mdecl(i + 1, ks, acc + 'var __mg_gm_' + nm + ' []bool\n')
-			}
-		}
-		_ -> acc
-	}
-	output <- output + mdecl(0, mm12 |> keys(), '')
-	fn gdecl(i, ks, acc) if i < len(ks) {
-		true -> gdecl(i + 1, ks, acc + 'var __mg_gv_' + goIdent(ks.(i)) + ' int64\n')
-		_ -> acc
-	}
-	output <- output + gdecl(0, gv12 |> keys(), '')
-
 	// ---- build-time jit.specialize lowering (TODO-28e; mirrors the C
 	// backend's TODO-26 pre-pass) ------------------------------------------
 	// X.specialize(srcString, bindsObjectLiteral) with a single-fn source
@@ -2861,6 +2801,154 @@ fn renderGoBundle(bundleNode) {
 		}
 		?
 	}
+	if bundleNode.type = :block & bundleNode.exprs != ? {
+		true -> {
+			bundleNode.exprs |> each(fn(e) if e.type = :fnCall & e.function.type = :identifier & e.function.val = '__oak_modularize' {
+				true -> if len(e.args) > 1 & e.args.1.type = :function & e.args.1.body.type = :block & e.args.1.body.exprs != ? {
+					true -> e.args.1.body.exprs |> each(fn(stmt) {
+						target := if stmt.type = :assignment {
+							true -> stmt.right
+							_ -> stmt
+						}
+						if target.type = :fnCall & target.function.type = :propertyAccess {
+							true -> specTryLowerG(target)
+							_ -> ?
+						}
+					})
+					_ -> ?
+				}
+				_ -> ?
+			})
+	mirNodes := []
+	topAll := []
+	fn appendAll(dst, xs, i) if xs {
+		? -> ?
+		_ -> if i < len(xs) {
+			true -> {
+				dst.(len(dst)) <- xs.(i)
+				appendAll(dst, xs, i + 1)
+			}
+			_ -> ?
+		}
+	}
+	fn gatherInto(exprs, i) if exprs {
+		? -> ?
+		_ -> if i < len(exprs) {
+			true -> {
+				e := exprs.(i)
+				if e.type = :fnCall & e.function.type = :identifier & e.function.val = '__oak_modularize' {
+					true -> if len(e.args) > 1 & e.args.(0).type = :string & !isGoRuntimeLib(e.args.(0).val) {
+						true -> if e.args.(1).type = :function & e.args.(1).body.type = :block & e.args.(1).body.exprs != ? {
+							true -> {
+								appendAll(mirNodes, e.args.(1).body.exprs, 0)
+								appendAll(topAll, e.args.(1).body.exprs, 0)
+							}
+						}
+						_ -> appendAll(topAll, [e], 0)
+					}
+					_ -> appendAll(topAll, [e], 0)
+				}
+				gatherInto(exprs, i + 1)
+			}
+			_ -> ?
+		}
+	}
+	if bundleNode.type = :block & bundleNode.exprs != ? {
+		true -> gatherInto(bundleNode.exprs, 0)
+		_ -> ?
+	}
+	mirOut12 := mir.analyze(mirNodes)
+	// global proofs scope to the ENTRY module body only — foreign module
+	// globals/fn-names must not poison the candidate scans (cross-module
+	// name collisions are normal)
+	fn entryTop(i) if bundleNode.type = :block & i < len(bundleNode.exprs) {
+		true -> {
+			e := bundleNode.exprs.(i)
+			if e.type = :fnCall & e.function.type = :identifier & e.function.val = '__oak_modularize' {
+				true -> if len(e.args) > 1 & e.args.(0).type = :string & strContains?(e.args.(0).val, '/') {
+					true -> if e.args.(1).type = :function & e.args.(1).body.type = :block & e.args.(1).body.exprs != ? {
+						true -> e.args.(1).body.exprs
+						_ -> entryTop(i + 1)
+					}
+					_ -> entryTop(i + 1)
+				}
+				_ -> entryTop(i + 1)
+			}
+		}
+		_ -> []
+	}
+	mgET12 <- entryTop(0)
+	mgMM12 <- g12Proof(mgET12)
+	mgCM12 <- g12Consts(mgET12)
+	mgGV12 <- g12Scalars(mgET12, mgMM12)
+	// wave C16: object-literal methods with literal single-expr int-pure
+	// bodies become typed companions (spec.call). Key = obj + '__' + key.
+	mgM16 <- {}
+	fn g16Scan(i, m16) if i < len(mgET12) {
+		true -> {
+			e16 := mgET12.(i)
+			if e16.type = :assignment & e16.left.type = :identifier & e16.right.type = :object {
+				true -> {
+					fn ent(j) if j < len(e16.right.entries) {
+						true -> {
+							en16 := e16.right.entries.(j)
+							if en16.key.type = :identifier & en16.val.type = :function & len(en16.val.args) = 1 {
+								true -> {
+									mk := e16.left.val + '__' + en16.key.val
+									b16 := {}
+									b16.(en16.val.args.(0)) <- {type: :int, kind: :param}
+									w16 := {name: mk, params: [en16.val.args.(0)], bindings: b16, node: en16.val, returns: :int, mir: mgMM12, cm: mgCM12, gv: mgGV12}
+									if _tvOK(en16.val.body, w16, {}, false) {
+										true -> m16.(mk) <- w16
+										_ -> ?
+									}
+								}
+								_ -> ?
+							}
+							ent(j + 1)
+						}
+						_ -> ?
+					}
+					ent(0)
+				}
+				_ -> ?
+			}
+			g16Scan(i + 1, m16)
+		}
+		_ -> ?
+	}
+	g16Scan(0, mgM16)
+	typedSet := computeTypedSet(mirOut12, mgMM12, mgCM12, mgGV12, mgM16)
+	mgTypedNames <- typedSet.names
+	mgTypedRecs <- typedSet.recs
+	// emit the monomorphized companions right after the preamble
+	fn companion(i, ns, acc) if i < len(ns) {
+		true -> companion(i + 1, ns, acc + renderTypedCompanion(mgTypedRecs.(ns.(i))) + '\n')
+		_ -> acc
+	}
+	if env().('MGO_NO_FAST') = ? {
+		true -> output <- output + companion(0, keys(mgTypedRecs), '')
+		_ -> ?
+	}
+	// wave C13: native slice mirrors for proven list globals
+	fn mdecl(i, ks, acc) if i < len(ks) {
+		true -> {
+			nm := goIdent(ks.(i))
+			mt := mgMM12.(ks.(i))
+			if mt = 'int' {
+				true -> mdecl(i + 1, ks, acc + 'var __mg_gm_' + nm + ' []int64\n')
+				_ -> mdecl(i + 1, ks, acc + 'var __mg_gm_' + nm + ' []bool\n')
+			}
+		}
+		_ -> acc
+	}
+	output <- output + mdecl(0, mgMM12 |> keys(), '')
+	fn gdecl(i, ks, acc) if i < len(ks) {
+		true -> gdecl(i + 1, ks, acc + 'var __mg_gv_' + goIdent(ks.(i)) + ' int64\n')
+		_ -> acc
+	}
+	output <- output + gdecl(0, mgGV12 |> keys(), '')
+
 	// scanIdents collects identifier names reachable in an expression tree
 	// (flat arms only — deep-arm walkers silently drop in the host VM)
 	fn scanIdents(n2, acc) if n2 {
@@ -2950,24 +3038,6 @@ fn renderGoBundle(bundleNode) {
 	// modules unreachable from the entry (the modularize whose name is a
 	// file path). Unknown imports resolve to nil at runtime, so dropping a
 	// dead-imported module is safe.
-	if bundleNode.type = :block & bundleNode.exprs != ? {
-		true -> {
-			bundleNode.exprs |> each(fn(e) if e.type = :fnCall & e.function.type = :identifier & e.function.val = '__oak_modularize' {
-				true -> if len(e.args) > 1 & e.args.1.type = :function & e.args.1.body.type = :block & e.args.1.body.exprs != ? {
-					true -> e.args.1.body.exprs |> each(fn(stmt) {
-						target := if stmt.type = :assignment {
-							true -> stmt.right
-							_ -> stmt
-						}
-						if target.type = :fnCall & target.function.type = :propertyAccess {
-							true -> specTryLowerG(target)
-							_ -> ?
-						}
-					})
-					_ -> ?
-				}
-				_ -> ?
-			})
 			mods := {}
 			order := []
 			bundleNode.exprs |> each(fn(e) if e.type = :fnCall & e.function.type = :identifier & e.function.val = '__oak_modularize' {
@@ -3180,13 +3250,13 @@ fn renderGoBundle(bundleNode) {
 	// globals or literal std.range), mirroring codegen-c's fused chains;
 	// every other shape keeps the boxed std-module call. Rejection is
 	// silent (?): the dynamic path stays semantically identical.
-	stdAls15 := []
-	fn g15Als(i) if i < len(entryTop12) {
+	mgStdAls15 <- []
+	fn g15Als(i) if i < len(mgET12) {
 		true -> {
-			e15 := entryTop12.(i)
+			e15 := mgET12.(i)
 			if e15.type = :assignment & e15.left.type = :identifier & e15.right.type = :fnCall & e15.right.function.type = :identifier & e15.right.function.val = 'import' & len(e15.right.args) > 0 & e15.right.args.(0).type = :string {
 				true -> if e15.right.args.(0).val = 'std' {
-					true -> stdAls15 << e15.left.val
+					true -> mgStdAls15 << e15.left.val
 					_ -> ?
 				}
 				_ -> ?
@@ -3196,17 +3266,17 @@ fn renderGoBundle(bundleNode) {
 		_ -> ?
 	}
 	g15Als(0)
-	fn g15IsStd(nm, i) if i < len(stdAls15) {
-		true -> if stdAls15.(i) = nm {
+	fn g15IsStd(nm, i) if i < len(mgStdAls15) {
+		true -> if mgStdAls15.(i) = nm {
 			true -> true
 			_ -> g15IsStd(nm, i + 1)
 		}
 		_ -> false
 	}
-	g15Inits15 := {}
-	fn g15In(m, i) if i < len(entryTop12) {
+	mgInits15 <- {}
+	fn g15In(m, i) if i < len(mgET12) {
 		true -> {
-			e15 := entryTop12.(i)
+			e15 := mgET12.(i)
 			if e15.type = :assignment & e15.left.type = :identifier {
 				true -> m.(e15.left.val) <- e15.right
 				_ -> ?
@@ -3215,7 +3285,7 @@ fn renderGoBundle(bundleNode) {
 		}
 		_ -> ?
 	}
-	g15In(g15Inits15, 0)
+	g15In(mgInits15, 0)
 	fn g15HofOp(node) if node.type {
 		:fnCall -> if node.function.type = :propertyAccess & node.function.left.type = :identifier & node.function.right.type = :identifier {
 			true -> if g15IsStd(node.function.left.val, 0) {
@@ -3239,7 +3309,7 @@ fn renderGoBundle(bundleNode) {
 			true -> b15.(params.(1)) <- {type: :int, kind: :param}
 			_ -> ?
 		}
-		{name: '', params: params, bindings: b15, returns: :int, mir: mm12, cm: cm12, gv: gv12}
+		{name: '', params: params, bindings: b15, returns: :int, mir: mgMM12, cm: mgCM12, gv: mgGV12}
 	}
 	fn g15CbOK(cb, params, tnames, cmp?) if cb.body.type {
 		:binary -> _tvOK(cb.body, g15Rec(params), tnames, cmp?)
@@ -3319,11 +3389,11 @@ fn renderGoBundle(bundleNode) {
 		_ -> ?
 	}
 	fn g15Src(src) if src.type {
-		:identifier -> if mm12.(src.val) = 'int' {
+		:identifier -> if mgMM12.(src.val) = 'int' {
 			true -> 'g15n := len(__mg_gm_' + goIdent(src.val) + ')\nfor g15i := 0; g15i < g15n; g15i++ {\n\tg15x := __mg_gm_' + goIdent(src.val) + '[g15i]\n'
-			_ -> if g15Inits15.(src.val) {
+			_ -> if mgInits15.(src.val) {
 				? -> ?
-				_ -> g15RangeHead(g15Inits15.(src.val))
+				_ -> g15RangeHead(mgInits15.(src.val))
 			}
 		}
 		:fnCall -> g15RangeHead(src)
@@ -3457,7 +3527,7 @@ fn renderGoBundle(bundleNode) {
 					if node.left.right.type = :identifier {
 						true -> '__oak_set(' + container + ', ' + goStr(node.left.right.val) + ', ' + renderNode(node.right) + ')'
 						_ -> if node.left.left.type = :identifier {
-							true -> if mm12.(node.left.left.val) {
+							true -> if mgMM12.(node.left.left.val) {
 								? -> '__oak_setv(' + container + ', ' + renderNode(node.left.right) + ', ' + renderNode(node.right) + ')'
 								'bool' -> '__oak_go_mi_bset(__mg_gm_' + goIdent(node.left.left.val) + ', ' + renderNode(node.left.right) + ', ' + renderNode(node.right) + ', ' + container + ')'
 								'int' -> '__oak_go_mi_iset(__mg_gm_' + goIdent(node.left.left.val) + ', ' + renderNode(node.left.right) + ', ' + renderNode(node.right) + ', ' + container + ')'
@@ -3516,8 +3586,8 @@ fn renderGoBundle(bundleNode) {
 					if node.local? {
 						true -> leftStr + ' := ' + rightStr
 						_ -> if node.left.type = :identifier {
-							true -> if mm12.(node.left.val) {
-								? -> if gv12.(node.left.val) != ? {
+							true -> if mgMM12.(node.left.val) {
+								? -> if mgGV12.(node.left.val) != ? {
 									true -> 'func() OakValue { ' + leftStr + ' = ' + rightStr + '; __mg_gv_' + goIdent(node.left.val) + ' = __oak_go_mi_gisync(' + leftStr + '); return ' + leftStr + ' }()'
 									_ -> leftStr + ' = ' + rightStr
 								}
@@ -3535,7 +3605,7 @@ fn renderGoBundle(bundleNode) {
 			:propertyAccess -> if node.right.type {
 				:identifier -> '__oak_acc(' + renderNode(node.left) + ', ' + goStr(node.right.val) + ')'
 				_ -> if node.left.type = :identifier {
-					true -> if mm12.(node.left.val) {
+					true -> if mgMM12.(node.left.val) {
 						? -> '__oak_acc(' + renderNode(node.left) + ', ' + renderNode(node.right) + ')'
 						'bool' -> '__oak_go_mi_bat(__mg_gm_' + goIdent(node.left.val) + ', ' + renderNode(node.right) + ')'
 						'int' -> '__oak_go_mi_iat(__mg_gm_' + goIdent(node.left.val) + ', ' + renderNode(node.right) + ')'
@@ -3631,7 +3701,7 @@ fn renderGoBundle(bundleNode) {
 					// every actual argument is an Oak int
 					if node.name {
 						?, '' -> ?
-						_ -> if (typedNames.(node.name) != ?) & (env().('MGO_NO_FAST') = ?) {
+						_ -> if (mgTypedNames.(node.name) != ?) & (env().('MGO_NO_FAST') = ?) {
 							true -> {
 								k := len(node.args)
 								fn ivs(i, acc) if i < k {
@@ -3659,7 +3729,7 @@ fn renderGoBundle(bundleNode) {
 				}
 			}
 
-			:fnCall -> if g15Fuse(node, typedNames) {
+			:fnCall -> if g15Fuse(node, mgTypedNames) {
 				? -> if node.function.type = :identifier & node.function.val = '__oak_modularize' & len(node.args) > 1 & node.args.(0).type = :string & isGoRuntimeLib(node.args.(0).val) {
 					// runtime-library modules (std, str, ...) are provided natively
 					// by __oak_std_module and never transpiled into the bundle
@@ -3670,7 +3740,7 @@ fn renderGoBundle(bundleNode) {
 						fnStr + '.(' + 'OakFn' + ')(' + argsStr + ')'
 					}
 				}
-				_ -> g15Fuse(node, typedNames)
+				_ -> g15Fuse(node, mgTypedNames)
 			}
 
 			_ -> 'nil /* unhandled: ' + string(node.type) + ' */'
