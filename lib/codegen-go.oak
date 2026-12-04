@@ -1041,12 +1041,75 @@ fn isGoRuntimeLib(name) if GoRuntimeLibs |> indexOf(name) {
 // falls back to the dynamic path unchanged.
 // ---------------------------------------------------------------------------
 
+// _tvTailBody admits tail-position bodies for the ifExpr gate: self-calls,
+// int values, nested ifExpr chains, and blocks of int assignments ending in
+// a tail body (call statements are rejected — renderTStmt drops them).
+fn _tvTailBody(node, rec, tnames) if node.type {
+	:ifExpr -> _tvOK(node, rec, tnames, false)
+	:block -> {
+		n := if node.exprs {
+			? -> 0
+			_ -> len(node.exprs)
+		}
+		ok := n > 0
+		fn scan(i) if ok {
+			false -> ?
+			_ -> if i < n {
+				true -> {
+					e := node.exprs.(i)
+					if i = n - 1 {
+						true -> if !_tvTailBody(e, rec, tnames) {
+							true -> ok <- false
+							_ -> ?
+						}
+						_ -> if !_tstmtOK(e, rec, tnames) {
+							true -> ok <- false
+							_ -> ?
+						}
+					}
+				}
+				_ -> ?
+			}
+		}
+		scan(0)
+		ok
+	}
+	_ -> if _isSelfCall(node, rec) {
+		true -> _tvArgsOK(node.args, rec, tnames)
+		_ -> _tvOK(node, rec, tnames, false)
+	}
+}
+// g12Set: depth-1 cell mutator (host-VM write discipline, plan §19.22)
+fn g12Set(cell, v) {
+	cell.(0) <- v
+}
+// _tvBr checks every ifExpr branch: target int-renderable (or :empty),
+// body a valid tail body.
+fn _tvBr(brs, rec, tnames, ok, i) if i < len(brs) {
+	true -> {
+		br := brs.(i)
+		if br.target.type {
+			:empty -> ?
+			_ -> if !_tvOK(br.target, rec, tnames, true) {
+				true -> g12Set(ok, false)
+				_ -> ?
+			}
+		}
+		if !_tvTailBody(br.body, rec, tnames) {
+			true -> g12Set(ok, false)
+			_ -> ?
+		}
+		_tvBr(brs, rec, tnames, ok, i + 1)
+	}
+	_ -> ?
+}
 // _tvOK reports whether node fits the typed int subset. cmp?=true marks
 // cond position (comparisons and bool literals allowed there only).
 // tnames is the set of functions with typed companions (calls to them are
 // direct); rec supplies the binding-type lattice for identifier checks.
 fn _tvOK(node, rec, tnames, cmp?) if node.type {
 	:int -> !cmp?
+	:bool -> cmp?
 	:identifier -> if rec.bindings.(node.val) {
 		? -> false
 		_ -> if rec.bindings.(node.val).type = :int {
@@ -1059,8 +1122,14 @@ fn _tvOK(node, rec, tnames, cmp?) if node.type {
 		:eq, :neq, :less, :greater, :leq, :geq -> cmp? & _tvOK(node.left, rec, tnames, false) & _tvOK(node.right, rec, tnames, false)
 		_ -> false
 	}
+	:ifExpr -> {
+		cOK := _tvOK(node.cond, rec, tnames, true)
+		brOK := [true]
+		_tvBr(node.branches, rec, tnames, brOK, 0)
+		cOK & brOK.(0)
+	}
 	:unary -> node.op = :minus & !cmp? & _tvOK(node.right, rec, tnames, false)
-	:fnCall -> if node.function.type = :identifier {
+	:fnCall -> if node.function.type = :identifier & node.function.val != ? {
 		true -> if tnames.(node.function.val) {
 			? -> node.function.val = rec.name // self-recursion is fine
 			_ -> _tvArgsOK(node.args, rec, tnames)
@@ -1171,7 +1240,11 @@ fn _tstmtOK(node, rec, tnames) if node.type {
 // _typedFnOK decides full eligibility of a MIR fn record against the current
 // typed set (fixpoint input).
 fn _typedFnOK(rec, tnames) {
-	ok := rec.returns = :int
+	// wave C12: unknown returns admitted — param-unknown bindings render
+	// int64 in the companion (the _tvOK param provision), and any body the
+	// typed renderer cannot express fails the go build visibly (all-or-
+	// nothing), never silently mis-types
+	ok := (rec.returns = :int) | (rec.returns = :unknown)
 	if rec.node.restArg {
 		?, '' -> ?
 		_ -> ok <- false
@@ -1212,7 +1285,10 @@ fn _typedFnOK(rec, tnames) {
 				_ -> if i < len(names) {
 					true -> {
 						if rec.bindings.(names.(i)).type != :int {
-							true -> ok <- false
+							true -> if rec.bindings.(names.(i)).kind = :param & rec.bindings.(names.(i)).type = :unknown {
+								true -> ?
+								_ -> ok <- false
+							}
 							_ -> ?
 						}
 						bs(i + 1)
@@ -1254,12 +1330,16 @@ fn computeTypedSet(mirOut) {
 			fn scan(st, names, i, changed) if i < len(names) {
 				true -> {
 					nc := changed
-					if st.names.(names.(i)) {
-						? -> if admit(st, names.(i)) {
-							true -> nc <- true
+					if names.(i) {
+						? -> ?
+						'' -> ?
+						_ -> if st.names.(names.(i)) {
+							? -> if admit(st, names.(i)) {
+								true -> nc <- true
+								_ -> ?
+							}
 							_ -> ?
 						}
-						_ -> ?
 					}
 					scan(st, names, i + 1, nc)
 				}
@@ -1304,15 +1384,41 @@ fn renderTVal(node, rec) if node.type {
 		}
 		_ -> '0'
 	}
+	// parenthesized exprs arrive as 1-expr :block nodes (Oak AST); multi-stmt
+	// value blocks render as an immediately-invoked closure over int64
+	:block -> {
+		n := if node.exprs {
+			? -> 0
+			_ -> len(node.exprs)
+		}
+		if n = 1 {
+			true -> renderTVal(node.exprs.(0), rec)
+			_ -> 'func() int64 { ' + tb12stmts(node.exprs, rec, n - 1, 0, '') + 'return ' + renderTVal(node.exprs.(n - 1), rec) + ' }()'
+		}
+	}
 	:unary -> if node.op {
 		:minus -> '(-' + renderTVal(node.right, rec) + ')'
 		_ -> '0'
 	}
-	:fnCall -> '__mg_fast_' + goIdent(node.function.val) + '(' + (node.args |> map(fn(a) renderTVal(a, rec)) |> join(', ')) + ')'
+	:fnCall -> if node.function.type = :identifier & node.function.val != ? {
+		true -> '__mg_fast_' + goIdent(node.function.val) + '(' + (node.args |> map(fn(a) renderTVal(a, rec)) |> join(', ')) + ')'
+		_ -> '0'
+	}
 	_ -> '0'
 }
 
 // renderTCond renders a typed bool (cond-position) expression.
+// tb12stmts renders the leading assignment statements of a value-position
+// block (gate _tstmtOK admits int assignments only)
+fn tb12stmts(xs, rec, stop, i, acc) if i < stop {
+	true -> {
+		e := xs.(i)
+		next := acc + goIdent(e.left.val) + ' = ' + renderTVal(e.right, rec) + '; '
+		tb12stmts(xs, rec, stop, i + 1, next)
+	}
+	_ -> acc
+}
+
 fn renderTCond(node, rec) if node.type {
 	:binary -> if node.op {
 		:eq -> '(' + renderTVal(node.left, rec) + ' == ' + renderTVal(node.right, rec) + ')'
@@ -1330,8 +1436,9 @@ fn renderTCond(node, rec) if node.type {
 	_ -> 'false'
 }
 
-// _isSelfCall reports a bare self-call f(...).
-fn _isSelfCall(node, rec) node.type = :fnCall & node.function.type = :identifier & node.function.val = rec.name
+// _isSelfCall reports a bare self-call f(...). Null names (anonymous MIR
+// fns) never count — ? = ? would true-match and crash goIdent downstream.
+fn _isSelfCall(node, rec) node.type = :fnCall & node.function.type = :identifier & rec.name != ? & node.function.val != ? & node.function.val = rec.name
 
 // renderTTail renders a tail-position value: self-call -> param rebind +
 // continue; otherwise -> return expr. Block bodies recurse as stmt lists.
@@ -1396,12 +1503,22 @@ fn renderTTail(node, rec, out) if node.type {
 	}
 	_ -> if _isSelfCall(node, rec) {
 		true -> {
-			fn bind(i) if i < len(rec.params) {
+			// evaluate ALL args into temps first (pre-call values), then
+			// rebind — later args must see the OLD param values
+			fn eval(i) if i < len(rec.params) {
 				true -> {
 					if i < len(node.args) {
-						true -> out << goIdent(rec.params.(i)) + ' = ' + renderTVal(node.args.(i), rec)
-						_ -> out << goIdent(rec.params.(i)) + ' = 0'
+						true -> out << '__mg_tmp' + string(i) + ' := ' + renderTVal(node.args.(i), rec)
+						_ -> out << '__mg_tmp' + string(i) + ' := 0'
 					}
+					eval(i + 1)
+				}
+				_ -> ?
+			}
+			eval(0)
+			fn bind(i) if i < len(rec.params) {
+				true -> {
+					out << goIdent(rec.params.(i)) + ' = __mg_tmp' + string(i)
 					bind(i + 1)
 				}
 				_ -> ?
@@ -1514,7 +1631,8 @@ fn renderGoBundle(bundleNode) {
 		true -> gatherInto(bundleNode.exprs, 0)
 		_ -> ?
 	}
-	typedSet := computeTypedSet(mir.analyze(mirNodes))
+	mirOut12 := mir.analyze(mirNodes)
+	typedSet := computeTypedSet(mirOut12)
 	typedNames := typedSet.names
 	typedRecs := typedSet.recs
 	// emit the monomorphized companions right after the preamble

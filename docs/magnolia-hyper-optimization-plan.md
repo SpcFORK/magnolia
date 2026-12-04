@@ -2303,3 +2303,73 @@ all 10 oracle-OK; `go test ./...` green; 10-workload
 list-element storage (sieve is now compute/branch-bound, not
 dispatch-bound), float typing, bare-range init fusion, void `_raw`
 variants for `?`-returning fns.
+
+### 19.25 — wave C12a: unboxed C-array mirrors for typed list globals
+
+codegen-c.oak now proves, at listProof time, that a module-global list is
+homogeneous (element type recovered from the extension argument of its
+initializer — `fill(0, N, false)` → bool, `fill(0, N, 0)` → int — with the
+initializer fn body scanned so `acc := []` + `acc << …` thread through), and
+emits a native C array mirror `mg_T __mg_g<shape>_<name>[N]` alongside the
+boxed mg_val_t global. Eight emission sites in sieve's `__mg_gb_sieve` bool
+mirror, five in stride_jit's int mirror; reads/writes inside proven-int
+regions index the mirror directly, boxed values only at the boundary.
+
+Builder fixes that made the proof reachable (all four were stacked, which is
+why C12 initially looked dead): (1) st.fns is empty at proof time —
+c12FindBlk/c12FindFn/c12ModFind now scan st.c12ent (stashed at c12ListProof
+entry) plus module bodies directly; (2) found-set accumulation under a
+`? ->` match arm never fires (null-only match) — arms use `true ->` with an
+explicit emptiness guard; (3) the std.join debug print returned a list and
+crashed the writer, leaving a stale output file that masqueraded as "hooks
+didn't fire"; (4) a trace inserted inside a single-armed `if` block before
+its closer was a parse error killing the build before any write.
+
+**Caveat (open)**: the mirror is initialized at bundle-init from the boxed
+global, but a mutation of the boxed list AFTER init does not re-sync the
+mirror — workloads that grow/rebind the global list post-init must not
+expect mirror reads to see it. All 10 M5 workloads initialize-then-mutate
+the mirror side only, so checksums hold; revisit if a workload rebinding a
+global list appears. Measured (A/B min-of-5 vs C11): sieve 47 → **26 ms
+(-45%)**, stride_jit 96 → 86 ms (-10%), computefuse 26 → 24, lru 574 → 560,
+fib35 20 → 19; rest flat. Cumulative sieve 417 → 26 ms (**-94%**). M5
+10/10 oracle-OK; sweep `-n`==`-b`==`--c` 10/10.
+
+### 19.26 — wave C12b: Go fast-path admission widened (arith -99.6%)
+
+lib/codegen-go.oak's monomorphized companions (`__mg_fast_*`, MIR-typed,
+int64) existed but rejected the hottest workload shape: MIR records int
+params as `kind: :param, type: :unknown` and loop-accumulator returns as
+`type: :unknown`, and _typedFnOK demanded `returns = :int` plus int-typed
+bindings. Admission now accepts unknown returns/param-unknown bindings
+(any body the typed renderer cannot express fails the `go build` loudly —
+all-or-nothing, never silent mis-typing), `_tvOK` grows `:bool -> cmp?`
+(branch targets) and an `:ifExpr` arm (cond + int targets + tail bodies via
+_tvTailBody/_tvBr with a g12Set depth-1 mutator), and renderTVal renders
+1-expr `:block` operands (parenthesized exprs) inline — multi-stmt value
+blocks via an `int64` IIFE over tb12stmts.
+
+**Three soundness holes found by checksum differential** (companion output
+vs `-n` interpreter): (1) tail-call lowering rebound params in order, so a
+later arg saw the already-decremented earlier param — arith's
+`acc + (i*3) % M` used the new `i`, off by exactly `3·10^6 mod 1000007`;
+args now evaluate into `__mg_tmp<n>` temps before any rebind. (2)
+_tvTailBody's self-call arm skipped arg validation — pipe's
+`std.map`-shaped call (function = :propertyAccess) reached renderTVal's
+`__mg_fast_` arm and crashed goIdent; self-calls now pass through
+_tvArgsOK like the host-gate path. (3) branch-body assignments were
+checked for `left.type = :identifier` only, letting null-val assignments
+reach renderTStmt's goIdent; the check delegates to _tstmtOK (the same
+gate renderTStmt was written against). Anonymous MIR fns (null name) are
+skipped in computeTypedSet (`? = ?` made _isSelfCall true-match), and
+renderTVal's fnCall arm rejects non-identifier callees to `0`.
+
+**Measured** (M5 runs=3, same machine): arith go-column 15097554 →
+**67741 us (-99.6%)**, now within 1.3× of the C backend (50.5 ms) vs 299×
+before; fib/fib35/computefuse already took companions at f5ceeae (flat:
+5940/54650/54082 us); sieve/pipe/lru/stride/records/particles flat within
+noise (not int-only — remain dynamic, next lever is Go-side list/record
+unboxing on the C12a mirror pattern). All 10 go bundles compile and match
+interp checksums; 66-file `--go` smoke = baseline fail-set (13 pre-
+existing, applet regression found and fixed); `go test ./...` green;
+sweep 10/10.
