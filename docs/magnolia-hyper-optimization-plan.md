@@ -2574,3 +2574,53 @@ bundles checksum-match interp; `go test ./...` green; 66-file `--go`
 smoke = baseline build-fail set (13 pre-existing). Remaining Go-front
 gaps: lru 1.39s (record/SoA unboxing), records 0.28s, pipe 6.2ms
 (1.8x C).
+
+### 19.31 — wave C17: boxed-runtime fast paths (lru -35.5%)
+
+Before porting the C backend's record/SoA representation, reduce overhead
+on the existing boxed Go path. No representation or workload changes:
+
+- `__oak_eq` handles equal-type int/int64/bool/string pairs directly.
+  Null handling is unchanged; mixed types, floats, functions and compound
+  values still use `reflect.DeepEqual`. In particular, int(1) and int64(1)
+  do not become equal, and NaN/typed-null semantics remain unchanged.
+- Object access/setv reuse decimal strings for integer keys in [0,8192).
+  The bounded table is populated during Go package initialization and is
+  read-only thereafter, avoiding races between generated callbacks. Keys
+  outside that interval use strconv.Itoa; other key types keep the original
+  conversion. Integer 1 and string "1" still address the same property.
+  An early lazy-write version was replaced before landing. Only Go int
+  keys take this path; int64 keys retain the existing conversion, including
+  on 32-bit hosts.
+- A one-expression block can render as `OakValue(expr)` instead of an
+  extra IIFE, but only when collectBlockLocals finds no bindings needing
+  hoisting. Assignment/function/push tails keep the original renderer.
+  This removes redundant generated wrappers; it is not a claim that Go
+  allocated a heap closure for each wrapper (Go can inline them).
+- Regression tests found that an empty function body previously emitted
+  no Go return statement. Empty hoisted blocks now return OakValue(nil).
+
+`codegen_go_fastpaths_test.go` builds a real Magnolia binary, transpiles
+and runs a fixture, and compares its output with bytecode interpretation.
+It covers parentheses, assignment/push tails, empty functions, nested
+argument bindings, integer-key boundaries and string-key aliases. Tests
+compiled against the emitted runtime compare equality with DeepEqual over
+all pairs of scalar/compound/null samples, check key conversions and
+zero cached-key allocations, and exercise concurrent lookups/writes to
+independent objects. The generated-runtime suite also passed `go test
+-race` separately.
+
+**Measured:** final M5 min-of-3, run without concurrent smoke compilation:
+lru Go 1389592 -> **895663 us (-35.5%)**; records 284779 -> **209717 us
+(-26.4%)** versus the C16 ledger. The combined patch is measured; these
+numbers do not isolate the contribution of each fast path. Other final
+Go times (us): fib 5619, fib35 40561, arith 45431, sieve 62767, pipe 5161,
+computefuse 29505, particles_soa 9570, stride_jit 10665. Smaller workload
+movements are mixed, so no general no-regression/per-workload gain claim.
+One run overlapping smoke compilation was discarded due to contention.
+All 10 checksums match the interpreter oracle. `go test ./...` passes;
+66-file `--go` build-stage smoke matches the exact existing 13-failure set.
+
+The proposed SoA port is deliberately NOT included: uniform-shape proof,
+mutations, aliases/escapes and boxed boundaries need their own wave and
+negative tests. Remaining principal gaps are still lru and records.

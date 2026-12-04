@@ -131,6 +131,27 @@ func __oak_eq(a, b OakValue) bool {
 	if a == nil || b == nil {
 		return false
 	}
+	// scalar fast paths: identical semantics to DeepEqual for like
+	// scalar types (mixed int/int64 falls through to DeepEqual, which
+	// also reports false)
+	switch x := a.(type) {
+	case int:
+		if y, ok := b.(int); ok {
+			return x == y
+		}
+	case int64:
+		if y, ok := b.(int64); ok {
+			return x == y
+		}
+	case bool:
+		if y, ok := b.(bool); ok {
+			return x == y
+		}
+	case string:
+		if y, ok := b.(string); ok {
+			return x == y
+		}
+	}
 	return reflect.DeepEqual(a, b)
 }
 
@@ -150,6 +171,10 @@ func __oak_acc(obj OakValue, key OakValue) OakValue {
 	}
 	switch o := obj.(type) {
 	case OakObject:
+		switch kk := key.(type) {
+		case int:
+			return o[mgIntStr(kk)]
+		}
 		return o[__as_oak_string(key)]
 	case OakList:
 		switch k := key.(type) {
@@ -206,6 +231,23 @@ func __as_oak_string(v OakValue) string {
 	default:
 		return fmt.Sprint(v)
 	}
+}
+
+// Immutable small-key table: no allocation on repeated int-keyed object
+// access and no lazy writes racing with concurrent generated callbacks.
+var mgIntStrC = func() [8192]string {
+	var keys [8192]string
+	for k := range keys {
+		keys[k] = strconv.Itoa(k)
+	}
+	return keys
+}()
+
+func mgIntStr(k int) string {
+	if k >= 0 && k < len(mgIntStrC) {
+		return mgIntStrC[k]
+	}
+	return strconv.Itoa(k)
 }
 
 func __oak_to_float(v OakValue) float64 {
@@ -790,6 +832,11 @@ GoStdNatives := [
 	'func __oak_setv(obj OakValue, key OakValue, val OakValue) OakValue {'
 	'\tswitch o := obj.(type) {'
 	'\tcase OakObject:'
+	'\t\tswitch kk := key.(type) {'
+	'\t\tcase int:'
+	'\t\t\to[mgIntStr(kk)] = val'
+	'\t\t\treturn val'
+	'\t\t}'
 	'\t\to[__as_oak_string(key)] = val'
 	'\t\treturn val'
 	'\tcase OakList:'
@@ -3196,7 +3243,10 @@ fn renderGoBundle(bundleNode) {
 	// variable hoisting: emits var declarations at top, then renders exprs
 	// with local? cleared (so := becomes =).
 	fn renderHoistedBlockExprs(exprs, skip) {
-		result := ''
+		result := if len(exprs) = 0 {
+			true -> 'return OakValue(nil)'
+			_ -> ''
+		}
 		locals := collectBlockLocals(exprs, skip)
 		locals |> each(fn(name) {
 			result <- result + 'var ' + goIdent(name) + ' OakValue; _ = ' + goIdent(name) + '; '
@@ -3671,7 +3721,21 @@ fn renderGoBundle(bundleNode) {
 				}
 			} + '}()'
 
-			:block -> 'func() OakValue {' + renderHoistedBlockExprs(node.exprs, []) + '}()'
+			:block -> if node.exprs {
+				? -> 'func() OakValue {' + renderHoistedBlockExprs(node.exprs, []) + '}()'
+				// Keep the hoisting scope when nested expressions bind locals.
+				_ -> if len(node.exprs) = 1 & len(collectBlockLocals(node.exprs, [])) = 0 {
+					true -> if node.exprs.(0).type {
+						:assignment -> 'func() OakValue {' + renderHoistedBlockExprs(node.exprs, []) + '}()'
+						:function -> 'func() OakValue {' + renderHoistedBlockExprs(node.exprs, []) + '}()'
+						_ -> if node.exprs.(0).type = :binary & node.exprs.(0).op = :pushArrow {
+							true -> 'func() OakValue {' + renderHoistedBlockExprs(node.exprs, []) + '}()'
+							_ -> 'OakValue(' + renderNode(node.exprs.(0)) + ')'
+						}
+					}
+					_ -> 'func() OakValue {' + renderHoistedBlockExprs(node.exprs, []) + '}()'
+				}
+			}
 
 			:function -> {
 				args := node.args
