@@ -2484,3 +2484,48 @@ mermaid, obj, std, ui-surface). Remaining Go-front gaps: lru 1.44s (C-side
 record/SoA unboxing), pipe 0.81s, records 0.25s, stride 0.73s (psum's
 spec.call stays dynamic by design — the mock-jit interface is the
 benchmark's subject).
+
+### 19.29 — wave C15: fused std HOF chains in the Go bundle (pipe -99.4%)
+
+pipe's 200 reps × 20k elements × map|filter|reduce were 12M boxed
+OakFn-per-element dispatches through the native std module (813ms). The
+C backend has had fused HOF chains since early waves; the Go bundle now
+has the same shape: renderGoBundle grows a g15 subsystem (codegen-go.oak)
+that recognizes dotted `std.map/filter/reduce` calls — alias names
+collected from entry-top `X := import('std')` bindings — whose callbacks
+are literal anonymous fns with single-expression int-pure bodies
+(`_tvOK` with a synthetic rec binding the lambda params as :int; filter
+callbacks proven in cond position, map/reduce in value position; body
+whitelisted to :binary/:identifier/:int). Chains collect recursively
+(map/filter anywhere, reduce only outermost — its `len(ops)=0` guard
+makes reduce-not-outermost and map-after-reduce both reject), with
+duplicate/special param-name rejection, and emit ONE unboxed Go loop:
+`for g15i ... { g15x := int64(...); x := g15x; g15x = <map body>;
+v := g15x; if !(<filter cond>) { continue }; b := g15x; a = <reduce
+body> }` wrapped in an IIFE returning OakValue(int(acc)) or a boxed
+OakList for chain results. Sources: int-mirror globals (`__mg_gm_*`
+slice reads) or literal `std.range(lo, hi, step)` with int-literal args
+and step > 0 — identifier sources resolve through an entry-top
+init-expr map (pipe's `xs := std.range(...)` global), since bare-range
+globals are not g12 mirrors. Every rejected shape falls back to the
+boxed std-module call unchanged.
+
+Host-VM traps hit: member stores on captured maps are silently dropped
+(the init map threads itself as a param, `m.(k) <- v` on the param),
+and the collector initially walked ops with a has-reduce guard that
+rejected the VALID reduce-outermost shape — reduce's empty-ops guard
+alone orders the chain correctly. Param names ARE strings in AST fn
+nodes (a `.val` access on them crashes string-index). Removing a
+wrapper-if from a hand-spliced arm leaves an extra `_ -> ?` + `}` pair
+— depth-count the arm to find the exact surplus lines.
+
+**Measured** (M5 runs=3, same machine): pipe go-column 813035 →
+**5042 us (-99.4%, 161x)**, oracle `pipe=133346667` ✓ — the go backend
+is now within 1.5x of the C backend (3463us) on pipe after trailing it
+by 194x at C14's close. All other workloads flat within noise (sieve
+62103 → 56053, stride 731117 → 648392, fib35 43040 → 39306 — minor
+drift); 10/10 go bundles checksum-match interp; `go test ./...` green;
+66-file `--go` smoke = baseline build-fail set (13 pre-existing).
+Remaining Go-front gaps: lru 1.46s (record/SoA unboxing), records
+0.26s, stride 0.65s (spec.call stays dynamic — porting §17's
+jit.specialize lowering to the object-entry shape is future work).
