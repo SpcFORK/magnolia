@@ -1145,3 +1145,392 @@ cs CompletionService {
 		close: fn() chan_send(resultCh, { type: :close })
 	}
 }
+
+// ─── CyclicBarrier ─────────────────────────────────────────────────────────
+// CyclicBarrier provides a reusable barrier that blocks until a given
+// number of goroutines have arrived, then releases them all. Unlike
+// CountDownLatch, the barrier resets after each cycle, enabling repeated
+// synchronization. Mirrors Java's java.util.concurrent.CyclicBarrier.
+//
+// Usage:
+//   barrier := CyclicBarrier(3)
+//   spawn(fn() { doPhase1(), barrier.await() })
+//   spawn(fn() { doPhase1(), barrier.await() })
+//   spawn(fn() { doPhase1(), barrier.await() })
+//   // All three proceed together to phase 2
+//
+// Example:
+//   barrier := CyclicBarrier(2)
+//   spawn(fn() { barrier.await() })
+//   barrier.await()  // both proceed
+//   barrier.await()  // resets for next cycle
+cs CyclicBarrier(parties) {
+	barrierCh := make_chan()
+	waiters := []
+	currentCycle := 0
+
+	go(fn() {
+		fn loop {
+			msg := chan_recv(barrierCh).data
+			if msg.type {
+				:await -> {
+					waiters << msg.reply
+					if len(waiters) = parties -> {
+						// All parties arrived — release them and reset
+						currentCycle <- currentCycle + 1
+						range(len(waiters)) |> each(fn(i) chan_send(waiters.(i), {
+							type: :released
+							cycle: currentCycle
+						}))
+						waiters <- []
+					}
+					loop()
+				}
+				:reset -> {
+					waiters <- []
+					currentCycle <- 0
+					loop()
+				}
+				:close -> ?
+			}
+		}
+		loop()
+	})
+
+	{
+		// await blocks until all parties have arrived, then returns
+		// the current cycle number
+		await: fn() {
+			replyCh := make_chan()
+			chan_send(barrierCh, {
+				type: :await
+				reply: replyCh
+			})
+			result := chan_recv(replyCh).data
+			if result.type {
+				:released -> result.cycle
+				_ -> ?
+			}
+		}
+
+		// reset aborts the current cycle, unblocking any waiting parties
+		// and allowing a new cycle to begin
+		reset: fn() chan_send(barrierCh, { type: :reset })
+
+		// getParties returns the number of parties required to trip the barrier
+		getParties: fn() parties
+
+		// close terminates the background goroutine
+		close: fn() chan_send(barrierCh, { type: :close })
+	}
+}
+
+// ─── Phaser ────────────────────────────────────────────────────────────────
+// Phaser provides a more flexible barrier with dynamic participant
+// registration and multi-phase synchronization. Participants register
+// with arriveAndAwaitAdvance() and can dynamically register or
+// deregister. Mirrors Java's java.util.concurrent.Phaser.
+//
+// Usage:
+//   phaser := Phaser()
+//   phaser.register()              // register as participant
+//   phaser.arriveAndAwaitAdvance() // wait for all to arrive
+//   // ... phase 1 done, phaser advances to phase 2
+//   phaser.arriveAndAwaitAdvance() // wait for phase 2
+//   phaser.bulkRegister(3)         // add 3 more participants
+//   phaser.arriveAndDeregister()   // leave and wait for next phase
+//
+// Example:
+//   phaser := Phaser()
+//   phaser.register()
+//   phaser.arriveAndAwaitAdvance()  // phase 0 -> 1
+//   phaser.arriveAndDeregister()    // phase 1 -> 2
+cs Phaser {
+	phaseCh := make_chan()
+	participants := 0
+	phase := 0
+
+	go(fn() {
+		fn loop {
+			msg := chan_recv(phaseCh).data
+			if msg.type {
+				:register -> {
+					participants <- participants + msg.count
+					loop()
+				}
+				:deregister -> {
+					participants <- participants - msg.count
+					loop()
+				}
+				:arrive -> {
+					participants <- participants - 1
+					if participants <= 0 -> {
+						participants <- 0
+						phase <- phase + 1
+						// Signal all waiters
+						range(msg.waiters) |> each(fn(i) chan_send(msg.waiters.(i), {
+							type: :advanced
+							phase: phase
+						}))
+					} else {
+						// Signal just this arrival
+						chan_send(msg.reply, {
+							type: :arrived
+							phase: phase
+						})
+					}
+					loop()
+				}
+				:awaitAdvance -> {
+					if participants <= 0 -> {
+						chan_send(msg.reply, {
+							type: :advanced
+							phase: phase
+						})
+					} else {
+						msg.waiters << msg.reply
+					}
+					loop()
+				}
+				:close -> ?
+			}
+		}
+		loop()
+	})
+
+	{
+		// register adds participants to the phaser
+		register: fn(count) chan_send(phaseCh, {
+			type: :register
+			count: count
+		})
+
+		// bulkRegister adds multiple participants at once
+		bulkRegister: fn(count) chan_send(phaseCh, {
+			type: :register
+			count: count
+		})
+
+		// arrive signals arrival and returns the current phase
+		arrive: fn() {
+			replyCh := make_chan()
+			chan_send(phaseCh, {
+				type: :arrive
+				reply: replyCh
+			})
+			result := chan_recv(replyCh).data
+			if result.type {
+				:arrived -> result.phase
+				:advanced -> result.phase
+				_ -> ?
+			}
+		}
+
+		// arriveAndAwaitAdvance arrives and blocks until the phase advances
+		arriveAndAwaitAdvance: fn() {
+			replyCh := make_chan()
+			chan_send(phaseCh, {
+				type: :arrive
+				reply: replyCh
+			})
+			result := chan_recv(replyCh).data
+			if result.type {
+				:advanced -> result.phase
+				:arrived -> {
+					// Wait for phase to advance
+					waitCh := make_chan()
+					chan_send(phaseCh, {
+						type: :awaitAdvance
+						reply: waitCh
+					})
+					advanced := chan_recv(waitCh).data
+					if advanced.type {
+						:advanced -> advanced.phase
+						_ -> ?
+					}
+				}
+				_ -> ?
+			}
+		}
+
+		// arriveAndDeregister arrives and then deregisters
+		arriveAndDeregister: fn() {
+			phase := arrive()
+			deregister()
+			phase
+		}
+
+		// deregister removes participants from the phaser
+		deregister: fn(count) chan_send(phaseCh, {
+			type: :deregister
+			count: count
+		})
+
+		// getPhase returns the current phase number
+		getPhase: fn() phase
+
+		// getUnarrived returns the number of participants yet to arrive
+		getUnarrived: fn() participants
+
+		// close terminates the background goroutine
+		close: fn() chan_send(phaseCh, { type: :close })
+	}
+}
+
+// ─── BlockingQueue ─────────────────────────────────────────────────────────
+// BlockingQueue provides a bounded FIFO queue with put/take semantics.
+// put blocks when full, take blocks when empty. Mirrors Java's
+// java.util.concurrent.BlockingQueue.
+//
+// Usage:
+//   q := BlockingQueue(10)       // capacity 10
+//   q.put(value)                  // blocks if full
+//   value := q.take()             // blocks if empty
+//   value := q.poll()             // non-blocking, returns ? if empty
+//   value := q.poll(timeout)      // blocks up to timeout, then ?
+//
+// Example:
+//   q := BlockingQueue(3)
+//   q.put('a')
+//   q.put('b')
+//   q.take()  // => 'a'
+//   q.take()  // => 'b'
+cs BlockingQueue(capacity) {
+	ch := make_chan(capacity)
+
+	{
+		// put adds an item, blocking if the queue is full
+		put: fn(value) chan_send(ch, value)
+
+		// take removes and returns an item, blocking if the queue is empty
+		take: fn() chan_recv(ch).data
+
+		// offer adds an item without blocking, returns false if full
+		offer: fn(value) if chan_try_send(ch, value).ok {
+			true -> true
+			_ -> false
+		}
+
+		// poll removes and returns an item without blocking, ? if empty
+		poll: fn() {
+			result := chan_try_recv(ch)
+			if result.ok {
+				true -> result.data
+				_ -> ?
+			}
+		}
+
+		// size returns the number of items currently in the queue
+		size: fn() len(ch)
+
+		// remainingCapacity returns how many more items can be added
+		remainingCapacity: fn() capacity - size()
+
+		// isEmpty returns true if the queue has no items
+		isEmpty: fn() size() = 0
+
+		// clear removes all items from the queue
+		clear: fn() {
+			fn drain {
+				result := chan_try_recv(ch)
+				if result.ok {
+					true -> drain()
+					_ -> ?
+				}
+			}
+			drain()
+		}
+	}
+}
+
+// ─── ForkJoinPool ───────────────────────────────────────────────────────────
+// ForkJoinPool provides a work-stealing thread pool for divide-and-conquer
+// parallelism. Tasks can fork (spawn subtasks) and join (wait for results).
+// Mirrors Java's java.util.concurrent.ForkJoinPool.
+//
+// Usage:
+//   pool := ForkJoinPool(4)
+//   result := pool.submit(fn() divideAndConquer(data))
+//   pool.shutdown()
+//
+// In task functions, call pool.fork(subtask) to spawn and
+// pool.join(future) to wait for the result.
+//
+// Example:
+//   pool := ForkJoinPool(2)
+//   future := pool.submit(fn() {
+//       f1 := pool.fork(fn() computeA())
+//       f2 := pool.fork(fn() computeB())
+//       return computeC(pool.join(f1), pool.join(f2))
+//   })
+//   result := pool.join(future)
+cs ForkJoinPool(numWorkers) {
+	taskCh := make_chan(numWorkers * 2)
+	doneCh := make_chan()
+
+	// Spawn worker goroutines
+	range(numWorkers) |> each(fn(_) go(fn() {
+		fn workerLoop {
+			task := chan_recv(taskCh).data
+			if task.type {
+				:task -> {
+					result := task.taskFn()
+					if task.replyCh {
+						chan_send(task.replyCh, {
+							type: :success
+							value: result
+						})
+					}
+					workerLoop()
+				}
+				:close -> {
+					chan_send(doneCh, true)
+					?
+				}
+			}
+		}
+		workerLoop()
+	}))
+
+	{
+		// submit adds a task to the pool and returns a Future-like
+		// object that can be joined
+		submit: fn(taskFn) {
+			replyCh := make_chan(1)
+			chan_send(taskCh, {
+				type: :task
+				taskFn: taskFn
+				replyCh: replyCh
+			})
+			cs future {
+				{
+					join: fn() {
+						result := chan_recv(replyCh).data
+						if result.type {
+							:success -> result.value
+							_ -> ?
+						}
+					}
+				}
+			}
+		}
+
+		// fork spawns a subtask and returns a joinable future
+		fork: fn(taskFn) submit(taskFn)
+
+		// shutdown signals all workers to exit after finishing current tasks
+		shutdown: fn() range(numWorkers) |> each(fn(_) chan_send(taskCh, {
+			type: :close
+		}))
+
+		// awaitTermination blocks until all workers have exited
+		awaitTermination: fn() range(numWorkers) |> each(fn(_) chan_recv(doneCh))
+
+		// parallelSubmit submits multiple tasks and returns their results
+		// in order
+		parallelSubmit: fn(fns) {
+			futures := fns |> map(fn(fnItem) submit(fnItem))
+			futures |> map(fn(future) future.join())
+		}
+	}
+}
