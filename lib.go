@@ -100,6 +100,9 @@ var libtest string
 //go:embed lib/thread.oak
 var libthread string
 
+//go:embed lib/collections.oak
+var libcollections string
+
 //go:embed lib/debug.oak
 var libdebug string
 
@@ -926,6 +929,7 @@ var stdlibs = map[string]string{
 	"linker":                          liblinker,
 	"shell":                           libshell,
 	"thread":                          libthread,
+	"collections":                     libcollections,
 	"transpile":                       libtranspile,
 	"pack":                            libpack,
 	"build":                           libbuild,
