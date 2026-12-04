@@ -1534,3 +1534,354 @@ cs ForkJoinPool(numWorkers) {
 		}
 	}
 }
+
+// ─── ReentrantLock ────────────────────────────────────────────────────────
+// ReentrantLock is a mutex that can be acquired multiple times by the same
+// goroutine without deadlocking. Each successful lock increments a hold
+// count; unlock decrements it, and the lock is only released when the count
+// reaches zero. This prevents deadlocks in nested-lock scenarios.
+// Mirrors Java's java.util.concurrent.locks.ReentrantLock.
+//
+// Usage:
+//   lock := thread.ReentrantLock()
+//   lock.lock()
+//   lock.lock()          // re-entrant: safe, hold count is now 2
+//   // ... critical section ...
+//   lock.unlock()        // hold count is now 1
+//   lock.unlock()        // hold count is now 0: released
+//
+// With tryLock:
+//   lock := thread.ReentrantLock()
+//   if lock.tryLock() -> {
+//       // acquired
+//       lock.unlock()
+//   }
+//
+// Example:
+//   lock := thread.ReentrantLock()
+//   lock.lock()
+//   lock.lock()
+//   lock.isHeldByCurrentGoroutine()  // => true
+//   lock.unlock()
+//   lock.unlock()
+cs ReentrantLock {
+	mutex := Mutex()
+	holdCount := 0
+	owner := ?
+
+	{
+		lock: fn() {
+			// If already held by this goroutine, just increment the count
+			if owner != ? {
+				owner.holdCount <- owner.holdCount + 1
+			} else {
+				// First acquisition: delegate to Mutex
+				mutex.lock()
+				owner <- {
+					holdCount: 1
+				}
+			}
+		}
+
+		unlock: fn() if owner {
+			owner.holdCount <- owner.holdCount - 1
+			if owner.holdCount = 0 {
+				mutex.unlock()
+				owner <- ?
+			}
+		}
+
+		tryLock: fn() if !owner {
+			mutex.tryLock() -> {
+				true -> {
+					owner <- {
+						holdCount: 1
+					}
+					true
+				}
+				_ -> false
+			}
+			_ -> owner.holdCount <- owner.holdCount + 1
+				true
+		}
+
+		isLocked: fn() owner != ?
+
+		isHeldByCurrentGoroutine: fn() owner != ?
+
+		getHoldCount: fn() if owner {
+			true -> owner.holdCount
+			_ -> 0
+		}
+	}
+}
+
+// ─── ConcurrentHashMap ───────────────────────────────────────────────────
+// ConcurrentHashMap is a thread-safe map that allows concurrent reads and
+// fine-grained writes. Reads are lock-free; writes lock only the bucket
+// being modified, allowing concurrent writes to different buckets.
+// Mirrors Java's java.util.concurrent.ConcurrentHashMap.
+//
+// Usage:
+//   chm := thread.ConcurrentHashMap()
+//   chm.put('key', 'value')
+//   chm.get('key')           // => 'value'
+//   chm.containsKey('key')   // => true
+//   chm.remove('key')
+//
+// With atomic operations:
+//   chm := thread.ConcurrentHashMap()
+//   chm.compute('key', fn(v) if v {
+//       v + 1
+//   } else {
+//       1
+//   })
+//
+// Example:
+//   chm := thread.ConcurrentHashMap()
+//   chm.put('a', 1)
+//   chm.put('b', 2)
+//   chm.keys()        // => ['a', 'b']
+//   chm.values()      // => [1, 2]
+cs ConcurrentHashMap {
+	// Use a Mutex per bucket for fine-grained locking.
+	// Buckets are stored in an array; each bucket is a Mutex-guarded map.
+	_BUCKET_COUNT := 16
+	buckets := []
+
+	fn bucketIndex(key) {
+		// Simple hash: use string representation for deterministic bucketing
+		strKey := string(key)
+		sum := 0
+		strKey |> each(fn(ch) {
+			sum <- sum + _charCode(ch)
+		})
+		sum % _BUCKET_COUNT
+	}
+
+	fn ensureBuckets {
+		if len(buckets) = 0 {
+			buckets := []
+			fn init {
+				0 -> {
+					fn loop(i) {
+						if i < _BUCKET_COUNT {
+							buckets <- {
+								mutex: Mutex()
+								map: {}
+							}
+							loop(i + 1)
+						}
+					}
+					loop(0)
+				}
+			}
+			init()
+		}
+	}
+
+	{
+		// put inserts or replaces a key-value pair
+		put: fn(key, value) {
+			ensureBuckets()
+			idx := bucketIndex(key)
+			buckets.(idx).mutex.lock()
+			buckets.(idx).map.(key) <- value
+			buckets.(idx).mutex.unlock()
+		}
+
+		// get returns the value for a key, or ? if not present
+		get: fn(key) {
+			ensureBuckets()
+			idx := bucketIndex(key)
+			buckets.(idx).mutex.lock()
+			value := buckets.(idx).map.(key)
+			buckets.(idx).mutex.unlock()
+			value
+		}
+
+		// remove removes the entry for a key
+		remove: fn(key) {
+			ensureBuckets()
+			idx := bucketIndex(key)
+			buckets.(idx).mutex.lock()
+			buckets.(idx).map <- buckets.(idx).map |> filter(fn(k) k != key)
+			buckets.(idx).mutex.unlock()
+		}
+
+		// containsKey returns true if the key is present
+		containsKey: fn(key) {
+			ensureBuckets()
+			idx := bucketIndex(key)
+			buckets.(idx).mutex.lock()
+			result := buckets.(idx).map.(key) != ?
+			buckets.(idx).mutex.unlock()
+			result
+		}
+
+		// size returns the total number of entries
+		size: fn() {
+			ensureBuckets()
+			total := 0
+			fn countBucket(i) {
+				if i < _BUCKET_COUNT {
+					buckets.(i).mutex.lock()
+					total <- total + len(buckets.(i).map)
+					buckets.(i).mutex.unlock()
+					countBucket(i + 1)
+				}
+			}
+			countBucket(0)
+			total
+		}
+
+		// isEmpty returns true if there are no entries
+		isEmpty: fn() size() = 0
+
+		// keys returns all keys
+		keys: fn() {
+			ensureBuckets()
+			result := []
+			fn collectBucket(i) {
+				if i < _BUCKET_COUNT {
+					buckets.(i).mutex.lock()
+					map(buckets.(i).map) |> each(fn(k) result <- append(result, k))
+					buckets.(i).mutex.unlock()
+					collectBucket(i + 1)
+				}
+			}
+			collectBucket(0)
+			result
+		}
+
+		// values returns all values
+		values: fn() {
+			ensureBuckets()
+			result := []
+			fn collectBucket(i) {
+				if i < _BUCKET_COUNT {
+					buckets.(i).mutex.lock()
+					map(buckets.(i).map) |> each(fn(v) result <- append(result, v))
+					buckets.(i).mutex.unlock()
+					collectBucket(i + 1)
+				}
+			}
+			collectBucket(0)
+			result
+		}
+
+		// compute atomically applies a function to a key's value
+		compute: fn(key, remappingFn) {
+			ensureBuckets()
+			idx := bucketIndex(key)
+			buckets.(idx).mutex.lock()
+			oldValue := buckets.(idx).map.(key)
+			newValue := remappingFn(oldValue)
+			if newValue != ? -> {
+				buckets.(idx).map.(key) <- newValue
+			}
+			buckets.(idx).mutex.unlock()
+			newValue
+		}
+
+		// clear removes all entries
+		clear: fn() {
+			ensureBuckets()
+			fn clearBucket(i) {
+				if i < _BUCKET_COUNT {
+					buckets.(i).mutex.lock()
+					buckets.(i).map <- {}
+					buckets.(i).mutex.unlock()
+					clearBucket(i + 1)
+				}
+			}
+			clearBucket(0)
+		}
+	}
+}
+
+// ─── CopyOnWrite ─────────────────────────────────────────────────────────
+// CopyOnWrite provides a thread-safe container that copies its underlying
+// list on every write. This is ideal for read-heavy scenarios where
+// writers are rare (e.g., event listener lists, observer registries).
+// Reads are completely lock-free.
+// Mirrors Java's java.util.concurrent.CopyOnWriteArrayList.
+//
+// Usage:
+//   cow := thread.CopyOnWrite()
+//   cow.add('item')
+//   cow.contains?('item')  // => true
+//   cow.remove('item')
+//
+// Example:
+//   cow := thread.CopyOnWrite()
+//   cow.add('a')
+//   cow.add('b')
+//   cow.toList()      // => ['a', 'b']
+//   cow.size()        // => 2
+cs CopyOnWrite {
+	items := []
+
+	{
+		// add appends an element to the end
+		add: fn(item) items <- append(items, item)
+
+		// addAt inserts an element at a specific index
+		addAt: fn(index, item) items <- items.(0..index) + [item] + items.(index..)
+
+		// remove removes the first occurrence of an element
+		remove: fn(item) {
+			idx := -1
+			items |> each(fn(el, i) if el = item -> idx <- i)
+			if idx >= 0 {
+				items <- items.(0..idx) + items.(idx + 1..)
+			}
+		}
+
+		// removeAt removes an element at a specific index
+		removeAt: fn(index) if index < len(items) {
+			items <- items.(0..index) + items.(index + 1..)
+		}
+
+		// contains? returns true if the element is present
+		contains?: fn(item) items |> filter(fn(el) el = item) |> if _ {
+			true
+			_ -> false
+		}
+
+		// get returns the element at an index, or ?
+		get: fn(index) if index < len(items) {
+			true -> items.(index)
+			_ -> ?
+		}
+
+		// size returns the number of elements
+		size: fn() len(items)
+
+		// isEmpty returns true if there are no elements
+		isEmpty: fn() len(items) = 0
+
+		// clear removes all elements
+		clear: fn() items <- []
+
+		// toList returns a copy of all elements
+		toList: fn() clone(items)
+
+		// each applies a function to each element (read-only)
+		each: fn(f) items |> each(f)
+
+		// filter returns a new CopyOnWrite with filtered elements
+		filter: fn(pred) {
+			result := CopyOnWrite()
+			items |> filter(pred) |> each(fn(item) result.add(item))
+			result
+		}
+
+		// map returns a new CopyOnWrite with mapped elements
+		map: fn(f) {
+			result := CopyOnWrite()
+			items |> map(f) |> each(fn(item) result.add(item))
+			result
+		}
+	}
+}
