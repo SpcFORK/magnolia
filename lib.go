@@ -103,6 +103,9 @@ var libthread string
 //go:embed lib/collections.oak
 var libcollections string
 
+//go:embed lib/nio.oak
+var libnio string
+
 //go:embed lib/debug.oak
 var libdebug string
 
@@ -930,6 +933,7 @@ var stdlibs = map[string]string{
 	"shell":                           libshell,
 	"thread":                          libthread,
 	"collections":                     libcollections,
+	"nio":                             libnio,
 	"transpile":                       libtranspile,
 	"pack":                            libpack,
 	"build":                           libbuild,
