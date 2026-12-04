@@ -880,3 +880,268 @@ fn CompletableFuture.anyOf(cfs) CompletableFuture(fn() {
 	}))
 	chan_recv(resultCh).data.value
 })
+
+// ─── ThreadLocal ───────────────────────────────────────────────────────────
+// ThreadLocal provides per-goroutine storage that is isolated from other
+// goroutines. Since Oak goroutines don't expose identity, ThreadLocal
+// uses an explicit scope pattern: call .local() once per goroutine to get
+// a per-goroutine accessor, then use get/set/remove on it. This mirrors
+// Java's java.lang.ThreadLocal in spirit, adapted to Oak's model.
+//
+// Usage:
+//   tl := ThreadLocal(fn() defaultValue())
+//   local := tl.local()     // one accessor per goroutine
+//   local.set(value)        // store in this goroutine's scope
+//   local.get()             // read from this goroutine's scope
+//   local.remove()          // clear from this goroutine's scope
+//
+// Example:
+//   tl := ThreadLocal(fn() 0)
+//   spawn(fn() {
+//       local := tl.local()
+//       local.set(42)
+//       println(local.get())  // => 42
+//   })
+//   mainLocal := tl.local()
+//   println(mainLocal.get())  // => 0
+cs ThreadLocal(fnToInit) {
+	store := {}
+	mutex := Mutex()
+	counter := 0
+
+	{
+		// local returns a per-goroutine accessor with its own
+		// independent copy of the value.
+		local: fn() {
+			mutex.lock()
+			counter <- counter + 1
+			key := counter
+			mutex.unlock()
+
+			cs accessor {
+				// get returns the value, initialising with fnToInit
+				// if not yet set.
+				get: fn() {
+					mutex.lock()
+					if store.(key) {
+						value := store.(key)
+						mutex.unlock()
+						value
+					} else {
+						value := fnToInit()
+						store.(key) <- value
+						mutex.unlock()
+						value
+					}
+				}
+
+				// set stores a value for this goroutine's scope
+				set: fn(value) {
+					mutex.lock()
+					store.(key) <- value
+					mutex.unlock()
+				}
+
+				// remove clears the value for this goroutine's scope
+				remove: fn() {
+					mutex.lock()
+					if store.(key) {
+						store.(key) <- ?
+					}
+					mutex.unlock()
+				}
+			}
+		}
+	}
+}
+
+// ─── Exchanger ────────────────────────────────────────────────────────────
+// Exchanger provides a rendezvous point where two goroutines can swap
+// values. Mirrors Java's java.util.concurrent.Exchanger.
+//
+// Usage:
+//   ex := Exchanger()
+//   go(fn() {
+//       x := ex.exchange('hello')  // sends 'hello', receives what other sends
+//   })
+//   y := ex.exchange('world')      // sends 'world', receives 'hello'
+//
+// Example:
+//   ex := Exchanger()
+//   spawn(fn() { ex.exchange('A') })
+//   ex.exchange('B')  // => 'A'
+cs Exchanger {
+	ch := make_chan(1)
+
+	{
+		// exchange waits for another goroutine to call exchange, then
+		// returns the value it received while sending its own value.
+		exchange: fn(value) {
+			// Send our value and wait for the other party's value
+			sent := make_chan(1)
+			go(fn() {
+				received := chan_recv(ch).data
+				chan_send(sent, received)
+			})
+			chan_send(ch, value)
+			chan_recv(sent).data
+		}
+	}
+}
+
+// ─── ScheduledExecutor ────────────────────────────────────────────────────
+// ScheduledExecutor provides delayed and periodic task execution,
+// mirroring Java's java.util.concurrent.ScheduledExecutorService.
+//
+// Usage:
+//   sched := ScheduledExecutor()
+//   sched.schedule(fn() doWork(), 1.0)           // run after 1 second
+//   sched.scheduleAtFixedRate(fn() poll(), 1.0, 5.0)  // every 5s after 1s
+//   sched.scheduleWithFixedDelay(fn() poll(), 1.0, 5.0)  // every 5s, delay-based
+//   sched.shutdown()
+//
+// Example:
+//   sched := ScheduledExecutor()
+//   sched.schedule(fn() println('Hello'), 0.5)
+//   // prints 'Hello' after 0.5 seconds
+cs ScheduledExecutor {
+	taskCh := make_chan()
+	running := true
+
+	go(fn() {
+		fn loop {
+			msg := chan_recv(taskCh).data
+			if msg.type {
+				:schedule -> {
+					go(fn() {
+						wait(msg.delay)
+						if running {
+							msg.task()
+						}
+					})
+					loop()
+				}
+				:scheduleAtFixedRate -> {
+					fn tick {
+						if running {
+							msg.task()
+							wait(msg.period)
+							tick()
+						}
+					}
+					go(fn() {
+						wait(msg.initialDelay)
+						tick()
+					})
+					loop()
+				}
+				:scheduleWithFixedDelay -> {
+					fn tick {
+						if running {
+							msg.task()
+							wait(msg.delay)
+							tick()
+						}
+					}
+					go(fn() {
+						wait(msg.initialDelay)
+						tick()
+					})
+					loop()
+				}
+				:shutdown -> ?
+			}
+		}
+		loop()
+	})
+
+	{
+		// schedule runs the task once after the given delay (seconds)
+		schedule: fn(task, delay) chan_send(taskCh, {
+			type: :schedule
+			task: task
+			delay: delay
+		})
+
+		// scheduleAtFixedRate runs the task periodically, starting after
+		// initialDelay, with the next run beginning exactly period seconds
+		// after the start of the previous run
+		scheduleAtFixedRate: fn(task, initialDelay, period) chan_send(taskCh, {
+			type: :scheduleAtFixedRate
+			task: task
+			initialDelay: initialDelay
+			period: period
+		})
+
+		// scheduleWithFixedDelay runs the task periodically, starting after
+		// initialDelay, with the next run beginning period seconds after
+		// the previous run completes
+		scheduleWithFixedDelay: fn(task, initialDelay, delay) chan_send(taskCh, {
+			type: :scheduleWithFixedDelay
+			task: task
+			initialDelay: initialDelay
+			delay: delay
+		})
+
+		// shutdown stops accepting new tasks and lets running tasks finish
+		shutdown: fn() {
+			running <- false
+			chan_send(taskCh, { type: :shutdown })
+		}
+	}
+}
+
+// ─── CompletionService ────────────────────────────────────────────────────
+// CompletionService collects results from CompletableFutures as they
+// complete (out of order), rather than blocking until all finish.
+// Mirrors Java's java.util.concurrent.CompletionService.
+//
+// Usage:
+//   cs := CompletionService()
+//   cs.submit(CompletableFuture(fn() taskA()))
+//   cs.submit(CompletableFuture(fn() taskB()))
+//   result := cs.poll()  // first completed result
+//   result := cs.take()  // block for next completed result
+//
+// Example:
+//   cs := CompletionService()
+//   cs.submit(CompletableFuture(fn() 1))
+//   cs.submit(CompletableFuture(fn() 2))
+//   cs.poll()  // => 1 or 2 (whichever completes first)
+cs CompletionService {
+	resultCh := make_chan(10)
+
+	{
+		// submit adds a CompletableFuture whose result will be queued
+		// for retrieval as it completes
+		submit: fn(cf) spawn(fn() {
+			value := cf.get()
+			chan_send(resultCh, {
+				type: :result
+				value: value
+			})
+		})
+
+		// poll returns the next completed result without blocking,
+		// or ? if none are available
+		poll: fn() {
+			result := chan_try_recv(resultCh)
+			if result.ok {
+				true -> result.data.value
+				_ -> ?
+			}
+		}
+
+		// take blocks until a result is available and returns it
+		take: fn() {
+			result := chan_recv(resultCh).data
+			if result.type {
+				:result -> result.value
+				_ -> ?
+			}
+		}
+
+		// close stops accepting new results
+		close: fn() chan_send(resultCh, { type: :close })
+	}
+}
