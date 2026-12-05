@@ -2687,3 +2687,73 @@ The general SoA/storage project remains deferred. This wave removes the
 short-lived trees in immediate fold/build compositions; the long-lived tree
 and all externally observed objects stay boxed. Lru's mutable linked records
 remain the main Go-backend gap and need a different proof/storage strategy.
+
+### 19.33 — wave C19: fixed-field mutable record lists (lru -17.4% A/B)
+
+First storage-layout step for mutable records: a proven module-local list
+can hold records in `[][N]OakValue` instead of one Go map per record. This
+is fixed-width AoS, NOT integer unboxing or SoA; field values and function
+boundaries remain boxed. The initial target is lru's slots list, but there
+are no workload-name checks.
+
+Admission requires a top-level fresh `[]` binding, exactly one local
+binding of that name across the module, and a pure record append with 1–8
+unique static keys. Function/parameter/rest-parameter and destructuring
+shadows reject; the variable may only be rebound to a fresh literal `[]`.
+Builtin len and every generated helper name must be unshadowed, and an
+existing g12 primitive mirror prevents admission. Shapes are collected
+before rewriting any candidate, allowing independent lists in one module.
+Effectful indices, target-field RHSs and pushes reject conservatively.
+Pushes inside arbitrary expressions also reject: existing Go code rebinds
+targets only in statement/tail position, and this wave does not broaden
+that behavior. Direct eval/exec identifier uses reject too.
+
+`g19Pass`, after MIR/C18, rewrites reads, fresh resets, length, pure
+fixed-field gets/sets and compatible appends into per-binding helpers.
+Compatible rows preserve field values in stable schema order; index
+conversion/bounds follow the EXISTING Go runtime (including float-index
+truncation and nil on invalid accesses). Statement append copies a fixed
+array into a growing slice, with no per-row map allocation. Tail append
+returns an ordinary boxed list. The import-liveness walker understands all
+new node kinds and their embedded expressions.
+
+**Sticky materialization is essential for alias soundness.** A bare-list
+read, whole-record escape/access, unknown field/shape, or generic list
+operation boxes the current rows into the ordinary OakList/OakObject
+representation and stays boxed. Helpers then operate on that SAME boxed
+slice/maps, so row aliases, external row replacement, and exported lists
+remain live. A fresh `[]` reset can return to native storage, without
+changing any escaped old lists. Arbitrary empty-list aliases do not enable
+native storage (their spare backing capacity could be observable). The
+synthetic module export takes the ordinary materialization path; exported
+functions can subsequently mutate the list or reset it correctly.
+`MGO_NO_RECORDS=1` disables the entire pass for differential testing.
+
+**Verification:** 29 fixtures in codegen_go_records_test.go: 17 admissions
+and 12 conservative rejections. Ordinary cases compare tree-walker,
+bytecode, generated Go and (for admissions) pass-disabled Go. Five
+rejection cases are emission-only because existing engines disagree on
+nested-local/builtin shadowing or reentrant index/RHS/push evaluation;
+those disagreements were exposed, not silently treated as optimization
+oracles or fixed here. Other cases cover record/list aliases, row
+replacement, resets after escape, repeated resets, mismatched shapes,
+unknown fields, scalar appends, nullable values, tail appends, two stores,
+name collisions and escaped container type checks. Generated-runtime tests
+verify zero allocations for a preallocated native append with preboxed
+values, existing Go index-conversion behavior, and sticky aliases. A
+separate emitted-module test calls exported mutators, replaces exported
+rows, and resets the source list while retaining the old export.
+`go test ./...` passes; final 66-file --go build-stage smoke matches the
+exact 13 pre-existing failures.
+
+**Measured:** all 10 M5 oracle checks pass; only lru admits C19 storage in
+this matrix. M5 min-of-3 lru Go is **1231074 us** (prior ledger 1355638 us;
+not a controlled cross-run comparison). Final same-binary on/off A/B,
+alternating five runs per variant with no concurrent builds: minimum
+**1350149 -> 1115730 us (-17.4%)**, median **1404820 -> 1157328 us**.
+Every run prints `lru=14968`. Records remains ~7.1ms through C18.
+
+Remaining costs: dynamic cache lookup, OakFn dispatch/recursive control,
+boxed integers/fields, slice growth and final export materialization.
+Typed field columns and broader mutable companion admission remain future
+work; this wave deliberately does not claim full SoA or native-int loops.

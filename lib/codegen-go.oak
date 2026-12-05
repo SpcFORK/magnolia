@@ -2978,6 +2978,382 @@ fn g18Pass(es, i, out) if i < len(es) {
 	_ -> out |> join('\n')
 }
 
+// C19: fixed-field record-list storage with sticky boxed fallback. Bare
+// list/record escapes materialize the CURRENT list; its aliases then share
+// the ordinary backing slice/maps. Only a fresh literal [] enables native
+// storage again, so empty aliases are never incorrectly detached.
+fn g19Pure(n) {
+	n <- g18Un(n)
+	if n.type {
+		:int, :float, :bool, :null, :string, :atom, :identifier -> true
+		:unary -> g19Pure(n.right)
+		:binary -> if n.op = :pushArrow | n.op = :pipe {
+			true -> false
+			_ -> g19Pure(n.left) & g19Pure(n.right)
+		}
+		:propertyAccess -> g19Pure(n.left) & g19Pure(n.right)
+		_ -> false
+	}
+}
+fn g19Row(es, ks, seen, i) if i < len(es) {
+	true -> {
+		k := g18Key(es.(i).key)
+		if k = ? | seen.(k) != ? | !g19Pure(es.(i).val) {
+			true -> false
+			_ -> {
+				seen.(k) <- true
+				ks << k
+				g19Row(es, ks, seen, i + 1)
+			}
+		}
+	}
+	_ -> len(es) > 0 & len(es) <= 8
+}
+fn g19Keys(n) if n.type = :object {
+	true -> {
+		ks := []
+		if g19Row(n.entries, ks, {}, 0) {
+			true -> ks
+			_ -> ?
+		}
+	}
+	_ -> ?
+}
+fn g19Kids(n) if n.type {
+	:g19Read, :g19Empty, :g19Len -> []
+	:g19Reset, :g19DynamicPush -> [n.g19inner]
+	:g19Push -> n.g19values
+	:g19Get -> [n.g19index]
+	:g19Set -> [n.g19index, n.g19value]
+	:g18Fold -> [n.g18arg]
+	_ -> g18Kids(n)
+}
+fn g19Root(n, name) {
+	n <- g18Un(n)
+	if n.type {
+		:identifier -> n.val = name
+		:propertyAccess -> g19Root(n.left, name)
+		_ -> false
+	}
+}
+fn g19Scan(n, name, st) if n {
+	?, '' -> ?
+	_ -> {
+		if n.type {
+			:function -> if n.name = name | n.restArg = name | g18Params(n.args, name, 0) -> st.bad <- true
+			:assignment -> {
+				if g19Root(n.left, name) & !g19Pure(n.right) & g19Keys(g18Un(n.right)) = ? & n.left.type = :propertyAccess -> st.bad <- true
+				if n.left.type = :identifier {
+				true -> if n.left.val = name {
+					true -> {
+						if n.local? = true -> st.locals <- st.locals + 1
+						if !(n.right.type = :list & len(n.right.elems) = 0) -> st.bad <- true
+					}
+					_ -> ?
+				}
+				_ -> if n.left.type = :object | n.left.type = :list {
+					true -> if g12HasBare(n.left, name) -> st.bad <- true
+					_ -> ?
+				}
+			}
+			}
+			:propertyAccess -> if g19Root(n.left, name) & !g19Pure(n.right) -> st.bad <- true
+			:identifier -> if n.val = 'eval' | n.val = 'exec' -> st.bad <- true
+			:binary -> if n.op = :pushArrow & g19Root(n.left, name) {
+				true -> {
+					if n.left.type != :identifier -> st.bad <- true
+					ks := g19Keys(g18Un(n.right))
+					if ks = ? & !g19Pure(n.right) -> st.bad <- true
+					if st.ks = ? -> st.ks <- ks
+				}
+				_ -> ?
+			}
+			_ -> ?
+		}
+		g19ScanList(g19Kids(n), name, st, 0)
+	}
+}
+fn g19ScanList(es, name, st, i) if i < len(es) {
+	true -> {
+		g19Scan(es.(i), name, st)
+		g19ScanList(es, name, st, i + 1)
+	}
+	_ -> ?
+}
+// Existing Go emission rebinds push targets only in statement/tail
+// position. Do not change expression-position push behavior in this pass.
+fn g19PushSafe(n, name, allowed) if n {
+	?, '' -> true
+	_ -> if n.type {
+		:binary -> if n.op = :pushArrow & n.left.type = :identifier & n.left.val = name {
+			true -> allowed & g19PushSafe(n.right, name, false)
+			_ -> g19PushSafeList(g19Kids(n), name, false, 0)
+		}
+		:block -> g19PushSafeList(n.exprs, name, true, 0)
+		:function -> g19PushSafe(n.body, name, true)
+		:ifExpr -> g19PushSafe(n.cond, name, false) & g19PushBranches(n.branches, name, 0)
+		_ -> g19PushSafeList(g19Kids(n), name, false, 0)
+	}
+}
+fn g19PushBranches(bs, name, i) if i < len(bs) {
+	true -> g19PushSafe(bs.(i).target, name, false) & g19PushSafe(bs.(i).body, name, true) & g19PushBranches(bs, name, i + 1)
+	_ -> true
+}
+fn g19PushSafeList(es, name, allowed, i) if i < len(es) {
+	true -> g19PushSafe(es.(i), name, allowed) & g19PushSafeList(es, name, allowed, i + 1)
+	_ -> true
+}
+fn g19Free(es, p, i) if i < 9 {
+	true -> {
+		suf := ['state', 'keys', 'box', 'reset', 'empty', 'push', 'get', 'set', 'len']
+		g18NameFree(es, p + suf.(i)) & g19Free(es, p, i + 1)
+	}
+	_ -> true
+}
+fn g19Collect(es, mm, i, out) if i < len(es) {
+	true -> {
+		n := es.(i)
+		if n.type = :assignment & n.left.type = :identifier & n.local? = true & n.right.type = :list & len(n.right.elems) = 0 {
+			true -> {
+				name := n.left.val
+				p := '__mg_records_' + string(i) + '_'
+				st := {bad: false, locals: 0, ks: ?}
+				g19ScanList(es, name, st, 0)
+				if !st.bad & st.locals = 1 & st.ks != ? & mm.(name) = ? & g19Free(es, p, 0) & g19PushSafeList(es, name, true, 0) {
+					true -> out << {name: name, p: p, ks: st.ks}
+					_ -> ?
+				}
+			}
+			_ -> ?
+		}
+		g19Collect(es, mm, i + 1, out)
+	}
+	_ -> out
+}
+fn g19Col(ks, k, i) if i < len(ks) {
+	true -> if ks.(i) = k {
+		true -> i
+		_ -> g19Col(ks, k, i + 1)
+	}
+	_ -> ?
+}
+fn g19MatchRow(n, ks) {
+	rks := g19Keys(n)
+	if rks = ? {
+		true -> false
+		_ -> if len(rks) = len(ks) {
+			true -> g19SameKeys(rks, ks, 0)
+			_ -> false
+		}
+	}
+}
+fn g19SameKeys(a, b, i) if i < len(a) {
+	true -> g19Col(b, a.(i), 0) != ? & g19SameKeys(a, b, i + 1)
+	_ -> true
+}
+fn g19Values(es, ks, vals, i) if i < len(ks) {
+	true -> {
+		j := g19FindKey(es, ks.(i), 0)
+		vals << es.(j).val
+		g19Values(es, ks, vals, i + 1)
+	}
+	_ -> vals
+}
+fn g19FindKey(es, k, i) if g18Key(es.(i).key) = k {
+	true -> i
+	_ -> g19FindKey(es, k, i + 1)
+}
+fn g19Field(n, d) if n.type = :propertyAccess & n.right.type = :identifier {
+	true -> {
+		inner := g18Un(n.left)
+		if inner.type = :propertyAccess & inner.left.type = :identifier & inner.left.val = d.name & inner.right.type != :identifier {
+			true -> if g19Pure(inner.right) {
+				true -> if g19Col(d.ks, n.right.val, 0) != ? {
+					true -> {index: inner.right, col: g19Col(d.ks, n.right.val, 0)}
+					_ -> ?
+				}
+				_ -> ?
+			}
+			_ -> ?
+		}
+	}
+	_ -> ?
+}
+fn g19Rewrite(n, d) if n {
+	?, '' -> ?
+	_ -> {
+		if n.type {
+			:identifier -> if n.val = d.name {
+				true -> {
+					n.type <- :g19Read
+					n.g19p <- d.p
+					n.g19name <- d.name
+				}
+				_ -> ?
+			}
+			:assignment -> if n.left.type = :identifier {
+				true -> {
+					g19Rewrite(n.right, d)
+					if n.left.val = d.name {
+						true -> {
+							r := n.right
+							n.right <- {type: if r.type = :list & len(r.elems) = 0 { true -> :g19Empty, _ -> :g19Reset }, tok: r.tok, g19inner: r, g19p: d.p, g19name: d.name}
+						}
+						_ -> ?
+					}
+				}
+				_ -> {
+					f := g19Field(n.left, d)
+					if f != ? & g19Pure(n.right) {
+						true -> {
+							n.type <- :g19Set
+							n.g19index <- f.index
+							n.g19col <- f.col
+							n.g19value <- n.right
+							n.g19p <- d.p
+							n.g19name <- d.name
+							g19RewriteList(g19Kids(n), d, 0)
+						}
+						_ -> {
+							g19RewriteLHS(n.left, d)
+							g19Rewrite(n.right, d)
+						}
+					}
+				}
+			}
+			:propertyAccess -> {
+				f := g19Field(n, d)
+				if f {
+					? -> {
+						g19Rewrite(n.left, d)
+						if n.right.type != :identifier -> g19Rewrite(n.right, d)
+					}
+					_ -> {
+						n.type <- :g19Get
+						n.g19index <- f.index
+						n.g19col <- f.col
+						n.g19p <- d.p
+						n.g19name <- d.name
+						g19Rewrite(n.g19index, d)
+					}
+				}
+			}
+			:binary -> if n.op = :pushArrow & n.left.type = :identifier & n.left.val = d.name {
+				true -> {
+					r := g18Un(n.right)
+					if g19MatchRow(r, d.ks) {
+						true -> {
+							n.type <- :g19Push
+							n.g19values <- g19Values(r.entries, d.ks, [], 0)
+							n.g19width <- len(d.ks)
+						}
+						_ -> {
+							n.type <- :g19DynamicPush
+							n.g19inner <- n.right
+						}
+					}
+					n.g19p <- d.p
+					n.g19name <- d.name
+					g19RewriteList(g19Kids(n), d, 0)
+				}
+				_ -> g19RewriteList(g19Kids(n), d, 0)
+			}
+			:fnCall -> if g18Call(n, 'len') & g18Un(n.args.(0)).type = :identifier & g18Un(n.args.(0)).val = d.name {
+				true -> {
+					n.type <- :g19Len
+					n.g19p <- d.p
+					n.g19name <- d.name
+				}
+				_ -> g19RewriteList(g19Kids(n), d, 0)
+			}
+			_ -> g19RewriteList(g19Kids(n), d, 0)
+		}
+	}
+}
+fn g19RewriteLHS(n, d) if n.type = :propertyAccess {
+	true -> {
+		g19Rewrite(n.left, d)
+		if n.right.type != :identifier -> g19Rewrite(n.right, d)
+	}
+	_ -> ?
+}
+fn g19RewriteList(es, d, i) if i < len(es) {
+	true -> {
+		g19Rewrite(es.(i), d)
+		g19RewriteList(es, d, i + 1)
+	}
+	_ -> ?
+}
+fn g19Apply(es, ds, i, out) if i < len(ds) {
+	true -> {
+		d := ds.(i)
+		g19RewriteList(es, d, 0)
+		out << g19Helpers(d)
+		g19Apply(es, ds, i + 1, out)
+	}
+	_ -> out |> join('\n')
+}
+fn g19Pass(es, mm) if g18NameFree(es, 'len') & g18NameFree(es, '__oak_go_len') {
+	true -> g19Apply(es, g19Collect(es, mm, 0, []), 0, [])
+	_ -> ''
+}
+fn g19KeyText(ks, i, out) if i < len(ks) {
+	true -> {
+		out << goStr(ks.(i))
+		g19KeyText(ks, i + 1, out)
+	}
+	_ -> out |> join(', ')
+}
+fn g19Helpers(d) {
+	template := '
+var $Pstate struct { rows [][$N]OakValue; boxed OakValue; native bool }
+var $Pkeys = [$N]string{$KEYS}
+func $Pbox() OakValue {
+ if $Pstate.native {
+  xs := make(OakList, len($Pstate.rows))
+  for i, row := range $Pstate.rows {
+   obj := OakObject{}
+   for j, key := range $Pkeys { obj[key] = row[j] }
+   xs[i] = obj
+  }
+  $Pstate.boxed = xs; $Pstate.rows = nil; $Pstate.native = false
+ }
+ return $Pstate.boxed
+}
+func $Preset(v OakValue) OakValue {
+ $Pstate.rows = nil; $Pstate.boxed = v; $Pstate.native = false; return v
+}
+func $Pempty() OakValue {
+ $Pstate.rows = nil; $Pstate.boxed = nil; $Pstate.native = true; return OakList{}
+}
+func $Ppush(row [$N]OakValue) {
+ if $Pstate.native { $Pstate.rows = append($Pstate.rows, row); return }
+ obj := OakObject{}
+ for j, key := range $Pkeys { obj[key] = row[j] }
+ $Pstate.boxed = __oak_push($Pstate.boxed, obj)
+}
+func $Pget(key OakValue, col int) OakValue {
+ if !$Pstate.native { return __oak_acc(__oak_acc($Pstate.boxed, key), $Pkeys[col]) }
+ i := -1
+ switch k := key.(type) { case int: i = k; case float64: i = int(k) }
+ if i < 0 || i >= len($Pstate.rows) { return nil }
+ return $Pstate.rows[i][col]
+}
+func $Pset(key OakValue, col int, v OakValue) OakValue {
+ if !$Pstate.native { return __oak_set(__oak_acc($Pstate.boxed, key), $Pkeys[col], v) }
+ i := -1
+ switch k := key.(type) { case int: i = k; case float64: i = int(k) }
+ if i < 0 || i >= len($Pstate.rows) { return nil }
+ $Pstate.rows[i][col] = v; return v
+}
+func $Plen() OakValue {
+ if $Pstate.native { return int(len($Pstate.rows)) }
+ return __oak_go_len.(OakFn)($Pstate.boxed)
+}
+'
+	template |> replace('$P', d.p) |> replace('$N', string(len(d.ks))) |> replace('$KEYS', g19KeyText(d.ks, 0, []))
+}
+
 // wave C15/C16 shared proof context — module-level so nested renderer
 // fns never capture renderGoBundle locals (host-VM capture drops deep
 // reads of shifted local slots)
@@ -3237,6 +3613,10 @@ fn renderGoBundle(bundleNode) {
 		true -> output <- output + g18Pass(mgET12, 0, [])
 		_ -> ?
 	}
+	if env().('MGO_NO_RECORDS') = ? {
+		true -> output <- output + g19Pass(mgET12, mgMM12)
+		_ -> ?
+	}
 	// wave C13: native slice mirrors for proven list globals
 	fn mdecl(i, ks, acc) if i < len(ks) {
 		true -> {
@@ -3287,6 +3667,10 @@ fn renderGoBundle(bundleNode) {
 			:assignment -> {
 				scanIdents(n2.left, acc)
 				scanIdents(n2.right, acc)
+			}
+			:g19Read, :g19Empty, :g19Reset, :g19Len, :g19Get, :g19Set, :g19Push, :g19DynamicPush -> {
+				acc << n2.g19name
+				g19Kids(n2) |> each(fn(k) scanIdents(k, acc))
 			}
 			:g18Fold -> {
 				acc << n2.g18build
@@ -3533,6 +3917,7 @@ fn renderGoBundle(bundleNode) {
 	// must rebind xs (Go append can reallocate), mirroring the C backend's
 	// `l = mg_push(l, r);` emission.
 	fn renderStatement(node) if node.type {
+		:g19Push -> node.g19p + 'push([' + string(node.g19width) + ']OakValue{' + (node.g19values |> map(renderNode) |> join(', ')) + '})'
 		:binary -> if node.op {
 			:pushArrow -> if node.left.type = :identifier {
 				true -> goIdent(node.left.val) + ' = __oak_push(' + goIdent(node.left.val) + ', ' + renderNode(node.right) + ')'
@@ -3768,6 +4153,15 @@ fn renderGoBundle(bundleNode) {
 		_ -> if node.type {
 
 			:g18Fold -> 'func(g18f, g18b, g18v OakValue) OakValue { if g18d, ok := g18v.(int); ok && g18d >= 0 && g18d <= 20 { if g18bf, ok := g18b.(OakFn); ok && g18bf != nil { if g18ff, ok := g18f.(OakFn); ok && g18ff != nil { return ' + node.g18helper + '(g18d) } } }; return g18f.(OakFn)(g18b.(OakFn)(g18v)) }(' + goIdent(node.g18fold) + ', ' + goIdent(node.g18build) + ', ' + renderNode(node.g18arg) + ')'
+
+			:g19Read -> node.g19p + 'box()'
+			:g19Empty -> node.g19p + 'empty()'
+			:g19Reset -> node.g19p + 'reset(' + renderNode(node.g19inner) + ')'
+			:g19Len -> node.g19p + 'len()'
+			:g19Get -> node.g19p + 'get(' + renderNode(node.g19index) + ', ' + string(node.g19col) + ')'
+			:g19Set -> node.g19p + 'set(' + renderNode(node.g19index) + ', ' + string(node.g19col) + ', ' + renderNode(node.g19value) + ')'
+			:g19Push -> 'func() OakValue { ' + node.g19p + 'push([' + string(node.g19width) + ']OakValue{' + (node.g19values |> map(renderNode) |> join(', ')) + '}); return ' + node.g19p + 'box() }()'
+			:g19DynamicPush -> node.g19p + 'reset(__oak_push(' + node.g19p + 'box(), ' + renderNode(node.g19inner) + '))'
 
 			:null -> 'nil'
 			:empty -> 'nil'
