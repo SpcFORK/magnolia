@@ -2624,3 +2624,66 @@ All 10 checksums match the interpreter oracle. `go test ./...` passes;
 The proposed SoA port is deliberately NOT included: uniform-shape proof,
 mutations, aliases/escapes and boxed boundaries need their own wave and
 negative tests. Remaining principal gaps are still lru and records.
+
+### 19.32 — wave C18: pure record producer/fold deforestation
+
+Eliminate temporary records rather than changing their general representation.
+A direct `fold(build(depth))` composition can compile into one recursive Go
+integer helper when BOTH functions have a closed, proven shape:
+
+- Producer: one parameter; `if depth = 0 { true -> ?, _ -> {...} }`.
+  The object has 1–8 distinct static keys, and every field is exactly the
+  same producer called with `depth - 1`. No other expressions, captures,
+  effects, arbitrary calls or rest parameters are admitted.
+- Consumer: one parameter; match the tree against null and a final catch-all.
+  Null returns an integer literal. The other arm is a closed integer
+  expression made of literals, +/−/*, and recursive calls on known fields.
+  Bare tree uses, missing fields, mutations and arbitrary calls reject.
+- Whole-module lexical scan requires exactly one definition of each function
+  and rejects assignments/destructuring, parameter/rest-parameter shadows,
+  nested redefinitions, and direct eval/exec sites that could invalidate
+  name resolution. Generated helper names must also be unbound throughout
+  the module. This is deliberately conservative, not a general effect system.
+- Only direct compositions with one effect-free argument expression are
+  rewritten. Standalone constructors and escaped/mutated records keep the
+  original boxed representation. The wrapper takes the original function
+  values and argument as parameters, avoiding capture/name collisions and
+  evaluating them once in the original order. It guards initialized function
+  values and Go-int depths in [0,20]; all other values use the original
+  boxed calls. The depth bound limits admission, not the language's inputs.
+
+`g18Pass` runs on the selected entry body after MIR/typed companion analysis,
+so its private :g18Fold nodes do not affect MIR proofs. The import liveness
+walker explicitly preserves their function and argument references. The
+helper follows the consumer's arithmetic/recursive-call order; no memoization,
+recurrence solving, workload-name checks or precomputed answers are involved.
+`MGO_NO_DEFOREST=1` disables the pass for differential runs.
+
+**Verification:** `codegen_go_deforest_test.go` has 25 fixtures, comparing
+bytecode and tree-walker output, checking admission/rejection in emitted Go,
+and executing the generated Go. Positive cases also run with the pass disabled
+(and assert no helper was emitted). Cases cover renamed/weighted/three-field
+folds, zero bases/depth, escaped-and-mutated trees, depth-21 fallback, generated
+local/helper name collisions, rebindings, closure mutations, parameter and
+destructuring shadows, nested definitions, side effects, field/step mismatches,
+extra args and captured values. Duplicate-key rejection is emission-only:
+the pre-existing backend still emits an invalid duplicate-key Go map literal.
+An emitted-helper test verifies the result AND zero allocations per call.
+The full Go suite passes; the final 66-file --go build-stage sweep retains
+the exact 13 pre-existing failures.
+
+**Measurement:** full M5 min-of-3 is 10/10 oracle-clean, records **6801 us**
+(C17 ledger 209717 us; C in this run 122593 us). Host timing drift affected
+other workloads, so historical ledger deltas are not treated as controlled
+comparisons. A separate C17 binary was rebuilt from f9a3732 and alternated
+with C18 over five runs each on the same host: records minimum **242822 ->
+6610 us (36.7x, -97.3%)**, medians **256288 -> 7011 us**. Both print
+`records=30005`. The final records emission is byte-identical to the measured
+C18 A/B binary's source. Eight other workloads emit byte-identical Go to C17;
+stride differs only in top-level companion/global declaration order (existing
+map iteration nondeterminism), with no new helper. Only records admits fusion.
+
+The general SoA/storage project remains deferred. This wave removes the
+short-lived trees in immediate fold/build compositions; the long-lived tree
+and all externally observed objects stay boxed. Lru's mutable linked records
+remain the main Go-backend gap and need a different proof/storage strategy.

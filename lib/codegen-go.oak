@@ -2723,6 +2723,261 @@ fn renderTypedCompanion(rec) {
 // renderGoBundle -- main entry point called by the build system
 // ---------------------------------------------------------------------------
 
+// C18: deforestation of a closed, pure record producer/fold composition.
+// This is intentionally not a general record representation change. Only
+// direct fold(build(depth)) sites are rewritten; escaped trees stay boxed.
+fn g18Un(n) if n.type = :block & len(n.exprs) = 1 {
+	true -> g18Un(n.exprs.(0))
+	_ -> n
+}
+fn g18Call(n, name) n.type = :fnCall & n.function.type = :identifier & n.function.val = name & len(n.args) = 1 & (n.restArg = ? | n.restArg = '')
+fn g18Key(n) if n.type {
+	:identifier, :string -> n.val
+	_ -> ?
+}
+fn g18Fields(es, name, param, seen, i) if i < len(es) {
+	true -> {
+		k := g18Key(es.(i).key)
+		v := g18Un(es.(i).val)
+		if k = ? | seen.(k) != ? {
+			true -> false
+			_ -> if g18Call(v, name) {
+				true -> {
+					a := g18Un(v.args.(0))
+					if a.type = :binary & a.op = :minus & a.left.type = :identifier & a.left.val = param & a.right.type = :int & a.right.val = 1 {
+						true -> {
+							seen.(k) <- true
+							g18Fields(es, name, param, seen, i + 1)
+						}
+						_ -> false
+					}
+				}
+				_ -> false
+			}
+		}
+	}
+	_ -> true
+}
+fn g18Builder(n) if n.type = :function & n.name != '' & len(n.args) = 1 & (n.restArg = '' | n.restArg = ?) {
+	true -> {
+		b := g18Un(n.body)
+		if b.type = :ifExpr & len(b.branches) = 2 {
+			true -> {
+				c := g18Un(b.cond)
+				x := b.branches.(0)
+				y := b.branches.(1)
+				obj := g18Un(y.body)
+				if c.type = :binary & c.op = :eq & c.left.type = :identifier & c.left.val = n.args.(0) & c.right.type = :int & c.right.val = 0 & x.target.type = :bool & x.target.val = true & g18Un(x.body).type = :null & y.target.type = :empty & obj.type = :object {
+					true -> {
+						ks := {}
+						if len(obj.entries) > 0 & len(obj.entries) <= 8 & g18Fields(obj.entries, n.name, n.args.(0), ks, 0) {
+							true -> {name: n.name, fields: ks}
+							_ -> ?
+						}
+					}
+					_ -> ?
+				}
+			}
+			_ -> ?
+		}
+	}
+	_ -> ?
+}
+// Returns Go text only for closed integer expressions over recursive field
+// folds; there are no globals, arbitrary calls, mutations or bare tree uses.
+fn g18Expr(n, name, param, fields, helper) {
+	n <- g18Un(n)
+	if n.type {
+		:int -> 'int(' + string(n.val) + ')'
+		:binary -> if n.op = :plus | n.op = :minus | n.op = :times {
+			true -> {
+				l := g18Expr(n.left, name, param, fields, helper)
+				r := g18Expr(n.right, name, param, fields, helper)
+				if l != ? & r != ? {
+					true -> '(' + l + if n.op { :plus -> ' + ', :minus -> ' - ', _ -> ' * ' } + r + ')'
+					_ -> ?
+				}
+			}
+			_ -> ?
+		}
+		:fnCall -> if g18Call(n, name) {
+			true -> {
+				a := g18Un(n.args.(0))
+				if a.type = :propertyAccess & a.left.type = :identifier & a.left.val = param & a.right.type = :identifier {
+					true -> if fields.(a.right.val) {
+						true -> helper + '(depth - 1)'
+						_ -> ?
+					}
+					_ -> ?
+				}
+			}
+			_ -> ?
+		}
+		_ -> ?
+	}
+}
+fn g18Folder(n, fields, helper) if n.type = :function & n.name != '' & len(n.args) = 1 & (n.restArg = '' | n.restArg = ?) {
+	true -> {
+		b := g18Un(n.body)
+		if b.type = :ifExpr & len(b.branches) = 2 & b.cond.type = :identifier & b.cond.val = n.args.(0) {
+			true -> {
+				x := b.branches.(0)
+				y := b.branches.(1)
+				base := g18Un(x.body)
+				if x.target.type = :null & base.type = :int & y.target.type = :empty {
+					true -> {
+						text := g18Expr(y.body, n.name, n.args.(0), fields, helper)
+						if text {
+							? -> ?
+							_ -> 'func ' + helper + '(depth int) int {\nif depth == 0 { return int(' + string(base.val) + ') }; return ' + text + '\n}\n'
+						}
+					}
+					_ -> ?
+				}
+			}
+			_ -> ?
+		}
+	}
+	_ -> ?
+}
+
+// Shared walker includes assignment LHSs, branch targets, object values,
+// rest args and nested functions. Keys are syntax, not lexical bindings.
+fn g18BrKids(bs, out, i) if i < len(bs) {
+	true -> {
+		out << bs.(i).target
+		out << bs.(i).body
+		g18BrKids(bs, out, i + 1)
+	}
+	_ -> out
+}
+fn g18ObjKids(es, out, i) if i < len(es) {
+	true -> {
+		out << es.(i).val
+		g18ObjKids(es, out, i + 1)
+	}
+	_ -> out
+}
+fn g18Kids(n) if n.type {
+	:block -> n.exprs
+	:function -> [n.body]
+	:assignment, :binary, :propertyAccess -> [n.left, n.right]
+	:unary -> [n.right]
+	:ifExpr -> g18BrKids(n.branches, [n.cond], 0)
+	:object -> g18ObjKids(n.entries, [], 0)
+	:list -> n.elems
+	:fnCall -> append([n.function, n.restArg], n.args)
+	_ -> []
+}
+fn g18Params(as, name, i) if i < len(as) {
+	true -> as.(i) = name | g18Params(as, name, i + 1)
+	_ -> false
+}
+fn g18Stable(n, name, st) if n {
+	?, '' -> ?
+	_ -> {
+		if n.type {
+			:function -> {
+				if n.name = name -> st.defs <- st.defs + 1
+				if n.restArg = name | g18Params(n.args, name, 0) -> st.bad <- true
+			}
+			:assignment -> if g12HasBare(n.left, name) -> st.bad <- true
+			:fnCall -> if n.function.type = :identifier & (n.function.val = 'eval' | n.function.val = 'exec') -> st.bad <- true
+			_ -> ?
+		}
+		g18StableList(g18Kids(n), name, st, 0)
+	}
+}
+fn g18StableList(es, name, st, i) if i < len(es) {
+	true -> {
+		g18Stable(es.(i), name, st)
+		g18StableList(es, name, st, i + 1)
+	}
+	_ -> ?
+}
+fn g18IsStable(es, name) {
+	st := {defs: 0, bad: false}
+	g18StableList(es, name, st, 0)
+	st.defs = 1 & !st.bad
+}
+// Generated top-level helper names must not be shadowed in any lexical
+// scope containing a rewritten call (conservatively check the whole module).
+fn g18NameFree(es, name) {
+	st := {defs: 0, bad: false}
+	g18StableList(es, name, st, 0)
+	st.defs = 0 & !st.bad
+}
+// Only effect-free argument expressions: fallback evaluates them once too.
+fn g18Arg(n) {
+	n <- g18Un(n)
+	if n.type {
+		:int, :identifier -> true
+		:binary -> (n.op = :plus | n.op = :minus | n.op = :times) & g18Arg(n.left) & g18Arg(n.right)
+		_ -> false
+	}
+}
+fn g18Rewrite(n, build, fold, helper, st) if n {
+	? -> ?
+	_ -> {
+		if g18Call(n, fold) {
+			true -> {
+				inner := g18Un(n.args.(0))
+				if g18Call(inner, build) {
+					true -> if g18Arg(inner.args.(0)) {
+						true -> {
+							n.type <- :g18Fold
+							n.g18arg <- inner.args.(0)
+							n.g18build <- build
+							n.g18fold <- fold
+							n.g18helper <- helper
+							st.n <- st.n + 1
+						}
+						_ -> ?
+					}
+					_ -> ?
+				}
+			}
+			_ -> ?
+		}
+		g18RewriteList(g18Kids(n), build, fold, helper, st, 0)
+	}
+}
+fn g18RewriteList(es, build, fold, helper, st, i) if i < len(es) {
+	true -> {
+		g18Rewrite(es.(i), build, fold, helper, st)
+		g18RewriteList(es, build, fold, helper, st, i + 1)
+	}
+	_ -> ?
+}
+fn g18Pairs(es, b, i, j, out) if j < len(es) {
+	true -> {
+		helper := '__mg_deforest_' + string(i) + '_' + string(j)
+		f := es.(j)
+		text := g18Folder(f, b.fields, helper)
+		if text != ? & g18IsStable(es, f.name) & g18NameFree(es, helper) {
+			true -> {
+				st := {n: 0}
+				g18RewriteList(es, b.name, f.name, helper, st, 0)
+				if st.n > 0 -> out << text
+			}
+			_ -> ?
+		}
+		g18Pairs(es, b, i, j + 1, out)
+	}
+	_ -> ?
+}
+fn g18Pass(es, i, out) if i < len(es) {
+	true -> {
+		b := g18Builder(es.(i))
+		if b {
+			? -> ?
+			_ -> if g18IsStable(es, b.name) -> g18Pairs(es, b, i, 0, out)
+		}
+		g18Pass(es, i + 1, out)
+	}
+	_ -> out |> join('\n')
+}
+
 // wave C15/C16 shared proof context — module-level so nested renderer
 // fns never capture renderGoBundle locals (host-VM capture drops deep
 // reads of shifted local slots)
@@ -2977,6 +3232,11 @@ fn renderGoBundle(bundleNode) {
 		true -> output <- output + companion(0, keys(mgTypedRecs), '')
 		_ -> ?
 	}
+	// C18 runs after MIR/typed proof so its private nodes do not enter MIR.
+	if env().('MGO_NO_DEFOREST') = ? {
+		true -> output <- output + g18Pass(mgET12, 0, [])
+		_ -> ?
+	}
 	// wave C13: native slice mirrors for proven list globals
 	fn mdecl(i, ks, acc) if i < len(ks) {
 		true -> {
@@ -3027,6 +3287,11 @@ fn renderGoBundle(bundleNode) {
 			:assignment -> {
 				scanIdents(n2.left, acc)
 				scanIdents(n2.right, acc)
+			}
+			:g18Fold -> {
+				acc << n2.g18build
+				acc << n2.g18fold
+				scanIdents(n2.g18arg, acc)
 			}
 			:fnCall -> {
 				scanIdents(n2.function, acc)
@@ -3501,6 +3766,8 @@ fn renderGoBundle(bundleNode) {
 	fn renderNode(node) if node {
 		? -> 'nil'
 		_ -> if node.type {
+
+			:g18Fold -> 'func(g18f, g18b, g18v OakValue) OakValue { if g18d, ok := g18v.(int); ok && g18d >= 0 && g18d <= 20 { if g18bf, ok := g18b.(OakFn); ok && g18bf != nil { if g18ff, ok := g18f.(OakFn); ok && g18ff != nil { return ' + node.g18helper + '(g18d) } } }; return g18f.(OakFn)(g18b.(OakFn)(g18v)) }(' + goIdent(node.g18fold) + ', ' + goIdent(node.g18build) + ', ' + renderNode(node.g18arg) + ')'
 
 			:null -> 'nil'
 			:empty -> 'nil'
