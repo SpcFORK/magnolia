@@ -1,5 +1,5 @@
 // stride_jit: runtime-parameterized stride/divisor/threshold kernel; params derive
-// from loaded data, so -O3 cannot fold them (static AOT's weak spot, plan §5.5). REPS=200
+// from loaded data, so -O3 cannot fold them (static AOT's weak spot, plan §5.5). REPS=50
 #include <cstdio>
 static long long kernel(long long x, long long s, long long d, long long t) {
     return ((x * d + ((x >> s) & 1) * t) & 65535) % 251;

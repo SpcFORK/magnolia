@@ -43,6 +43,8 @@ type builtinFn func([]Value) (Value, *runtimeError)
 type BuiltinFnValue struct {
 	name string
 	fn   builtinFn
+	// These host primitives inspect values without invoking nested callbacks.
+	shallowArgs bool
 }
 
 func (v BuiltinFnValue) String() string {
@@ -66,23 +68,29 @@ func (c *Context) LoadFunc(name string, fn builtinFn) {
 	})
 }
 
+// loadShallowFunc is restricted to builtins that never call nested closures.
+// User-registered LoadFunc values retain full recursive VM interop by default.
+func (c *Context) loadShallowFunc(name string, fn builtinFn) {
+	c.scope.put(name, BuiltinFnValue{name: name, fn: fn, shallowArgs: true})
+}
+
 func (c *Context) LoadBuiltins() {
 	// global initializations
 	rand.Seed(time.Now().UnixNano())
 
 	// core language and reflection
 	c.LoadFunc("import", c.oakImport)
-	c.LoadFunc("int", c.oakInt)
-	c.LoadFunc("float", c.oakFloat)
+	c.loadShallowFunc("int", c.oakInt)
+	c.loadShallowFunc("float", c.oakFloat)
 	c.LoadFunc("atom", c.oakAtom)
-	c.LoadFunc("string", c.oakString)
-	c.LoadFunc("codepoint", c.oakCodepoint)
-	c.LoadFunc("char", c.oakChar)
-	c.LoadFunc("type", c.oakType)
+	c.loadShallowFunc("string", c.oakString)
+	c.loadShallowFunc("codepoint", c.oakCodepoint)
+	c.loadShallowFunc("char", c.oakChar)
+	c.loadShallowFunc("type", c.oakType)
 	c.LoadFunc("name", c.oakName)
 	c.LoadFunc("csof", c.oakClassMatch)
-	c.LoadFunc("len", c.oakLen)
-	c.LoadFunc("keys", c.oakKeys)
+	c.loadShallowFunc("len", c.oakLen)
+	c.loadShallowFunc("keys", c.oakKeys)
 	c.LoadFunc("___stdlibs", c.oakStdlibs)
 
 	// os interfaces
@@ -119,7 +127,7 @@ func (c *Context) LoadBuiltins() {
 
 	// i/o interfaces
 	c.LoadFunc("input", c.callbackify(c.oakInput))
-	c.LoadFunc("print", c.oakPrint)
+	c.loadShallowFunc("print", c.oakPrint)
 	c.LoadFunc("ls", c.callbackify(c.oakLs))
 	c.LoadFunc("rm", c.callbackify(c.oakRm))
 	c.LoadFunc("mkdir", c.callbackify(c.oakMkdir))

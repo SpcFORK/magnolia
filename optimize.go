@@ -414,37 +414,21 @@ func foldFnCall(n fnCallNode) astNode {
 		n.restArg = foldConstants(n.restArg)
 	}
 
-	// Builtin constant folding: if calling a known pure builtin with
-	// constant arguments, evaluate at compile time.
-	if ident, ok := n.fn.(identifierNode); ok && n.restArg == nil {
-		if len(n.args) == 1 {
-			arg := n.args[0]
-			switch ident.payload {
-			case "len":
-				return foldBuiltinLen(n, arg)
-			case "type":
-				return foldBuiltinType(n, arg)
-			case "int":
-				return foldBuiltinInt(n, arg)
-			case "float":
-				return foldBuiltinFloat(n, arg)
-			case "string":
-				return foldBuiltinString(n, arg)
-			case "codepoint":
-				return foldBuiltinCodepoint(n, arg)
-			case "char":
-				return foldBuiltinChar(n, arg)
-			}
-		}
-		if len(n.args) == 2 {
-			switch ident.payload {
-			case "pow":
-				return foldBuiltinPow(n, n.args[0], n.args[1])
-			}
-		}
-	}
+	// A builtin-looking identifier may be a parameter, a local, a captured
+	// binding, or rebound between Eval calls. Without binding-identity proof,
+	// folding the call silently bypasses lexical shadowing. Keep the call.
 
 	return n
+}
+
+// Folding container access must not discard evaluation of sibling elements.
+func constantElements(nodes []astNode) bool {
+	for _, n := range nodes {
+		if !isConstant(n) {
+			return false
+		}
+	}
+	return true
 }
 
 func foldPropertyAccess(n propertyAccessNode) astNode {
@@ -452,7 +436,7 @@ func foldPropertyAccess(n propertyAccessNode) astNode {
 	n.right = foldConstants(n.right)
 
 	// Constant list index: [1, 2, 3].0 → 1
-	if list, ok := n.left.(listNode); ok {
+	if list, ok := n.left.(listNode); ok && constantElements(list.elems) {
 		if idx, ok := n.right.(intNode); ok {
 			if idx.payload >= 0 && int(idx.payload) < len(list.elems) {
 				elem := list.elems[idx.payload]
@@ -476,12 +460,25 @@ func foldPropertyAccess(n propertyAccessNode) astNode {
 	if obj, ok := n.left.(objectNode); ok {
 		if keyIdent, ok := n.right.(identifierNode); ok {
 			for _, entry := range obj.entries {
+				if !isConstant(entry.val) {
+					return n
+				}
+				switch entry.key.(type) {
+				case identifierNode, stringNode, intNode:
+				default:
+					return n
+				}
+			}
+			for i := len(obj.entries) - 1; i >= 0; i-- {
+				entry := obj.entries[i]
 				var keyStr string
 				switch k := entry.key.(type) {
 				case identifierNode:
 					keyStr = k.payload
 				case stringNode:
 					keyStr = string(k.payload)
+				case intNode:
+					keyStr = strconv.FormatInt(k.payload, 10)
 				default:
 					continue
 				}
@@ -791,7 +788,8 @@ func simplifyUnary(n unaryNode) astNode {
 	return n
 }
 
-// --- Builtin constant folding ---
+// Builtin-folding helpers are retained for a future binding-proven pass.
+// foldFnCall must not dispatch to them based on identifier spelling alone.
 
 func foldBuiltinLen(n fnCallNode, arg astNode) astNode {
 	switch a := arg.(type) {

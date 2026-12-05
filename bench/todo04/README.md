@@ -91,3 +91,18 @@ Readings (per plan §2.2):
   in the CSV, excluded from the oracle set).
 - Full re-run results (7 workloads, min-of-3): `results.csv`; analysis and
   the `--c` target gap list live in plan §11.3.1.
+
+## Closeout verification update
+
+- `run_m5.py` now checks fixed independent oracles on **every repetition** and
+  native process exit statuses. A failed backend cannot count as an oracle or
+  performance-gate pass. Filtered runs require `--output` to protect the ledger.
+- `run_cpp_closeout.py --runs 3` always builds fresh C++ binaries outside the
+  checkout and records **complete-process** wall times, without REPS-header
+  normalization. It does not time stale committed binaries.
+- `results_cpp_closeout.csv` and `../../docs/closeout-performance.md` contain the
+  fresh comparison. Goose/Rust remain unmeasured, not parity results.
+- Historical `run_bench.py` output needs caution: its cached binaries are not
+  guaranteed fresh, Oak headers are incomplete, and particles/stride C++ and
+  Goose headers previously overstated repetitions (200 instead of 10/50).
+  Those comments are corrected; old normalized tables are historical only.

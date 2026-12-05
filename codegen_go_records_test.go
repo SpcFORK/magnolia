@@ -50,7 +50,7 @@ func TestGoCodegenRecordStorage(t *testing.T) {
 		{"nonrecord-push", base + `rows << 4; print(string(rows.(1))); print(string(rows.(0).a))`, true},
 		{"effectful-write", base + `fn value() { rows <- []; rows << { a: 8, b: 9 }; 10 }; rows.(0).a <- value(); print(string(rows.(0).a))`, false},
 		{"effectful-index", base + `fn index() { rows <- []; rows << { a: 8, b: 9 }; 0 }; print(string(rows.(index()).a)); print(string(rows.(0).a))`, false},
-		{"effectful-push", base + `fn value() { rows <- []; rows << { a: 8, b: 9 }; { a: 4, b: 5 } }; rows << value(); print(string(len(rows)) + ':' + string(rows.(0).a) + ':' + string(rows.(1).a))`, false},
+		{"effectful-push", base + `fn value() { rows <- []; rows << { a: 8, b: 9 }; { a: 4, b: 5 } }; alias := rows; rows << value(); print(string(len(rows)) + ':' + string(len(alias)) + ':' + string(rows.(0).a) + ':' + string(alias.(1).a))`, false},
 		{"effectful-field", base + `fn value() { print('field'); 3 }; rows << { a: value(), b: 4 }; print(string(rows.(1).a))`, false},
 		{"tail-push", base + `fn add() rows << { a: 3, b: 4 }; alias := add(); rows.(1).a <- 8; print(string(alias.(1).a) + ':' + string(len(rows)))`, true},
 		{"two-stores", `left := []; right := []; left << { x: 1 }; right << { y: 2 }; left.(0).x <- right.(0).y + 3; print(string(left.(0).x) + ':' + string(right.(0).y))`, true},
@@ -73,15 +73,15 @@ func TestGoCodegenRecordStorage(t *testing.T) {
 			if err := os.WriteFile(entry, []byte(strings.ReplaceAll(tt.source, ";", "\n")), 0600); err != nil {
 				t.Fatal(err)
 			}
-			// These forms already disagree across execution engines. Verify
-			// conservative pass rejection, without claiming to fix that issue.
-			emissionOnly := tt.name == "effectful-write" || tt.name == "effectful-index" || tt.name == "effectful-push" || tt.name == "nested-local-shadow" || tt.name == "builtin-shadow"
-			want := ""
-			if !emissionOnly {
-				want = run(t, nil, bin, "-b", entry)
-				if tree := run(t, nil, bin, "-n", entry); tree != want {
-					t.Fatalf("tree-walker output %q, bytecode output %q", tree, want)
-				}
+			// Reentrant append remains a known cross-engine disagreement.
+			// All other conservative rejections also execute differentially.
+			emissionOnly := tt.name == "effectful-push"
+			want := run(t, nil, bin, "-b", entry)
+			if tree := run(t, nil, bin, "-n", entry); tree != want {
+				t.Fatalf("tree-walker output %q, bytecode output %q", tree, want)
+			}
+			if emissionOnly && want != "1:2:8:4" {
+				t.Fatalf("reentrant push interpreter oracle %q, want 1:2:8:4", want)
 			}
 			run(t, nil, bin, "build", "--entry", entry, "--output", bundle, "--go")
 			src, err := os.ReadFile(bundle)

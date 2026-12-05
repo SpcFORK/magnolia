@@ -1,5 +1,5 @@
 // particles_soa: homogeneous struct list update (goose port of
-// cpp/particles_soa.cpp; struct array inline in one block). REPS=200
+// cpp/particles_soa.cpp; struct array inline in one block). REPS=10
 struct Particle { x: f64, y: f64, z: f64, vx: f64, vy: f64, vz: f64 }
 
 fn main() {

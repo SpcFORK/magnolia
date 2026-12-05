@@ -1024,7 +1024,7 @@ func (co *compiler) compileNodeTail(node astNode, isTail bool) {
 					// TODO-28d wave 3b: `local + expr` accumulator (the tail-loop
 					// `acc + (...)` update) — compile the right side, then fuse the
 					// LOAD_LOCAL left operand into the ADD: 2 dispatches → 1.
-					if n.op == plus {
+					if n.op == plus && bytecodePureExpr(n.right) {
 						co.compileNode(n.right)
 						co.emitOp(opAddLocalTOS)
 						co.emitU16(slot)
@@ -1192,6 +1192,21 @@ func (co *compiler) compileNodeTail(node astNode, isTail bool) {
 	}
 }
 
+// bytecodePureExpr permits delayed local loads only across effect-free expressions.
+func bytecodePureExpr(node astNode) bool {
+	switch n := node.(type) {
+	case intNode, floatNode, stringNode, boolNode, atomNode, nullNode, identifierNode:
+		return true
+	case unaryNode:
+		return bytecodePureExpr(n.right)
+	case binaryNode:
+		return n.op != pushArrow && bytecodePureExpr(n.left) && bytecodePureExpr(n.right)
+	case blockNode:
+		return len(n.exprs) == 1 && bytecodePureExpr(n.exprs[0])
+	}
+	return false
+}
+
 // compileAssignment handles := and <- for identifiers, property access, and
 // destructuring. stmt marks a statement-position assignment (TODO-28b): the
 // assigned value is discarded by the block loop, so identifier/property
@@ -1202,6 +1217,11 @@ func (co *compiler) compileAssignment(n assignmentNode, stmt bool) {
 		co.compileNode(n.right)
 		// Check if the target is a local or an upvalue
 		localIdx := co.resolveLocal(left.payload)
+		if n.isLocal {
+			// := always binds in this function, even when an outer name exists.
+			localIdx = co.declareLocal(left.payload)
+			co.markMutated(left.payload)
+		}
 		if localIdx >= 0 {
 			if len(co.parentLocals) == 0 {
 				// top-level store: the name may hold a fn closure
@@ -1268,11 +1288,18 @@ func (co *compiler) compileAssignment(n assignmentNode, stmt bool) {
 				}
 			}
 		}
+		// Oak evaluates the RHS before resolving the target and computed key.
+		// Keep it in a compiler-private slot across arbitrary reentrant calls.
+		co.compileNode(n.right)
+		valueSlot := len(co.locals)
+		co.locals = append(co.locals, "")
+		co.emitOp(opStoreLocal)
+		co.emitU16(valueSlot)
 		co.compileNode(left.left)
 		if ident, ok := left.right.(identifierNode); ok {
-			// Inline cache (M1 TODO-11): constant key fused into the op.
 			idx := co.addString(ident.payload)
-			co.compileNode(n.right)
+			co.emitOp(opLoadLocal)
+			co.emitU16(valueSlot)
 			if stmt {
 				co.emitOp(opSetPropConstStmt)
 			} else {
@@ -1281,7 +1308,8 @@ func (co *compiler) compileAssignment(n assignmentNode, stmt bool) {
 			co.emitU16(idx)
 		} else {
 			co.compileNode(left.right)
-			co.compileNode(n.right)
+			co.emitOp(opLoadLocal)
+			co.emitU16(valueSlot)
 			if stmt {
 				co.emitOp(opSetPropStmt)
 			} else {
@@ -1809,6 +1837,9 @@ func (co *compiler) compileEqLocalImmTrue(n ifExprNode, slot int, imm int64, isT
 // compileFunction compiles a fn definition (registers the template, emits
 // CLOSURE, and binds the name in the outer scope when named).
 func (co *compiler) compileFunction(n *fnNode) {
+	if resolveBuiltinIndex(n.name) >= 0 {
+		co.markMutated(n.name)
+	}
 	fnIdx := co.emitFunctionBody(n)
 
 	// Emit CLOSURE in outer code
@@ -2036,25 +2067,11 @@ func (co *compiler) compileFnCallTail(n fnCallNode, isTail bool) {
 		}
 	}
 
-	// Check for built-in function calls
-	if ident, ok := n.fn.(identifierNode); ok {
-		if bi := resolveBuiltinIndex(ident.payload); bi >= 0 {
-			for _, arg := range n.args {
-				co.compileNode(arg)
-			}
-			if n.restArg != nil {
-				co.compileNode(n.restArg)
-			}
-			co.emitOp(opBuiltin)
-			co.emitU16(bi)
-			arity := len(n.args)
-			if n.restArg != nil {
-				arity++
-			}
-			co.emit(byte(arity & 0xFF))
-			return
-		}
-	}
+	// Builtin-looking names use ordinary callee resolution. Even an unbound
+	// name in this chunk can refer to a binding installed by an earlier Eval,
+	// and the callee must be captured BEFORE effectful arguments are evaluated.
+	// Keep opBuiltin execution for existing chunks, but do not emit an
+	// unguarded spelling-based specialization here.
 
 	// TODO-28d: self-recursive call fusion. The callee name is the function
 	// being compiled (pre-declared in the enclosing scope, so it can only
@@ -2916,8 +2933,10 @@ func (vm *VM) genericCall(callee Value, args []Value) (Value, *runtimeError) {
 		}
 		return vm.ctx.evalFnCall(callee, false, args)
 	case BuiltinFnValue:
-		for i, a := range args {
-			args[i] = vm.interopValue(a)
+		if !fn.shallowArgs {
+			for i, a := range args {
+				args[i] = vm.interopValue(a)
+			}
 		}
 		return fn.fn(args)
 	default:
@@ -3094,19 +3113,39 @@ func (vm *VM) callClosure(cv *closureVal, args []Value) (Value, *runtimeError) {
 // closureVal gets its call field populated so evalFnCall can invoke it.
 // Objects/lists are walked in-place (not copied) to find nested closureVals.
 func (vm *VM) interopValue(v Value) Value {
+	switch v.(type) {
+	case ObjectValue, *ListValue:
+		vm.interopWalk(v, make(map[interface{}]bool))
+	case *closureVal:
+		vm.ensureClosureCallable(v.(*closureVal))
+	}
+	return v
+}
+
+// Containers can contain themselves (including object/list mutual cycles).
+// Track identity, not structural equality, while discovering closures.
+func (vm *VM) interopWalk(v Value, seen map[interface{}]bool) {
 	switch val := v.(type) {
 	case *closureVal:
 		vm.ensureClosureCallable(val)
 	case ObjectValue:
+		key := ifaceDataPtr(val)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
 		for _, item := range val {
-			vm.interopValue(item)
+			vm.interopWalk(item, seen)
 		}
 	case *ListValue:
+		if seen[val] {
+			return
+		}
+		seen[val] = true
 		for _, item := range *val {
-			vm.interopValue(item)
+			vm.interopWalk(item, seen)
 		}
 	}
-	return v
 }
 
 // ensureClosureCallable populates the call field on a closureVal so that
@@ -3977,7 +4016,10 @@ func (vm *VM) run() (Value, *runtimeError) {
 				default:
 					keyStr = key.String()
 				}
-				obj[keyStr] = val
+				// Pairs are popped in reverse source order: keep the last write.
+				if _, exists := obj[keyStr]; !exists {
+					obj[keyStr] = val
+				}
 			}
 			vm.push(obj)
 
@@ -4434,8 +4476,10 @@ func (vm *VM) run() (Value, *runtimeError) {
 				vm.pc = ft.offset
 
 			case BuiltinFnValue:
-				for i, a := range args {
-					args[i] = vm.interopValue(a)
+				if !fn.shallowArgs {
+					for i, a := range args {
+						args[i] = vm.interopValue(a)
+					}
 				}
 				result, bErr := fn.fn(args)
 				if bErr != nil {
@@ -4919,8 +4963,10 @@ func (vm *VM) run() (Value, *runtimeError) {
 				vm.sp = argBase - 1 // pop callee + args
 				switch fn2 := callee.(type) {
 				case BuiltinFnValue:
-					for i, a := range args {
-						args[i] = vm.interopValue(a)
+					if !fn2.shallowArgs {
+						for i, a := range args {
+							args[i] = vm.interopValue(a)
+						}
 					}
 					result, bErr := fn2.fn(args)
 					if bErr != nil {
@@ -5136,8 +5182,10 @@ func (vm *VM) callClosureFn(fnIdx int, parentScope *vmScope, arity, calleeSlots 
 func (vm *VM) callGeneralValue(callee Value, args []Value) *runtimeError {
 	switch fn := callee.(type) {
 	case BuiltinFnValue:
-		for i, a := range args {
-			args[i] = vm.interopValue(a)
+		if !fn.shallowArgs {
+			for i, a := range args {
+				args[i] = vm.interopValue(a)
+			}
 		}
 		result, bErr := fn.fn(args)
 		if bErr != nil {

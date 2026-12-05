@@ -530,178 +530,41 @@ mode()
 	expectOptimizedResult(t, program, AtomValue("fast"))
 }
 
-// --- Builtin constant folding ---
-
-func TestFoldBuiltinLen(t *testing.T) {
-	// len('hello') → 5
-	node := optimizedFirstNode(t, "len('hello')")
-	if n, ok := node.(intNode); !ok {
-		t.Errorf("Expected intNode, got %T", node)
-	} else if n.payload != 5 {
-		t.Errorf("Expected 5, got %d", n.payload)
+// Builtin spelling alone is not proof of binding identity. Calls must remain
+// dynamic even when their arguments are constant (including across Eval calls).
+func TestBuiltinCallsRemainDynamic(t *testing.T) {
+	cases := []struct {
+		source string
+		want   Value
+	}{
+		{"len('hello')", IntValue(5)},
+		{"len('')", IntValue(0)},
+		{"len([1, 2, 3])", IntValue(3)},
+		{"type(42)", AtomValue("int")},
+		{"type(3.14)", AtomValue("float")},
+		{"type(true)", AtomValue("bool")},
+		{"type('hello')", AtomValue("string")},
+		{"type(:ok)", AtomValue("atom")},
+		{"type(?)", AtomValue("null")},
+		{"int(3.7)", IntValue(3)},
+		{"int('42')", IntValue(42)},
+		{"int(10)", IntValue(10)},
+		{"int('abc')", null},
+		{"float(5)", FloatValue(5)},
+		{"float('3.14')", FloatValue(3.14)},
+		{"string(42)", MakeString("42")},
+		{"string(3.14)", MakeString("3.14")},
+		{"string(true)", MakeString("true")},
+		{"string(:hello)", MakeString("hello")},
 	}
-}
-
-func TestFoldBuiltinLenEmptyString(t *testing.T) {
-	node := optimizedFirstNode(t, "len('')")
-	if n, ok := node.(intNode); !ok {
-		t.Errorf("Expected intNode, got %T", node)
-	} else if n.payload != 0 {
-		t.Errorf("Expected 0, got %d", n.payload)
-	}
-}
-
-func TestFoldBuiltinLenList(t *testing.T) {
-	node := optimizedFirstNode(t, "len([1, 2, 3])")
-	if n, ok := node.(intNode); !ok {
-		t.Errorf("Expected intNode, got %T", node)
-	} else if n.payload != 3 {
-		t.Errorf("Expected 3, got %d", n.payload)
-	}
-}
-
-func TestFoldBuiltinLenNonConstant(t *testing.T) {
-	// len(x) should NOT be folded
-	node := optimizedFirstNode(t, "len(x)")
-	if _, ok := node.(fnCallNode); !ok {
-		t.Errorf("Expected fnCallNode, got %T", node)
-	}
-}
-
-func TestFoldBuiltinType(t *testing.T) {
-	node := optimizedFirstNode(t, "type(42)")
-	if n, ok := node.(atomNode); !ok {
-		t.Errorf("Expected atomNode, got %T", node)
-	} else if n.payload != "int" {
-		t.Errorf("Expected :int, got :%s", n.payload)
-	}
-
-	node = optimizedFirstNode(t, "type(3.14)")
-	if n, ok := node.(atomNode); !ok {
-		t.Errorf("Expected atomNode, got %T", node)
-	} else if n.payload != "float" {
-		t.Errorf("Expected :float, got :%s", n.payload)
-	}
-
-	node = optimizedFirstNode(t, "type(true)")
-	if n, ok := node.(atomNode); !ok {
-		t.Errorf("Expected atomNode, got %T", node)
-	} else if n.payload != "bool" {
-		t.Errorf("Expected :bool, got :%s", n.payload)
-	}
-
-	node = optimizedFirstNode(t, "type('hello')")
-	if n, ok := node.(atomNode); !ok {
-		t.Errorf("Expected atomNode, got %T", node)
-	} else if n.payload != "string" {
-		t.Errorf("Expected :string, got :%s", n.payload)
-	}
-
-	node = optimizedFirstNode(t, "type(:ok)")
-	if n, ok := node.(atomNode); !ok {
-		t.Errorf("Expected atomNode, got %T", node)
-	} else if n.payload != "atom" {
-		t.Errorf("Expected :atom, got :%s", n.payload)
-	}
-
-	node = optimizedFirstNode(t, "type(?)")
-	if n, ok := node.(atomNode); !ok {
-		t.Errorf("Expected atomNode, got %T", node)
-	} else if n.payload != "null" {
-		t.Errorf("Expected :null, got :%s", n.payload)
-	}
-}
-
-func TestFoldBuiltinTypeNonConstant(t *testing.T) {
-	node := optimizedFirstNode(t, "type(x)")
-	if _, ok := node.(fnCallNode); !ok {
-		t.Errorf("Expected fnCallNode, got %T", node)
-	}
-}
-
-func TestFoldBuiltinInt(t *testing.T) {
-	// int(3.7) → 3
-	node := optimizedFirstNode(t, "int(3.7)")
-	if n, ok := node.(intNode); !ok {
-		t.Errorf("Expected intNode, got %T", node)
-	} else if n.payload != 3 {
-		t.Errorf("Expected 3, got %d", n.payload)
-	}
-
-	// int('42') → 42
-	node = optimizedFirstNode(t, "int('42')")
-	if n, ok := node.(intNode); !ok {
-		t.Errorf("Expected intNode, got %T", node)
-	} else if n.payload != 42 {
-		t.Errorf("Expected 42, got %d", n.payload)
-	}
-
-	// int(10) → 10 (identity)
-	node = optimizedFirstNode(t, "int(10)")
-	if n, ok := node.(intNode); !ok {
-		t.Errorf("Expected intNode, got %T", node)
-	} else if n.payload != 10 {
-		t.Errorf("Expected 10, got %d", n.payload)
-	}
-}
-
-func TestFoldBuiltinIntBadString(t *testing.T) {
-	// int('abc') should NOT be folded (returns ? at runtime)
-	node := optimizedFirstNode(t, "int('abc')")
-	if _, ok := node.(fnCallNode); !ok {
-		t.Errorf("Expected fnCallNode, got %T", node)
-	}
-}
-
-func TestFoldBuiltinFloat(t *testing.T) {
-	// float(5) → 5.0
-	node := optimizedFirstNode(t, "float(5)")
-	if n, ok := node.(floatNode); !ok {
-		t.Errorf("Expected floatNode, got %T", node)
-	} else if n.payload != 5.0 {
-		t.Errorf("Expected 5.0, got %f", n.payload)
-	}
-
-	// float('3.14') → 3.14
-	node = optimizedFirstNode(t, "float('3.14')")
-	if n, ok := node.(floatNode); !ok {
-		t.Errorf("Expected floatNode, got %T", node)
-	} else if n.payload != 3.14 {
-		t.Errorf("Expected 3.14, got %f", n.payload)
-	}
-}
-
-func TestFoldBuiltinString(t *testing.T) {
-	// string(42) → '42'
-	node := optimizedFirstNode(t, "string(42)")
-	if n, ok := node.(stringNode); !ok {
-		t.Errorf("Expected stringNode, got %T", node)
-	} else if string(n.payload) != "42" {
-		t.Errorf("Expected '42', got '%s'", string(n.payload))
-	}
-
-	// string(3.14) → '3.14'
-	node = optimizedFirstNode(t, "string(3.14)")
-	if n, ok := node.(stringNode); !ok {
-		t.Errorf("Expected stringNode, got %T", node)
-	} else if string(n.payload) != "3.14" {
-		t.Errorf("Expected '3.14', got '%s'", string(n.payload))
-	}
-
-	// string(true) → 'true'
-	node = optimizedFirstNode(t, "string(true)")
-	if n, ok := node.(stringNode); !ok {
-		t.Errorf("Expected stringNode, got %T", node)
-	} else if string(n.payload) != "true" {
-		t.Errorf("Expected 'true', got '%s'", string(n.payload))
-	}
-
-	// string(:hello) → 'hello'
-	node = optimizedFirstNode(t, "string(:hello)")
-	if n, ok := node.(stringNode); !ok {
-		t.Errorf("Expected stringNode, got %T", node)
-	} else if string(n.payload) != "hello" {
-		t.Errorf("Expected 'hello', got '%s'", string(n.payload))
+	for _, tc := range cases {
+		t.Run(tc.source, func(t *testing.T) {
+			node := optimizedFirstNode(t, tc.source)
+			if _, ok := node.(fnCallNode); !ok {
+				t.Fatalf("unresolved builtin call folded to %T", node)
+			}
+			expectOptimizedResult(t, tc.source, tc.want)
+		})
 	}
 }
 
@@ -796,13 +659,7 @@ func TestSingleBranchWildcardPreservedWhenImpure(t *testing.T) {
 // --- Composite optimization: folding chains ---
 
 func TestFoldChainedBuiltinsAndArithmetic(t *testing.T) {
-	// len('hi') + len('bye') → 2 + 3 → 5
-	node := optimizedFirstNode(t, "len('hi') + len('bye')")
-	if n, ok := node.(intNode); !ok {
-		t.Errorf("Expected intNode, got %T", node)
-	} else if n.payload != 5 {
-		t.Errorf("Expected 5, got %d", n.payload)
-	}
+	expectOptimizedResult(t, "len('hi') + len('bye')", IntValue(5))
 }
 
 func TestFoldTypeCheckInIf(t *testing.T) {
@@ -886,13 +743,7 @@ func TestFoldStringIndexEndToEnd(t *testing.T) {
 // --- Builtin codepoint/char folding ---
 
 func TestFoldBuiltinCodepoint(t *testing.T) {
-	// codepoint('A') → 65
-	node := optimizedFirstNode(t, "codepoint('A')")
-	if n, ok := node.(intNode); !ok {
-		t.Errorf("Expected intNode, got %T", node)
-	} else if n.payload != 65 {
-		t.Errorf("Expected 65, got %d", n.payload)
-	}
+	expectOptimizedResult(t, "codepoint('A')", IntValue(65))
 }
 
 func TestFoldBuiltinCodepointMultibyte(t *testing.T) {
@@ -904,23 +755,11 @@ func TestFoldBuiltinCodepointMultibyte(t *testing.T) {
 }
 
 func TestFoldBuiltinChar(t *testing.T) {
-	// char(65) → 'A'
-	node := optimizedFirstNode(t, "char(65)")
-	if n, ok := node.(stringNode); !ok {
-		t.Errorf("Expected stringNode, got %T", node)
-	} else if string(n.payload) != "A" {
-		t.Errorf("Expected 'A', got '%s'", string(n.payload))
-	}
+	expectOptimizedResult(t, "char(65)", MakeString("A"))
 }
 
 func TestFoldBuiltinCharClamped(t *testing.T) {
-	// char(-1) → char(0) → '\0'
-	node := optimizedFirstNode(t, "char(-1)")
-	if n, ok := node.(stringNode); !ok {
-		t.Errorf("Expected stringNode, got %T", node)
-	} else if len(n.payload) != 1 || n.payload[0] != 0 {
-		t.Errorf("Expected byte 0, got %v", n.payload)
-	}
+	expectOptimizedResult(t, "char(-1)", MakeString(string([]byte{0})))
 }
 
 func TestFoldCodepointCharRoundTrip(t *testing.T) {
@@ -1109,33 +948,15 @@ func TestObjectAccessEndToEnd(t *testing.T) {
 // --- Builtin pow folding ---
 
 func TestFoldBuiltinPowIntInt(t *testing.T) {
-	// pow(2, 10) → 1024
-	node := optimizedFirstNode(t, "pow(2, 10)")
-	if n, ok := node.(intNode); !ok {
-		t.Errorf("Expected intNode, got %T", node)
-	} else if n.payload != 1024 {
-		t.Errorf("Expected 1024, got %d", n.payload)
-	}
+	expectOptimizedResult(t, "pow(2, 10)", IntValue(1024))
 }
 
 func TestFoldBuiltinPowNegExp(t *testing.T) {
-	// pow(2, -1) → 0.5
-	node := optimizedFirstNode(t, "pow(2, -1)")
-	if n, ok := node.(floatNode); !ok {
-		t.Errorf("Expected floatNode, got %T", node)
-	} else if n.payload != 0.5 {
-		t.Errorf("Expected 0.5, got %f", n.payload)
-	}
+	expectOptimizedResult(t, "pow(2, -1)", FloatValue(0.5))
 }
 
 func TestFoldBuiltinPowFloatBase(t *testing.T) {
-	// pow(2.0, 3) → 8.0
-	node := optimizedFirstNode(t, "pow(2.0, 3)")
-	if n, ok := node.(floatNode); !ok {
-		t.Errorf("Expected floatNode, got %T", node)
-	} else if n.payload != 8.0 {
-		t.Errorf("Expected 8.0, got %f", n.payload)
-	}
+	expectOptimizedResult(t, "pow(2.0, 3)", FloatValue(8))
 }
 
 func TestFoldBuiltinPowEndToEnd(t *testing.T) {

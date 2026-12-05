@@ -2757,3 +2757,87 @@ Remaining costs: dynamic cache lookup, OakFn dispatch/recursive control,
 boxed integers/fields, slice growth and final export materialization.
 Typed field columns and broader mutable companion admission remain future
 work; this wave deliberately does not claim full SoA or native-int loops.
+
+### §19.34 C20 — correctness closeout and verification audit (partial backlog)
+
+C20 addresses correctness debt exposed by C19's deliberately rejected forms;
+this is **not** completion of the architectural plan or a claimed performance
+wave. The full remaining-work request is tracked in
+[`optimization-closeout.md`](optimization-closeout.md), with explicit open
+acceptance gates for append semantics, native compilation debt, typed mutable
+storage/companions, cross-language results and the VM target.
+
+Implemented:
+
+- VM local declarations no longer accidentally update an upvalue; lexical
+  builtin calls (including spreads and pre-existing Context bindings) are not
+  replaced by unguarded name-based builtin dispatch. The constant folder also
+  preserves unresolved builtin calls. The old bytecode opcode remains readable.
+- RHS-before-target/key assignment order and effectful local-add order are
+  preserved. Go also snapshots bases before effectful keys and rejects
+  shadow-sensitive package-scope constant substitution.
+- Duplicate object entries use last-write-wins in VM/optimizer/generated Go,
+  preserve all value effects and no longer produce duplicate Go map-literal
+  keys. Constant property folding preserves sibling effects.
+- Callback interop handles cyclic object/list graphs. Standard inspection and
+  scalar host builtins explicitly opt out of unnecessary recursive callback
+  preparation; user-loaded host functions retain full interop.
+- Go rendering handles tested placeholder parameters, computed destructuring
+  keys, bitwise-not, structural equality and exponent-form float literals;
+  the Oak tokenizer retains numeric-member separators (`rows.0.field`).
+
+Execution coverage: 25 targeted explicit-oracle conformance fixtures and one
+seeded bundle containing 32 reentrant-write cases run through tree, bytecode
+and generated Go. Four C19 engine exclusions now execute differentially;
+C18's duplicate-key rejection now compiles/runs as well. The remaining C19
+reentrant-push rejection checks a valid tree/VM oracle (`1:2:8:4`) but still
+excludes generated-Go execution because generic slice-header alias semantics
+remain unresolved. This limitation is not relabelled as a passing test.
+
+Verification tooling now audits **transpile, native compile and optional
+execution separately**, with stale-output removal, deadlines, per-stage logs,
+incremental JSON and failure exit status. The 66-file audit produced **62
+transpile successes, 2 failures and 2 GUI timeouts; 17 native compile successes
+and 45 native compile failures**. Nine of C19's original thirteen transpile
+failures now transpile; only `ast-ir` among those nine also compiles natively.
+The others still expose missing host APIs, class/declaration lowering and name
+conflicts. See [`go-codegen-stage-audit.md`](go-codegen-stage-audit.md).
+
+M5 verification now checks **independent fixed oracles on every repetition**,
+checks native exit statuses, rejects a missing/failed backend as an oracle pass,
+and cannot print an M5 gate pass for an incomplete row. Filtered runs require
+an explicit output path to protect the full ledger. Four Python verifier tests
+cover successful, intermittent-wrong-output and missing-backend cases.
+
+Correctness takes precedence over unsafe folding/specialization. Removing
+those optimizations can cost runtime; this batch claims no controlled speedup.
+The existing C19 timing is historical, not a measurement of the changed VM.
+
+Fresh C20 M5 (minimum of three, microseconds under the existing ledger's
+normalization; particles alone divides complete elapsed time by ten):
+
+| Workload | VM | C AOT | Go AOT |
+|---|---:|---:|---:|
+| fib | 106516 | 2191 | 6360 |
+| fib35 | 1881703 | 18821 | 55826 |
+| arith | 4737149 | 46039 | 56552 |
+| sieve | 1857992 | 26593 | 65885 |
+| records | 421089 | 106077 | 6845 |
+| pipe | 480780 | 4670 | 8184 |
+| computefuse | 306359 | 23002 | 40764 |
+| particles_soa | 23433 | 1612 | 13279 |
+| lru | 2915640 | 559133 | 1092740 |
+| stride_jit | 1220206 | 91080 | 12266 |
+
+All ten independent oracles pass on all three backends. **All ten VM M5
+performance gates remain gaps.** Compared with the old ledger some values
+improve and others regress; these are not controlled wave-level gains.
+
+A fresh ten-row C++ run also passes independent oracles (g++ 12.2.0, -O3,
+-march=native, three runs, all binaries rebuilt before timing). Complete-process
+measurements and normalization caveats are in
+[`closeout-performance.md`](closeout-performance.md). Goose and Rust remain
+unmeasured: no installed compiler binaries, and no Rust ports in this suite.
+Inspection also found overstated particles/stride REPS comments in the C++ and
+Goose ports (200 versus actual 10/50); those comments are corrected. Historical
+normalized comparisons must not be presented as refreshed parity evidence.

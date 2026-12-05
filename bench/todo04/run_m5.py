@@ -18,10 +18,8 @@ Env: MAGNOLIA_BIN, GO_CMD, GOROOT (defaults match the sandbox provisioning).
 import argparse
 import os
 import re
-import shutil
 import subprocess
 import sys
-import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -32,6 +30,15 @@ GOROOT = os.environ.get("GOROOT", "")
 
 WORKLOADS = ["fib", "fib35", "arith", "sieve", "records", "pipe",
              "computefuse", "particles_soa", "lru", "stride_jit"]
+
+# Independent, checked-in oracles: backend agreement alone is insufficient.
+EXPECTED = {
+    "fib": "fib=503283", "fib35": "fib35=9227465",
+    "arith": "arith=500000500042", "sieve": "sieve=9592",
+    "records": "records=30005", "pipe": "pipe=133346667",
+    "computefuse": "computefuse=50", "particles_soa": "particles=201088676",
+    "lru": "lru=14968", "stride_jit": "stride=125035100",
+}
 
 BUILD_TMP = "/tmp/m5_ledger"
 
@@ -61,7 +68,10 @@ def _checksum(out, kind, w):
     m = re.search(r"(\w+)=(-?\d+)", out)
     if not m:
         raise RuntimeError(f"{kind}/{w}: no checksum in {out!r}")
-    return m.group(0)
+    actual = m.group(0)
+    if actual != EXPECTED[w]:
+        raise RuntimeError(f"{kind}/{w}: checksum {actual!r}, expected {EXPECTED[w]!r}")
+    return actual
 
 
 def run_kind(w, kind):
@@ -77,7 +87,7 @@ def run_kind(w, kind):
         r = subprocess.run([MAGNOLIA, "-b", oak], capture_output=True, text=True)
         dt = (time.perf_counter() - t0) / reps_of(w)
         if r.returncode != 0:
-            raise RuntimeError(f"-b/{w} rc={r.returncode}: {r.stderr[:300]}")
+            raise RuntimeError(f"{kind}/{w} rc={r.returncode}: {r.stderr[:300]}")
         return _checksum(r.stdout, kind, w), dt
 
     if kind == "magnolia-c":
@@ -92,6 +102,8 @@ def run_kind(w, kind):
         t0 = time.perf_counter()
         r = subprocess.run([cbin], capture_output=True, text=True)
         dt = (time.perf_counter() - t0) / reps_of(w)
+        if r.returncode != 0:
+            raise RuntimeError(f"{kind}/{w} rc={r.returncode}: {r.stderr[:300]}")
         return _checksum(r.stdout, kind, w), dt
 
     if kind == "magnolia-go":
@@ -108,6 +120,8 @@ def run_kind(w, kind):
         t0 = time.perf_counter()
         r = subprocess.run([gbin], capture_output=True, text=True)
         dt = (time.perf_counter() - t0) / reps_of(w)
+        if r.returncode != 0:
+            raise RuntimeError(f"{kind}/{w} rc={r.returncode}: {r.stderr[:300]}")
         return _checksum(r.stdout, kind, w), dt
 
     raise RuntimeError(f"unknown kind {kind}")
@@ -119,16 +133,20 @@ def main():
     ap.add_argument("--filter", default="")
     ap.add_argument("--skip-go", action="store_true",
                     help="drop the --go column (go toolchain unavailable)")
+    ap.add_argument("--output", default=None, help="CSV path (required for filtered runs)")
     args = ap.parse_args()
+    if args.runs < 1:
+        ap.error("--runs must be positive")
+    if args.filter and not args.output:
+        ap.error("filtered runs require --output, to preserve the complete ledger")
 
     os.makedirs(BUILD_TMP, exist_ok=True)
     workloads = [w for w in WORKLOADS if args.filter in w]
     kinds = ["magnolia-b", "magnolia-c"]
     if not args.skip_go:
-        if not shutil.which(GO_CMD, path=go_env().get("PATH")) and GOROOT:
-            print(f"go toolchain not found (GO_CMD={GO_CMD}): skipping --go column")
-        else:
-            kinds.append("magnolia-go")
+        # Default requests all backends. An absent compiler must be a failed
+        # backend, not silently removed from the oracle requirements.
+        kinds.append("magnolia-go")
 
     rows = []
     for w in workloads:
@@ -141,6 +159,9 @@ def main():
             try:
                 for _ in range(args.runs):
                     csum, dt = run_kind(w, kind)
+                    # Check EVERY repetition, not just the last one's output.
+                    if csum != EXPECTED[w]:
+                        raise RuntimeError(f"checksum {csum!r}, expected {EXPECTED[w]!r}")
                     if best is None or dt < best:
                         best = dt
                 entry[kind] = best
@@ -150,7 +171,7 @@ def main():
                 entry[kind + "-err"] = str(e)
         for kind in ("magnolia-b", "magnolia-c", "magnolia-go"):
             entry.setdefault(kind, None)
-        entry["oracle_ok"] = len(checksums) == 1 and len(checksums) > 0  # agreeing kinds only
+        entry["oracle_ok"] = checksums == {EXPECTED[w]} and all(entry.get(k) is not None for k in kinds)
         entry["checksum"] = sorted(checksums)[0] if checksums else "?"
         rows.append(entry)
 
@@ -168,7 +189,7 @@ def main():
             cells.append(f"{v*1e6:>13.0f}us" if v is not None else f"{'FAIL':>14}")
         target = e.get("magnolia-b")
         beat = None
-        if target is not None:
+        if target is not None and e["oracle_ok"] and all(e.get(k) is not None for k in ("magnolia-c", "magnolia-go")):
             others = [e[k] for k in ("magnolia-c", "magnolia-go") if e.get(k) is not None]
             beat = all(target <= o for o in others) if others else None
         gate = "?" if beat is None else ("PASS" if beat else "gap")
@@ -179,11 +200,12 @@ def main():
                          ",".join(f"{e[k]:.4f}" if e.get(k) is not None else "" for k in cols) +
                          "," + str(e["oracle_ok"]))
 
-    out = os.path.join(HERE, "results_m5.csv")
+    out = args.output or os.path.join(HERE, "results_m5.csv")
     with open(out, "w") as f:
         f.write("\n".join(csv_lines) + "\n")
     print(f"\nresults written to {out}")
+    return 0 if rows and all(e["oracle_ok"] for e in rows) else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

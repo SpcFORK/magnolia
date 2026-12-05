@@ -1,4 +1,4 @@
-// particles_soa: homogeneous struct list update, AoS layout (idiomatic C++; -O3). REPS=200
+// particles_soa: homogeneous struct list update, AoS layout (idiomatic C++; -O3). REPS=10
 #include <cstdio>
 #include <vector>
 struct Particle { double x, y, z, vx, vy, vz; };

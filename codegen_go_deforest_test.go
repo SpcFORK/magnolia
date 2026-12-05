@@ -57,7 +57,7 @@ print(string(count(chain(21))))
 		{"generated-name-collision", strings.ReplaceAll(strings.ReplaceAll(pair, "sumTree", "g18v"), "grow", "g18f") + `print(string(g18v(g18f(3))))`, true},
 		{"zero-depth", pair + `print(string(sumTree(grow(0))))`, true},
 		{"zero-base", strings.Replace(pair, "? -> 2", "? -> 0", 1) + `print(string(sumTree(grow(4))))`, true},
-		{"duplicate-keys", strings.Replace(pair, "b: grow(depth - 1)", "a: grow(depth - 1)", 1) + `print(string(sumTree(grow(3))))`, false},
+		{"duplicate-keys", strings.Replace(pair, "b: grow(depth - 1)", "a: grow(depth - 1)", 1) + `print(string(type(grow(3).a)))`, false},
 		{"different-step", strings.Replace(pair, "b: grow(depth - 1)", "b: grow(0)", 1) + `print(string(sumTree(grow(3))))`, false},
 		{"helper-shadow", pair + `__mg_deforest_0_1 := 100; print(string(sumTree(grow(3))))`, false},
 		{"rebound-builder", pair + `grow <- fn(d) ?; print(string(sumTree(grow(3))))`, false},
@@ -94,11 +94,6 @@ print(string(count(chain(21))))
 			}
 			if got := strings.Contains(string(src), "func __mg_deforest_"); got != tt.fuses {
 				t.Fatalf("fusion = %v, want %v", got, tt.fuses)
-			}
-			// Duplicate keys already emit an invalid Go map literal. This case
-			// checks pass rejection, not the pre-existing backend limitation.
-			if tt.name == "duplicate-keys" {
-				return
 			}
 			if got := run(t, nil, goCmd, "run", bundle); got != want {
 				t.Fatalf("fused output %q, bytecode output %q", got, want)

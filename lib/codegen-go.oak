@@ -2148,9 +2148,30 @@ fn g12Scalars(topAll, mm) {
 	gv
 }
 
-// g12Consts: int-constant module globals (single `name := <int literal>`
-// init) — companions inline the literal since package scope cannot see
-// closure-local module vars
+// Constants used by package-scope companions must not have nested bindings
+// or writes of the same name. Name-only MIR records cannot distinguish them.
+fn g20ConstSafe(es, name, i) if i < len(es) {
+	true -> {
+		n := es.(i)
+		if n.type = :assignment & n.left.type = :identifier & n.left.val = name & n.right.type = :int {
+			true -> g20ConstSafe(es, name, i + 1)
+			_ -> g18NameFree([n], name) & g20ConstSafe(es, name, i + 1)
+		}
+	}
+	_ -> true
+}
+
+// Effect-free expressions may be evaluated directly in Go call arguments.
+// Calls/assignments/pushes must not delay a prior variable read.
+fn g20Pure(n) if n.type {
+	:int, :float, :string, :bool, :atom, :null, :identifier -> true
+	:unary -> g20Pure(n.right)
+	:binary -> n.op != :pushArrow & g20Pure(n.left) & g20Pure(n.right)
+	:block -> len(n.exprs) = 1 & g20Pure(n.exprs.(0))
+	_ -> false
+}
+
+// g12Consts: integer module globals with no nested shadowing or writes.
 fn g12Consts(topAll) {
 	cm := {}
 	if topAll {
@@ -2180,7 +2201,7 @@ fn g12Consts(topAll) {
 			scanC(stc, 0)
 			fn wireC(t, i, ks) if i < len(ks) {
 				true -> {
-					if stc.cnts.(ks.(i)) = 1 {
+					if stc.cnts.(ks.(i)) = 1 & g20ConstSafe(topAll, ks.(i), 0) {
 						true -> t.(ks.(i)) <- stc.vals.(ks.(i))
 						_ -> ?
 					}
@@ -4148,6 +4169,10 @@ fn renderGoBundle(bundleNode) {
 			}
 		}
 	}
+	fn renderObjKey(k) if k.type {
+		:identifier -> goStr(k.val)
+		_ -> renderNode(k)
+	}
 	fn renderNode(node) if node {
 		? -> 'nil'
 		_ -> if node.type {
@@ -4170,13 +4195,7 @@ fn renderGoBundle(bundleNode) {
 
 			:int -> 'int(' + string(node.val) + ')'
 
-			:float -> {
-				s := string(node.val)
-				if strContains?(s, '.') {
-					true -> 'float64(' + s + ')'
-					_ -> 'float64(' + s + '.0)'
-				}
-			}
+			:float -> 'float64(' + string(node.val) + ')'
 
 			:bool -> if node.val {
 				true -> 'true'
@@ -4189,19 +4208,35 @@ fn renderGoBundle(bundleNode) {
 
 			:list -> 'OakList{' + (node.elems |> map(renderNode) |> join(', ')) + '}'
 
-			:object -> 'OakObject{' + (node.entries |> map(fn(entry) {
-				{ key: k, val: v } := entry
-				if k.type {
-					:identifier -> goStr(k.val) + ': ' + renderNode(v)
-					:string -> goStr(k.val) + ': ' + renderNode(v)
-					:int -> goStr(string(k.val)) + ': ' + renderNode(v)
-					_ -> '__as_oak_string(' + renderNode(k) + '): ' + renderNode(v)
+			:object -> {
+				// Sequential stores accept duplicate and computed keys, retaining
+				// every value's side effects and source-order last-write-wins.
+				seen := {}
+				sequential? := false
+				pairs := node.entries |> map(fn(entry) {
+					{ key: k, val: v } := entry
+					key := if k.type {
+						:identifier, :string -> goStr(k.val)
+						:int -> goStr(string(k.val))
+						_ -> {
+							sequential? <- true
+							'__as_oak_string(' + renderNode(k) + ')'
+						}
+					}
+					if seen.(key) = true -> sequential? <- true
+					seen.(key) <- true
+					{ key: key, val: renderNode(v) }
+				})
+				if sequential? {
+					true -> 'func() OakValue { __oak_obj := OakObject{}; ' + (pairs |> map(fn(p) '__oak_obj[' + p.key + '] = ' + p.val + '; ') |> join('')) + 'return __oak_obj }()'
+					_ -> 'OakObject{' + (pairs |> map(fn(p) p.key + ': ' + p.val) |> join(', ')) + '}'
 				}
-			}) |> join(', ')) + '}'
+			}
 
 			:unary -> if node.op {
 				:minus -> '__oak_neg(' + renderNode(node.right) + ')'
 				:exclam -> '(!__oak_to_bool(' + renderNode(node.right) + '))'
+				:tilde -> '__oak_bxor(' + renderNode(node.right) + ', int(-1))'
 			}
 
 			:binary -> if node.op {
@@ -4216,7 +4251,7 @@ fn renderGoBundle(bundleNode) {
 				:and -> '__oak_band(' + renderNode(node.left) + ', ' + renderNode(node.right) + ')'
 				:or -> '__oak_bor(' + renderNode(node.left) + ', ' + renderNode(node.right) + ')'
 				:xor -> '__oak_bxor(' + renderNode(node.left) + ', ' + renderNode(node.right) + ')'
-				:eq -> '__oak_eq(' + renderNode(node.left) + ', ' + renderNode(node.right) + ')'
+				:eq, :deepEq -> '__oak_eq(' + renderNode(node.left) + ', ' + renderNode(node.right) + ')'
 				:neq -> '!__oak_eq(' + renderNode(node.left) + ', ' + renderNode(node.right) + ')'
 				:greater -> '(__oak_to_float(' + renderNode(node.left) + ') > __oak_to_float(' + renderNode(node.right) + '))'
 				:less -> '(__oak_to_float(' + renderNode(node.left) + ') < __oak_to_float(' + renderNode(node.right) + '))'
@@ -4235,18 +4270,26 @@ fn renderGoBundle(bundleNode) {
 			:assignment -> if node.left.type {
 				:propertyAccess -> {
 					container := renderNode(node.left.left)
-					if node.left.right.type = :identifier {
-						true -> '__oak_set(' + container + ', ' + goStr(node.left.right.val) + ', ' + renderNode(node.right) + ')'
+					rhs := renderNode(node.right)
+					ordered? := !g20Pure(node.right) | !g20Pure(node.left.left) | (node.left.right.type != :identifier & !g20Pure(node.left.right))
+					value := if ordered? { true -> '__oak_rhs', _ -> rhs }
+					base := if ordered? { true -> '__oak_target', _ -> container }
+					store := if node.left.right.type = :identifier {
+						true -> '__oak_set(' + base + ', ' + goStr(node.left.right.val) + ', ' + value + ')'
 						_ -> if node.left.left.type = :identifier {
 							true -> if mgMM12.(node.left.left.val) {
-								? -> '__oak_setv(' + container + ', ' + renderNode(node.left.right) + ', ' + renderNode(node.right) + ')'
-								'bool' -> '__oak_go_mi_bset(__mg_gm_' + goIdent(node.left.left.val) + ', ' + renderNode(node.left.right) + ', ' + renderNode(node.right) + ', ' + container + ')'
-								'int' -> '__oak_go_mi_iset(__mg_gm_' + goIdent(node.left.left.val) + ', ' + renderNode(node.left.right) + ', ' + renderNode(node.right) + ', ' + container + ')'
-								_ -> '__oak_setv(' + container + ', ' + renderNode(node.left.right) + ', ' + renderNode(node.right) + ')'
+								? -> '__oak_setv(' + base + ', ' + renderNode(node.left.right) + ', ' + value + ')'
+								'bool' -> '__oak_go_mi_bset(__mg_gm_' + goIdent(node.left.left.val) + ', ' + renderNode(node.left.right) + ', ' + value + ', ' + base + ')'
+								'int' -> '__oak_go_mi_iset(__mg_gm_' + goIdent(node.left.left.val) + ', ' + renderNode(node.left.right) + ', ' + value + ', ' + base + ')'
+								_ -> '__oak_setv(' + base + ', ' + renderNode(node.left.right) + ', ' + value + ')'
 							}
-							_ -> '__oak_setv(' + container + ', ' + renderNode(node.left.right) + ', ' + renderNode(node.right) + ')'
+							_ -> '__oak_setv(' + base + ', ' + renderNode(node.left.right) + ', ' + value + ')'
 						}
-						_ -> '__oak_setv(' + container + ', ' + renderNode(node.left.right) + ', ' + renderNode(node.right) + ')'
+						_ -> '__oak_setv(' + base + ', ' + renderNode(node.left.right) + ', ' + value + ')'
+					}
+					if ordered? {
+						true -> 'func() OakValue { __oak_rhs := OakValue(' + rhs + '); __oak_target := OakValue(' + container + '); return ' + store + ' }()'
+						_ -> store
 					}
 				}
 				:object -> {
@@ -4269,7 +4312,7 @@ fn renderGoBundle(bundleNode) {
 								:identifier -> v.val
 								_ -> k.val
 							}
-							result <- result + goIdent(name) + ' = __oak_acc(__oak_assgn, ' + goStr(k.val) + '); '
+							result <- result + goIdent(name) + ' = __oak_acc(__oak_assgn, ' + renderObjKey(k) + '); '
 						})
 						result
 					} + 'return __oak_assgn}()'
@@ -4313,18 +4356,21 @@ fn renderGoBundle(bundleNode) {
 				}
 			}
 
-			:propertyAccess -> if node.right.type {
-				:identifier -> '__oak_acc(' + renderNode(node.left) + ', ' + goStr(node.right.val) + ')'
-				_ -> if node.left.type = :identifier {
-					true -> if mgMM12.(node.left.val) {
-						? -> '__oak_acc(' + renderNode(node.left) + ', ' + renderNode(node.right) + ')'
-						'bool' -> '__oak_go_mi_bat(__mg_gm_' + goIdent(node.left.val) + ', ' + renderNode(node.right) + ')'
-						'int' -> '__oak_go_mi_iat(__mg_gm_' + goIdent(node.left.val) + ', ' + renderNode(node.right) + ')'
+			:propertyAccess -> if node.right.type != :identifier & !g20Pure(node.right) {
+				true -> 'func() OakValue { __oak_base := OakValue(' + renderNode(node.left) + '); return __oak_acc(__oak_base, ' + renderNode(node.right) + ') }()'
+				_ -> if node.right.type {
+					:identifier -> '__oak_acc(' + renderNode(node.left) + ', ' + goStr(node.right.val) + ')'
+					_ -> if node.left.type = :identifier {
+						true -> if mgMM12.(node.left.val) {
+							? -> '__oak_acc(' + renderNode(node.left) + ', ' + renderNode(node.right) + ')'
+							'bool' -> '__oak_go_mi_bat(__mg_gm_' + goIdent(node.left.val) + ', ' + renderNode(node.right) + ')'
+							'int' -> '__oak_go_mi_iat(__mg_gm_' + goIdent(node.left.val) + ', ' + renderNode(node.right) + ')'
+							_ -> '__oak_acc(' + renderNode(node.left) + ', ' + renderNode(node.right) + ')'
+						}
 						_ -> '__oak_acc(' + renderNode(node.left) + ', ' + renderNode(node.right) + ')'
 					}
 					_ -> '__oak_acc(' + renderNode(node.left) + ', ' + renderNode(node.right) + ')'
 				}
-				_ -> '__oak_acc(' + renderNode(node.left) + ', ' + renderNode(node.right) + ')'
 			}
 
 			:ifExpr -> 'func() OakValue {' + {
@@ -4401,8 +4447,9 @@ fn renderGoBundle(bundleNode) {
 			:function -> {
 				args := node.args
 				fnExpr := 'OakFn(func(__oak_args ...OakValue) OakValue {' + {
-					argBindings := args |> map(fn(a, i) {
-						'var ' + goIdent(a) + ' OakValue; if len(__oak_args) > ' + string(i) + ' { ' + goIdent(a) + ' = __oak_args[' + string(i) + '] }; _ = ' + goIdent(a) + '; '
+					argBindings := args |> map(fn(a, i) if a {
+						'', '_' -> ''
+						_ -> 'var ' + goIdent(a) + ' OakValue; if len(__oak_args) > ' + string(i) + ' { ' + goIdent(a) + ' = __oak_args[' + string(i) + '] }; _ = ' + goIdent(a) + '; '
 					}) |> join('')
 
 					restBinding := if node.restArg {
@@ -4462,7 +4509,10 @@ fn renderGoBundle(bundleNode) {
 					_ -> {
 						fnStr := renderNode(node.function)
 						argsStr := node.args |> map(renderArg) |> join(', ')
-						fnStr + '.(' + 'OakFn' + ')(' + argsStr + ')'
+						if node.restArg {
+							? -> fnStr + '.(' + 'OakFn' + ')(' + argsStr + ')'
+							_ -> 'func() OakValue { __oak_fn := ' + fnStr + '.(OakFn); __oak_args := []OakValue{' + argsStr + '}; __oak_rest := OakValue(' + renderNode(node.restArg) + '); __oak_args = append(__oak_args, __oak_rest.(OakList)...); return __oak_fn(__oak_args...) }()'
+						}
 					}
 				}
 				_ -> g15Fuse(node, mgTypedNames)
@@ -4509,7 +4559,7 @@ fn renderGoBundle(bundleNode) {
 					:identifier -> v.val
 					_ -> k.val
 				}
-				body <- body + goIdent(name) + ' = __oak_acc(__oak_assgn, ' + goStr(k.val) + '); '
+				body <- body + goIdent(name) + ' = __oak_acc(__oak_assgn, ' + renderObjKey(k) + '); '
 			})
 			prefix + body + 'return OakValue(__oak_assgn)'
 		}

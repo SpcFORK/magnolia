@@ -1,5 +1,5 @@
 // stride_jit: runtime-parameterized stride/divisor/threshold kernel; params
-// derive from loaded data (goose port of cpp/stride_jit.cpp). REPS=200
+// derive from loaded data (goose port of cpp/stride_jit.cpp). REPS=50
 fn kernel(x: i64, s: i64, d: i64, t: i64) -> i64 {
     return ((x * d + ((x >> s) & 1) * t) & 65535) % 251;
 }
