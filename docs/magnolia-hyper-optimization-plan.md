@@ -2902,3 +2902,38 @@ append alias semantics, native compilation failures, typed mutable storage and
 other language entity adapters remain open. Hardware counters, retained/peak
 memory, lifetimes, concurrency/I/O and statistical regression tests remain
 explicit measurement-tech follow-ups.
+
+
+### §19.36 C22 — static-key VM records guided by entity allocation profiles
+
+The C21 lab's record-creation profile attributes avoidable allocations to mutable
+`CONST_STRING` key materialization. A proof-first compiler path now emits
+`MAKE_OBJECT_KEYS` (86) for nonempty identifier/string-only objects, with constant
+string indices inline and values evaluated in source order. Fresh ordinary maps
+and forward last-write-wins stores retain alias/duplicate semantics; no field
+layout or mutable-record specialization is inferred.
+
+Computed/mixed keys retain generic `MAKE_OBJECT`. Review found delayed mutable
+key conversion there; `CAPTURE_OBJECT_KEY` (87) snapshots and validates computed
+keys before their values execute, matching tree order even if values/later keys
+mutate strings. Legacy serialized opcodes still load, but existing chunks need
+recompilation to gain fixes. The independent Oak/wasm emitter is unchanged.
+
+Seven alternating AB/BA rounds, already-built clean-C21/candidate binaries,
+byte-identical benchmark sources, GOMAXPROCS=1, 250ms calibration, no concurrent
+builds/profiles/tests: VM 128-record batch median **68,933 -> 50,916 ns (-26.1%)**,
+**777 -> 265 allocations**, **56,449 -> 48,257 bytes**. Record dispatch inventory
+**2,325 -> 2,069**, eliminating 256 runtime string loads. Field read/write batches
+remove four setup allocations, but their timings are roughly flat; unchanged
+tree controls are saved, not interpreted as optimization wins. Raw six-group,
+84-sample evidence: `bench/cost/results/c22-record-ab.json`.
+
+Full Go suite PASS (51.914s); 20 semantic tree/VM cases, nine compiler proof cases,
+legacy/new loaded chunks, seven malformed cases, invalid-key effect ordering and
+relative allocation budget; Python cost tests 9/9 and M5 verifier 4/4 PASS.
+Inventories and allocation profiles run separately from timing. Evidence and
+limits: [vm-static-object-keys.md](vm-static-object-keys.md).
+
+No M5 or generated-Go timing refresh, application gain or cross-language parity
+claim. Typed lru fields/cache/companions, Go gaps, append/native compilation debt
+and all ten VM faster-than-best-AOT gates remain open.

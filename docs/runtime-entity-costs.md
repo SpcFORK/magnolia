@@ -1,5 +1,10 @@
 # C21 — runtime/entity costs and a measured runtime improvement
 
+**Follow-up:** [C22 static-key VM objects](vm-static-object-keys.md) uses this
+laboratory to remove key materialization: record-batch allocations 777 -> 265
+and local AB/BA median 68.93 -> 50.92 µs. This is separate from the C21 baseline
+and does not replace the application-level acceptance gates.
+
 Magnolia now has a repeatable **cost laboratory**, not just whole-program
 stopwatch comparisons. Entry point: [`bench/cost/README.md`](../bench/cost/README.md).
 

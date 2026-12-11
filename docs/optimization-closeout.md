@@ -79,3 +79,13 @@ C21 adds the cost laboratory in `bench/cost/` and uses it to remove small-graph
 interop identity boxing (one allocation to zero in tested shapes). See
 [runtime-entity-costs.md](runtime-entity-costs.md). This helper improvement does
 not close the VM M5 performance target or certify general native-compile parity.
+
+
+C22 applies the lab to static-key VM object construction: record-batch
+allocations **777 -> 265**, seven-round AB/BA median **68.93 -> 50.92 µs**.
+Computed mutable keys now snapshot before value effects in the Go VM, matching
+tree semantics. Static duplicates, freshness, operand validation and legacy
+chunk loading have regression coverage. See [C22 evidence and boundaries](vm-static-object-keys.md).
+This does not optimize typed fields, certify the independent Oak/wasm compiler,
+or close any application performance gate. M5 and generated-Go timings were
+not refreshed in this wave.

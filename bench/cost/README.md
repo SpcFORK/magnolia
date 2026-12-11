@@ -166,3 +166,19 @@ experiment. The default selects tiny acyclic/cyclic interop traversals. Supply
 is rejected. The caller remains responsible for equivalent benchmark source,
 meaningful oracles and an otherwise idle machine. This is a controlled local
 helper experiment, not an automatic end-to-end improvement claim.
+
+
+## C22 application of the laboratory
+
+[`docs/vm-static-object-keys.md`](../../docs/vm-static-object-keys.md) records a
+profile-guided static-key object optimization and a computed-key ordering fix.
+Seven oracle-checked AB/BA rounds (six benchmark groups, 84 samples) are saved
+in `results/c22-record-ab.json`, together with separate dispatch inventories.
+For reproduction, use the before/after procedure above with:
+
+```sh
+--bench '^BenchmarkEntityCost$/(record_create|field_read|field_write)$/(tree|vm)$'
+```
+
+The benchmark source must match in both binaries. This is VM entity-batch
+evidence, not a rerun of generated Go or the ten-workload M5 suite.

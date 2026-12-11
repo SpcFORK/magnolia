@@ -192,6 +192,8 @@ const (
 	opAddTOSConst      opcode = 83 // i32 imm → pop TOS, push TOS + imm
 	opTailCallSelfStep opcode = 84 // u8 arity, u8 idMask, u16 decSlot, i32 decImm; arg[decSlot] = locals[decSlot]-decImm computed in-op
 	opCallSelfElide    opcode = 85 // u8 arity, u8 idMask, u16 decSlot(0xffff=none), i32 decImm; NON-tail: elided args copied from caller locals in-op
+	opMakeObjKeys      opcode = 86 // u16 count, count*u16 string-constant indices; values only on stack
+	opCaptureObjKey    opcode = 87 // replace computed key with immutable string snapshot before its value
 )
 
 var opcodeNames = [...]string{
@@ -237,6 +239,8 @@ var opcodeNames = [...]string{
 	"ADD_TOS_CONST",
 	"TAIL_CALL_SELF_STEP",
 	"CALL_SELF_ELIDE",
+	"MAKE_OBJECT_KEYS",
+	"CAPTURE_OBJECT_KEY",
 }
 
 // ---------------------------------------------------------------------------
@@ -1134,6 +1138,9 @@ func (co *compiler) compileNodeTail(node astNode, isTail bool) {
 		co.emitU16(len(n.elems))
 
 	case objectNode:
+		if co.compileStaticObject(n) {
+			break
+		}
 		for _, entry := range n.entries {
 			// Object keys: identifiers are string keys, not variable references
 			if ident, ok := entry.key.(identifierNode); ok {
@@ -1142,6 +1149,14 @@ func (co *compiler) compileNodeTail(node astNode, isTail bool) {
 				co.emitU16(idx)
 			} else {
 				co.compileNode(entry.key)
+				switch entry.key.(type) {
+				case stringNode, intNode, floatNode, atomNode:
+					// Literal keys are valid and cannot be mutated by values.
+				default:
+					// Computed strings may alias a value or later key expression.
+					// Capture their text now, matching tree evaluation order.
+					co.emitOp(opCaptureObjKey)
+				}
 			}
 			co.compileNode(entry.val)
 		}
@@ -1190,6 +1205,39 @@ func (co *compiler) compileNodeTail(node astNode, isTail bool) {
 	default:
 		co.emitOp(opConstNull)
 	}
+}
+
+// compileStaticObject elides runtime key Values only for literal string keys.
+// Identifiers in object-key position are names, not variable reads. Computed
+// keys (including mixed literals) keep the generic interleaved key/value path.
+func (co *compiler) compileStaticObject(n objectNode) bool {
+	if len(n.entries) == 0 || len(n.entries) > math.MaxUint16 {
+		return false
+	}
+	for _, entry := range n.entries {
+		switch entry.key.(type) {
+		case identifierNode, stringNode:
+		default:
+			return false
+		}
+	}
+	// Values retain source-order evaluation; every duplicate's effects run.
+	for _, entry := range n.entries {
+		co.compileNode(entry.val)
+	}
+	co.emitOp(opMakeObjKeys)
+	co.emitU16(len(n.entries))
+	for _, entry := range n.entries {
+		var key string
+		switch k := entry.key.(type) {
+		case identifierNode:
+			key = k.payload
+		case stringNode:
+			key = string(k.payload)
+		}
+		co.emitU16(co.addString(key))
+	}
+	return true
 }
 
 // bytecodePureExpr permits delayed local loads only across effect-free expressions.
@@ -2491,6 +2539,29 @@ func disassemble(chunk *bytecodeChunk) string {
 		case opCall, opTailCall, opCallSpread, opCallSelf, opTailCallSelf:
 			fmt.Fprintf(&sb, " (%d args)", bc[i+1])
 			advance = 2
+		case opMakeObjKeys:
+			if i+3 > len(bc) {
+				sb.WriteString(" (truncated)")
+				advance = len(bc) - i
+				break
+			}
+			count := int(bc[i+1]) | int(bc[i+2])<<8
+			if count > (len(bc)-i-3)/2 {
+				sb.WriteString(" (truncated keys)")
+				advance = len(bc) - i
+				break
+			}
+			fmt.Fprintf(&sb, " [%d]", count)
+			for j := 0; j < count; j++ {
+				offset := i + 3 + j*2
+				idx := int(bc[offset]) | int(bc[offset+1])<<8
+				if idx < len(chunk.constants) && chunk.constants[idx].kind == constString {
+					fmt.Fprintf(&sb, " %q", chunk.constants[idx].str)
+				} else {
+					fmt.Fprintf(&sb, " <invalid key #%d>", idx)
+				}
+			}
+			advance = 3 + count*2
 		case opMakeList, opMakeObj:
 			v := int(bc[i+1]) | int(bc[i+2])<<8
 			fmt.Fprintf(&sb, " [%d]", v)
@@ -4005,6 +4076,50 @@ func (vm *VM) run() (Value, *runtimeError) {
 			}
 			lv := ListValue(elems)
 			vm.push(&lv)
+
+		case opCaptureObjKey:
+			if vm.sp == 0 {
+				return nil, vm.vmError("CAPTURE_OBJECT_KEY: missing key")
+			}
+			key := vm.peek()
+			var text string
+			switch k := key.(type) {
+			case *StringValue:
+				text = string(*k)
+			case AtomValue:
+				text = string(k)
+			case IntValue:
+				text = k.String()
+			case FloatValue:
+				text = k.String()
+			default:
+				return nil, vm.vmError(fmt.Sprintf("Expected a string, atom, or number as object key, got %s", key))
+			}
+			// This temporary AtomValue is private to object construction. Its
+			// immutable text cannot alias the user's mutable StringValue bytes.
+			vm.stack[vm.sp-1] = AtomValue(text)
+
+		case opMakeObjKeys:
+			if vm.pc+2 > len(code) {
+				return nil, vm.vmError("MAKE_OBJECT_KEYS: truncated count")
+			}
+			count := vm.fetchU16()
+			if count > vm.sp || count > (len(code)-vm.pc)/2 {
+				return nil, vm.vmError("MAKE_OBJECT_KEYS: truncated values or keys")
+			}
+			base := vm.sp - count
+			obj := make(ObjectValue, count)
+			for j := 0; j < count; j++ {
+				idx := vm.fetchU16()
+				if idx >= len(vm.chunk.constants) || vm.chunk.constants[idx].kind != constString {
+					return nil, vm.vmError("MAKE_OBJECT_KEYS: invalid string key")
+				}
+				// Forward stores preserve last-write-wins, including nil/empty
+				// values, without boxing keys or re-checking duplicate entries.
+				obj[vm.chunk.constants[idx].str] = vm.stack[base+j]
+			}
+			vm.sp = base
+			vm.push(obj)
 
 		case opMakeObj:
 			count := vm.fetchU16()
