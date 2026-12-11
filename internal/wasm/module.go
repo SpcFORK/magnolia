@@ -1,0 +1,434 @@
+// Package wasm implements Magnolia's dependency-free experimental WebAssembly
+// engine. The accepted profile is documented in docs/wasm-engine.md. Unsupported
+// features are rejected during decoding/validation, never silently approximated.
+package wasm
+
+import (
+	"encoding/binary"
+	"fmt"
+	"unicode/utf8"
+)
+
+const (
+	MaxModuleBytes         = 4 << 20
+	maxItems               = 1024
+	maxLocals              = 4096
+	maxStack               = 4096
+	maxInstructions        = 65536
+	maxPages               = 256
+	pageSize               = 65536
+	DefaultFuel     uint64 = 1_000_000
+)
+
+type Type byte
+
+const (
+	I32 Type = 0x7f
+	I64 Type = 0x7e
+)
+
+func (t Type) String() string {
+	if t == I32 {
+		return "i32"
+	}
+	if t == I64 {
+		return "i64"
+	}
+	return "unknown"
+}
+
+type Value struct {
+	Type Type
+	Bits uint64
+}
+
+func Int32(n int32) Value { return Value{I32, uint64(uint32(n))} }
+func Int64(n int64) Value { return Value{I64, uint64(n)} }
+func (v Value) String() string {
+	if v.Type == I32 {
+		return fmt.Sprint(int32(v.Bits))
+	}
+	return fmt.Sprint(int64(v.Bits))
+}
+
+type signature struct{ params, results []Type }
+type instruction struct {
+	op   byte
+	x, y uint32
+	bits uint64
+}
+type function struct {
+	typeIndex uint32
+	locals    []Type
+	code      []instruction
+}
+type export struct {
+	kind  byte
+	index uint32
+}
+type segment struct {
+	offset uint32
+	bytes  []byte
+}
+
+// Module is immutable after Decode. Each Instance owns its memory independently.
+type Module struct {
+	types     []signature
+	functions []function
+	exports   map[string]export
+	memory    bool
+	min, max  uint32
+	data      []segment
+}
+
+// FunctionType returns copies so callers cannot mutate validated signatures.
+func (m *Module) FunctionType(name string) (params, results []Type, err error) {
+	e, ok := m.exports[name]
+	if !ok || e.kind != 0 {
+		return nil, nil, fmt.Errorf("wasm: no exported function %q", name)
+	}
+	s := m.types[m.functions[e.index].typeIndex]
+	return append([]Type(nil), s.params...), append([]Type(nil), s.results...), nil
+}
+
+type reader struct {
+	data []byte
+	pos  int
+}
+
+func (r *reader) byte() (byte, error) {
+	if r.pos >= len(r.data) {
+		return 0, fmt.Errorf("unexpected end of input")
+	}
+	b := r.data[r.pos]
+	r.pos++
+	return b, nil
+}
+func (r *reader) take(n uint32) ([]byte, error) {
+	if uint64(n) > uint64(len(r.data)-r.pos) {
+		return nil, fmt.Errorf("truncated payload")
+	}
+	b := r.data[r.pos : r.pos+int(n)]
+	r.pos += int(n)
+	return b, nil
+}
+func (r *reader) u32() (uint32, error) {
+	var n uint32
+	for i := 0; i < 5; i++ {
+		b, e := r.byte()
+		if e != nil {
+			return 0, e
+		}
+		if i == 4 && b&0xf0 != 0 {
+			return 0, fmt.Errorf("invalid u32 LEB128")
+		}
+		n |= uint32(b&0x7f) << uint(7*i)
+		if b&0x80 == 0 {
+			return n, nil
+		}
+	}
+	return 0, fmt.Errorf("unterminated u32 LEB128")
+}
+func (r *reader) signed(width int) (uint64, error) {
+	var n uint64
+	for i := 0; i < (width+6)/7; i++ {
+		b, e := r.byte()
+		if e != nil {
+			return 0, e
+		}
+		p := b & 0x7f
+		remaining := width - 7*i
+		if remaining < 7 {
+			mask := byte(0x7f) &^ byte((1<<remaining)-1)
+			upper := p & mask
+			negative := p&(1<<(remaining-1)) != 0
+			if (!negative && upper != 0) || (negative && upper != mask) {
+				return 0, fmt.Errorf("invalid signed LEB128")
+			}
+		}
+		n |= uint64(p) << uint(7*i)
+		if b&0x80 == 0 {
+			shift := uint(7 * (i + 1))
+			if shift < 64 && b&0x40 != 0 {
+				n |= ^uint64(0) << shift
+			}
+			if width == 32 {
+				n = uint64(uint32(n))
+			}
+			return n, nil
+		}
+	}
+	return 0, fmt.Errorf("unterminated signed LEB128")
+}
+func (r *reader) count(limit uint32) (uint32, error) {
+	n, e := r.u32()
+	if e == nil && n > limit {
+		e = fmt.Errorf("count %d exceeds profile limit %d", n, limit)
+	}
+	return n, e
+}
+func (r *reader) name() (string, error) {
+	n, e := r.u32()
+	if e != nil {
+		return "", e
+	}
+	b, e := r.take(n)
+	if e != nil {
+		return "", e
+	}
+	if !utf8.Valid(b) {
+		return "", fmt.Errorf("invalid UTF-8 name")
+	}
+	return string(b), nil
+}
+func (r *reader) types(limit uint32) ([]Type, error) {
+	n, e := r.count(limit)
+	if e != nil {
+		return nil, e
+	}
+	out := make([]Type, n)
+	for i := range out {
+		b, e := r.byte()
+		if e != nil {
+			return nil, e
+		}
+		if Type(b) != I32 && Type(b) != I64 {
+			return nil, fmt.Errorf("unsupported value type 0x%x", b)
+		}
+		out[i] = Type(b)
+	}
+	return out, nil
+}
+
+// Decode validates the entire module before it can be instantiated. This first
+// profile deliberately rejects imports, tables, globals, start functions,
+// structured control flow, floats, WASI and all post-MVP proposals.
+func Decode(data []byte) (*Module, error) {
+	if len(data) > MaxModuleBytes {
+		return nil, fmt.Errorf("wasm: module exceeds %d bytes", MaxModuleBytes)
+	}
+	if len(data) < 8 || binary.LittleEndian.Uint32(data) != 0x6d736100 || binary.LittleEndian.Uint32(data[4:]) != 1 {
+		return nil, fmt.Errorf("wasm: expected WebAssembly binary version 1")
+	}
+	m := &Module{exports: map[string]export{}, max: maxPages}
+	r := reader{data: data[8:]}
+	last := byte(0)
+	hasCode := false
+	total := 0
+	for r.pos < len(r.data) {
+		id, e := r.byte()
+		if e != nil {
+			return nil, e
+		}
+		size, e := r.u32()
+		if e != nil {
+			return nil, fmt.Errorf("wasm: section size: %w", e)
+		}
+		payload, e := r.take(size)
+		if e != nil {
+			return nil, fmt.Errorf("wasm: section %d: %w", id, e)
+		}
+		if id == 0 {
+			c := reader{data: payload}
+			if _, e := c.name(); e != nil {
+				return nil, fmt.Errorf("wasm: custom section: %w", e)
+			}
+			continue
+		}
+		if id > 11 || id <= last {
+			return nil, fmt.Errorf("wasm: unknown, duplicate or unordered section %d", id)
+		}
+		last = id
+		s := reader{data: payload}
+		e = m.section(id, &s, &hasCode, &total)
+		if e != nil {
+			return nil, fmt.Errorf("wasm: section %d: %w", id, e)
+		}
+		if s.pos != len(s.data) {
+			return nil, fmt.Errorf("wasm: trailing bytes in section %d", id)
+		}
+	}
+	if !hasCode && len(m.functions) > 0 {
+		return nil, fmt.Errorf("wasm: missing code section")
+	}
+	for name, e := range m.exports {
+		if e.kind == 0 && uint64(e.index) >= uint64(len(m.functions)) {
+			return nil, fmt.Errorf("wasm: export %q function index out of range", name)
+		}
+		if e.kind == 2 && (!m.memory || e.index != 0) {
+			return nil, fmt.Errorf("wasm: export %q memory index out of range", name)
+		}
+	}
+	return m, nil
+}
+func (m *Module) section(id byte, r *reader, hasCode *bool, total *int) error {
+	switch id {
+	case 1:
+		n, e := r.count(maxItems)
+		if e != nil {
+			return e
+		}
+		for i := uint32(0); i < n; i++ {
+			tag, e := r.byte()
+			if e != nil {
+				return e
+			}
+			if tag != 0x60 {
+				return fmt.Errorf("expected function type")
+			}
+			p, e := r.types(16)
+			if e != nil {
+				return e
+			}
+			out, e := r.types(1)
+			if e != nil {
+				return e
+			}
+			m.types = append(m.types, signature{p, out})
+		}
+	case 2:
+		n, e := r.u32()
+		if e != nil {
+			return e
+		}
+		if n != 0 {
+			return fmt.Errorf("imports are unsupported by this profile")
+		}
+	case 3:
+		n, e := r.count(maxItems)
+		if e != nil {
+			return e
+		}
+		for i := uint32(0); i < n; i++ {
+			idx, e := r.u32()
+			if e != nil {
+				return e
+			}
+			if uint64(idx) >= uint64(len(m.types)) {
+				return fmt.Errorf("function type index out of range")
+			}
+			m.functions = append(m.functions, function{typeIndex: idx})
+		}
+	case 5:
+		n, e := r.count(1)
+		if e != nil {
+			return e
+		}
+		if n == 0 {
+			return nil
+		}
+		m.memory = true
+		flags, e := r.byte()
+		if e != nil {
+			return e
+		}
+		if flags > 1 {
+			return fmt.Errorf("unsupported memory limits")
+		}
+		m.min, e = r.count(maxPages)
+		if e != nil {
+			return e
+		}
+		if flags == 1 {
+			m.max, e = r.count(maxPages)
+			if e != nil {
+				return e
+			}
+			if m.max < m.min {
+				return fmt.Errorf("memory max smaller than min")
+			}
+		}
+	case 7:
+		n, e := r.count(maxItems)
+		if e != nil {
+			return e
+		}
+		for i := uint32(0); i < n; i++ {
+			name, e := r.name()
+			if e != nil {
+				return e
+			}
+			if _, ok := m.exports[name]; ok {
+				return fmt.Errorf("duplicate export %q", name)
+			}
+			kind, e := r.byte()
+			if e != nil {
+				return e
+			}
+			if kind != 0 && kind != 2 {
+				return fmt.Errorf("unsupported export kind %d", kind)
+			}
+			idx, e := r.u32()
+			if e != nil {
+				return e
+			}
+			m.exports[name] = export{kind, idx}
+		}
+	case 10:
+		*hasCode = true
+		n, e := r.count(maxItems)
+		if e != nil {
+			return e
+		}
+		if int(n) != len(m.functions) {
+			return fmt.Errorf("function/code count mismatch")
+		}
+		for i := range m.functions {
+			size, e := r.u32()
+			if e != nil {
+				return e
+			}
+			body, e := r.take(size)
+			if e != nil {
+				return e
+			}
+			if e = m.decodeFunction(i, body, total); e != nil {
+				return fmt.Errorf("function %d: %w", i, e)
+			}
+		}
+	case 11:
+		n, e := r.count(maxItems)
+		if e != nil {
+			return e
+		}
+		for i := uint32(0); i < n; i++ {
+			idx, e := r.u32()
+			if e != nil {
+				return e
+			}
+			if idx != 0 || !m.memory {
+				return fmt.Errorf("active data requires memory zero")
+			}
+			op, e := r.byte()
+			if e != nil {
+				return e
+			}
+			if op != 0x41 {
+				return fmt.Errorf("data offset must be i32.const")
+			}
+			off, e := r.signed(32)
+			if e != nil {
+				return e
+			}
+			end, e := r.byte()
+			if e != nil {
+				return e
+			}
+			if end != 0x0b {
+				return fmt.Errorf("unterminated data offset")
+			}
+			size, e := r.u32()
+			if e != nil {
+				return e
+			}
+			b, e := r.take(size)
+			if e != nil {
+				return e
+			}
+			m.data = append(m.data, segment{uint32(off), append([]byte(nil), b...)})
+		}
+	default:
+		return fmt.Errorf("section %d is unsupported by this profile", id)
+	}
+	return nil
+}

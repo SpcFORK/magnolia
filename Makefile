@@ -38,10 +38,23 @@ test-js:
 	${RUN} build --entry test/main.oak --output /tmp/oak-test.js --web --include ${INCLUDES}
 	node /tmp/oak-test.js
 
-# run oak build --wasm tests
-test-wasm:
+# Native engine's declared binary integer profile; no WABT required.
+# This does not imply the engine can execute the generated Oak Wasm VM yet.
+.PHONY: test-wasm-engine
+test-wasm-engine:
+	go test -v ./internal/wasm
+	go test -run '^TestWasmCLI$$' .
+
+# Default Wasm tests exercise the native engine, not the generated Oak VM.
+.PHONY: test-wasm test-wasm-wabt
+test-wasm: test-wasm-engine
+
+# Optional external assembly/validation only (not an execution/oracle test).
+# wasm-interp consumes binary Wasm, not the WAT previously passed here.
+test-wasm-wabt:
 	${RUN} build --entry test/main.oak --output /tmp/oak-test.wat --wasm --include ${INCLUDES}
-	wasm-interp /tmp/oak-test.wat
+	wat2wasm /tmp/oak-test.wat -o /tmp/oak-test.wasm
+	wasm-validate /tmp/oak-test.wasm
 
 # build for a specific GOOS target
 build-%:

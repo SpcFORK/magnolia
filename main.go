@@ -17,6 +17,9 @@ func main() {
 	if len(os.Args) > 1 {
 		arg := os.Args[1]
 		argsLen := len(os.Args)
+		if arg == "wasm" {
+			os.Exit(runWasmCLI(os.Args[2:], os.Stdout, os.Stderr))
+		}
 
 		if argsLen > 2 {
 			switch arg {
@@ -47,6 +50,8 @@ func main() {
 
 		if isCommand := performCommandIfExists(arg); !isCommand {
 			switch {
+			case strings.HasSuffix(arg, ".wasm"):
+				os.Exit(runWasmCLI(os.Args[1:], os.Stdout, os.Stderr))
 			case strings.HasSuffix(arg, ".mb"), strings.HasSuffix(arg, ".mgb"), strings.HasSuffix(arg, ".magb"):
 				runFileBinary(arg)
 			default:

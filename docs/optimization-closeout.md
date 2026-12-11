@@ -89,3 +89,12 @@ chunk loading have regression coverage. See [C22 evidence and boundaries](vm-sta
 This does not optimize typed fields, certify the independent Oak/wasm compiler,
 or close any application performance gate. M5 and generated-Go timings were
 not refreshed in this wave.
+
+
+C23 follows a user-directed priority change to a native Wasm engine. A bounded
+no-import integer/linear-memory profile now decodes, validates and executes in
+Go without WABT; 2,933 independent Node differential cases and the full Go suite
+pass. See [the exact engine profile](wasm-engine.md). It does not yet run the
+generated Oak Wasm VM, assemble WAT, implement WASI or establish performance
+competitiveness. The decimal-key candidate was paused, and the existing
+optimization/native compile/application-performance backlog remains open.

@@ -2937,3 +2937,37 @@ limits: [vm-static-object-keys.md](vm-static-object-keys.md).
 No M5 or generated-Go timing refresh, application gain or cross-language parity
 claim. Typed lru fields/cache/companions, Go gaps, append/native compilation debt
 and all ten VM faster-than-best-AOT gates remain open.
+
+
+### §19.37 C23 — first native Wasm engine (user-directed priority change)
+
+The user requested Magnolia's own engine rather than relying on WABT. Added
+`internal/wasm`: dependency-free Wasm binary decoding, typed validation and a
+bounded integer interpreter, plus `magnolia wasm module.wasm [export [args...]]`
+and `.wasm` dispatch. It executes directly in Go, not through WABT/Node/another
+runtime. The in-progress decimal-key cache optimization was paused, not landed.
+
+The declared first profile accepts no-import `i32`/`i64` functions, direct calls,
+locals, integer numeric operations/conversions, returns/drop/select, one bounded
+linear memory and active data. It validates all functions and rejects malformed
+section ordering/lengths/names/LEBs/types/indices, unsupported features and
+resource caps before execution. Shared instruction fuel, call depth, stack,
+module and memory limits bound the interpreter. Separate instances own memory.
+
+Evidence: **2,933 Node v22.22.3 differential cases PASS** across all admitted
+numeric opcodes and selected memory/trap cases; **690,039 fuzz executions** in
+15 seconds PASS; resource/ownership/typed/CLI tests; full `go test ./...` PASS
+(root 70.165s), native engine race tests and vet PASS. Actual binary CLI smoke
+returns 42 via both entry forms; help and `make test-wasm` work without WABT.
+
+This is an executable first slice, not full Wasm, a hardened sandbox or a full
+WABT replacement. Structured control, globals/tables/floats/imports/WASI remain
+unsupported, so Magnolia's generated Oak Wasm VM does not run on this engine
+yet. Native WAT assembly/direct binary emission is a distinct remaining task.
+The optional external `test-wasm-wabt` now assembles/validates binary rather
+than incorrectly passing text to `wasm-interp`; it was not run and is not an
+execution pass. Old general-purpose `oak wasm` host claims were corrected.
+
+See [wasm-engine.md](wasm-engine.md) for exact profile, tests and next gates.
+No new performance claim or change to the open ten-workload VM/AOT acceptance
+target follows from this engine work.

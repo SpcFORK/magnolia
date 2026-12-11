@@ -1,0 +1,543 @@
+package wasm
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"os/exec"
+	"strings"
+	"testing"
+)
+
+func uleb(n uint32) []byte {
+	var b []byte
+	for {
+		v := byte(n & 127)
+		n >>= 7
+		if n != 0 {
+			v |= 128
+		}
+		b = append(b, v)
+		if n == 0 {
+			return b
+		}
+	}
+}
+func sleb(n int64) []byte {
+	var b []byte
+	for {
+		v := byte(n & 127)
+		n >>= 7
+		done := (n == 0 && v&64 == 0) || (n == -1 && v&64 != 0)
+		if !done {
+			v |= 128
+		}
+		b = append(b, v)
+		if done {
+			return b
+		}
+	}
+}
+func sec(id byte, b []byte) []byte { return append(append([]byte{id}, uleb(uint32(len(b)))...), b...) }
+func mod(sections ...[]byte) []byte {
+	out := []byte{0, 97, 115, 109, 1, 0, 0, 0}
+	for _, s := range sections {
+		out = append(out, s...)
+	}
+	return out
+}
+func typeSection(params, results []Type) []byte {
+	b := []byte{1, 0x60, byte(len(params))}
+	for _, v := range params {
+		b = append(b, byte(v))
+	}
+	b = append(b, byte(len(results)))
+	for _, v := range results {
+		b = append(b, byte(v))
+	}
+	return sec(1, b)
+}
+func bodySection(body []byte) []byte {
+	return sec(10, append(append([]byte{1}, uleb(uint32(len(body)))...), body...))
+}
+func single(params, results []Type, code, memory, data []byte) []byte {
+	sections := [][]byte{typeSection(params, results), sec(3, []byte{1, 0})}
+	if memory != nil {
+		sections = append(sections, sec(5, memory))
+	}
+	sections = append(sections, sec(7, []byte{1, 4, 'm', 'a', 'i', 'n', 0, 0}), bodySection(append([]byte{0}, code...)))
+	if data != nil {
+		sections = append(sections, sec(11, data))
+	}
+	return mod(sections...)
+}
+func instantiate(t *testing.T, m *Module) *Instance {
+	t.Helper()
+	i, e := m.Instantiate()
+	if e != nil {
+		t.Fatal(e)
+	}
+	return i
+}
+func invoke(t *testing.T, b []byte, args ...Value) []Value {
+	t.Helper()
+	m, e := Decode(b)
+	if e != nil {
+		t.Fatal(e)
+	}
+	v, e := instantiate(t, m).Call("main", args...)
+	if e != nil {
+		t.Fatal(e)
+	}
+	return v
+}
+func TestIntegerExecution(t *testing.T) {
+	b := single(two32, one32, []byte{0x20, 0, 0x20, 1, 0x6a, 0x0b}, nil, nil)
+	if v := invoke(t, b, Int32(2147483647), Int32(1)); v[0] != Int32(-2147483648) {
+		t.Fatal(v)
+	}
+	b = single(one64, one64, []byte{0x20, 0, 0x42, 1, 0x7c, 0x0f, 0x00, 0x0b}, nil, nil)
+	if v := invoke(t, b, Int64(9223372036854775807)); v[0] != Int64(-9223372036854775808) {
+		t.Fatal(v)
+	}
+	// Local declaration, zero initialization, tee, select and drop.
+	body := []byte{1, 1, 0x7f, 0x20, 0, 0x41, 7, 0x22, 0, 0x41, 0, 0x1b, 0x41, 9, 0x1a, 0x0b}
+	b = mod(typeSection(none, one32), sec(3, []byte{1, 0}), sec(7, []byte{1, 4, 'm', 'a', 'i', 'n', 0, 0}), bodySection(body))
+	if v := invoke(t, b); v[0] != Int32(7) {
+		t.Fatal(v)
+	}
+}
+func TestDirectCalls(t *testing.T) {
+	// Both functions share (i64)->i64. main calls function 1, which adds one.
+	a := []byte{0, 0x20, 0, 0x10, 1, 0x0b}
+	b := []byte{0, 0x20, 0, 0x42, 1, 0x7c, 0x0b}
+	code := append([]byte{2, byte(len(a))}, a...)
+	code = append(code, byte(len(b)))
+	code = append(code, b...)
+	bin := mod(typeSection(one64, one64), sec(3, []byte{2, 0, 0}), sec(7, []byte{1, 4, 'm', 'a', 'i', 'n', 0, 0}), sec(10, code))
+	if v := invoke(t, bin, Int64(41)); v[0] != Int64(42) {
+		t.Fatal(v)
+	}
+	m, e := Decode(bin)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = instantiate(t, m).CallWithFuel("main", 1, Int64(41)); e == nil || !strings.Contains(e.Error(), "budget") {
+		t.Fatal(e)
+	}
+	// Self recursion shares fuel and has a separate depth bound.
+	recursive := single(none, none, []byte{0x10, 0, 0x0b}, nil, nil)
+	m, e = Decode(recursive)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = instantiate(t, m).CallWithFuel("main", 10); e == nil || !strings.Contains(e.Error(), "budget") {
+		t.Fatal(e)
+	}
+	if _, e = instantiate(t, m).Call("main"); e == nil || !strings.Contains(e.Error(), "depth") {
+		t.Fatal(e)
+	}
+}
+func TestMemory(t *testing.T) {
+	memory := []byte{1, 1, 1, 2} // one memory, min 1, max 2 pages
+	data := []byte{1, 0, 0x41, 0, 0x0b, 3, 'a', 'b', 'c'}
+	b := single(none, one32, []byte{0x41, 1, 0x2d, 0, 0, 0x0b}, memory, data)
+	if v := invoke(t, b); v[0] != Int32('b') {
+		t.Fatal(v)
+	}
+	// Unaligned access at effective address 1+2 is legal.
+	b = single(none, one64, []byte{0x41, 1, 0x42, 0x7f, 0x37, 0, 2, 0x41, 1, 0x29, 0, 2, 0x0b}, memory, nil)
+	if v := invoke(t, b); v[0] != Int64(-1) {
+		t.Fatal(v)
+	}
+	for op := byte(0x2c); op <= 0x35; op++ {
+		typ, size, signed, _, _ := memoryOp(op)
+		code := []byte{0x41, 0, op, 0, 0, 0x0b}
+		b = single(none, []Type{typ}, code, memory, []byte{1, 0, 0x41, 0, 0x0b, 4, 255, 255, 255, 255})
+		v := invoke(t, b)[0]
+		want := uint64(1)<<(size*8) - 1
+		if signed {
+			want = ^uint64(0)
+		}
+		if typ == I32 {
+			want = uint64(uint32(want))
+		}
+		if v.Bits != want {
+			t.Fatalf("op %x: %x != %x", op, v.Bits, want)
+		}
+	}
+	for _, op := range []byte{0x36, 0x37, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e} {
+		typ, size, _, _, _ := memoryOp(op)
+		constant := byte(0x41)
+		if typ == I64 {
+			constant = 0x42
+		}
+		b = single(none, one32, []byte{0x41, 0, constant, 0x7f, op, 0, 0, 0x41, 0, 0x28, 0, 0, 0x0b}, memory, nil)
+		v := invoke(t, b)[0]
+		want := uint32(0xffffffff)
+		if size < 4 {
+			want = 1<<(size*8) - 1
+		}
+		if uint32(v.Bits) != want {
+			t.Fatalf("store %x: %x != %x", op, v.Bits, want)
+		}
+	}
+	// Growth preserves prior bytes and zeroes new pages; failure leaves size unchanged.
+	b = single(one32, one32, []byte{0x20, 0, 0x40, 0, 0x0b}, memory, data)
+	m, e := Decode(b)
+	if e != nil {
+		t.Fatal(e)
+	}
+	i := instantiate(t, m)
+	for n, want := range []int32{1, -1, 2} {
+		delta := int32(1)
+		if n == 2 {
+			delta = 0
+		}
+		v, e := i.Call("main", Int32(delta))
+		if e != nil || v[0] != Int32(want) {
+			t.Fatalf("grow: %v %v", v, e)
+		}
+	}
+	if len(i.memory) != 2*pageSize || i.memory[0] != 'a' || i.memory[pageSize] != 0 {
+		t.Fatal("memory growth contents")
+	}
+	other := instantiate(t, m)
+	i.memory[0] = 'x'
+	if other.memory[0] != 'a' {
+		t.Fatal("instance memory alias")
+	}
+	for _, addr := range []int32{-1, 65535} {
+		b = single(one32, one32, []byte{0x20, 0, 0x28, 0, 0, 0x0b}, memory, nil)
+		m, e = Decode(b)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if _, e = instantiate(t, m).Call("main", Int32(addr)); e == nil || !strings.Contains(e.Error(), "out of bounds") {
+			t.Fatal(e)
+		}
+	}
+	// Offset addition does not wrap at 32 bits.
+	b = single(none, one32, []byte{0x41, 1, 0x28, 0, 255, 255, 255, 255, 15, 0x0b}, memory, nil)
+	m, e = Decode(b)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = instantiate(t, m).Call("main"); e == nil {
+		t.Fatal("wrapped address accepted")
+	}
+}
+func TestArgumentAndExportChecks(t *testing.T) {
+	b := single(one32, one32, []byte{0x20, 0, 0x0b}, nil, nil)
+	m, e := Decode(b)
+	if e != nil {
+		t.Fatal(e)
+	}
+	p, _, e := m.FunctionType("main")
+	if e != nil {
+		t.Fatal(e)
+	}
+	p[0] = I64
+	i := instantiate(t, m)
+	for _, args := range [][]Value{nil, {Int64(1)}, {Int32(1), Int32(2)}} {
+		if _, e := i.Call("main", args...); e == nil {
+			t.Fatal("invalid args accepted")
+		}
+	}
+	if _, e := i.Call("missing"); e == nil {
+		t.Fatal("missing export accepted")
+	}
+	if v, e := i.Call("main", Value{I32, 0xffffffffffffffff}); e != nil || v[0] != Int32(-1) {
+		t.Fatalf("normalization: %v %v", v, e)
+	}
+}
+func TestRejectMalformedAndUnsupported(t *testing.T) {
+	good := single(none, one32, []byte{0x41, 1, 0x0b}, nil, nil)
+	cases := map[string][]byte{
+		"header":           {0, 97, 115, 109, 2, 0, 0, 0},
+		"oversized":        make([]byte, MaxModuleBytes+1),
+		"duplicate":        append(append([]byte(nil), good...), sec(10, []byte{0})...),
+		"unknown":          mod(sec(12, []byte{0})),
+		"custom-name":      mod(sec(0, []byte{1, 255})),
+		"imports":          mod(sec(2, []byte{1})),
+		"type-index":       mod(typeSection(none, none), sec(3, []byte{1, 1})),
+		"trailing-type":    mod(append(typeSection(none, none), 0)),
+		"missing-code":     mod(typeSection(none, none), sec(3, []byte{1, 0})),
+		"wrong-code-count": mod(typeSection(none, none), sec(3, []byte{1, 0}), sec(10, []byte{0})),
+		"bad-export":       mod(sec(7, []byte{1, 1, 'x', 0, 0})),
+		"duplicate-export": mod(sec(7, []byte{2, 1, 'x', 0, 0, 1, 'x', 0, 0})),
+		"invalid-name":     mod(sec(7, []byte{1, 1, 255, 0, 0})),
+		"memory-export":    mod(sec(7, []byte{1, 1, 'm', 2, 0})),
+		"memory-max":       mod(sec(5, []byte{1, 1, 2, 1})),
+		"memory-cap":       mod(sec(5, []byte{1, 0, 129, 2})),
+		"memory-flags":     mod(sec(5, []byte{1, 2, 0})),
+		"bad-align":        single(none, one32, []byte{0x41, 0, 0x28, 3, 0, 0x0b}, []byte{1, 0, 1}, nil),
+	}
+	badCode := map[string][]byte{
+		"underflow": {0x6a, 0x0b}, "extra-stack": {0x41, 1, 0x41, 2, 0x0b},
+		"type-mismatch": {0x42, 1, 0x0b}, "call-index": {0x10, 1, 0x0b}, "local-index": {0x20, 0, 0x0b},
+		"missing-end": {0x41, 1}, "after-end": {0x41, 1, 0x0b, 0x01}, "float": {0x43, 0, 0, 0, 0, 0x0b},
+		"structured-control": {0x02, 0x40, 0x0b, 0x41, 1, 0x0b}, "no-memory": {0x3f, 0, 0x0b},
+		"bad-i32-leb": {0x41, 128, 128, 128, 128, 8, 0x0b}, "long-i32-leb": {0x41, 128, 128, 128, 128, 128, 0, 0x0b},
+		"bad-i64-leb": {0x42, 128, 128, 128, 128, 128, 128, 128, 128, 128, 1, 0x0b},
+		"bad-select":  {0x41, 0, 0x42, 0, 0x41, 0, 0x1b, 0x0b},
+	}
+	for name, code := range badCode {
+		cases[name] = single(none, one32, code, nil, nil)
+	}
+	for name, b := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, e := Decode(b); e == nil {
+				t.Fatal("accepted invalid or unsupported module")
+			}
+		})
+	}
+	for end := 0; end < len(good); end++ {
+		if _, e := Decode(good[:end]); e == nil { // header/type-only prefixes may be valid empty modules
+			if end > 8 && end != len(mod(typeSection(none, one32))) {
+				t.Fatalf("unexpected valid prefix %d", end)
+			}
+		}
+	}
+}
+func TestLEB128(t *testing.T) {
+	for _, width := range []int{32, 64} {
+		for _, v := range []int64{-2147483648, -65, -64, -1, 0, 63, 64, 2147483647} {
+			r := reader{data: sleb(v)}
+			n, e := r.signed(width)
+			want := uint64(v)
+			if width == 32 {
+				want = uint64(uint32(v))
+			}
+			if e != nil || n != want {
+				t.Fatalf("%d/%d: %x %v", width, v, n, e)
+			}
+		}
+	}
+	for _, b := range [][]byte{{255, 255, 255, 255, 15}, {128, 128, 128, 128, 0}} {
+		r := reader{data: b}
+		if _, e := r.u32(); e != nil {
+			t.Fatal(e)
+		}
+	}
+	for _, b := range [][]byte{{128}, {255, 255, 255, 255, 16}, {128, 128, 128, 128, 128, 0}} {
+		r := reader{data: b}
+		if _, e := r.u32(); e == nil {
+			t.Fatal("invalid unsigned LEB accepted")
+		}
+	}
+	// Valid padded encodings (up to the type width) must be accepted.
+	b := single(none, one32, []byte{0x41, 255, 255, 255, 255, 127, 0x0b}, nil, nil)
+	if v := invoke(t, b); v[0] != Int32(-1) {
+		t.Fatal(v)
+	}
+}
+
+// Node is an independent test oracle only. Production never imports/spawns it.
+func TestDifferentialNodeIntegerProfile(t *testing.T) {
+	node, e := exec.LookPath("node")
+	if e != nil {
+		t.Skip("independent Node runtime unavailable")
+	}
+	type row struct {
+		Binary string   `json:"binary"`
+		Args   []string `json:"args"`
+		Wide   []bool   `json:"wide"`
+		Want   string   `json:"want"`
+	}
+	rows := []row{}
+	for op := 0; op <= 255; op++ {
+		in, out, ok := numeric(byte(op))
+		if !ok {
+			continue
+		}
+		code := []byte{}
+		for n := range in {
+			code = append(code, 0x20, byte(n))
+		}
+		code = append(code, byte(op), 0x0b)
+		bin := single(in, out, code, nil, nil)
+		m, e := Decode(bin)
+		if e != nil {
+			t.Fatal(e)
+		}
+		values := []int64{0, 1, -1, 31, 32, 63, 64, 127, 2147483647, -2147483648, 9223372036854775807, -9223372036854775808}
+		for n, a := range values {
+			for _, b := range []int64{0, 1, -1, values[(n+3)%len(values)]} {
+				args := []Value{}
+				r := row{Binary: base64.StdEncoding.EncodeToString(bin)}
+				for idx, typ := range in {
+					v := a
+					if idx == 1 {
+						v = b
+					}
+					arg := Int64(v)
+					if typ == I32 {
+						arg = Int32(int32(v))
+					}
+					args = append(args, arg)
+					r.Args = append(r.Args, arg.String())
+					r.Wide = append(r.Wide, typ == I64)
+				}
+				v, e := instantiate(t, m).Call("main", args...)
+				if e != nil {
+					r.Want = "trap"
+				} else {
+					r.Want = v[0].String()
+				}
+				rows = append(rows, r)
+			}
+		}
+	}
+	// Include independent memory checks and validation of data segments.
+	for _, code := range [][]byte{{0x41, 0, 0x28, 0, 0, 0x0b}, {0x41, 0, 0x2c, 0, 0, 0x0b}, {0x41, 0x7f, 0x28, 0, 0, 0x0b}, {0x41, 1, 0x40, 0, 0x0b}, {0x41, 3, 0x40, 0, 0x0b}} {
+		bin := single(none, one32, code, []byte{1, 1, 1, 2}, []byte{1, 0, 0x41, 0, 0x0b, 4, 255, 255, 255, 255})
+		m, e := Decode(bin)
+		if e != nil {
+			t.Fatal(e)
+		}
+		r := row{Binary: base64.StdEncoding.EncodeToString(bin)}
+		v, e := instantiate(t, m).Call("main")
+		if e != nil {
+			r.Want = "trap"
+		} else {
+			r.Want = v[0].String()
+		}
+		rows = append(rows, r)
+	}
+	data, _ := json.Marshal(rows)
+	script := `const rows=JSON.parse(require('fs').readFileSync(0,'utf8'));const cache=new Map();let n=0;for(const r of rows){const bytes=Buffer.from(r.binary,'base64');if(!WebAssembly.validate(bytes))throw Error('independent validation rejected case '+n);let m=cache.get(r.binary);if(!m){m=new WebAssembly.Module(bytes);cache.set(r.binary,m)}const i=new WebAssembly.Instance(m);let got;try{got=String(i.exports.main(...(r.args||[]).map((v,j)=>r.wide[j]?BigInt(v):Number(v))))}catch(e){if(!(e instanceof WebAssembly.RuntimeError))throw e;got='trap'}if(got!==r.want)throw Error('case '+n+': '+got+' != '+r.want);n++}console.log(n+' cases passed');`
+	cmd := exec.Command(node, "-e", script)
+	cmd.Stdin = bytes.NewReader(data)
+	output, e := cmd.CombinedOutput()
+	if e != nil {
+		t.Fatalf("independent differential: %s: %v", output, e)
+	}
+	t.Log(strings.TrimSpace(string(output)))
+}
+
+func FuzzDecode(f *testing.F) {
+	f.Add(single(none, one32, []byte{0x41, 1, 0x0b}, nil, nil))
+	f.Add(single(one64, one64, []byte{0x20, 0, 0x0b}, nil, nil))
+	f.Add([]byte("not wasm"))
+	f.Fuzz(func(t *testing.T, b []byte) {
+		m, e := Decode(b)
+		if e != nil {
+			return
+		}
+		if m.min > 1 {
+			return
+		}
+		for name, exp := range m.exports {
+			if exp.kind != 0 {
+				continue
+			}
+			p, _, e := m.FunctionType(name)
+			if e != nil {
+				t.Fatal(e)
+			}
+			args := make([]Value, len(p))
+			for n, typ := range p {
+				args[n] = Value{Type: typ}
+			}
+			instance, e := m.Instantiate()
+			if e != nil {
+				return
+			}
+			_, _ = instance.CallWithFuel(name, 32, args...)
+			break
+		}
+	})
+}
+
+func ExampleDecode() {
+	// (module (func (export "main") (result i32) i32.const 42))
+	binary := []byte{0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 127, 3, 2, 1, 0, 7, 8, 1, 4, 109, 97, 105, 110, 0, 0, 10, 6, 1, 4, 0, 65, 42, 11}
+	m, err := Decode(binary)
+	if err != nil {
+		panic(err)
+	}
+	instance, err := m.Instantiate()
+	if err != nil {
+		panic(err)
+	}
+	result, err := instance.Call("main")
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(result[0])
+	// Output: 42
+}
+
+func TestResourceLimits(t *testing.T) {
+	cases := map[string][]byte{}
+	cases["types"] = mod(sec(1, uleb(maxItems+1)))
+	cases["locals"] = mod(typeSection(none, none), sec(3, []byte{1, 0}), bodySection(append(append([]byte{1}, uleb(maxLocals+1)...), 0x7f, 0x0b)))
+	code := []byte{}
+	for n := 0; n <= maxStack; n++ {
+		code = append(code, 0x41, 0)
+	}
+	code = append(code, 0x0b)
+	cases["stack"] = single(none, none, code, nil, nil)
+	code = bytes.Repeat([]byte{1}, maxInstructions)
+	code = append(code, 0x0b)
+	cases["instructions"] = single(none, none, code, nil, nil)
+	for name, bin := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, e := Decode(bin); e == nil {
+				t.Fatal("resource limit not enforced")
+			}
+		})
+	}
+}
+
+func TestConstantExtremesAndOwnership(t *testing.T) {
+	for _, n := range []int64{-9223372036854775808, 9223372036854775807, -2147483648, 2147483647} {
+		code := append([]byte{0x42}, sleb(n)...)
+		code = append(code, 0x0b)
+		bin := single(none, one64, code, nil, nil)
+		if v := invoke(t, bin); v[0] != Int64(n) {
+			t.Fatal(v)
+		}
+	}
+	bin := single(none, one32, []byte{0x41, 0, 0x2d, 0, 0, 0x0b}, []byte{1, 0, 1}, []byte{1, 0, 0x41, 0, 0x0b, 1, 7})
+	m, e := Decode(bin)
+	if e != nil {
+		t.Fatal(e)
+	}
+	for n := range bin {
+		bin[n] = 0
+	}
+	if v, e := instantiate(t, m).Call("main"); e != nil || v[0] != Int32(7) {
+		t.Fatalf("module aliases input: %v %v", v, e)
+	}
+}
+
+func TestDataInstantiationTrap(t *testing.T) {
+	// Valid binary/type structure, but a segment cannot fit zero-page memory.
+	bin := single(none, none, []byte{0x0b}, []byte{1, 0, 0}, []byte{1, 0, 0x41, 0, 0x0b, 1, 1})
+	m, e := Decode(bin)
+	if e != nil {
+		t.Fatalf("instantiation failure reported as validation failure: %v", e)
+	}
+	if i, e := m.Instantiate(); e == nil || i != nil || !strings.Contains(e.Error(), "instantiation") {
+		t.Fatalf("instance=%v error=%v", i, e)
+	}
+	node, e := exec.LookPath("node")
+	if e != nil {
+		t.Skip("independent Node runtime unavailable")
+	}
+	script := `const b=Buffer.from(process.argv[1],'base64');if(!WebAssembly.validate(b))throw Error('not valid');try{new WebAssembly.Instance(new WebAssembly.Module(b));throw Error('did not trap')}catch(e){if(!(e instanceof WebAssembly.RuntimeError))throw e}`
+	if out, e := exec.Command(node, "-e", script, base64.StdEncoding.EncodeToString(bin)).CombinedOutput(); e != nil {
+		t.Fatalf("independent instantiation: %s %v", out, e)
+	}
+}
+
+func TestUnusedFunctionStillValidated(t *testing.T) {
+	code := []byte{2, 2, 0, 0x0b, 3, 0, 0x1a, 0x0b}
+	bin := mod(typeSection(none, none), sec(3, []byte{2, 0, 0}), sec(7, []byte{1, 4, 'm', 'a', 'i', 'n', 0, 0}), sec(10, code))
+	if _, e := Decode(bin); e == nil || !strings.Contains(e.Error(), "function 1") {
+		t.Fatalf("unused invalid function accepted: %v", e)
+	}
+}

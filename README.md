@@ -721,6 +721,12 @@ magnolia build --entry src/main.oak --output dist/program.wat --wasm  # WebAssem
 magnolia build --entry src/main.oak --output dist/deps.mmd --graph    # Dependency graph
 ```
 
+Magnolia also has its own experimental binary Wasm engine:
+`magnolia wasm module.wasm [export-name [integer-args...]]`. It runs a bounded
+no-import integer profile without WABT or another runtime. It cannot yet run the
+full generated Oak Wasm VM, and does not assemble WAT. See
+[engine support and limits](docs/wasm-engine.md).
+
 Features: module bundling, dependency resolution, tree-shaking, code minification, virtual filesystem embedding, and transpile middleware hooks.
 
 See [docs/build.md](docs/build.md), [docs/wasm.md](docs/wasm.md), and [docs/mermaid.md](docs/mermaid.md).
@@ -896,7 +902,8 @@ magnolia/
 | `make test-oak` / `make tk` | Run Magnolia standard library tests |
 | `make test-bundle` | Test via the build/bundle system |
 | `make test-js` | Run tests compiled to JavaScript (Node.js) |
-| `make test-wasm` | Run WebAssembly target tests |
+| `make test-wasm` | Test the native Wasm engine's restricted integer profile (no WABT) |
+| `make test-wasm-wabt` | Optional external generated-WAT assembly/validation (requires WABT; not execution) |
 | `make test-pack` | Test pack functionality |
 | `make build` | Cross-platform release builds |
 | `make build-linux` / `make build-darwin` / `make build-windows` | OS-specific builds |
