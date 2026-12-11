@@ -14,6 +14,7 @@ completion or by correctness tests passing.
 | Generated-Go stage coverage | Implemented; failures remain | Repeatable 66-file audit: 62 transpile successes, 2 failures, 2 timeouts; 17 native compile successes, 45 failures. No smoke-suite execution claim. |
 | Broader differential testing | Expanded, not exhaustive | 25 targeted fixtures plus one seeded 32-case bundle execute on tree/VM/Go; C18/C19 exclusions reduced; cyclic interop tests added. |
 | M5 verification | Hardened | Fixed independent oracles; every repetition checked; native exit statuses checked; backend failure cannot pass oracle or M5 gate; four Python regression tests. |
+| Runtime/entity cost benchmarking | Foundation implemented (C21) | 59 groups: tree/VM/generated Go/typed references, helpers and frontend; repeated allocator metrics, per-entity amortization, separate dispatch/CPU/alloc profiles, source provenance, baseline alerts and alternating experiments. Hardware counters, retained memory and other language entity adapters remain open. |
 | Lru typed fields/cache/mutable companions | Open | Profile-driven implementation; alias/mutation tests; controlled on/off timing. |
 | Other Go gaps (particles, sieve, recursion, pipe) | Open | Per-workload profiles, safe improvements, matching checksums, controlled timing. |
 | Cross-language benchmark refresh | Partially refreshed | Fresh ten-row C++ run with independent oracles and full-process wall times; Goose/Rust remain unmeasured (toolchains absent, Rust ports absent). See performance report. |
@@ -73,3 +74,8 @@ See [closeout-performance.md](closeout-performance.md) and the refreshed M5
 ledger. All ten M5 correctness oracles pass; **all ten VM performance gates
 remain open**. A fresh C++ comparison is recorded without claiming Goose/Rust
 parity or attributing a speedup to this correctness batch.
+
+C21 adds the cost laboratory in `bench/cost/` and uses it to remove small-graph
+interop identity boxing (one allocation to zero in tested shapes). See
+[runtime-entity-costs.md](runtime-entity-costs.md). This helper improvement does
+not close the VM M5 performance target or certify general native-compile parity.

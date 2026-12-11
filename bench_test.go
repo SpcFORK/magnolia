@@ -7,7 +7,7 @@ import (
 
 func benchEval(b *testing.B, program string) {
 	b.Helper()
-	// Pre-parse once to isolate eval overhead
+	// End-to-end: Eval tokenizes, parses and optimizes on every iteration.
 	ctx := NewContext(".")
 	ctx.LoadBuiltins()
 	for i := 0; i < b.N; i++ {
@@ -66,13 +66,19 @@ func benchBytecodePrecompiled(b *testing.B, program string) {
 	ctx.LoadBuiltins()
 	nodes := benchParseOpt(b, program)
 	chunk := compileToByteCode(nodes)
-	if _, rerr := acquireVM(chunk, &ctx).run(); rerr != nil {
+	vm := acquireVM(chunk, &ctx)
+	_, rerr := vm.run()
+	releaseVM(vm)
+	if rerr != nil {
 		b.Fatal(rerr)
 	}
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if _, rerr := acquireVM(chunk, &ctx).run(); rerr != nil {
+		vm := acquireVM(chunk, &ctx)
+		_, rerr := vm.run()
+		releaseVM(vm)
+		if rerr != nil {
 			b.Fatal(rerr)
 		}
 	}

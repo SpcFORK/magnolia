@@ -3115,7 +3115,7 @@ func (vm *VM) callClosure(cv *closureVal, args []Value) (Value, *runtimeError) {
 func (vm *VM) interopValue(v Value) Value {
 	switch v.(type) {
 	case ObjectValue, *ListValue:
-		vm.interopWalk(v, make(map[interface{}]bool))
+		vm.interopWalk(v, make(map[uintptr]bool))
 	case *closureVal:
 		vm.ensureClosureCallable(v.(*closureVal))
 	}
@@ -3124,7 +3124,11 @@ func (vm *VM) interopValue(v Value) Value {
 
 // Containers can contain themselves (including object/list mutual cycles).
 // Track identity, not structural equality, while discovering closures.
-func (vm *VM) interopWalk(v Value, seen map[interface{}]bool) {
+// A typed identity set avoids boxing each uintptr as an interface map key.
+// The live root graph and recursive Value arguments retain the containers;
+// identities are used only during this traversal, never to dereference memory.
+// Distinct live map/list containers cannot share the same identity address.
+func (vm *VM) interopWalk(v Value, seen map[uintptr]bool) {
 	switch val := v.(type) {
 	case *closureVal:
 		vm.ensureClosureCallable(val)
@@ -3138,10 +3142,11 @@ func (vm *VM) interopWalk(v Value, seen map[interface{}]bool) {
 			vm.interopWalk(item, seen)
 		}
 	case *ListValue:
-		if seen[val] {
+		key := ifaceDataPtr(val)
+		if seen[key] {
 			return
 		}
-		seen[val] = true
+		seen[key] = true
 		for _, item := range *val {
 			vm.interopWalk(item, seen)
 		}

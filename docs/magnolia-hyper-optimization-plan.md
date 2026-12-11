@@ -2841,3 +2841,64 @@ unmeasured: no installed compiler binaries, and no Rust ports in this suite.
 Inspection also found overstated particles/stride REPS comments in the C++ and
 Goose ports (200 versus actual 10/50); those comments are corrected. Historical
 normalized comparisons must not be presented as refreshed parity evidence.
+
+### §19.35 C21 — runtime/entity cost laboratory and identity-set allocation removal
+
+The next optimization step adds the **measurement technology** needed to reason
+about runtime/entity costs rather than chase whole-program stopwatch minima.
+`bench/cost/run.py` builds fresh binaries and measures 12 fixed-oracle entity
+batches on tree, precompiled VM, generated Go and typed Go references. Combined
+with nine host-helper and two frontend cases, the recorded run contains **59
+groups × 5 repetitions = 295 samples**. Record/call/field/container/cache/string
+costs are reported as whole-batch ns/bytes/allocations plus amortized per-entity
+metrics, not falsely isolated instruction costs.
+
+The lab provides:
+
+- independent fixture answers; warm/setup boundaries documented per backend;
+- separate parse/compile, execution and profiling stages; all requested builds
+  finish before timed processes run;
+- runtime allocator counts, raw samples, median/range/MAD, source/fixture hashes,
+  CPU/toolchain/environment/concurrency provenance, JSON and Markdown reports;
+- separate instrumented VM dynamic dispatch inventories and shallow entity
+  representation sizes (not total retained memory);
+- optional separate CPU and allocation pprof processes, outside reported timing;
+- descriptive baseline alerts (including allocation regressions from zero and
+  missing groups), with compatibility checks, no unearned significance claim;
+- `alternate.py` for already-built AB/BA experiments with oracle validation,
+  matching groups, raw samples, exact ordering and binary hashes.
+
+The first profile exposed per-traversal identity-key boxing in C20's safe
+interop walker. Switching `map[interface{}]bool` to `map[uintptr]bool` removes
+one 8-byte allocation from tested tiny object/cycle traversals while retaining
+cycle detection and closure preparation. Seven **matched-source** alternating
+rounds (250ms calibration, CPU=1, no concurrent builds/profiles/test sweeps):
+
+| Interop shape | Before median ns | After median ns | Allocations | Bytes |
+|---|---:|---:|---:|---:|
+| Tiny acyclic object | 88.25 | 48.86 | 1 -> 0 | 8 -> 0 |
+| Object self-cycle | 99.23 | 50.77 | 1 -> 0 | 8 -> 0 |
+
+These are **44.6% / 48.8% median helper-cost reductions**, not application speedup
+claims. The baseline test binary was compiled with a Go overlay restoring only
+the old identity-set representation; fixture/test sources otherwise match.
+Large shared graphs still allocate for visited-set growth (32 child maps plus
+root/list: measured 7 allocations, 2120 bytes); no general zero-allocation graph
+claim is made.
+
+Validation: `go test ./...` PASS (51.260s), cost-verifier Python tests **9/9**,
+M5-verifier Python tests **4/4**, full entity run including all 12 generated-Go
+fixtures PASS; opt-in CPU and allocation profiles exercised successfully.
+A final CLI smoke checks AOT emission, fixed oracles, source hashing, baseline
+comparison and missing-group visibility. Old precompiled-VM benchmark helpers
+also now release acquired pooled VMs, correcting the harness rather than claiming
+a runtime optimization from changed measurement bookkeeping.
+
+Evidence and scope: [`runtime-entity-costs.md`](runtime-entity-costs.md),
+[`bench/cost/README.md`](../bench/cost/README.md), raw selected reports in
+`bench/cost/results/`. Typed reference implementations can optimize away work;
+they are targets, **not cross-language parity evidence**. C20's ten VM M5 gaps,
+append alias semantics, native compilation failures, typed mutable storage and
+other language entity adapters remain open. Hardware counters, retained/peak
+memory, lifetimes, concurrency/I/O and statistical regression tests remain
+explicit measurement-tech follow-ups.

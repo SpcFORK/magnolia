@@ -106,3 +106,10 @@ Readings (per plan §2.2):
   guaranteed fresh, Oak headers are incomplete, and particles/stride C++ and
   Goose headers previously overstated repetitions (200 instead of 10/50).
   Those comments are corrected; old normalized tables are historical only.
+
+## Entity-cost companion (C21)
+
+For allocation/call/field/container costs, dispatch inventories and pprof rather
+than complete-process latency, use [`../cost/`](../cost/README.md). Its warm
+batch measurements must not be mixed into the cold/whole-process M5 columns.
+Typed Go references are optimization targets, not language parity evidence.
