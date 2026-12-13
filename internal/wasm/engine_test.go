@@ -447,6 +447,26 @@ func TestDifferentialNodeIntegerProfile(t *testing.T) {
 		}
 		rows = append(rows, r)
 	}
+	// Globals differential rows: initializer, mutation across calls is not
+	// visible per row because each row instantiates fresh.
+	{
+		globals := globalSection([]byte{1, 0x7f, 1, 0x41, 10, 0x0b})
+		mainBody := bodySection([]byte{0, 0x23, 0, 0x41, 5, 0x6a, 0x0b})
+		bin := mod(typeSection(none, one32), sec(3, []byte{1, 0}), globals,
+			sec(7, []byte{1, 4, 'm', 'a', 'i', 'n', 0, 0}), mainBody)
+		m, e := Decode(bin)
+		if e != nil {
+			t.Fatal(e)
+		}
+		r := row{Binary: base64.StdEncoding.EncodeToString(bin)}
+		v, e := instantiate(t, m).Call("main")
+		if e != nil {
+			r.Want = "trap"
+		} else {
+			r.Want = v[0].String()
+		}
+		rows = append(rows, r)
+	}
 	data, _ := json.Marshal(rows)
 	script := `const rows=JSON.parse(require('fs').readFileSync(0,'utf8'));const cache=new Map();let n=0;for(const r of rows){const bytes=Buffer.from(r.binary,'base64');if(!WebAssembly.validate(bytes))throw Error('independent validation rejected case '+n);let m=cache.get(r.binary);if(!m){m=new WebAssembly.Module(bytes);cache.set(r.binary,m)}const i=new WebAssembly.Instance(m);let got;try{got=String(i.exports.main(...(r.args||[]).map((v,j)=>r.wide[j]?BigInt(v):Number(v))))}catch(e){if(!(e instanceof WebAssembly.RuntimeError))throw e;got='trap'}if(got!==r.want)throw Error('case '+n+': '+got+' != '+r.want);n++}console.log(n+' cases passed');`
 	cmd := exec.Command(node, "-e", script)
@@ -643,4 +663,97 @@ func TestStructuredControlRejects(t *testing.T) {
 			}
 		})
 	}
+}
+
+func globalSection(entries []byte) []byte { return sec(6, entries) }
+
+func TestGlobals(t *testing.T) {
+	// (global $g (mut i32) (i32.const 10)) (global $h i64 (i64.const 7))
+	globals := globalSection([]byte{
+		2, 0x7f, 1, 0x41, 10, 0x0b, // mutable i32 = 10
+		0x7e, 0, 0x42, 7, 0x0b, // immutable i64 = 7
+	})
+	// main: (result i32) global.get 0; i32.const 5; i32.add
+	main := bodySection([]byte{0, 0x23, 0, 0x41, 5, 0x6a, 0x0b})
+	// setter: (result i32) i32.const 42; global.set 0; global.get 0
+	setter := bodySection([]byte{0, 0x41, 42, 0x24, 0, 0x23, 0, 0x0b})
+	// widen: (result i64) i64.extend_i32_u (global.get 0)
+	widen := bodySection([]byte{0, 0x23, 0, 0xa7, 0x0b})
+	mainBody := []byte{0, 0x23, 0, 0x41, 5, 0x6a, 0x0b}
+	setterBody := []byte{0, 0x41, 42, 0x24, 0, 0x23, 0, 0x0b}
+	widenBody := []byte{0, 0x23, 0, 0xad, 0x0b}
+	codeBody := []byte{3}
+	codeBody = append(codeBody, uleb(uint32(len(mainBody)))...)
+	codeBody = append(codeBody, mainBody...)
+	codeBody = append(codeBody, uleb(uint32(len(setterBody)))...)
+	codeBody = append(codeBody, setterBody...)
+	codeBody = append(codeBody, uleb(uint32(len(widenBody)))...)
+	codeBody = append(codeBody, widenBody...)
+	code := sec(10, codeBody)
+	bin := mod(sec(1, []byte{2, 0x60, 0, 1, 0x7f, 0x60, 0, 1, 0x7e}), sec(3, []byte{3, 0, 0, 1}),
+		globals, sec(7, []byte{
+			3,
+			4, 'm', 'a', 'i', 'n', 0, 0,
+			6, 's', 'e', 't', 't', 'e', 'r', 0, 1,
+			5, 'w', 'i', 'd', 'e', 'n', 0, 2,
+		}), code)
+	_ = main
+	_ = setter
+	_ = widen
+	if v := invoke(t, bin); v[0] != Int32(15) {
+		t.Fatal(v)
+	}
+	m, err := Decode(bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst := instantiate(t, m)
+	out, err := inst.Call("setter")
+	if err != nil || out[0] != Int32(42) {
+		t.Fatalf("setter: %v %v", out, err)
+	}
+	// mutation persists on the same instance
+	out, err = inst.Call("main")
+	if err != nil || out[0] != Int32(47) {
+		t.Fatalf("after set: %v %v", out, err)
+	}
+	// but fresh instances start at the initializer
+	out, err = instantiate(t, m).Call("main")
+	if err != nil || out[0] != Int32(15) {
+		t.Fatalf("fresh: %v %v", out, err)
+	}
+	if v := invoke(t, bin); v[0] != Int32(15) {
+		t.Fatal(v)
+	}
+	out, err = inst.Call("widen")
+	if err != nil || out[0] != Int64(42) {
+		t.Fatalf("widen: %v %v", out, err)
+	}
+}
+
+func TestGlobalsReject(t *testing.T) {
+	globals := globalSection([]byte{
+		2, 0x7f, 1, 0x41, 10, 0x0b, // mutable i32 = 10
+		0x7e, 0, 0x42, 7, 0x0b, // immutable i64 = 7
+	})
+	setter := bodySection([]byte{0, 0x41, 42, 0x24, 0, 0x23, 0, 0x0b})
+	cases := map[string][]byte{
+		"immutable set": mod(typeSection(none, one32), sec(3, []byte{1, 0}),
+			globalSection([]byte{0x7f, 0, 0x41, 10, 0x0b}), sec(7, []byte{1, 4, 'm', 'a', 'i', 'n', 0, 0}), setter),
+		"index oob":      single(none, one32, []byte{0x23, 3, 0x0b}, nil, nil),
+		"set index oob":  single(none, none, []byte{0x41, 1, 0x24, 5, 0x0b}, nil, nil),
+		"init mismatch":  mod(globalSection([]byte{0x7f, 0, 0x42, 7, 0x0b})),
+		"init nonconst":  mod(globalSection([]byte{0x7f, 0, 0x23, 0, 0x0b})),
+		"init no end":    mod(globalSection([]byte{0x7f, 0, 0x41, 9})),
+		"init float":     mod(globalSection([]byte{0x7d, 0, 0x41, 9, 0x0b})),
+		"bad mutability": mod(globalSection([]byte{0x7f, 2, 0x41, 9, 0x0b})),
+	}
+	for name, bin := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, e := Decode(bin); e == nil {
+				t.Fatal("invalid globals accepted")
+			}
+		})
+	}
+	_ = globals
 }

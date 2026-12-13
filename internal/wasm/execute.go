@@ -9,12 +9,16 @@ import (
 // Instance owns mutable linear memory. Like most VM instances, it must not be
 // called concurrently. Separate instances of the same Module are independent.
 type Instance struct {
-	module *Module
-	memory []byte
+	module  *Module
+	memory  []byte
+	globals []uint64
 }
 
 func (m *Module) Instantiate() (*Instance, error) {
-	i := &Instance{module: m}
+	i := &Instance{module: m, globals: make([]uint64, len(m.globals))}
+	for gi, g := range m.globals {
+		i.globals[gi] = g.init
+	}
 	if m.memory {
 		i.memory = make([]byte, int(m.min)*pageSize)
 	}
@@ -70,6 +74,7 @@ func (i *Instance) execute(index uint32, args []uint64, fuel *uint64, depth int)
 	sig := m.types[f.typeIndex]
 	locals := make([]uint64, len(f.locals))
 	copy(locals, args)
+	globals := i.globals
 	stack := make([]uint64, 0, 16)
 	pop := func() uint64 { v := stack[len(stack)-1]; stack = stack[:len(stack)-1]; return v }
 	result := func() []uint64 {
@@ -184,6 +189,10 @@ func (i *Instance) execute(index uint32, args []uint64, fuel *uint64, depth int)
 			}
 		case 0x20:
 			stack = append(stack, locals[ins.x])
+		case 0x23:
+			stack = append(stack, globals[ins.x])
+		case 0x24:
+			globals[ins.x] = pop()
 		case 0x21:
 			locals[ins.x] = pop()
 		case 0x22:

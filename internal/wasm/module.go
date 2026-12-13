@@ -77,11 +77,18 @@ type segment struct {
 	bytes  []byte
 }
 
+type global struct {
+	typ  Type
+	mut  bool
+	init uint64
+}
+
 // Module is immutable after Decode. Each Instance owns its memory independently.
 type Module struct {
 	types     []signature
 	functions []function
 	exports   map[string]export
+	globals   []global
 	memory    bool
 	min, max  uint32
 	data      []segment
@@ -199,6 +206,17 @@ func (r *reader) name() (string, error) {
 	}
 	return string(b), nil
 }
+func (r *reader) singleType() (Type, error) {
+	b, e := r.byte()
+	if e != nil {
+		return 0, e
+	}
+	if Type(b) != I32 && Type(b) != I64 {
+		return 0, fmt.Errorf("unsupported value type 0x%x", b)
+	}
+	return Type(b), nil
+}
+
 func (r *reader) types(limit uint32) ([]Type, error) {
 	n, e := r.count(limit)
 	if e != nil {
@@ -355,6 +373,56 @@ func (m *Module) section(id byte, r *reader, hasCode *bool, total *int) error {
 			if m.max < m.min {
 				return fmt.Errorf("memory max smaller than min")
 			}
+		}
+	case 6:
+		n, e := r.count(maxItems)
+		if e != nil {
+			return e
+		}
+		for i := uint32(0); i < n; i++ {
+			typ, e := r.singleType()
+			if e != nil {
+				return e
+			}
+			mut, e := r.byte()
+			if e != nil {
+				return e
+			}
+			if mut > 1 {
+				return fmt.Errorf("unsupported global mutability %d", mut)
+			}
+			op, e := r.byte()
+			if e != nil {
+				return e
+			}
+			if op != 0x41 && op != 0x42 {
+				return fmt.Errorf("unsupported global initializer")
+			}
+			if (op == 0x41) != (typ == I32) {
+				return fmt.Errorf("global initializer type mismatch")
+			}
+			var init uint64
+			if op == 0x41 {
+				v, e := r.signed(32)
+				if e != nil {
+					return e
+				}
+				init = uint64(uint32(v))
+			} else {
+				v, e := r.signed(64)
+				if e != nil {
+					return e
+				}
+				init = uint64(v)
+			}
+			end, e := r.byte()
+			if e != nil {
+				return e
+			}
+			if end != 0x0b {
+				return fmt.Errorf("unsupported global initializer")
+			}
+			m.globals = append(m.globals, global{typ: typ, mut: mut == 1, init: init})
 		}
 	case 7:
 		n, e := r.count(maxItems)

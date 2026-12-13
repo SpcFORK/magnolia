@@ -421,6 +421,29 @@ func (m *Module) decodeFunction(index int, body []byte, total *int) error {
 			if op != 0x21 {
 				stack = append(stack, t)
 			}
+		case 0x23:
+			ins.x, e = r.u32()
+			if e != nil {
+				return e
+			}
+			if uint64(ins.x) >= uint64(len(m.globals)) {
+				return fmt.Errorf("global index out of range")
+			}
+			stack = append(stack, m.globals[ins.x].typ)
+		case 0x24:
+			ins.x, e = r.u32()
+			if e != nil {
+				return e
+			}
+			if uint64(ins.x) >= uint64(len(m.globals)) {
+				return fmt.Errorf("global index out of range")
+			}
+			if !m.globals[ins.x].mut {
+				return fmt.Errorf("global %d is immutable", ins.x)
+			}
+			if _, e = pop(m.globals[ins.x].typ); e != nil {
+				return e
+			}
 		case 0x41, 0x42:
 			t := I32
 			w := 32
