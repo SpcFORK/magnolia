@@ -93,10 +93,23 @@ A valid Wasm module outside it is rejected as unsupported or over-limit.
   with label-type agreement, `if` without `else` only when input and output
   types match, function-level labels, correct stack preservation across
   branches and loop restarts.
-- Globals: `i32`/`i64` mutable and immutable globals with constant initializers
-  (single `i32.const`/`i64.const` + `end`), `global.get`/`global.set` with
-  index/mutability/type validation. Instances start from initializers and own
+- **Floats**: full f32/f64 MVP support — constants (raw IEEE-754 bytes),
+  arithmetic (add/sub/mul/div/min/max with NaN propagation and ±0 rules,
+  abs/neg/ceil/floor/trunc/nearest/sqrt/copysign), comparisons, all
+  trunc/convert/demote/promote conversions with NaN/overflow traps, f32/f64
+  loads/stores and reinterprets. Float values are IEEE-754 bits; results
+  surface as floats. NaN payload propagation is implementation-defined, as in
+  the spec. Typed block results, locals, globals and f32/f64 function
+  signatures are accepted; the CLI and Magnolia host accept float arguments.
+- Globals: `i32`/`i64`/`f32`/`f64` mutable and immutable globals with constant
+  initializers, `global.get`/`global.set` with index/mutability/type
+  validation. Instances start from initializers and own
   independent global storage; exported-global handles remain rejected.
+- One funcref table (element type `0x70`, ≤1024 entries, no growth), active
+  element segments with `i32.const` offsets, and `call_indirect` with the
+  reserved byte, canonical-signature equality checks across duplicate type
+  indices, undefined-element and type-mismatch traps. Out-of-bounds element
+  segments trap at instantiation, matching data-segment behavior.
 - All MVP integer comparisons, bit counts, arithmetic, signed/unsigned
   division/remainder, bitwise operators, shifts and rotations. `i32.wrap_i64`
   and signed/unsigned `i64.extend_i32`. Wrapping, signed overflow traps,
@@ -110,10 +123,10 @@ A valid Wasm module outside it is rejected as unsupported or over-limit.
   on profile/declared-limit failure, preserves old bytes and zeroes new bytes.
 - Empty import sections are accepted; any actual import is rejected.
 
-**Not implemented:** WAT parsing/assembly; tables/indirect calls; start
-functions; element segments; floating point; host imports; WASI; reference
-types; bulk memory; SIMD; threads; memory64; exception handling; multi-value
-or components/WIT.
+**Not implemented:** WAT parsing/assembly; start functions; host imports;
+WASI; reference types; passive/declarative elements; table growth; multiple
+tables; typed select; bulk memory; SIMD; threads; memory64; exception
+handling; multi-value or components/WIT.
 Table/global/start/element sections are rejected even if a particular empty
 section could otherwise be harmless. Newer section IDs are rejected.
 
@@ -155,11 +168,12 @@ go test ./...
 
 Recorded implementation-turn evidence:
 
-- **2,937 independent Node v22.22.3 differential cases passed**: numeric edge
+- **5,868 independent Node v22.22.3 differential cases passed**: numeric edge
   cases across every admitted numeric opcode plus selected memory/data/growth,
-  trap and structured-control cases (blocks, loops, if/else, br_table),
-  compared against the independent runtime. Fixtures are binary-encoded
-  directly; no WABT is used.
+  trap, structured-control (blocks, loops, if/else, br_table), call_indirect
+  and float-op cases (compared bit-exactly through reinterprets;
+  NaN-propagation rows are excluded as implementation-defined and covered by
+  Go-side tests). Fixtures are binary-encoded directly; no WABT is used.
 - Final decoder fuzz run: **811,725 executions**, two workers, 15 seconds, PASS
   over a 186-entry corpus that now includes structured-control shapes.
   Accepted fuzz inputs are also invoked with a small fuel budget where bounded
@@ -184,8 +198,8 @@ Oak-to-Wasm execution claim or full-WABT replacement claim in this milestone.
 
 ## Next milestones toward replacing external tooling
 
-1. Tables, indirect calls, floats, exported globals/memory handles and an
-   explicit host-import registry;
+1. Exported globals/memory/table handles, an explicit host-import registry and
+   host-function calls;
    run and compare Magnolia's generated VM with deterministic I/O oracles.
 2. Native WAT frontend or direct binary emission from Magnolia's Wasm backend,
    plus persistent instances (memory/imports across calls) behind explicit

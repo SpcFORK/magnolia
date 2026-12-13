@@ -6,7 +6,9 @@ package wasm
 import (
 	"encoding/binary"
 	"fmt"
+	"math"
 	"sort"
+	"strconv"
 	"unicode/utf8"
 )
 
@@ -26,14 +28,20 @@ type Type byte
 const (
 	I32 Type = 0x7f
 	I64 Type = 0x7e
+	F32 Type = 0x7d
+	F64 Type = 0x7c
 )
 
 func (t Type) String() string {
-	if t == I32 {
+	switch t {
+	case I32:
 		return "i32"
-	}
-	if t == I64 {
+	case I64:
 		return "i64"
+	case F32:
+		return "f32"
+	case F64:
+		return "f64"
 	}
 	return "unknown"
 }
@@ -43,11 +51,18 @@ type Value struct {
 	Bits uint64
 }
 
-func Int32(n int32) Value { return Value{I32, uint64(uint32(n))} }
-func Int64(n int64) Value { return Value{I64, uint64(n)} }
+func Int32(n int32) Value     { return Value{I32, uint64(uint32(n))} }
+func Int64(n int64) Value     { return Value{I64, uint64(n)} }
+func Float32(f float32) Value { return Value{F32, uint64(math.Float32bits(f))} }
+func Float64(f float64) Value { return Value{F64, math.Float64bits(f)} }
 func (v Value) String() string {
-	if v.Type == I32 {
+	switch v.Type {
+	case I32:
 		return fmt.Sprint(int32(v.Bits))
+	case F32:
+		return strconv.FormatFloat(float64(math.Float32frombits(uint32(v.Bits))), 'g', -1, 32)
+	case F64:
+		return strconv.FormatFloat(math.Float64frombits(v.Bits), 'g', -1, 64)
 	}
 	return fmt.Sprint(int64(v.Bits))
 }
@@ -83,12 +98,21 @@ type global struct {
 	init uint64
 }
 
+type elem struct {
+	offset uint32
+	funcs  []uint32
+}
+
 // Module is immutable after Decode. Each Instance owns its memory independently.
 type Module struct {
 	types     []signature
 	functions []function
 	exports   map[string]export
 	globals   []global
+	table     bool
+	tmin      uint32
+	elems     []elem
+	typeIDs   []uint32
 	memory    bool
 	min, max  uint32
 	data      []segment
@@ -206,12 +230,29 @@ func (r *reader) name() (string, error) {
 	}
 	return string(b), nil
 }
+func sameSignature(a, b signature) bool {
+	if len(a.params) != len(b.params) || len(a.results) != len(b.results) {
+		return false
+	}
+	for i := range a.params {
+		if a.params[i] != b.params[i] {
+			return false
+		}
+	}
+	for i := range a.results {
+		if a.results[i] != b.results[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func (r *reader) singleType() (Type, error) {
 	b, e := r.byte()
 	if e != nil {
 		return 0, e
 	}
-	if Type(b) != I32 && Type(b) != I64 {
+	if Type(b) != I32 && Type(b) != I64 && Type(b) != F32 && Type(b) != F64 {
 		return 0, fmt.Errorf("unsupported value type 0x%x", b)
 	}
 	return Type(b), nil
@@ -228,7 +269,7 @@ func (r *reader) types(limit uint32) ([]Type, error) {
 		if e != nil {
 			return nil, e
 		}
-		if Type(b) != I32 && Type(b) != I64 {
+		if Type(b) != I32 && Type(b) != I64 && Type(b) != F32 && Type(b) != F64 {
 			return nil, fmt.Errorf("unsupported value type 0x%x", b)
 		}
 		out[i] = Type(b)
@@ -286,6 +327,24 @@ func Decode(data []byte) (*Module, error) {
 	}
 	if !hasCode && len(m.functions) > 0 {
 		return nil, fmt.Errorf("wasm: missing code section")
+	}
+	// Canonical type ids give indirect calls an equality check that survives
+	// structural duplicates at different type indices.
+	m.typeIDs = make([]uint32, len(m.types))
+	next := uint32(0)
+	for i := range m.types {
+		id := uint32(0xffffffff)
+		for j := 0; j < i; j++ {
+			if sameSignature(m.types[i], m.types[j]) {
+				id = m.typeIDs[j]
+				break
+			}
+		}
+		if id == 0xffffffff {
+			id = next
+			next++
+		}
+		m.typeIDs[i] = id
 	}
 	for name, e := range m.exports {
 		if e.kind == 0 && uint64(e.index) >= uint64(len(m.functions)) {
@@ -395,14 +454,26 @@ func (m *Module) section(id byte, r *reader, hasCode *bool, total *int) error {
 			if e != nil {
 				return e
 			}
-			if op != 0x41 && op != 0x42 {
+			if op != 0x41 && op != 0x42 && op != 0x43 && op != 0x44 {
 				return fmt.Errorf("unsupported global initializer")
 			}
-			if (op == 0x41) != (typ == I32) {
+			if (op == 0x41 || op == 0x43) != (typ == I32 || typ == F32) {
 				return fmt.Errorf("global initializer type mismatch")
 			}
 			var init uint64
-			if op == 0x41 {
+			if op == 0x43 {
+				raw, e := r.take(4)
+				if e != nil {
+					return e
+				}
+				init = uint64(binary.LittleEndian.Uint32(raw))
+			} else if op == 0x44 {
+				raw, e := r.take(8)
+				if e != nil {
+					return e
+				}
+				init = binary.LittleEndian.Uint64(raw)
+			} else if op == 0x41 {
 				v, e := r.signed(32)
 				if e != nil {
 					return e
@@ -449,6 +520,90 @@ func (m *Module) section(id byte, r *reader, hasCode *bool, total *int) error {
 				return e
 			}
 			m.exports[name] = export{kind, idx}
+		}
+	case 4:
+		n, e := r.count(1)
+		if e != nil {
+			return e
+		}
+		if n == 0 {
+			return nil
+		}
+		elemType, e := r.byte()
+		if e != nil {
+			return e
+		}
+		if elemType != 0x70 {
+			return fmt.Errorf("unsupported table element type")
+		}
+		flags, e := r.byte()
+		if e != nil {
+			return e
+		}
+		if flags > 1 {
+			return fmt.Errorf("unsupported table limits")
+		}
+		m.tmin, e = r.count(maxItems)
+		if e != nil {
+			return e
+		}
+		if flags == 1 {
+			tmax, e := r.count(maxItems)
+			if e != nil {
+				return e
+			}
+			if tmax < m.tmin {
+				return fmt.Errorf("table max smaller than min")
+			}
+		}
+		m.table = true
+	case 9:
+		n, e := r.count(maxItems)
+		if e != nil {
+			return e
+		}
+		for i := uint32(0); i < n; i++ {
+			flags, e := r.byte()
+			if e != nil {
+				return e
+			}
+			if flags != 0 {
+				return fmt.Errorf("unsupported element segment kind")
+			}
+			op, e := r.byte()
+			if e != nil {
+				return e
+			}
+			if op != 0x41 {
+				return fmt.Errorf("element offset must be i32.const")
+			}
+			off, e := r.signed(32)
+			if e != nil {
+				return e
+			}
+			end, e := r.byte()
+			if e != nil {
+				return e
+			}
+			if end != 0x0b {
+				return fmt.Errorf("unterminated element offset")
+			}
+			fn, e := r.count(maxItems)
+			if e != nil {
+				return e
+			}
+			seg := elem{offset: uint32(off), funcs: make([]uint32, 0, fn)}
+			for j := uint32(0); j < fn; j++ {
+				fidx, e := r.u32()
+				if e != nil {
+					return e
+				}
+				if uint64(fidx) >= uint64(len(m.functions)) {
+					return fmt.Errorf("element function index out of range")
+				}
+				seg.funcs = append(seg.funcs, fidx)
+			}
+			m.elems = append(m.elems, seg)
 		}
 	case 10:
 		*hasCode = true

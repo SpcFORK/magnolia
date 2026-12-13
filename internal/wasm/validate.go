@@ -3,11 +3,15 @@ package wasm
 import "fmt"
 
 var (
-	none  = []Type{}
-	one32 = []Type{I32}
-	one64 = []Type{I64}
-	two32 = []Type{I32, I32}
-	two64 = []Type{I64, I64}
+	none   = []Type{}
+	one32  = []Type{I32}
+	one64  = []Type{I64}
+	two32  = []Type{I32, I32}
+	two64  = []Type{I64, I64}
+	oneF32 = []Type{F32}
+	oneF64 = []Type{F64}
+	twoF32 = []Type{F32, F32}
+	twoF64 = []Type{F64, F64}
 )
 
 func numeric(op byte) (in, out []Type, ok bool) {
@@ -30,8 +34,48 @@ func numeric(op byte) (in, out []Type, ok bool) {
 		return two64, one64, true
 	case op == 0xa7:
 		return one64, one32, true
+	case op == 0xa8 || op == 0xa9:
+		return oneF32, one32, true
+	case op == 0xaa || op == 0xab:
+		return oneF64, one32, true
 	case op == 0xac || op == 0xad:
 		return one32, one64, true
+	case op == 0xae || op == 0xaf:
+		return oneF32, one64, true
+	case op == 0xb0 || op == 0xb1:
+		return oneF64, one64, true
+	case op == 0xb2 || op == 0xb3:
+		return one32, oneF32, true
+	case op == 0xb4 || op == 0xb5:
+		return one64, oneF32, true
+	case op == 0xb6:
+		return oneF64, oneF32, true
+	case op == 0xb7 || op == 0xb8:
+		return one32, oneF64, true
+	case op == 0xb9 || op == 0xba:
+		return one64, oneF64, true
+	case op == 0xbb:
+		return oneF32, oneF64, true
+	case op == 0xbc:
+		return oneF32, one32, true
+	case op == 0xbd:
+		return oneF64, one64, true
+	case op == 0xbe:
+		return one32, oneF32, true
+	case op == 0xbf:
+		return one64, oneF64, true
+	case op >= 0x8b && op <= 0x91:
+		return oneF32, oneF32, true
+	case op >= 0x92 && op <= 0x98:
+		return twoF32, oneF32, true
+	case op >= 0x99 && op <= 0x9f:
+		return oneF64, oneF64, true
+	case op >= 0xa0 && op <= 0xa6:
+		return twoF64, oneF64, true
+	case op >= 0x5b && op <= 0x60:
+		return twoF32, one32, true
+	case op >= 0x61 && op <= 0x66:
+		return twoF64, one32, true
 	}
 	return nil, nil, false
 }
@@ -40,6 +84,10 @@ func memoryOp(op byte) (typ Type, size uint32, signed, store, ok bool) {
 	switch op {
 	case 0x28:
 		return I32, 4, false, false, true
+	case 0x2a:
+		return F32, 4, false, false, true
+	case 0x2b:
+		return F64, 8, false, false, true
 	case 0x29:
 		return I64, 8, false, false, true
 	case 0x2c:
@@ -64,6 +112,10 @@ func memoryOp(op byte) (typ Type, size uint32, signed, store, ok bool) {
 		return I64, 4, false, false, true
 	case 0x36:
 		return I32, 4, false, true, true
+	case 0x38:
+		return F32, 4, false, true, true
+	case 0x39:
+		return F64, 8, false, true, true
 	case 0x37:
 		return I64, 8, false, true, true
 	case 0x3a:
@@ -98,7 +150,7 @@ func (m *Module) decodeFunction(index int, body []byte, total *int) error {
 		if e != nil {
 			return e
 		}
-		if Type(t) != I32 && Type(t) != I64 {
+		if Type(t) != I32 && Type(t) != I64 && Type(t) != F32 && Type(t) != F64 {
 			return fmt.Errorf("unsupported local type")
 		}
 		if uint64(len(f.locals))+uint64(n) > maxLocals {
@@ -206,6 +258,10 @@ func (m *Module) decodeFunction(index int, body []byte, total *int) error {
 			return none, one32, nil
 		case -2:
 			return none, one64, nil
+		case -3:
+			return none, []Type{F32}, nil
+		case -4:
+			return none, []Type{F64}, nil
 		}
 		return nil, nil, fmt.Errorf("unsupported block type")
 	}
@@ -384,6 +440,31 @@ func (m *Module) decodeFunction(index int, body []byte, total *int) error {
 			if e = apply(s.params, s.results); e != nil {
 				return e
 			}
+		case 0x11:
+			ins.x, e = r.u32()
+			if e != nil {
+				return e
+			}
+			zero, e := r.byte()
+			if e != nil {
+				return e
+			}
+			if zero != 0 {
+				return fmt.Errorf("call_indirect reserved byte must be zero")
+			}
+			if uint64(ins.x) >= uint64(len(m.types)) {
+				return fmt.Errorf("type index out of range")
+			}
+			if !m.table {
+				return fmt.Errorf("call_indirect without table")
+			}
+			if _, e := pop(I32); e != nil {
+				return e
+			}
+			s := m.types[ins.x]
+			if e = apply(s.params, s.results); e != nil {
+				return e
+			}
 		case 0x1a:
 			if _, e = pop(0); e != nil {
 				return e
@@ -456,6 +537,27 @@ func (m *Module) decodeFunction(index int, body []byte, total *int) error {
 				return e
 			}
 			stack = append(stack, t)
+		case 0x43, 0x44:
+			raw, e := r.take(4)
+			if e != nil {
+				return e
+			}
+			if op == 0x44 {
+				b2, e := r.take(4)
+				if e != nil {
+					return e
+				}
+				raw = append(raw, b2...)
+			}
+			ins.bits = 0
+			for i, by := range raw {
+				ins.bits |= uint64(by) << uint(8*i)
+			}
+			if op == 0x43 {
+				stack = append(stack, F32)
+			} else {
+				stack = append(stack, F64)
+			}
 		case 0x3f, 0x40:
 			if !m.memory {
 				return fmt.Errorf("memory instruction without memory")

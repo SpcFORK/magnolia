@@ -7,6 +7,7 @@ package main
 
 import (
 	"fmt"
+	"math"
 
 	"github.com/spcfork/magnolia/internal/wasm"
 )
@@ -121,14 +122,27 @@ func (c *Context) oakWasmCall(args []Value) (Value, *runtimeError) {
 
 	values := make([]wasm.Value, len(params))
 	for n, raw := range *callArgs {
-		num, ok := raw.(IntValue)
-		if !ok {
-			return errObj(fmt.Sprintf("Wasm argument %d must be an integer, got %s", n, raw)), nil
-		}
-		if params[n] == wasm.I32 {
-			values[n] = wasm.Int32(int32(num))
-		} else {
-			values[n] = wasm.Int64(int64(num))
+		switch params[n] {
+		case wasm.I32, wasm.I64:
+			num, ok := raw.(IntValue)
+			if !ok {
+				return errObj(fmt.Sprintf("Wasm argument %d must be an integer, got %s", n, raw)), nil
+			}
+			if params[n] == wasm.I32 {
+				values[n] = wasm.Int32(int32(num))
+			} else {
+				values[n] = wasm.Int64(int64(num))
+			}
+		default:
+			num, ok := raw.(FloatValue)
+			if !ok {
+				return errObj(fmt.Sprintf("Wasm argument %d must be a float, got %s", n, raw)), nil
+			}
+			if params[n] == wasm.F32 {
+				values[n] = wasm.Float32(float32(num))
+			} else {
+				values[n] = wasm.Float64(float64(num))
+			}
 		}
 	}
 
@@ -143,9 +157,14 @@ func (c *Context) oakWasmCall(args []Value) (Value, *runtimeError) {
 
 	out := ListValue{}
 	for _, v := range results {
-		if v.Type == wasm.I64 {
+		switch v.Type {
+		case wasm.I64:
 			out = append(out, IntValue(int64(v.Bits)))
-		} else {
+		case wasm.F32:
+			out = append(out, FloatValue(float64(math.Float32frombits(uint32(v.Bits)))))
+		case wasm.F64:
+			out = append(out, FloatValue(math.Float64frombits(v.Bits)))
+		default:
 			out = append(out, IntValue(int64(int32(v.Bits))))
 		}
 	}

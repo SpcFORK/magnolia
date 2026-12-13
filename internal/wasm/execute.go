@@ -12,12 +12,28 @@ type Instance struct {
 	module  *Module
 	memory  []byte
 	globals []uint64
+	// table holds function indices; -1 marks an unset (null) funcref entry.
+	table []int64
 }
 
 func (m *Module) Instantiate() (*Instance, error) {
 	i := &Instance{module: m, globals: make([]uint64, len(m.globals))}
 	for gi, g := range m.globals {
 		i.globals[gi] = g.init
+	}
+	if m.table {
+		i.table = make([]int64, m.tmin)
+		for ti := range i.table {
+			i.table[ti] = -1
+		}
+		for _, seg := range m.elems {
+			if uint64(seg.offset)+uint64(len(seg.funcs)) > uint64(len(i.table)) {
+				return nil, fmt.Errorf("wasm trap: element segment out of bounds at instantiation")
+			}
+			for fi, fidx := range seg.funcs {
+				i.table[int(seg.offset)+fi] = int64(fidx)
+			}
+		}
 	}
 	if m.memory {
 		i.memory = make([]byte, int(m.min)*pageSize)
@@ -176,6 +192,22 @@ func (i *Instance) execute(index uint32, args []uint64, fuel *uint64, depth int)
 				return nil, err
 			}
 			stack = append(stack[:base], out...)
+		case 0x11:
+			tidx := uint32(pop())
+			if uint64(tidx) >= uint64(len(i.table)) || i.table[tidx] < 0 {
+				return nil, fmt.Errorf("wasm trap: undefined element")
+			}
+			fidx := i.table[tidx]
+			if m.typeIDs[m.functions[fidx].typeIndex] != m.typeIDs[ins.x] {
+				return nil, fmt.Errorf("wasm trap: indirect call type mismatch")
+			}
+			target := m.types[ins.x]
+			base := len(stack) - len(target.params)
+			out, err := i.execute(uint32(fidx), stack[base:], fuel, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			stack = append(stack[:base], out...)
 		case 0x1a:
 			pop()
 		case 0x1b:
@@ -198,6 +230,8 @@ func (i *Instance) execute(index uint32, args []uint64, fuel *uint64, depth int)
 		case 0x22:
 			locals[ins.x] = stack[len(stack)-1]
 		case 0x41, 0x42:
+			stack = append(stack, ins.bits)
+		case 0x43, 0x44:
 			stack = append(stack, ins.bits)
 		case 0x3f:
 			stack = append(stack, uint64(len(i.memory)/pageSize))
@@ -232,7 +266,7 @@ func (i *Instance) execute(index uint32, args []uint64, fuel *uint64, depth int)
 						shift := uint(64 - size*8)
 						v = uint64(int64(v<<shift) >> shift)
 					}
-					if t == I32 {
+					if t == I32 || t == F32 {
 						v = uint64(uint32(v))
 					}
 					stack = append(stack, v)
@@ -254,13 +288,286 @@ func (i *Instance) execute(index uint32, args []uint64, fuel *uint64, depth int)
 	}
 	return nil, fmt.Errorf("missing end") // unreachable for a validated module
 }
+
+// floatNumber implements the f32/f64 comparison, arithmetic and conversion
+// opcodes. Float values are held as raw IEEE-754 bits (f32 in the low 32 bits
+// of the stack word); results are masked to the canonical width.
+func floatNumberImpl(op byte, a, b uint64) (uint64, error) {
+	f32b := math.Float32bits
+	f32 := math.Float32frombits
+	f64b := math.Float64bits
+	f64 := math.Float64frombits
+	trap := func(msg string) (uint64, error) { return 0, fmt.Errorf("wasm trap: %s", msg) }
+	f32result := func(f float32) uint64 { return uint64(f32b(f)) }
+	// comparisons: (f32|f64, same) -> i32
+	if op >= 0x5b && op <= 0x66 {
+		if op <= 0x60 {
+			x, y := float64(f32(uint32(a))), float64(f32(uint32(b)))
+			switch op {
+			case 0x5b:
+				return truth(x == y), nil
+			case 0x5c:
+				return truth(x != y), nil
+			case 0x5d:
+				return truth(x < y), nil
+			case 0x5e:
+				return truth(x > y), nil
+			case 0x5f:
+				return truth(x <= y), nil
+			case 0x60:
+				return truth(x >= y), nil
+			}
+		}
+		x, y := f64(a), f64(b)
+		switch op {
+		case 0x61:
+			return truth(x == y), nil
+		case 0x62:
+			return truth(x != y), nil
+		case 0x63:
+			return truth(x < y), nil
+		case 0x64:
+			return truth(x > y), nil
+		case 0x65:
+			return truth(x <= y), nil
+		case 0x66:
+			return truth(x >= y), nil
+		}
+	}
+	if op >= 0x8b && op <= 0x98 {
+		x := f32(uint32(a))
+		if op >= 0x92 {
+			y := f32(uint32(b))
+			switch op {
+			case 0x92:
+				return f32result(x + y), nil
+			case 0x93:
+				return f32result(x - y), nil
+			case 0x94:
+				return f32result(x * y), nil
+			case 0x95:
+				return f32result(x / y), nil
+			case 0x96:
+				// min: NaN propagation, -0 beats +0
+				if math.IsNaN(float64(x)) || math.IsNaN(float64(y)) {
+					return f32result(float32(math.NaN())), nil
+				}
+				if x == 0 && y == 0 {
+					if math.Signbit(float64(x)) {
+						return f32result(x), nil
+					}
+					return f32result(y), nil
+				}
+				if y < x {
+					return f32result(y), nil
+				}
+				return f32result(x), nil
+			case 0x97:
+				if math.IsNaN(float64(x)) || math.IsNaN(float64(y)) {
+					return f32result(float32(math.NaN())), nil
+				}
+				if x == 0 && y == 0 {
+					if !math.Signbit(float64(x)) {
+						return f32result(x), nil
+					}
+					return f32result(y), nil
+				}
+				if y > x {
+					return f32result(y), nil
+				}
+				return f32result(x), nil
+			case 0x98:
+				return f32result(float32(math.Copysign(float64(x), float64(y)))), nil
+			}
+		}
+		switch op {
+		case 0x8b:
+			return f32result(float32(math.Abs(float64(x)))), nil
+		case 0x8c:
+			return f32result(float32(-float64(x))), nil
+		case 0x8d:
+			return f32result(float32(math.Ceil(float64(x)))), nil
+		case 0x8e:
+			return f32result(float32(math.Floor(float64(x)))), nil
+		case 0x8f:
+			return f32result(float32(math.Trunc(float64(x)))), nil
+		case 0x90:
+			return f32result(float32(math.RoundToEven(float64(x)))), nil
+		case 0x91:
+			return f32result(float32(math.Sqrt(float64(x)))), nil
+		}
+	}
+	if op >= 0x99 && op <= 0xa6 {
+		x := f64(a)
+		if op >= 0xa0 {
+			y := f64(b)
+			switch op {
+			case 0xa0:
+				return f64b(x + y), nil
+			case 0xa1:
+				return f64b(x - y), nil
+			case 0xa2:
+				return f64b(x * y), nil
+			case 0xa3:
+				return f64b(x / y), nil
+			case 0xa4:
+				if math.IsNaN(x) || math.IsNaN(y) {
+					return f64b(math.NaN()), nil
+				}
+				if x == 0 && y == 0 {
+					if math.Signbit(x) {
+						return f64b(x), nil
+					}
+					return f64b(y), nil
+				}
+				if y < x {
+					return f64b(y), nil
+				}
+				return f64b(x), nil
+			case 0xa5:
+				if math.IsNaN(x) || math.IsNaN(y) {
+					return f64b(math.NaN()), nil
+				}
+				if x == 0 && y == 0 {
+					if !math.Signbit(x) {
+						return f64b(x), nil
+					}
+					return f64b(y), nil
+				}
+				if y > x {
+					return f64b(y), nil
+				}
+				return f64b(x), nil
+			case 0xa6:
+				return f64b(math.Copysign(x, y)), nil
+			}
+		}
+		switch op {
+		case 0x99:
+			return f64b(math.Abs(x)), nil
+		case 0x9a:
+			return f64b(-x), nil
+		case 0x9b:
+			return f64b(math.Ceil(x)), nil
+		case 0x9c:
+			return f64b(math.Floor(x)), nil
+		case 0x9d:
+			return f64b(math.Trunc(x)), nil
+		case 0x9e:
+			return f64b(math.RoundToEven(x)), nil
+		case 0x9f:
+			return f64b(math.Sqrt(x)), nil
+		}
+	}
+	// conversions
+	switch op {
+	case 0xa8, 0xa9: // i32.trunc_f32_s/u
+		t := math.Trunc(float64(f32(uint32(a))))
+		if math.IsNaN(t) {
+			return trap("invalid conversion to integer")
+		}
+		if op == 0xa8 {
+			if t < -2147483648 || t >= 2147483648 {
+				return trap("integer overflow")
+			}
+			return uint64(uint32(int32(t))), nil
+		}
+		if t <= -1 || t >= 4294967296 {
+			return trap("integer overflow")
+		}
+		return uint64(uint32(int64(t))), nil
+	case 0xaa, 0xab: // i32.trunc_f64_s/u
+		t := math.Trunc(f64(a))
+		if math.IsNaN(t) {
+			return trap("invalid conversion to integer")
+		}
+		if op == 0xaa {
+			if t < -2147483648 || t >= 2147483648 {
+				return trap("integer overflow")
+			}
+			return uint64(uint32(int32(t))), nil
+		}
+		if t <= -1 || t >= 4294967296 {
+			return trap("integer overflow")
+		}
+		return uint64(uint32(int64(t))), nil
+	case 0xae, 0xaf: // i64.trunc_f32_s/u
+		t := math.Trunc(float64(f32(uint32(a))))
+		if math.IsNaN(t) {
+			return trap("invalid conversion to integer")
+		}
+		if op == 0xae {
+			if t < -9223372036854775808 || t >= 9223372036854775808 {
+				return trap("integer overflow")
+			}
+			return uint64(int64(t)), nil
+		}
+		if t <= -1 || t >= 18446744073709551616 {
+			return trap("integer overflow")
+		}
+		return uint64(t), nil
+	case 0xb0, 0xb1: // i64.trunc_f64_s/u
+		t := math.Trunc(f64(a))
+		if math.IsNaN(t) {
+			return trap("invalid conversion to integer")
+		}
+		if op == 0xb0 {
+			if t < -9223372036854775808 || t >= 9223372036854775808 {
+				return trap("integer overflow")
+			}
+			return uint64(int64(t)), nil
+		}
+		if t <= -1 || t >= 18446744073709551616 {
+			return trap("integer overflow")
+		}
+		return uint64(t), nil
+	case 0xb2:
+		return f32result(float32(int32(uint32(a)))), nil
+	case 0xb3:
+		return f32result(float32(uint32(a))), nil
+	case 0xb4:
+		return f32result(float32(int64(a))), nil
+	case 0xb5:
+		return f32result(float32(a)), nil
+	case 0xb6:
+		return f32result(float32(f64(a))), nil
+	case 0xb7:
+		return f64b(float64(int32(uint32(a)))), nil
+	case 0xb8:
+		return f64b(float64(uint32(a))), nil
+	case 0xb9:
+		return f64b(float64(int64(a))), nil
+	case 0xba:
+		return f64b(float64(a)), nil
+	case 0xbb:
+		return f64b(float64(f32(uint32(a)))), nil
+	case 0xbc:
+		return uint64(uint32(a)), nil
+	case 0xbd:
+		return a, nil
+	case 0xbe:
+		return uint64(uint32(a)), nil
+	case 0xbf:
+		return a, nil
+	}
+	return 0, fmt.Errorf("unsupported instruction 0x%02x", op)
+}
+
+func init() { floatNumber = floatNumberImpl }
+
 func truth(v bool) uint64 {
 	if v {
 		return 1
 	}
 	return 0
 }
+
+var floatNumber func(op byte, a, b uint64) (uint64, error)
+
 func number(op byte, a, b uint64) (uint64, error) {
+	if op >= 0x5b && op <= 0x66 || op >= 0x8b && op <= 0xa6 || op >= 0xa8 && op <= 0xbf && op != 0xac && op != 0xad && op != 0xa7 {
+		return floatNumber(op, a, b)
+	}
 	x, y := uint32(a), uint32(b)
 	switch op {
 	case 0x45:

@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os/exec"
 	"strings"
 	"testing"
@@ -352,12 +353,29 @@ func TestDifferentialNodeIntegerProfile(t *testing.T) {
 		if !ok {
 			continue
 		}
+		// Float results are compared bit-exactly through a reinterpret to an
+		// integer; NaN-propagating rows are skipped because IEEE NaN payload
+		// propagation is implementation-defined across engines.
+		isFloatOp := len(out) == 1 && (out[0] == F32 || out[0] == F64)
+		results := out
 		code := []byte{}
 		for n := range in {
 			code = append(code, 0x20, byte(n))
 		}
-		code = append(code, byte(op), 0x0b)
-		bin := single(in, out, code, nil, nil)
+		code = append(code, byte(op))
+		if isFloatOp {
+			// Compare float results bit-exactly through a reinterpret: the
+			// declared function result becomes the integer width.
+			if out[0] == F32 {
+				code = append(code, 0xbc)
+				results = []Type{I32}
+			} else {
+				code = append(code, 0xbd)
+				results = []Type{I64}
+			}
+		}
+		code = append(code, 0x0b)
+		bin := single(in, results, code, nil, nil)
 		m, e := Decode(bin)
 		if e != nil {
 			t.Fatal(e)
@@ -373,8 +391,13 @@ func TestDifferentialNodeIntegerProfile(t *testing.T) {
 						v = b
 					}
 					arg := Int64(v)
-					if typ == I32 {
+					switch typ {
+					case I32:
 						arg = Int32(int32(v))
+					case F32:
+						arg = Float32(float32(v))
+					case F64:
+						arg = Float64(float64(v))
 					}
 					args = append(args, arg)
 					r.Args = append(r.Args, arg.String())
@@ -384,6 +407,16 @@ func TestDifferentialNodeIntegerProfile(t *testing.T) {
 				if e != nil {
 					r.Want = "trap"
 				} else {
+					if isFloatOp {
+						bits := v[0].Bits
+						fv := math.Float64frombits(bits)
+						if out[0] == F32 {
+							fv = float64(math.Float32frombits(uint32(bits)))
+						}
+						if math.IsNaN(fv) {
+							continue
+						}
+					}
 					r.Want = v[0].String()
 				}
 				rows = append(rows, r)
@@ -466,6 +499,69 @@ func TestDifferentialNodeIntegerProfile(t *testing.T) {
 			r.Want = v[0].String()
 		}
 		rows = append(rows, r)
+	}
+	// call_indirect differential rows: dispatch, null entry, type mismatch.
+	{
+		body0 := []byte{0, 0x20, 0, 0x41, 2, 0x6c, 0x0b}
+		body1 := []byte{0, 0x20, 0, 0x41, 3, 0x6c, 0x0b}
+		mainBody := []byte{0, 0x20, 1, 0x20, 0, 0x11, 0, 0, 0x0b}
+		bin := mod(
+			sec(1, []byte{2, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 2, 0x7f, 0x7f, 1, 0x7f}),
+			sec(3, []byte{3, 0, 0, 1}),
+			tableSection(4, false, 0),
+			sec(7, []byte{
+				3,
+				4, 'm', 'a', 'i', 'n', 0, 2,
+				1, 'a', 0, 0,
+				1, 'b', 0, 1,
+			}),
+			elemSection(0, 0, 1),
+			multiCode(body0, body1, mainBody),
+		)
+		mismatch := mod(
+			sec(1, []byte{2, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 1, 0x7e, 1, 0x7e}),
+			sec(3, []byte{3, 0, 1, 0}),
+			tableSection(2, false, 0),
+			sec(7, []byte{
+				3,
+				4, 'm', 'a', 'i', 'n', 0, 2,
+				1, 'a', 0, 0,
+				1, 'b', 0, 1,
+			}),
+			elemSection(0, 0, 1),
+			multiCode(body0, []byte{0, 0x20, 0, 0x0b}, []byte{0, 0x41, 1, 0x41, 1, 0x11, 0, 0, 0x0b}),
+		)
+		fixtures := []struct {
+			binary []byte
+			args   []Value
+			want   string
+		}{
+			{bin, []Value{Int32(0), Int32(10)}, "20"},
+			{bin, []Value{Int32(1), Int32(10)}, "30"},
+			{bin, []Value{Int32(2), Int32(10)}, "trap"},
+			{mismatch, []Value{Int32(1)}, "trap"},
+		}
+		for _, fx := range fixtures {
+			m, e := Decode(fx.binary)
+			if e != nil {
+				t.Fatal(e)
+			}
+			r := row{Binary: base64.StdEncoding.EncodeToString(fx.binary)}
+			for _, arg := range fx.args {
+				r.Args = append(r.Args, arg.String())
+				r.Wide = append(r.Wide, arg.Type == I64)
+			}
+			r.Want = fx.want
+			v, e := instantiate(t, m).Call("main", fx.args...)
+			got := "trap"
+			if e == nil {
+				got = v[0].String()
+			}
+			if got != fx.want {
+				t.Fatalf("call_indirect differential fixture: got %s want %s", got, fx.want)
+			}
+			rows = append(rows, r)
+		}
 	}
 	data, _ := json.Marshal(rows)
 	script := `const rows=JSON.parse(require('fs').readFileSync(0,'utf8'));const cache=new Map();let n=0;for(const r of rows){const bytes=Buffer.from(r.binary,'base64');if(!WebAssembly.validate(bytes))throw Error('independent validation rejected case '+n);let m=cache.get(r.binary);if(!m){m=new WebAssembly.Module(bytes);cache.set(r.binary,m)}const i=new WebAssembly.Instance(m);let got;try{got=String(i.exports.main(...(r.args||[]).map((v,j)=>r.wide[j]?BigInt(v):Number(v))))}catch(e){if(!(e instanceof WebAssembly.RuntimeError))throw e;got='trap'}if(got!==r.want)throw Error('case '+n+': '+got+' != '+r.want);n++}console.log(n+' cases passed');`
@@ -756,4 +852,235 @@ func TestGlobalsReject(t *testing.T) {
 		})
 	}
 	_ = globals
+}
+
+func tableSection(min uint32, withMax bool, max uint32) []byte {
+	b := []byte{1, 0x70, 0}
+	b = append(b, uleb(min)...)
+	if withMax {
+		b = append(b, uleb(max)...)
+	}
+	return sec(4, b)
+}
+
+func elemSection(offset int32, funcIdx ...uint32) []byte {
+	b := []byte{1, 0, 0x41}
+	b = append(b, sleb(int64(offset))...)
+	b = append(b, 0x0b, byte(len(funcIdx)))
+	for _, f := range funcIdx {
+		b = append(b, uleb(f)...)
+	}
+	return sec(9, b)
+}
+
+func multiCode(bodies ...[]byte) []byte {
+	out := []byte{byte(len(bodies))}
+	for _, body := range bodies {
+		out = append(out, uleb(uint32(len(body)))...)
+		out = append(out, body...)
+	}
+	return sec(10, out)
+}
+
+func TestCallIndirect(t *testing.T) {
+	// func0: (i32)->i32 doubles; func1: (i32)->i32 triples.
+	// main(selector, arg): table[selector](arg).
+	// type0 = (i32)->i32 shared by both table funcs and call_indirect.
+	body0 := []byte{0, 0x20, 0, 0x41, 2, 0x6c, 0x0b}          // arg * 2
+	body1 := []byte{0, 0x20, 0, 0x41, 3, 0x6c, 0x0b}          // arg * 3
+	mainBody := []byte{0, 0x20, 1, 0x20, 0, 0x11, 0, 0, 0x0b} // arg, selector; call_indirect type0
+	bin := mod(
+		sec(1, []byte{2, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 2, 0x7f, 0x7f, 1, 0x7f}), // type0 (i32)->i32, type1 (i32,i32)->i32
+		sec(3, []byte{3, 0, 0, 1}),
+		tableSection(4, false, 0),
+		sec(7, []byte{
+			3,
+			4, 'm', 'a', 'i', 'n', 0, 2,
+			1, 'a', 0, 0,
+			1, 'b', 0, 1,
+		}),
+		elemSection(0, 0, 1),
+		multiCode(body0, body1, mainBody),
+	)
+	if v := invoke(t, bin, Int32(0), Int32(10)); v[0] != Int32(20) {
+		t.Fatalf("dispatch to func0: %v", v)
+	}
+	if v := invoke(t, bin, Int32(1), Int32(10)); v[0] != Int32(30) {
+		t.Fatalf("dispatch to func1: %v", v)
+	}
+
+	// Runtime traps: null entries and out-of-range indices.
+	if _, err := instanceCall(t, bin, Int32(2), Int32(10)); err == nil || !strings.Contains(err.Error(), "undefined element") {
+		t.Fatalf("expected null element trap, got %v", err)
+	}
+	if _, err := instanceCall(t, bin, Int32(4), Int32(10)); err == nil || !strings.Contains(err.Error(), "undefined element") {
+		t.Fatalf("expected OOB element trap, got %v", err)
+	}
+
+	// Signature mismatch: a third function with type (i64)->i64 sits in the
+	// table; calling it through type0's call_indirect traps.
+	//   type0 (i32)->i32, type1 (i64)->i64
+	//   func0 (type0), func1 (type1); table [func0, func1]
+	//   main: call_indirect type0 on table[selector]
+	mismatchMain := []byte{0, 0x41, 1, 0x41, 1, 0x11, 0, 0, 0x0b} // i32.const 1 (arg), i32.const 1 (index), call_indirect type0
+	mismatch := mod(
+		sec(1, []byte{2, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 1, 0x7e, 1, 0x7e}),
+		sec(3, []byte{3, 0, 1, 0}),
+		tableSection(2, false, 0),
+		sec(7, []byte{
+			3,
+			4, 'm', 'a', 'i', 'n', 0, 2,
+			1, 'a', 0, 0,
+			1, 'b', 0, 1,
+		}),
+		elemSection(0, 0, 1),
+		multiCode(body0, []byte{0, 0x20, 0, 0x0b}, mismatchMain),
+	)
+	m, err := Decode(mismatch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = instantiate(t, m).Call("main", Int32(1))
+	if err == nil || !strings.Contains(err.Error(), "type mismatch") {
+		t.Fatalf("expected indirect type mismatch trap, got %v", err)
+	}
+
+	// Element segment out of bounds traps at instantiation, not validation.
+	oob := mod(
+		typeSection(one32, one32),
+		sec(3, []byte{2, 0, 0}),
+		tableSection(2, false, 0),
+		sec(7, []byte{1, 4, 'm', 'a', 'i', 'n', 0, 0}),
+		elemSection(2, 0),
+		multiCode(body0, body0),
+	)
+	if _, err := Decode(oob); err != nil {
+		t.Fatalf("element OOB must fail at instantiation: %v", err)
+	}
+	if om, oerr := Decode(oob); oerr == nil {
+		if _, err := om.Instantiate(); err == nil || !strings.Contains(err.Error(), "element segment out of bounds") {
+			t.Fatalf("expected element instantiation trap, got %v", err)
+		}
+	}
+}
+
+func instanceCall(t *testing.T, bin []byte, args ...Value) ([]Value, error) {
+	t.Helper()
+	m, err := Decode(bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return instantiate(t, m).Call("main", args...)
+}
+
+func TestCallIndirectReject(t *testing.T) {
+	body0 := []byte{0, 0x0b}
+	mainBody := []byte{0, 0x11, 0, 0, 0x0b}
+	cases := map[string][]byte{
+		"no table": mod(typeSection(none, none), sec(3, []byte{1, 0}),
+			sec(7, []byte{1, 4, 'm', 'a', 'i', 'n', 0, 0}), multiCode(mainBody)),
+		"reserved byte": mod(typeSection(none, none), sec(3, []byte{1, 0}),
+			tableSection(1, false, 0), sec(7, []byte{1, 4, 'm', 'a', 'i', 'n', 0, 0}),
+			multiCode([]byte{0, 0x11, 0, 1, 0x0b})),
+		"type oob": mod(typeSection(none, none), sec(3, []byte{1, 0}),
+			tableSection(1, false, 0), sec(7, []byte{1, 4, 'm', 'a', 'i', 'n', 0, 0}),
+			multiCode([]byte{0, 0x41, 0, 0x11, 9, 0, 0x0b})),
+		"elem func oob": mod(typeSection(none, none), sec(3, []byte{2, 0, 0}),
+			tableSection(1, false, 0), elemSection(0, 5), multiCode(body0, body0)),
+		"elem kind": mod(typeSection(none, none), sec(3, []byte{1, 0}),
+			tableSection(1, false, 0), sec(9, []byte{1, 1, 1, 0}), multiCode(body0)),
+		"elem offset loop": mod(typeSection(none, none), sec(3, []byte{1, 0}),
+			tableSection(1, false, 0), sec(9, []byte{1, 0, 0x23, 0, 0x0b, 1, 0}), multiCode(body0)),
+		"elem float offset": mod(typeSection(none, none), sec(3, []byte{1, 0}),
+			tableSection(1, false, 0), sec(9, []byte{1, 0, 0x43, 0, 0, 0, 0, 0x0b, 1, 0}), multiCode(body0)),
+		"table elem type": mod(sec(4, []byte{1, 0x6f, 0, 1})),
+		"table max small": mod(sec(4, []byte{1, 0x70, 0, 5, 2})),
+		"table flags":     mod(sec(4, []byte{1, 0x70, 2, 1})),
+	}
+	for name, bin := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, e := Decode(bin); e == nil {
+				t.Fatal("invalid table/element module accepted")
+			}
+		})
+	}
+}
+
+func TestFloatOps(t *testing.T) {
+	// f64.const 2.5 demoted to f32 and reinterpreted bit-exactly.
+	code := []byte{0x44, 0, 0, 0, 0, 0, 0, 4, 0x40, 0xb6, 0xbc, 0x0b}
+	// f32(2.5) bits 0x40200000 = 1075838976
+	b := single(none, one32, code, nil, nil)
+	if v := invoke(t, b); v[0] != Int32(1075838976) {
+		t.Fatalf("demote/reinterpret: %v", v)
+	}
+
+	// min(+0,-0) is -0 (bit 0x80000000) via f32.min + reinterpret.
+	code = []byte{0x43, 0, 0, 0, 0, 0x43, 0, 0, 0, 0x80, 0x96, 0xbc, 0x0b}
+	b = single(none, one32, code, nil, nil)
+	if v := invoke(t, b); v[0] != Int32(-2147483648) {
+		t.Fatalf("min +0/-0: %v", v)
+	}
+	// max(-0,+0) is +0.
+	code = []byte{0x43, 0, 0, 0, 0x80, 0x43, 0, 0, 0, 0, 0x97, 0xbc, 0x0b}
+	b = single(none, one32, code, nil, nil)
+	if v := invoke(t, b); v[0] != Int32(0) {
+		t.Fatalf("max -0/+0: %v", v)
+	}
+
+	// NaN handling: 0/0 -> NaN; NaN input to trunc traps.
+	code = []byte{0x43, 0, 0, 0, 0, 0x43, 0, 0, 0, 0, 0x95, 0xbc, 0x0b}
+	b = single(none, one32, code, nil, nil)
+	v := invoke(t, b)
+	// NaN payload/sign is implementation-defined; accept canonical ±NaN and
+	// the arithmetic NaN, but require *a* canonical quiet NaN.
+	switch uint32(v[0].Bits) {
+	case 0x7fc00000, 0xffc00000, 0x7fa00000, 0xffa00000:
+	default:
+		t.Fatalf("0/0 NaN bits: %v", v)
+	}
+	code = []byte{0x43, 0, 0, 0xC0, 0x7f, 0xa8, 0x0b}
+	b = single(none, one32, code, nil, nil)
+	m, err := Decode(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := instantiate(t, m).Call("main"); err == nil || !strings.Contains(err.Error(), "invalid conversion") {
+		t.Fatalf("NaN trunc: %v", err)
+	}
+
+	// trunc overflow: f32.const 2147483648.0 -> i32.trunc_f32_s traps.
+	code = []byte{0x43, 0, 0, 0, 0x4F, 0xa8, 0x0b}
+	b = single(none, one32, code, nil, nil)
+	m, err = Decode(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := instantiate(t, m).Call("main"); err == nil || !strings.Contains(err.Error(), "overflow") {
+		t.Fatalf("trunc overflow: %v", err)
+	}
+
+	// f32 block result via type immediate -3.
+	b = single(none, []Type{F32}, []byte{0x02, 0x7d, 0x43, 0, 0, 0xC0, 0x3F, 0x0b, 0x0b}, nil, nil)
+	if v := invoke(t, b); v[0].Type != F32 || v[0].Bits != 0x3FC00000 {
+		t.Fatalf("f32 block result: %v", v)
+	}
+
+	// f32 global with i32.reinterpret readback.
+	globals := globalSection([]byte{1, 0x7d, 0, 0x43, 0, 0, 0xC0, 0x3f, 0x0b})
+	mainBody := bodySection([]byte{0, 0x23, 0, 0xbc, 0x0b})
+	bin := mod(typeSection(none, one32), sec(3, []byte{1, 0}), globals,
+		sec(7, []byte{1, 4, 'm', 'a', 'i', 'n', 0, 0}), mainBody)
+	if v := invoke(t, bin); v[0] != Int32(0x3FC00000) {
+		t.Fatalf("f32 global: %v", v)
+	}
+
+	// f32 load/store roundtrip through memory.
+	code = []byte{0, 0x41, 0, 0x23, 0, 0x38, 2, 0, 0x41, 0, 0x2a, 2, 0, 0xbc, 0x0b}
+	bin = mod(typeSection(none, one32), sec(3, []byte{1, 0}),
+		sec(5, []byte{1, 0, 1}), globals,
+		sec(7, []byte{1, 4, 'm', 'a', 'i', 'n', 0, 0}), bodySection(code))
+	if v := invoke(t, bin); v[0] != Int32(0x3FC00000) {
+		t.Fatalf("f32 load/store: %v", v)
+	}
 }

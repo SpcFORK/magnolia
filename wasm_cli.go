@@ -47,18 +47,31 @@ func runWasmCLI(args []string, stdout, stderr io.Writer) int {
 	}
 	values := make([]wasm.Value, len(raw))
 	for n, s := range raw {
-		width := 64
-		if params[n] == wasm.I32 {
-			width = 32
-		}
-		v, e := strconv.ParseInt(s, 10, width)
-		if e != nil {
-			return fail(fmt.Errorf("wasm: argument %d: %w", n, e))
-		}
-		if width == 32 {
+		switch params[n] {
+		case wasm.I32:
+			v, e := strconv.ParseInt(s, 10, 32)
+			if e != nil {
+				return fail(fmt.Errorf("wasm: argument %d: %w", n, e))
+			}
 			values[n] = wasm.Int32(int32(v))
-		} else {
+		case wasm.I64:
+			v, e := strconv.ParseInt(s, 10, 64)
+			if e != nil {
+				return fail(fmt.Errorf("wasm: argument %d: %w", n, e))
+			}
 			values[n] = wasm.Int64(v)
+		case wasm.F32:
+			v, e := strconv.ParseFloat(s, 32)
+			if e != nil {
+				return fail(fmt.Errorf("wasm: argument %d: %w", n, e))
+			}
+			values[n] = wasm.Float32(float32(v))
+		default:
+			v, e := strconv.ParseFloat(s, 64)
+			if e != nil {
+				return fail(fmt.Errorf("wasm: argument %d: %w", n, e))
+			}
+			values[n] = wasm.Float64(v)
 		}
 	}
 	instance, err := m.Instantiate()
