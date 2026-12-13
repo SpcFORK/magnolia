@@ -157,6 +157,20 @@ type Module struct {
 	memory    bool
 	min, max  uint32
 	data      []segment
+	hasStart  bool
+	startFn   uint32
+}
+
+// ExportInfo describes one entry of the export section: kind 0 = function
+// (Params/Results set), 1 = table, 2 = memory, 3 = global (GlobalType/GlobalMut).
+type ExportInfo struct {
+	Name       string
+	Kind       byte
+	Index      uint32
+	Params     []Type
+	Results    []Type
+	GlobalType Type
+	GlobalMut  bool
 }
 
 // FunctionType returns copies so callers cannot mutate validated signatures.
@@ -391,11 +405,51 @@ func Decode(data []byte) (*Module, error) {
 		if e.kind == 0 && uint64(e.index) >= uint64(len(m.imports)+len(m.functions)) {
 			return nil, fmt.Errorf("wasm: export %q function index out of range", name)
 		}
+		if e.kind == 1 && (!m.table || e.index != 0) {
+			return nil, fmt.Errorf("wasm: export %q table index out of range", name)
+		}
 		if e.kind == 2 && (!m.memory || e.index != 0) {
 			return nil, fmt.Errorf("wasm: export %q memory index out of range", name)
 		}
+		if e.kind == 3 && uint64(e.index) >= uint64(len(m.globals)) {
+			return nil, fmt.Errorf("wasm: export %q global index out of range", name)
+		}
+	}
+	if m.hasStart {
+		if uint64(m.startFn) >= uint64(len(m.imports)+len(m.functions)) {
+			return nil, fmt.Errorf("wasm: start function index out of range")
+		}
+		if len(m.funcSignature(m.startFn).results) != 0 {
+			return nil, fmt.Errorf("wasm: start function must have no results")
+		}
 	}
 	return m, nil
+}
+
+// Exports returns every export entry sorted by name, with kind-specific
+// signature/type details filled in.
+func (m *Module) Exports() []ExportInfo {
+	out := make([]ExportInfo, 0, len(m.exports))
+	for name, e := range m.exports {
+		info := ExportInfo{Name: name, Kind: e.kind, Index: e.index}
+		switch e.kind {
+		case 0:
+			sig := m.funcSignature(e.index)
+			info.Params = append([]Type(nil), sig.params...)
+			info.Results = append([]Type(nil), sig.results...)
+		case 3:
+			g := m.globals[e.index]
+			info.GlobalType = g.typ
+			info.GlobalMut = g.mut
+		}
+		out = append(out, info)
+	}
+	for i := 1; i < len(out); i++ {
+		for j := i; j > 0 && out[j].Name < out[j-1].Name; j-- {
+			out[j], out[j-1] = out[j-1], out[j]
+		}
+	}
+	return out
 }
 func (m *Module) section(id byte, r *reader, hasCode *bool, total *int) error {
 	switch id {
@@ -575,7 +629,7 @@ func (m *Module) section(id byte, r *reader, hasCode *bool, total *int) error {
 			if e != nil {
 				return e
 			}
-			if kind != 0 && kind != 2 {
+			if kind > 3 {
 				return fmt.Errorf("unsupported export kind %d", kind)
 			}
 			idx, e := r.u32()
@@ -584,6 +638,13 @@ func (m *Module) section(id byte, r *reader, hasCode *bool, total *int) error {
 			}
 			m.exports[name] = export{kind, idx}
 		}
+	case 8:
+		idx, e := r.u32()
+		if e != nil {
+			return e
+		}
+		m.hasStart = true
+		m.startFn = idx
 	case 4:
 		n, e := r.count(1)
 		if e != nil {

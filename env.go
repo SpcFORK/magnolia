@@ -191,6 +191,11 @@ func (c *Context) LoadBuiltins() {
 	c.LoadFunc("___wasm_free_instance", c.oakWasmFreeInstance)
 	c.LoadFunc("___wasm_mem_read", c.oakWasmMemRead)
 	c.LoadFunc("___wasm_mem_write", c.oakWasmMemWrite)
+	c.LoadFunc("___wasm_exports_detail", c.oakWasmExportsDetail)
+	c.LoadFunc("___wasm_global_read", c.oakWasmGlobalRead)
+	c.LoadFunc("___wasm_global_write", c.oakWasmGlobalWrite)
+	c.LoadFunc("___wasm_table_read", c.oakWasmTableRead)
+	c.LoadFunc("___wasm_table_write", c.oakWasmTableWrite)
 
 	// execution mode switching
 	c.LoadFunc("bytecode", c.oakBytecodeCall)

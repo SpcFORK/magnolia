@@ -276,6 +276,168 @@ func (c *Context) oakWasmMemWrite(args []Value) (Value, *runtimeError) {
 	return null, nil
 }
 
+// oakWasmExportsDetail implements ___wasm_exports_detail(module): every export
+// entry as {name, kind, index, params, results, globalType, globalMut}.
+func (c *Context) oakWasmExportsDetail(args []Value) (Value, *runtimeError) {
+	if err := c.requireArgLen("___wasm_exports_detail", args, 1); err != nil {
+		return nil, err
+	}
+	mod, _, rerr := c.getWasmModule(args[0], "___wasm_exports_detail")
+	if rerr != nil {
+		return nil, rerr
+	}
+	infos := mod.Exports()
+	out := ListValue{}
+	for _, info := range infos {
+		params := ListValue{}
+		for _, t := range info.Params {
+			params = append(params, IntValue(int64(t)))
+		}
+		results := ListValue{}
+		for _, t := range info.Results {
+			results = append(results, IntValue(int64(t)))
+		}
+		entry := ObjectValue{
+			"name":    MakeString(info.Name),
+			"kind":    IntValue(int64(info.Kind)),
+			"index":   IntValue(int64(info.Index)),
+			"params":  &params,
+			"results": &results,
+		}
+		if info.Kind == 3 {
+			entry["globalType"] = IntValue(int64(info.GlobalType))
+			entry["globalMut"] = BoolValue(info.GlobalMut)
+		}
+		out = append(out, entry)
+	}
+	return &out, nil
+}
+
+// oakWasmGlobalRead implements ___wasm_global_read(inst, name): the exported
+// global's current value as an int (i32/i64) or float (f32/f64).
+func (c *Context) oakWasmGlobalRead(args []Value) (Value, *runtimeError) {
+	if err := c.requireArgLen("___wasm_global_read", args, 2); err != nil {
+		return nil, err
+	}
+	_, inst, _, _, rerr := c.getWasmHandle(args[0], "___wasm_global_read")
+	if rerr != nil {
+		return nil, rerr
+	}
+	name, ok := args[1].(*StringValue)
+	if !ok {
+		return errObj("wasm global name must be a string"), nil
+	}
+	typ, _, bits, err := inst.GlobalRead(name.stringContent())
+	if err != nil {
+		return errObj(err.Error()), nil
+	}
+	switch typ {
+	case wasm.F32:
+		return FloatValue(float64(math.Float32frombits(uint32(bits)))), nil
+	case wasm.F64:
+		return FloatValue(math.Float64frombits(bits)), nil
+	case wasm.I32:
+		return IntValue(int64(int32(bits))), nil
+	default:
+		return IntValue(int64(bits)), nil
+	}
+}
+
+// oakWasmGlobalWrite implements ___wasm_global_write(inst, name, value).
+func (c *Context) oakWasmGlobalWrite(args []Value) (Value, *runtimeError) {
+	if err := c.requireArgLen("___wasm_global_write", args, 3); err != nil {
+		return nil, err
+	}
+	mod, inst, _, _, rerr := c.getWasmHandle(args[0], "___wasm_global_write")
+	if rerr != nil {
+		return nil, rerr
+	}
+	name, ok := args[1].(*StringValue)
+	if !ok {
+		return errObj("wasm global name must be a string"), nil
+	}
+	typ, _, _, err := inst.GlobalRead(name.stringContent())
+	if err != nil {
+		return errObj(err.Error()), nil
+	}
+	var bits uint64
+	switch typ {
+	case wasm.F32:
+		f, ok := args[2].(FloatValue)
+		if !ok {
+			return errObj(fmt.Sprintf("Global %q is f32; pass a float", name.stringContent())), nil
+		}
+		bits = uint64(math.Float32bits(float32(f)))
+	case wasm.F64:
+		f, ok := args[2].(FloatValue)
+		if !ok {
+			return errObj(fmt.Sprintf("Global %q is f64; pass a float", name.stringContent())), nil
+		}
+		bits = math.Float64bits(float64(f))
+	case wasm.I32:
+		n, ok := args[2].(IntValue)
+		if !ok {
+			return errObj(fmt.Sprintf("Global %q is i32; pass an integer", name.stringContent())), nil
+		}
+		bits = uint64(uint32(n))
+	default:
+		n, ok := args[2].(IntValue)
+		if !ok {
+			return errObj(fmt.Sprintf("Global %q is i64; pass an integer", name.stringContent())), nil
+		}
+		bits = uint64(n)
+	}
+	_ = mod
+	if err := inst.GlobalWrite(name.stringContent(), bits); err != nil {
+		return errObj(err.Error()), nil
+	}
+	return null, nil
+}
+
+// oakWasmTableRead implements ___wasm_table_read(inst, idx): the function
+// index in the slot, or null when the slot is empty.
+func (c *Context) oakWasmTableRead(args []Value) (Value, *runtimeError) {
+	if err := c.requireArgLen("___wasm_table_read", args, 2); err != nil {
+		return nil, err
+	}
+	_, inst, _, _, rerr := c.getWasmHandle(args[0], "___wasm_table_read")
+	if rerr != nil {
+		return nil, rerr
+	}
+	idx, ok := args[1].(IntValue)
+	if !ok || idx < 0 {
+		return errObj("wasm table index must be a non-negative integer"), nil
+	}
+	fidx, err := inst.TableRead(uint32(idx))
+	if err != nil {
+		return errObj(err.Error()), nil
+	}
+	if fidx < 0 {
+		return null, nil
+	}
+	return IntValue(fidx), nil
+}
+
+// oakWasmTableWrite implements ___wasm_table_write(inst, idx, funcIdx).
+func (c *Context) oakWasmTableWrite(args []Value) (Value, *runtimeError) {
+	if err := c.requireArgLen("___wasm_table_write", args, 3); err != nil {
+		return nil, err
+	}
+	_, inst, _, _, rerr := c.getWasmHandle(args[0], "___wasm_table_write")
+	if rerr != nil {
+		return nil, rerr
+	}
+	idx, ok1 := args[1].(IntValue)
+	fidx, ok2 := args[2].(IntValue)
+	if !ok1 || !ok2 || idx < 0 || fidx < 0 {
+		return errObj("wasm table indices must be non-negative integers"), nil
+	}
+	if err := inst.TableWrite(uint32(idx), uint32(fidx)); err != nil {
+		return errObj(err.Error()), nil
+	}
+	return null, nil
+}
+
 func (c *Context) getWasmModule(arg Value, fnName string) (*wasm.Module, int64, *runtimeError) {
 	modObj, ok := arg.(ObjectValue)
 	if !ok {

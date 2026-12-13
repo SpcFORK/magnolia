@@ -72,7 +72,62 @@ func (m *Module) InstantiateWithHost(hosts map[string]HostFunc) (*Instance, erro
 		}
 		copy(i.memory[int(s.offset):], s.bytes)
 	}
+	if m.hasStart {
+		fuel := DefaultFuel
+		if uint64(m.startFn) < uint64(len(m.imports)) {
+			if _, err := i.hosts[m.startFn](nil); err != nil {
+				return nil, fmt.Errorf("wasm: start function: host: %w", err)
+			}
+		} else {
+			if _, err := i.execute(m.startFn-uint32(len(m.imports)), []uint64{}, &fuel, 0); err != nil {
+				return nil, fmt.Errorf("wasm: start function: %w", err)
+			}
+		}
+	}
 	return i, nil
+}
+
+// GlobalRead returns the type, mutability and raw bits of an exported global.
+func (i *Instance) GlobalRead(name string) (Type, bool, uint64, error) {
+	e, ok := i.module.exports[name]
+	if !ok || e.kind != 3 {
+		return 0, false, 0, fmt.Errorf("wasm: no exported global %q", name)
+	}
+	g := i.module.globals[e.index]
+	return g.typ, g.mut, i.globals[e.index], nil
+}
+
+// GlobalWrite mutates an exported mutable global with raw bits.
+func (i *Instance) GlobalWrite(name string, bits uint64) error {
+	e, ok := i.module.exports[name]
+	if !ok || e.kind != 3 {
+		return fmt.Errorf("wasm: no exported global %q", name)
+	}
+	if !i.module.globals[e.index].mut {
+		return fmt.Errorf("wasm: global %q is immutable", name)
+	}
+	i.globals[e.index] = bits
+	return nil
+}
+
+// TableRead returns the function index stored at a table slot, or -1 when empty.
+func (i *Instance) TableRead(idx uint32) (int64, error) {
+	if uint64(idx) >= uint64(len(i.table)) {
+		return 0, fmt.Errorf("wasm: table index %d out of range", idx)
+	}
+	return i.table[idx], nil
+}
+
+// TableWrite stores a function index into a table slot.
+func (i *Instance) TableWrite(idx uint32, funcIdx uint32) error {
+	if uint64(idx) >= uint64(len(i.table)) {
+		return fmt.Errorf("wasm: table index %d out of range", idx)
+	}
+	if uint64(funcIdx) >= uint64(len(i.module.imports)+len(i.module.functions)) {
+		return fmt.Errorf("wasm: function index out of range")
+	}
+	i.table[idx] = int64(funcIdx)
+	return nil
 }
 
 // Module exposes the underlying compiled module for handle bookkeeping.

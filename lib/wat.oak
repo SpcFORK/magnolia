@@ -1171,6 +1171,7 @@ fn newModuleState() {
 		elems: []
 		datas: []
 		exports: []
+		start: ?
 	}
 }
 
@@ -1238,7 +1239,7 @@ fn passRest(state, forms, i) if i < len(forms) {
 			'elem' -> collectElemForm(state, form)
 			'data' -> collectDataForm(state, form)
 			'export' -> collectExportForm(state, form)
-			'start' -> watErr('start functions are unsupported by the engine profile')
+			'start' -> collectStartForm(state, form)
 			_ -> if h = 'module' | h = 'type' | h = 'import' | h = 'func' {
 				true -> []
 				_ -> watErr('unsupported module form (' + string(h) + ' ...)')
@@ -1382,6 +1383,7 @@ fn collectFuncForm(state, form) {
 				_ -> [i]
 			}
 		}
+		_ -> [i]
 	}
 	gr := gatherExports(0)
 	rest <- rest |> slice(gr.0)
@@ -1415,11 +1417,34 @@ fn collectFuncForm(state, form) {
 	}
 }
 
+fn collectStartForm(state, form) {
+	state.start <- form.(1)
+}
+
+// stripInlineExports removes leading (export "name") items from a form's
+// remainder, returning [rest, names].
+fn stripInlineExports(rest) {
+	fn go(xs, names) if len(xs) > 0 {
+		true -> if isList(xs.0) {
+			true -> if headOf(xs.0) = 'export' {
+				true -> go(xs |> slice(1), names |> append([xs.0.(1)]))
+				_ -> [xs, names]
+			}
+			_ -> [xs, names]
+		}
+		_ -> [xs, names]
+	}
+	go(rest, [])
+}
+
 fn collectTableForm(state, form) {
 	rest := form |> slice(1)
 	if rest.0.(0) = '$' {
 		true -> rest <- rest |> slice(1)
 	}
+	stripped := stripInlineExports(rest)
+	rest <- stripped.0
+	inlineExports := stripped.1
 	min := int(rest.0)
 	max := ?
 	if len(rest) = 3 {
@@ -1435,6 +1460,14 @@ fn collectTableForm(state, form) {
 				true -> state.tables << { min: min, max: max }
 				_ -> state.tables << { min: min, max: ? }
 			}
+			fn regExports(names, i) if i >= len(names) {
+				true -> []
+				_ -> {
+					state.exports << { name: names.(i), kind: 1, index: len(state.tables) - 1 }
+					regExports(names, i + 1)
+				}
+			}
+			regExports(inlineExports, 0)
 		}
 	}
 }
@@ -1444,6 +1477,9 @@ fn collectMemoryForm(state, form) {
 	if rest.0.(0) = '$' {
 		true -> rest <- rest |> slice(1)
 	}
+	stripped := stripInlineExports(rest)
+	rest <- stripped.0
+	inlineExports := stripped.1
 	min := int(rest.0)
 	max := ?
 	if len(rest) = 2 {
@@ -1453,6 +1489,14 @@ fn collectMemoryForm(state, form) {
 		true -> state.memories << { min: min, max: max }
 		_ -> state.memories << { min: min, max: ? }
 	}
+	fn regExports(names, i) if i >= len(names) {
+		true -> []
+		_ -> {
+			state.exports << { name: names.(i), kind: 2, index: len(state.memories) - 1 }
+			regExports(names, i + 1)
+		}
+	}
+	regExports(inlineExports, 0)
 }
 
 fn collectGlobalForm(state, form) {
@@ -1464,12 +1508,21 @@ fn collectGlobalForm(state, form) {
 			rest <- rest |> slice(1)
 		}
 	}
+	stripped := stripInlineExports(rest)
+	rest <- stripped.0
+	inlineExports := stripped.1
 	typ := rest.0
 	mut := false
 	if isList(typ) & typ.0 = 'mut' {
 		true -> {
 			mut <- true
 			typ <- typ.(1)
+		}
+	}
+	// a parenthesized plain type arrives as a single-item list
+	if isList(typ) {
+		true -> if len(typ) = 1 {
+			true -> typ <- typ.0
 		}
 	}
 	vt := parseValtype(typ)
@@ -1482,6 +1535,14 @@ fn collectGlobalForm(state, form) {
 			if name != ? {
 				true -> state.globalNames.(name) <- len(state.globals) - 1
 			}
+			fn regExports(names, i) if i >= len(names) {
+				true -> []
+				_ -> {
+					state.exports << { name: names.(i), kind: 3, index: len(state.globals) - 1 }
+					regExports(names, i + 1)
+				}
+			}
+			regExports(inlineExports, 0)
 		}
 	}
 }
@@ -1531,13 +1592,28 @@ fn collectExportForm(state, form) {
 	rest := form |> slice(1)
 	name := rest.0
 	desc := rest.(1)
-	if headOf(desc) != 'func' {
-		true -> watErr('only function exports are supported')
-		_ -> {
+	if headOf(desc) = 'func' {
+		true -> {
 			idx := resolveIndex(desc.(1), state.funcNames)
 			if isErr(idx) {
 				true -> idx
 				_ -> state.exports << { name: name, kind: 0, index: idx }
+			}
+		}
+		_ -> if headOf(desc) = 'table' {
+			true -> state.exports << { name: name, kind: 1, index: int(desc.(1)) }
+			_ -> if headOf(desc) = 'memory' {
+				true -> state.exports << { name: name, kind: 2, index: int(desc.(1)) }
+				_ -> if headOf(desc) = 'global' {
+					true -> {
+						idx := resolveIndex(desc.(1), state.globalNames)
+						if isErr(idx) {
+							true -> idx
+							_ -> state.exports << { name: name, kind: 3, index: idx }
+						}
+					}
+					_ -> watErr('unsupported export kind (' + string(headOf(desc)) + ' ...)')
+				}
 			}
 		}
 	}
@@ -1625,6 +1701,17 @@ fn encodeGlobalSection(state) if len(state.globals) {
 		acc |> append(b |> append(g.init))
 	}))
 		encodeSection(6, payload)
+	}
+}
+
+fn encodeStartSection(state) if state.start = ? {
+	true -> []
+	_ -> {
+		idx := resolveIndex(state.start, state.funcNames)
+		if isErr(idx) {
+			true -> idx
+			_ -> encodeSection(8, uleb(idx))
+		}
 	}
 }
 
@@ -1765,6 +1852,14 @@ fn assembleModule(forms) {
 							bytes <- bytes |> append(encodeMemorySection(state))
 							bytes <- bytes |> append(encodeGlobalSection(state))
 							bytes <- bytes |> append(encodeExportSection(state))
+							startEnc := encodeStartSection(state)
+							if isErr(startEnc) {
+								true -> startEnc
+								_ -> {
+									bytes <- bytes |> append(startEnc)
+									[]
+								}
+							}
 							bytes <- bytes |> append(encodeElemSection(state))
 							codePayload := uleb(len(bodies)) |> append(bodies |> reduce([], fn(acc, b) acc |> append(b)))
 							bytes <- bytes |> append(encodeSection(10, codePayload))
