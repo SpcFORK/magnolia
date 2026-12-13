@@ -73,6 +73,9 @@ var libhttp string
 //go:embed lib/socket.oak
 var libsocket string
 
+//go:embed lib/wasm.oak
+var libwasm string
+
 //go:embed lib/email-smtp.oak
 var libemailsmtp string
 
@@ -798,14 +801,11 @@ var libavm1swfbuttonprefix string
 //go:embed lib/gui-render-core.oak
 var libguirendercore string
 
-
 //go:embed lib/gui-window-nest.oak
 var libguiwindownest string
 
-
 //go:embed lib/obj.oak
 var libobj string
-
 
 //go:embed lib/web-pipeline.oak
 var libwebpipeline string
@@ -838,6 +838,7 @@ var stdlibs = map[string]string{
 	"dataprot":                        libdataprot,
 	"http":                            libhttp,
 	"socket":                          libsocket,
+	"wasm":                            libwasm,
 	"email-smtp":                      libemailsmtp,
 	"email-pop":                       libemailpop,
 	"email-imap":                      libemailimap,
@@ -890,18 +891,18 @@ var stdlibs = map[string]string{
 	"ast-analyze":                     libastanalyze,
 	"ast-transform":                   libasttransform,
 	"ast-js":                          libastjs,
-	"js-runtime":                       libjsrtn,
-	"estree":                           libestree,
-	"js-tokenize":                      libjstok,
-	"js-parse":                         libjsparse,
-	"ui-surface":                       libuisurface,
-	"ui-core":                          libuicore,
-	"ui-sdk":                           libuisdk,
-	"ui-sim":                           libuisim,
-	"style-bake":                       libstylebake,
-	"font-bake":                        libfontbake,
-	"transpile-ui":                     libtranspileui,
-	"gui-drawlist":                     libguidrawlist,
+	"js-runtime":                      libjsrtn,
+	"estree":                          libestree,
+	"js-tokenize":                     libjstok,
+	"js-parse":                        libjsparse,
+	"ui-surface":                      libuisurface,
+	"ui-core":                         libuicore,
+	"ui-sdk":                          libuisdk,
+	"ui-sim":                          libuisim,
+	"style-bake":                      libstylebake,
+	"font-bake":                       libfontbake,
+	"transpile-ui":                    libtranspileui,
+	"gui-drawlist":                    libguidrawlist,
 	"ast-ts":                          libastts,
 	"ast-lua":                         libastlua,
 	"ast-java":                        libastjava,
@@ -912,25 +913,25 @@ var stdlibs = map[string]string{
 	"ast-wat":                         libastwat,
 	"compute":                         libcompute,
 	"applet":                          libapplet,
-	"applet-api":                          libappletapi,
-	"applet-bytecode":                          libappletbytecode,
-	"applet-class":                          libappletclass,
-	"applet-host":                          libapplethost,
-	"applet-java":                          libappletjava,
-	"applet-js-host":                          libappletjshost,
-	"applet-manifest":                          libappletmanifest,
-	"applet-oak":                          libappletoak,
-	"applet-recompile":                          libappletrecompile,
-	"applet-runtime":                          libappletruntime,
-	"applet-zip":                          libappletzip,
-	"build-applet":                          libbuildapplet,
-	"jvm-bridge":                          libjvmbridge,
-	"jvm-jar-manifest":                          libjvmjarmanifest,
-	"jvm-jar-write":                          libjvmjarwrite,
-	"jvm-java-input":                          libjvmjavainput,
-	"jvm-java-subset":                          libjvmjavasubset,
-	"jvm-fp":                           libjvmfp,
-	"jvm-vm-libs":                          libjvmvmlibs,
+	"applet-api":                      libappletapi,
+	"applet-bytecode":                 libappletbytecode,
+	"applet-class":                    libappletclass,
+	"applet-host":                     libapplethost,
+	"applet-java":                     libappletjava,
+	"applet-js-host":                  libappletjshost,
+	"applet-manifest":                 libappletmanifest,
+	"applet-oak":                      libappletoak,
+	"applet-recompile":                libappletrecompile,
+	"applet-runtime":                  libappletruntime,
+	"applet-zip":                      libappletzip,
+	"build-applet":                    libbuildapplet,
+	"jvm-bridge":                      libjvmbridge,
+	"jvm-jar-manifest":                libjvmjarmanifest,
+	"jvm-jar-write":                   libjvmjarwrite,
+	"jvm-java-input":                  libjvmjavainput,
+	"jvm-java-subset":                 libjvmjavasubset,
+	"jvm-fp":                          libjvmfp,
+	"jvm-vm-libs":                     libjvmvmlibs,
 	"codegen-go":                      libcodegengo,
 	"codegen-native":                  libcodegennative,
 	"assembler":                       libassembler,
@@ -1080,10 +1081,10 @@ var stdlibs = map[string]string{
 	"avm1-preloader":                  libavm1preloader,
 	"avm1-swf-timeline-prefix":        libavm1swftimelineprefix,
 	"avm1-swf-button-prefix":          libavm1swfbuttonprefix,
-	"gui-render-core": libguirendercore,
-	"gui-window-nest": libguiwindownest,
-	"obj": libobj,
-	"web-pipeline": libwebpipeline,
+	"gui-render-core":                 libguirendercore,
+	"gui-window-nest":                 libguiwindownest,
+	"obj":                             libobj,
+	"web-pipeline":                    libwebpipeline,
 }
 
 var stdlibAutoLoadOrder = []string{

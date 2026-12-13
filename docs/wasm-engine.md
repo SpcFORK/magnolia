@@ -41,6 +41,37 @@ PY
 # 42
 ```
 
+## Magnolia host API
+
+Compiled modules are engine-owned runtime state, exposed to Magnolia source on
+both the tree-walking and bytecode-VM engines (no package-level globals):
+
+- `___wasm_compile(data)` decodes and validates a Wasm binary (given as a
+  Magnolia byte string, e.g. via `bits([...])`) and returns a stable
+  `{type: 'wasm', id}` handle.
+- `___wasm_call(module, export, args)` instantiates a fresh instance and calls
+  the export with signed integer arguments from a list; returns the results as
+  a list of signed integers. Every call gets zeroed memory and the default
+  1,000,000-instruction fuel budget; traps surface as runtime errors.
+- `___wasm_exports(module)` lists exported function names, sorted.
+- `___wasm_free(module)` drops the handle permanently for every context
+  sharing the engine.
+
+The standard-library wrapper `wasm` (`lib/wasm.oak`) exposes these as
+`compile`, `call`, `call0`, `free`, `exports` and a one-shot `run`. Compiled
+module handles live in the same engine-owned registry pattern as network
+connections (see `docs/runtime-ownership.md`).
+
+Example (42-byte binary module, no external assembler):
+
+```oak
+wasm := import('wasm')
+bytes := bits([0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,2,1,0,
+               7,8,1,4,109,97,105,110,0,0,10,6,1,4,0,65,42,11])
+results := wasm.run(bytes, 'main', [])
+print(results.0) // 42
+```
+
 ## Precisely accepted profile
 
 Semantics target the integer/binary portions of the
@@ -151,11 +182,14 @@ Oak-to-Wasm execution claim or full-WABT replacement claim in this milestone.
 
 1. Globals, tables, indirect calls, floats and an explicit host-import registry;
    run and compare Magnolia's generated VM with deterministic I/O oracles.
-2. Native WAT frontend or direct binary emission from Magnolia's Wasm backend.
+2. Native WAT frontend or direct binary emission from Magnolia's Wasm backend,
+   plus persistent instances (memory/imports across calls) behind explicit
+   lifecycle builtins.
    This is what removes the separate `wat2wasm` assembly dependency; a binary
    execution engine alone does not do so.
 3. Pin and run the applicable official spec-test corpus alongside an independent
    runtime; publish supported-profile counts, rejections and failures separately.
-4. Add Wasm-specific decode/validate/instantiate/execute/allocation benchmarks
-   to the entity-cost lab before making optimization or competitiveness claims.
-   WASI and newer proposals need separate compatibility/security profiles.
+4. Wasm-specific decode/validate/instantiate/execute/allocation benchmarks now
+   exist (`internal/wasm/bench_test.go`); recorded runs and lab integration
+   come before any optimization or competitiveness claim. WASI and newer
+   proposals need separate compatibility/security profiles.

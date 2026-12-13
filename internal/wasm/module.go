@@ -6,6 +6,7 @@ package wasm
 import (
 	"encoding/binary"
 	"fmt"
+	"sort"
 	"unicode/utf8"
 )
 
@@ -94,6 +95,18 @@ func (m *Module) FunctionType(name string) (params, results []Type, err error) {
 	}
 	s := m.types[m.functions[e.index].typeIndex]
 	return append([]Type(nil), s.params...), append([]Type(nil), s.results...), nil
+}
+
+// ExportNames returns the sorted names of the module's exported functions.
+func (m *Module) ExportNames() []string {
+	names := make([]string, 0, len(m.exports))
+	for name, e := range m.exports {
+		if e.kind == 0 {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	return names
 }
 
 type reader struct {

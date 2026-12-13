@@ -177,6 +177,12 @@ func (c *Context) LoadBuiltins() {
 	c.LoadFunc("___runtime_sockets", c.rtSockets)
 	c.LoadFunc("___runtime_close_all", c.rtCloseAll)
 
+	// native Wasm engine host surface
+	c.LoadFunc("___wasm_compile", c.oakWasmCompile)
+	c.LoadFunc("___wasm_call", c.oakWasmCall)
+	c.LoadFunc("___wasm_free", c.oakWasmFree)
+	c.LoadFunc("___wasm_exports", c.oakWasmExports)
+
 	// execution mode switching
 	c.LoadFunc("bytecode", c.oakBytecodeCall)
 	c.LoadFunc("interpreter", c.oakInterpreterCall)

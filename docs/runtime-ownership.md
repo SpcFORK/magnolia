@@ -48,6 +48,17 @@ Standard-library wrappers:
 - Full `go test ./...` PASS (root 67.121s, internal/wasm 0.335s);
   `go test -race ./internal/wasm` and `go vet ./internal/wasm` PASS.
 
+## Compiled Wasm module registry
+
+The same pattern now covers Wasm: `___wasm_compile` registers decoded+validated
+modules in an engine-owned map (`wasmMods`, `nextWasmID`, `wasmLock`) instead of
+returning unmanaged values. Handles are `{type: 'wasm', id}` objects; `free` is
+permanent engine-wide; child contexts share the registry. This is registered on
+the bytecode VM as well (`lib/Virtual.oak`), and the C24 connection builtins
+were retroactively registered there too, so both engines expose identical
+runtime-control surfaces. Generated `--go` bundles intentionally omit these
+builtins, matching how socket/websocket builtins are omitted there.
+
 ## Dependency audit context
 
 `tools/runtimeaudit` (read-only, dev tool) inventories non-stdlib dependencies
