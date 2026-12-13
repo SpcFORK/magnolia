@@ -133,9 +133,6 @@ var libbytes string
 //go:embed lib/sample.oak
 var libsample string
 
-//go:embed lib/beam-vm.oak
-var libbeamvm string
-
 //go:embed lib/hex.oak
 var libhex string
 
@@ -859,7 +856,6 @@ var stdlibs = map[string]string{
 	"bitwise":                         libbitwise,
 	"bytes":                           libbytes,
 	"sample":                          libsample,
-	"beam-vm":                         libbeamvm,
 	"hex":                             libhex,
 	"ieee754":                         libieee754,
 	"int64":                           libint64,
