@@ -1,0 +1,1784 @@
+// libwat assembles WebAssembly text (WAT) into binary modules for Magnolia's
+// native engine (docs/wasm-engine.md), implemented in Magnolia itself. This
+// pulls the WAT-to-binary step inside the language: wat.compile(text) returns
+// binary bytes ready for wasm.compile, with no external toolchain in the loop.
+//
+// Scope mirrors the engine profile: function types, function imports, funcs
+// with locals, full structured control, globals, one funcref table with
+// active element segments, one memory, exports, active data segments, and the
+// complete i32/i64/f32/f64 MVP instruction set. Folded (s-expression) and
+// flat instruction forms are both accepted. Malformed input returns an
+// :error object instead of bytes.
+
+{
+	append: append
+	default: default
+	each: each
+	filter: filter
+	fromEntries: fromEntries
+	keys: keys
+	map: map
+	range: range
+	reduce: reduce
+	slice: slice
+} := import('std')
+
+watErr := fn(msg) { type: :error, error: 'wat: ' + msg }
+
+// isErr distinguishes :error objects from every other result (states, lists).
+fn isErr(v) type(v) = :object & v.type = :error
+
+// ---- number encoding -------------------------------------------------------
+
+// uleb encodes a non-negative integer as unsigned LEB128 bytes.
+fn uleb(n) {
+	fn go(acc, n) if int(n / 128) {
+		0 -> acc |> append([n & 0x7f])
+		_ -> go(acc |> append([(n & 0x7f) | 0x80]), int(n / 128))
+	}
+	go([], n)
+}
+
+// sleb encodes a signed integer as padded signed LEB128 at the given bit
+// width (32 or 64). The engine accepts fixed-width padded encodings, so we
+// always emit ceil(width/7) bytes of the two's-complement bit pattern.
+fn sleb(v, width) {
+	groups := if width {
+		32 -> 5
+		_ -> 10
+	}
+	// Arithmetic right-shift keeps negative values sign-extended, so every
+	// group beyond the value's width yields the correct sign bits.
+	fn go(acc, i, u) if i {
+		1 -> acc |> append([u & 0x7f])
+		_ -> go(acc |> append([(u & 0x7f) | 0x80]), i - 1, u >> 7)
+	}
+	go([], groups, v)
+}
+
+// f32bits encodes a number as little-endian f32 IEEE-754 bytes using pure
+// integer arithmetic (the same technique as lib/msgpack.oak's encoder).
+fn f32bits(f) {
+	f := float(f)
+	sign := if f < 0 { true -> 1, _ -> 0 }
+	absF := if f < 0 { true -> -f, _ -> f }
+	if absF = 0 {
+		true -> [if sign { true -> 0x80, _ -> 0 }, 0, 0, 0]
+		_ -> {
+			st := { exp: 0, m: absF }
+			fn goUp if st.m < 1 {
+				true -> { st.m <- st.m * 2, st.exp <- st.exp - 1, goUp() }
+			}
+			fn goDown if st.m >= 2 {
+				true -> { st.m <- st.m / 2, st.exp <- st.exp + 1, goDown() }
+			}
+			goUp()
+			goDown()
+			biasedExp := st.exp + 127
+			fr := { frac: st.m - 1 }
+			fn fracc(acc, i) if i >= 23 {
+				true -> acc
+				_ -> {
+					fr.frac <- fr.frac * 2
+					bit := if fr.frac >= 1 {
+						true -> {
+							fr.frac <- fr.frac - 1
+							1
+						}
+						_ -> 0
+					}
+					fracc((acc << 1) | bit, i + 1)
+				}
+			}
+			ibits := fracc(0, 0)
+			word := (sign << 31) | ((biasedExp & 0xff) << 23) | ibits
+			[word & 0xff, (word >> 8) & 0xff, (word >> 16) & 0xff, (word >> 24) & 0xff]
+		}
+	}
+}
+
+// f64bits encodes a number as little-endian f64 IEEE-754 bytes.
+fn f64bits(f) {
+	f := float(f)
+	sign := if f < 0 { true -> 1, _ -> 0 }
+	absF := if f < 0 { true -> -f, _ -> f }
+	if absF = 0 {
+		true -> [if sign { true -> 0x80, _ -> 0 }, 0, 0, 0, 0, 0, 0, 0]
+		_ -> {
+			st := { exp: 0, m: absF }
+			fn goUp if st.m < 1 {
+				true -> { st.m <- st.m * 2, st.exp <- st.exp - 1, goUp() }
+			}
+			fn goDown if st.m >= 2 {
+				true -> { st.m <- st.m / 2, st.exp <- st.exp + 1, goDown() }
+			}
+			goUp()
+			goDown()
+			biasedExp := st.exp + 1023
+			fr := { frac: st.m - 1 }
+			fn fracc(acc, i) if i >= 52 {
+				true -> acc
+				_ -> {
+					fr.frac <- fr.frac * 2
+					bit := if fr.frac >= 1 {
+						true -> {
+							fr.frac <- fr.frac - 1
+							1
+						}
+						_ -> 0
+					}
+					fracc((acc << 1) | bit, i + 1)
+				}
+			}
+			ibits := fracc(0, 0)
+			b0 := (sign << 7) | ((biasedExp >> 4) & 0x7f)
+			b1 := ((biasedExp & 0xf) << 4) | ((ibits >> 48) & 0xf)
+			// little-endian: low fraction bytes first, then exp low bits, then sign
+			[ibits & 0xff, (ibits >> 8) & 0xff, (ibits >> 16) & 0xff, (ibits >> 24) & 0xff, (ibits >> 32) & 0xff, (ibits >> 40) & 0xff, b1, b0]
+		}
+	}
+}
+
+valtype := { i32: 0x7f, i64: 0x7e, f32: 0x7d, f64: 0x7c, funcref: 0x70 }
+blockTypeCode := { i32: 0x7f, i64: 0x7e, f32: 0x7d, f64: 0x7c }
+
+// ---- opcode table ----------------------------------------------------------
+
+fn opPairs() [
+	['unreachable', 0], ['nop', 1], ['block', 2], ['loop', 3], ['if', 4],
+	['else', 5], ['end', 11], ['br', 12], ['br_if', 13], ['br_table', 14],
+	['return', 15], ['call', 16], ['call_indirect', 17],
+	['drop', 26], ['select', 27],
+	['local.get', 32], ['local.set', 33], ['local.tee', 34],
+	['global.get', 35], ['global.set', 36],
+	['i32.load', 40], ['i64.load', 41], ['f32.load', 42], ['f64.load', 43],
+	['i32.load8_s', 44], ['i32.load8_u', 45], ['i32.load16_s', 46], ['i32.load16_u', 47],
+	['i64.load8_s', 48], ['i64.load8_u', 49], ['i64.load16_s', 50], ['i64.load16_u', 51],
+	['i64.load32_s', 52], ['i64.load32_u', 53],
+	['i32.store', 54], ['i64.store', 55], ['f32.store', 56], ['f64.store', 57],
+	['i32.store8', 58], ['i32.store16', 59], ['i64.store8', 60], ['i64.store16', 61],
+	['i64.store32', 62], ['memory.size', 63], ['memory.grow', 64],
+	['i32.const', 65], ['i64.const', 66], ['f32.const', 67], ['f64.const', 68],
+	['i32.eqz', 69], ['i32.eq', 70], ['i32.ne', 71], ['i32.lt_s', 72],
+	['i32.lt_u', 73], ['i32.gt_s', 74], ['i32.gt_u', 75], ['i32.le_s', 76],
+	['i32.le_u', 77], ['i32.ge_s', 78], ['i32.ge_u', 79],
+	['i64.eqz', 80], ['i64.eq', 81], ['i64.ne', 82], ['i64.lt_s', 83],
+	['i64.lt_u', 84], ['i64.gt_s', 85], ['i64.gt_u', 86], ['i64.le_s', 87],
+	['i64.le_u', 88], ['i64.ge_s', 89], ['i64.ge_u', 90],
+	['f32.eq', 91], ['f32.ne', 92], ['f32.lt', 93], ['f32.gt', 94],
+	['f32.le', 95], ['f32.ge', 96],
+	['f64.eq', 97], ['f64.ne', 98], ['f64.lt', 99], ['f64.gt', 100],
+	['f64.le', 101], ['f64.ge', 102],
+	['i32.clz', 103], ['i32.ctz', 104], ['i32.popcnt', 105],
+	['i32.add', 106], ['i32.sub', 107], ['i32.mul', 108], ['i32.div_s', 109],
+	['i32.div_u', 110], ['i32.rem_s', 111], ['i32.rem_u', 112], ['i32.and', 113],
+	['i32.or', 114], ['i32.xor', 115], ['i32.shl', 116], ['i32.shr_s', 117],
+	['i32.shr_u', 118], ['i32.rotl', 119], ['i32.rotr', 120],
+	['i64.clz', 121], ['i64.ctz', 122], ['i64.popcnt', 123],
+	['i64.add', 124], ['i64.sub', 125], ['i64.mul', 126], ['i64.div_s', 127],
+	['i64.div_u', 128], ['i64.rem_s', 129], ['i64.rem_u', 130], ['i64.and', 131],
+	['i64.or', 132], ['i64.xor', 133], ['i64.shl', 134], ['i64.shr_s', 135],
+	['i64.shr_u', 136], ['i64.rotl', 137], ['i64.rotr', 138],
+	['f32.abs', 139], ['f32.neg', 140], ['f32.ceil', 141], ['f32.floor', 142],
+	['f32.trunc', 143], ['f32.nearest', 144], ['f32.sqrt', 145],
+	['f32.add', 146], ['f32.sub', 147], ['f32.mul', 148], ['f32.div', 149],
+	['f32.min', 150], ['f32.max', 151], ['f32.copysign', 152],
+	['f64.abs', 153], ['f64.neg', 154], ['f64.ceil', 155], ['f64.floor', 156],
+	['f64.trunc', 157], ['f64.nearest', 158], ['f64.sqrt', 159],
+	['f64.add', 160], ['f64.sub', 161], ['f64.mul', 162], ['f64.div', 163],
+	['f64.min', 164], ['f64.max', 165], ['f64.copysign', 166],
+	['i32.wrap_i64', 167], ['i32.trunc_f32_s', 168], ['i32.trunc_f32_u', 169],
+	['i32.trunc_f64_s', 170], ['i32.trunc_f64_u', 171],
+	['i64.extend_i32_s', 172], ['i64.extend_i32_u', 173],
+	['i64.trunc_f32_s', 174], ['i64.trunc_f32_u', 175],
+	['i64.trunc_f64_s', 176], ['i64.trunc_f64_u', 177],
+	['f32.convert_i32_s', 178], ['f32.convert_i32_u', 179],
+	['f32.convert_i64_s', 180], ['f32.convert_i64_u', 181],
+	['f32.demote_f64', 182],
+	['f64.convert_i32_s', 183], ['f64.convert_i32_u', 184],
+	['f64.convert_i64_s', 185], ['f64.convert_i64_u', 186],
+	['f64.promote_f32', 187],
+	['i32.reinterpret_f32', 188], ['i64.reinterpret_f64', 189],
+	['f32.reinterpret_i32', 190], ['f64.reinterpret_i64', 191]
+]
+
+ops := fromEntries(opPairs())
+
+memOps := fromEntries([
+	['i32.load', 1], ['i64.load', 1], ['f32.load', 1], ['f64.load', 1],
+	['i32.load8_s', 1], ['i32.load8_u', 1], ['i32.load16_s', 1], ['i32.load16_u', 1],
+	['i64.load8_s', 1], ['i64.load8_u', 1], ['i64.load16_s', 1], ['i64.load16_u', 1],
+	['i64.load32_s', 1], ['i64.load32_u', 1],
+	['i32.store', 1], ['i64.store', 1], ['f32.store', 1], ['f64.store', 1],
+	['i32.store8', 1], ['i32.store16', 1], ['i64.store8', 1], ['i64.store16', 1],
+	['i64.store32', 1], ['memory.size', 1], ['memory.grow', 1]
+])
+
+// ---- tokenizer and sexpr parsing ------------------------------------------
+
+fn hexVal(h) if h >= 97 {
+	true -> h - 87
+	_ -> if h >= 65 { true -> h - 55, _ -> h - 48 }
+}
+
+fn tokenize(src) {
+	n := len(src)
+	fn go(i, acc) if i >= n {
+		true -> acc
+		_ -> {
+			c := src.(i)
+			if c {
+				' ' -> go(i + 1, acc)
+				'\n' -> go(i + 1, acc)
+				'\t' -> go(i + 1, acc)
+				'\r' -> go(i + 1, acc)
+				'(' -> go(i + 1, acc |> append(['(']))
+				')' -> go(i + 1, acc |> append([')']))
+				'"' -> {
+					st := { i: i + 1, s: '' }
+					fn readStr if st.i >= n {
+						true -> :unterminated
+						_ -> {
+							ch := src.(st.i)
+							if ch {
+								'"' -> { st.i <- st.i + 1, :done }
+								'\\' -> {
+									esc := src.(st.i + 1)
+									if esc {
+										'n' -> { st.i <- st.i + 2, st.s <- st.s + '\n', readStr() }
+										't' -> { st.i <- st.i + 2, st.s <- st.s + '\t', readStr() }
+										'r' -> { st.i <- st.i + 2, st.s <- st.s + '\r', readStr() }
+										'\\' -> { st.i <- st.i + 2, st.s <- st.s + '\\', readStr() }
+										'"' -> { st.i <- st.i + 2, st.s <- st.s + '"', readStr() }
+										_ -> {
+											h1 := codepoint(src.(st.i + 1))
+											h2 := codepoint(src.(st.i + 2))
+											{ st.i <- st.i + 3, st.s <- st.s + char(hexVal(h1) * 16 + hexVal(h2)), readStr() }
+										}
+									}
+								}
+								_ -> { st.i <- st.i + 1, st.s <- st.s + ch, readStr() }
+							}
+						}
+					}
+					r := readStr()
+					if r {
+						:done -> go(st.i, acc |> append([st.s]))
+						_ -> :unterminated
+					}
+				}
+				';' -> {
+					if src.(i + 1) {
+						';' -> {
+							fn skipLine(j) if j >= n {
+								true -> n
+								_ -> if src.(j) {
+									'\n' -> j
+									_ -> skipLine(j + 1)
+								}
+							}
+							go(skipLine(i + 2), acc)
+						}
+						_ -> :badsemi
+					}
+				}
+				_ -> {
+					fn readAtom(j) if j >= n {
+						true -> [n, '']
+						_ -> {
+							ch := src.(j)
+							if ch = ' ' | ch = '\n' | ch = '\t' | ch = '\r' | ch = '(' | ch = ')' | ch = '"' | ch = ';' {
+								true -> [j, '']
+								_ -> {
+									pair := readAtom(j + 1)
+									[pair.0, ch + pair.1]
+								}
+							}
+						}
+					}
+					pair := readAtom(i)
+					go(pair.0, acc |> append([pair.1]))
+				}
+			}
+		}
+	}
+	go(0, [])
+}
+
+fn parseForms(tokens, acc) if tokens {
+	[] -> [acc, []]
+	_ -> if tokens.0 {
+		')' -> [acc, tokens]
+		_ -> {
+			pair := parseForm(tokens)
+			if type(pair) {
+				:list -> if pair.1 {
+					[] -> [acc |> append([pair.0.(0)]), []]
+					_ -> parseForms(pair.1, acc |> append([pair.0.(0)]))
+				}
+				_ -> pair
+			}
+		}
+	}
+}
+
+fn parseForm(tokens) if tokens {
+	[] -> :eof
+	_ -> if tokens.0 {
+		')' -> :close
+		'(' -> {
+			pair := parseForms(tokens |> slice(1), [])
+			if type(pair) {
+				:list -> if pair.1 {
+					[] -> :unterminated
+					_ -> [[pair.0], pair.1 |> slice(1)]
+				}
+				_ -> pair
+			}
+		}
+		_ -> [[tokens.0], tokens |> slice(1)]
+	}
+}
+
+fn parseSexprs(src) {
+	tokens := tokenize(src)
+	if type(tokens) {
+		:list -> {
+			pair := parseForms(tokens, [])
+			if type(pair) {
+				:list -> if pair.1 {
+					[] -> pair.0
+					_ -> watErr('unexpected trailing ")"')
+				}
+				_ -> watErr('unterminated form')
+			}
+		}
+		_ -> watErr('malformed string literal')
+	}
+}
+
+// ---- form helpers ----------------------------------------------------------
+
+fn isList(f) type(f) = :list
+fn isAtom(f) !isList(f)
+fn headOf(f) if isList(f) {
+	true -> if f { [] -> '', _ -> f.0 }
+	_ -> f
+}
+
+fn resolveIndex(item, nameMap) if item.0 = '$' {
+	true -> {
+		idx := nameMap.(item)
+		if idx {
+			? -> watErr('unknown name ' + item)
+			_ -> idx
+		}
+	}
+	_ -> int(item)
+}
+
+fn parseValtype(item) {
+	b := valtype.(item)
+	if b {
+		? -> watErr('unknown type ' + item)
+		_ -> b
+	}
+}
+
+// collectBindingType handles "(param $x i32)" vs "(param i32 i32)" and
+// "(result i32)". Returns [names, types] where names may be empty.
+fn collectBinding(items) {
+	st := { names: [], types: [] }
+	rest := items |> slice(1)
+	if len(rest) > 0 {
+		true -> if isAtom(rest.0) {
+			true -> if rest.0.(0) = '$' {
+				true -> {
+					// named pairs: (param $x i32) (param $y i64) ...
+					fn pairs(i) if i < len(rest) {
+						true -> {
+							t := valtype.(rest.(i + 1))
+							if t != ? {
+								true -> {
+									st.names <- st.names |> append([rest.(i)])
+									st.types <- st.types |> append([t])
+								}
+							}
+							pairs(i + 2)
+						}
+					}
+					pairs(0)
+				}
+				_ -> {
+					// unnamed: every item is a type
+					fn alltypes(i) if i < len(rest) {
+						true -> {
+							t := valtype.(rest.(i))
+							if t != ? {
+								true -> st.types <- st.types |> append([t])
+							}
+							alltypes(i + 1)
+						}
+					}
+					alltypes(0)
+				}
+			}
+		}
+	}
+	[st.names, st.types]
+}
+
+fn signatureKey(params, results) {
+	join := fn(types) reduce(types, '', fn(acc, t) acc + string(t) + ',')
+	join(params) + '|' + join(results)
+}
+
+// internType finds or creates a type index in the type table.
+fn internType(state, params, results) {
+	key := signatureKey(params, results)
+	idx := state.typeIndexByKey.(key)
+	if idx {
+		? -> {
+			new := len(state.types)
+			state.types << { params: params, results: results, key: key }
+			state.typeIndexByKey.(key) <- new
+			new
+		}
+		_ -> idx
+	}
+}
+
+// collectSignature scans a function's leading (param)/(result) forms.
+// Returns [params, results, groups, consumed] where groups preserve the
+// per-(param) structure as {names, types} for local-group encoding.
+fn collectSignature(items) {
+	st := { params: [], results: [], groups: [], consumed: 0 }
+	fn collect if st.consumed < len(items) {
+		true -> {
+			item := items.(st.consumed)
+			h := headOf(item)
+			if h {
+				'param' -> {
+					if isList(item) {
+						true -> {
+							bound := collectBinding(item)
+							st.params <- st.params |> append(bound.1)
+							st.groups <- st.groups << { names: bound.0, types: bound.1 }
+							st.consumed <- st.consumed + 1
+							collect()
+						}
+						_ -> watErr('bad (param ...) form')
+					}
+				}
+				'result' -> {
+					if isList(item) {
+						true -> {
+							st.results <- st.results |> append(item |> slice(1) |> map(fn(t) parseValtype(t)))
+							st.consumed <- st.consumed + 1
+							collect()
+						}
+						_ -> watErr('bad (result ...) form')
+					}
+				}
+				_ -> ? // stop at the body
+			}
+		}
+	}
+	collect()
+	if isErr(st.params) {
+		true -> st.params
+		_ -> [st.params, st.results, st.groups, st.consumed]
+	}
+}
+
+// ---- instruction emission --------------------------------------------------
+
+// constBytes emits [opcode, encoded value] for a const instruction.
+fn constBytes(op, raw) if op {
+	0x41 -> [op] |> append(sleb(int(raw), 32))
+	0x42 -> [op] |> append(sleb(int(raw), 64))
+	0x43 -> [op] |> append(f32bits(float(raw)))
+	_ -> [op] |> append(f64bits(float(raw)))
+}
+
+// splitEq splits an atom like offset=16 into [key, value]; key is ? when the
+// atom has no '='. Non-string items split to [?, item].
+fn splitEq(item) if type(item) = :string {
+	true -> {
+		fn find(i) if i >= len(item) {
+			true -> [?, item]
+			_ -> if item.(i) = '=' {
+				true -> [item |> slice(0, i), item |> slice(i + 1)]
+				_ -> find(i + 1)
+			}
+		}
+		find(0)
+	}
+	_ -> [?, item]
+}
+
+// log2 returns floor(log2(n)) for n >= 1 (memory alignment values).
+fn log2(n) {
+	fn go(v, e) if v >= 2 {
+		true -> go(int(v / 2), e + 1)
+		_ -> e
+	}
+	go(n, 0)
+}
+
+// isIntegerLike reports whether a token is an (optionally signed) integer
+// literal.
+fn isIntegerLike(item) if type(item) = :string {
+	true -> {
+		rest := if len(item) > 0 {
+			true -> if item.0 = '-' {
+				true -> item |> slice(1)
+				_ -> item
+			}
+			_ -> item
+		}
+		digits := if len(rest) > 0 {
+			true -> rest
+			_ -> '-'
+		}
+		fn alldigits(i) if i >= len(digits) {
+			true -> true
+			_ -> if digits.(i) >= '0' & digits.(i) <= '9' {
+				true -> alldigits(i + 1)
+				_ -> false
+			}
+		}
+		alldigits(0)
+	}
+	_ -> false
+}
+
+
+// emitSeq emits a sequence of flat/folded instruction items. Returns the
+// emitted bytes or an :error object.
+fn emitSeq(items, ctx) {
+	st := { i: 0, out: [] }
+	fn run if st.i < len(items) {
+		true -> {
+			item := items.(st.i)
+			r := emitItem(item, items, st, ctx)
+			if isErr(r) {
+				true -> r
+				_ -> run()
+			}
+		}
+	}
+	r := run()
+	if isErr(r) {
+		true -> r
+		_ -> st.out
+	}
+}
+// emitItem emits one item (mutating the cursor state), or an :error object.
+fn emitItem(item, items, st, ctx) if isAtom(item) {
+	true -> {
+		name := item
+		op := ops.(name)
+		if op {
+			? -> watErr('unknown instruction ' + name)
+			_ -> {
+				next := st.i + 1
+				r := if name {
+					'end' -> {
+						if len(ctx.labelStack) > 0 {
+							true -> ctx.labelStack <- ctx.labelStack |> slice(0, len(ctx.labelStack) - 1)
+						}
+						{ st.out <- st.out |> append([0x0b]), st.i <- next, [] }
+					}
+					'else' -> { st.out <- st.out |> append([0x05]), st.i <- next, [] }
+					'block' -> flatBlock(op, items, next, st, ctx)
+					'loop' -> flatBlock(op, items, next, st, ctx)
+					'if' -> flatBlock(op, items, next, st, ctx)
+					'br_table' -> flatBrTable(op, items, next, st, ctx)
+					'i32.const' -> flatConst(op, items, next, st, 32)
+					'i64.const' -> flatConst(op, items, next, st, 64)
+					'f32.const' -> flatConst(op, items, next, st, 32)
+					'f64.const' -> flatConst(op, items, next, st, 64)
+					_ -> if memOps.(name) != ? {
+						true -> flatMem(op, items, next, st)
+						_ -> if name = 'call_indirect' {
+							true -> flatCallIndirect(op, items, next, st, ctx)
+							_ -> if hasIndexImmediate(name) {
+								true -> flatIndexed(op, items, next, st, ctx, name)
+								_ -> { st.out <- st.out |> append([op]), st.i <- next, [] }
+							}
+						}
+					}
+				}
+				if isErr(r) {
+					true -> r
+					_ -> ? // success; cursor already advanced
+				}
+			}
+		}
+	}
+	_ -> {
+		st.i <- st.i + 1
+		r := emitFolded(item, ctx)
+		if isErr(r) {
+			true -> r
+			_ -> {
+				st.out <- st.out |> append(r)
+				r
+			}
+		}
+	}
+}
+
+fn hasIndexImmediate(name) name = 'call' | name = 'local.get' | name = 'local.set' | name = 'local.tee' | name = 'global.get' | name = 'global.set' | name = 'br' | name = 'br_if'
+
+fn flatBlock(op, items, next, st, ctx) {
+	j := next
+	name := ?
+	if j < len(items) {
+		true -> if isAtom(items.(j)) {
+			true -> if items.(j).0 = '$' {
+				true -> {
+					name <- items.(j)
+					j <- j + 1
+				}
+			}
+		}
+	}
+	bt := scanBlocktype(items, j)
+	if isErr(bt) {
+		true -> bt
+		_ -> {
+			ctx.labelStack <- ctx.labelStack |> append([name])
+			st.out <- st.out |> append([op]) |> append([bt.0])
+			st.i <- bt.1
+			[]
+		}
+	}
+}
+
+fn flatBrTable(op, items, next, st, ctx) {
+	labels := gatherLabels(items, next)
+	if len(labels) = 0 {
+		true -> watErr('br_table needs labels')
+		_ -> {
+			depths := labels |> map(fn(l) labelDepth(l, ctx))
+			bad := depths |> filter(fn(d) isErr(d))
+			if len(bad) > 0 {
+				true -> bad.0
+				_ -> {
+					enc := uleb(len(depths) - 1)
+					depths |> each(fn(d) {
+						enc <- enc |> append(uleb(d))
+					})
+					st.out <- st.out |> append([op]) |> append(enc)
+					st.i <- next + len(depths)
+					[]
+				}
+			}
+		}
+	}
+}
+
+fn flatConst(op, items, next, st, width) if next >= len(items) {
+	true -> watErr('constant needs a value')
+	_ -> {
+		raw := items.(next)
+		cb := if width {
+			32 -> if op { 0x41 -> [op] |> append(sleb(int(raw), 32)), _ -> [op] |> append(f32bits(float(raw))) }
+			_ -> if op { 0x42 -> [op] |> append(sleb(int(raw), 64)), _ -> [op] |> append(f64bits(float(raw))) }
+		}
+		if isErr(cb) {
+			true -> cb
+			_ -> {
+				st.out <- st.out |> append(cb)
+				st.i <- next + 1
+				[]
+			}
+		}
+	}
+}
+
+fn flatMem(op, items, next, st) {
+	mem := scanMemImmediate(items, next)
+	if isErr(mem) {
+		true -> mem
+		_ -> {
+			st.out <- st.out |> append([op]) |> append([mem.0]) |> append(uleb(mem.1))
+			st.i <- mem.2
+			[]
+		}
+	}
+}
+
+fn flatCallIndirect(op, items, next, st, ctx) {
+	t := scanTypeRef(items, next, ctx)
+	if isErr(t) {
+		true -> t
+		_ -> {
+			st.out <- st.out |> append([op]) |> append(uleb(t.0)) |> append([0])
+			st.i <- t.1
+			[]
+		}
+	}
+}
+
+fn flatIndexed(op, items, next, st, ctx, name) if next >= len(items) {
+	true -> watErr(name + ' needs an index')
+	_ -> {
+		idx := indexFor(name, items.(next), ctx)
+		if isErr(idx) {
+			true -> idx
+			_ -> {
+				st.out <- st.out |> append([op]) |> append(uleb(idx))
+				st.i <- next + 1
+				[]
+			}
+		}
+	}
+}
+// emitFolded emits one folded (list) instruction form.
+fn emitFolded(form, ctx) {
+	name := headOf(form)
+	op := ops.(name)
+	if op {
+		? -> watErr('unknown instruction ' + name)
+		_ -> {
+			rest := form |> slice(1)
+			r := if name {
+				'block' -> foldedBlockLoop(op, rest, ctx)
+				'loop' -> foldedBlockLoop(op, rest, ctx)
+				'if' -> foldedIf(rest, ctx)
+				'i32.const' -> constBytes(op, firstOr(rest, name))
+				'i64.const' -> constBytes(op, firstOr(rest, name))
+				'f32.const' -> constBytes(op, firstOr(rest, name))
+				'f64.const' -> constBytes(op, firstOr(rest, name))
+				'call' -> foldedIndexed(op, rest, ctx, 'call')
+				'local.get' -> foldedIndexed(op, rest, ctx, name)
+				'local.set' -> foldedIndexed(op, rest, ctx, name)
+				'local.tee' -> foldedIndexed(op, rest, ctx, name)
+				'global.get' -> foldedIndexed(op, rest, ctx, name)
+				'global.set' -> foldedIndexed(op, rest, ctx, name)
+				'br' -> foldedIndexed(op, rest, ctx, name)
+				'br_if' -> foldedIndexed(op, rest, ctx, name)
+				'br_table' -> foldedBrTable(op, rest, ctx)
+				'call_indirect' -> foldedCallIndirect(op, rest, ctx)
+				_ -> if memOps.(name) != ? {
+					true -> foldedMem(op, rest, ctx)
+					_ -> if name = 'select' {
+						true -> {
+							bad := rest |> filter(fn(x) isList(x) & headOf(x) = 'result')
+							if len(bad) > 0 {
+								true -> watErr('typed select is unsupported')
+							}
+						}
+						_ -> {
+							// generic folded op: emit arguments first, then the op
+							args := emitSeq(rest, ctx)
+							if isErr(args) {
+								true -> args
+								_ -> args |> append([op])
+							}
+						}
+					}
+				}
+			}
+			if isErr(r) {
+				true -> r
+				_ -> r
+			}
+		}
+	}
+}
+
+fn firstOr(rest, name) if len(rest) {
+	0 -> watErr(name + ' needs a value')
+	_ -> rest.0
+}
+
+fn foldedBlockLoop(op, rest, ctx) {
+	j := 0
+	name := ?
+	if len(rest) > 0 {
+		true -> if isAtom(rest.0) {
+			true -> if rest.0.(0) = '$' {
+				true -> {
+					name <- rest.0
+					j <- 1
+				}
+			}
+		}
+	}
+	bt := blocktypeFromForms(rest |> slice(j))
+	if isErr(bt) {
+		true -> bt
+		_ -> {
+			ctx.labelStack <- ctx.labelStack |> append([name])
+			body := emitSeq(rest |> slice(j + bt.1), ctx)
+			ctx.labelStack <- ctx.labelStack |> slice(0, len(ctx.labelStack) - 1)
+			if isErr(body) {
+				true -> body
+				_ -> [op] |> append([bt.0]) |> append(body) |> append([0x0b])
+			}
+		}
+	}
+}
+
+fn foldedIndexed(op, rest, ctx, name) if len(rest) {
+	0 -> watErr(name + ' needs an index')
+	_ -> {
+		idx := indexFor(name, rest.0, ctx)
+		if isErr(idx) {
+			true -> idx
+			_ -> {
+				args := emitSeq(rest |> slice(1), ctx)
+				if isErr(args) {
+					true -> args
+					_ -> args |> append([op]) |> append(uleb(idx))
+				}
+			}
+		}
+	}
+}
+
+fn foldedBrTable(op, rest, ctx) {
+	depths := rest |> map(fn(l) labelDepth(l, ctx))
+	bad := depths |> filter(fn(d) isErr(d))
+	if len(bad) > 0 {
+		true -> bad.0
+		_ -> {
+			enc := uleb(len(depths) - 1)
+			depths |> each(fn(d) {
+				enc <- enc |> append(uleb(d))
+			})
+			[op] |> append(enc)
+		}
+	}
+}
+
+fn foldedCallIndirect(op, rest, ctx) if len(rest) {
+	0 -> watErr('call_indirect requires (type ...)')
+	_ -> {
+		t := scanTypeRef([rest.0], 0, ctx)
+		if isErr(t) {
+			true -> t
+			_ -> {
+				args := emitSeq(rest |> slice(1), ctx)
+				if isErr(args) {
+					true -> args
+					_ -> args |> append([op]) |> append(uleb(t.0)) |> append([0])
+				}
+			}
+		}
+	}
+}
+
+fn foldedMem(op, rest, ctx) {
+	mem := scanMemImmediate(rest, 0)
+	if isErr(mem) {
+		true -> mem
+		_ -> {
+			args := emitSeq(rest |> slice(mem.2), ctx)
+			if isErr(args) {
+				true -> args
+				_ -> args |> append([op]) |> append([mem.0]) |> append(uleb(mem.1))
+			}
+		}
+	}
+}
+
+// foldedIf emits if/then/else from the folded form:
+//   (if (result t)? condition... (then body...) (else body...)?)
+fn foldedIf(items, ctx) {
+	// leading result forms are the block type; the rest before (then ...) is
+	// the condition; (then ...) and optional (else ...) follow.
+	st := { i: 0, results: [] }
+	name := ?
+	if len(items) > 0 {
+		true -> if isAtom(items.0) {
+			true -> if items.0.(0) = '$' {
+				true -> {
+					name <- items.0
+					st.i <- 1
+				}
+			}
+		}
+	}
+	fn scanBindings if st.i < len(items) {
+		true -> {
+			item := items.(st.i)
+			if isList(item) & headOf(item) = 'result' {
+				true -> {
+					st.results <- st.results |> append([item])
+					st.i <- st.i + 1
+					scanBindings()
+				}
+				_ -> if isList(item) & headOf(item) = 'param' {
+					true -> watErr('block parameters are unsupported')
+					_ -> [st.i]
+				}
+			}
+		}
+		_ -> [st.i]
+	}
+	bound := scanBindings()
+	if isErr(bound) {
+		true -> bound
+		_ -> {
+			bt := blocktypeFromForms(st.results)
+			if isErr(bt) {
+				true -> bt
+				_ -> {
+					ctx.labelStack <- ctx.labelStack |> append([name])
+					// split remaining items into condition / then / else
+					parts := { cond: [], thenPart: ?, elsePart: ? }
+					items |> slice(st.i) |> each(fn(item) if isList(item) {
+						true -> {
+							h := headOf(item)
+							if h {
+								'then' -> { parts.thenPart <- item |> slice(1), ? }
+								'else' -> { parts.elsePart <- item |> slice(1), ? }
+								_ -> if parts.thenPart = ? {
+									true -> parts.cond <- parts.cond |> append([item])
+								}
+							}
+						}
+						_ -> if parts.thenPart = ? {
+							true -> parts.cond <- parts.cond |> append([item])
+						}
+					})
+					if parts.thenPart = ? {
+						true -> watErr('folded if needs a (then ...)')
+						_ -> {
+							cond := emitSeq(parts.cond, ctx)
+							if isErr(cond) {
+								true -> cond
+								_ -> {
+									thenBytes := emitSeq(parts.thenPart, ctx)
+									if isErr(thenBytes) {
+										true -> thenBytes
+										_ -> {
+											head := cond |> append([0x04]) |> append([bt.0]) |> append(thenBytes)
+											if parts.elsePart = ? {
+												true -> {
+													ctx.labelStack <- ctx.labelStack |> slice(0, len(ctx.labelStack) - 1)
+													head |> append([0x0b])
+												}
+												_ -> {
+													elseBytes := emitSeq(parts.elsePart, ctx)
+													if isErr(elseBytes) {
+														true -> elseBytes
+														_ -> {
+															ctx.labelStack <- ctx.labelStack |> slice(0, len(ctx.labelStack) - 1)
+															head |> append([0x05]) |> append(elseBytes) |> append([0x0b])
+														}
+													}
+												}
+											}
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// scanBlocktype consumes following (result ...)/(param ...) list items after a
+// flat block/loop/if atom. Returns [blocktypeBytes, nextIndex].
+fn scanBlocktype(items, i) {
+	r := scanResultForms(items, i, [])
+	if isErr(r) {
+		true -> r
+		_ -> {
+			bt := blocktypeFromForms(r.0)
+			if isErr(bt) {
+				true -> bt
+				_ -> [bt.0, r.1]
+			}
+		}
+	}
+}
+
+// scanResultForms collects leading (result ...)/(param ...) list forms.
+// Returns [forms, stopIndex].
+fn scanResultForms(items, i, acc) if i < len(items) {
+	true -> {
+		item := items.(i)
+		if isList(item) & (headOf(item) = 'result' | headOf(item) = 'param') {
+			true -> scanResultForms(items, i + 1, acc |> append([item]))
+			_ -> [acc, i]
+		}
+	}
+	_ -> [acc, i]
+}
+
+// blocktypeFromForms returns [blocktypeBytes, consumedCount] for folded
+// block/loop/if forms.
+fn blocktypeFromForms(items) {
+	r := scanBlockResults(items, 0, [])
+	if isErr(r) {
+		true -> r
+		_ -> if len(r.0) > 0 {
+			true -> [r.0.(0), r.1]
+			_ -> [0x40, r.1]
+		}
+	}
+}
+
+// scanBlockResults collects leading (result t) forms; errors on params or
+// multi-results. Returns [valtypes, stopIndex].
+fn scanBlockResults(items, i, acc) if i < len(items) {
+	true -> {
+		item := items.(i)
+		if isList(item) & headOf(item) = 'result' {
+			true -> if len(item) = 2 {
+				true -> {
+					vt := parseValtype(item.(1))
+					if isErr(vt) {
+						true -> vt
+						_ -> scanBlockResults(items, i + 1, acc |> append([vt]))
+					}
+				}
+				_ -> watErr('multi-result blocks are unsupported')
+			}
+			_ -> if isList(item) & headOf(item) = 'param' {
+				true -> watErr('block parameters are unsupported')
+				_ -> [acc, i]
+			}
+		}
+	}
+	_ -> [acc, i]
+}
+
+// labelDepth resolves a label to its br depth: integers are depths, $names
+// are looked up in ctx.labelStack (innermost last).
+fn labelDepth(item, ctx) if isIntegerLike(item) {
+	true -> int(item)
+	_ -> if item.0 = '$' {
+		true -> {
+			stack := ctx.labelStack
+			fn find(k) if k >= 0 {
+				true -> if stack.(k) = item {
+					true -> len(stack) - 1 - k
+					_ -> find(k - 1)
+				}
+				_ -> watErr('unknown label ' + item)
+			}
+			if len(stack) = 0 {
+				true -> watErr('unknown label ' + item)
+				_ -> find(len(stack) - 1)
+			}
+		}
+		_ -> watErr('branch depth must be a number')
+	}
+}
+
+// gatherLabels collects br_table label operands: integers or $names, until
+// the first non-label atom.
+fn gatherLabels(items, i) {
+	fn gather(j, acc) if j < len(items) {
+		true -> {
+			item := items.(j)
+			if isAtom(item) {
+				true -> if isIntegerLike(item) {
+					true -> gather(j + 1, acc |> append([item]))
+					_ -> if item.0 = '$' {
+						true -> gather(j + 1, acc |> append([item]))
+						_ -> acc
+					}
+				}
+				_ -> acc
+			}
+		}
+		_ -> acc
+	}
+	gather(i, [])
+}
+
+fn scanMemImmediate(items, i) {
+	fn scan(j, offset, align) if j < len(items) {
+		true -> {
+			item := items.(j)
+			if isAtom(item) {
+				true -> {
+					parts := splitEq(item)
+					if parts.0 != ? {
+						true -> if parts.0 = 'offset' {
+							true -> scan(j + 1, int(parts.1), align)
+							_ -> if parts.0 = 'align' {
+								true -> scan(j + 1, offset, log2(int(parts.1)))
+								_ -> [align, offset, j]
+							}
+						}
+						_ -> [align, offset, j]
+					}
+				}
+				_ -> [align, offset, j]
+			}
+		}
+		_ -> [align, offset, j]
+	}
+	scan(i, 0, 0)
+}
+
+fn scanTypeRef(items, i, ctx) if i < len(items) {
+	true -> {
+		item := items.(i)
+		if isList(item) & headOf(item) = 'type' {
+			true -> {
+				tidx := resolveIndex(item.(1), ctx.typeNames)
+				if isErr(tidx) {
+					true -> tidx
+					_ -> [tidx, i + 1]
+				}
+			}
+			_ -> watErr('call_indirect requires (type ...)')
+		}
+	}
+	_ -> watErr('call_indirect requires (type ...)')
+}
+
+fn indexFor(name, item, ctx) if name = 'call' {
+	true -> resolveIndex(item, ctx.funcNames)
+	_ -> if name = 'br' | name = 'br_if' {
+		true -> labelDepth(item, ctx)
+		_ -> if name.0 = 'l' {
+			true -> resolveIndex(item, ctx.localNames)
+			_ -> resolveIndex(item, ctx.globalNames)
+		}
+	}
+}
+
+// ---- module assembly -------------------------------------------------------
+
+// newModuleState builds the shared assembly state.
+fn newModuleState() {
+	{
+		types: []
+		typeIndexByKey: {}
+		typeNames: {}
+		imports: []
+		funcs: []
+		funcNames: {}
+		tables: []
+		memories: []
+		globals: []
+		globalNames: {}
+		elems: []
+		datas: []
+		exports: []
+	}
+}
+
+// collectModule walks the top-level forms, filling the state. All import
+// forms are processed before function definitions (WAT requires imports
+// first, and the engine's index space matches).
+fn collectModule(forms) {
+	state := newModuleState()
+	r := passForms(state, forms, 'type')
+	if isErr(r) {
+		true -> r
+		_ -> {
+			r2 := passForms(state, forms, 'import')
+			if isErr(r2) {
+				true -> r2
+				_ -> {
+					r3 := passForms(state, forms, 'func')
+					if isErr(r3) {
+						true -> r3
+						_ -> passRest(state, forms, 0)
+					}
+				}
+			}
+		}
+	}
+}
+
+fn passForms(state, forms, kind) {
+	fn go(i) if i < len(forms) {
+		true -> {
+			form := forms.(i)
+			h := headOf(form)
+			match := if kind {
+				'type' -> h = 'type'
+				'import' -> h = 'import'
+				_ -> h = 'func'
+			}
+			if match {
+				true -> {
+					r := if kind {
+						'type' -> collectTypeForm(state, form)
+						'import' -> collectImportForm(state, form)
+						_ -> collectFuncForm(state, form)
+					}
+					if isErr(r) {
+						true -> r
+						_ -> go(i + 1)
+					}
+				}
+				_ -> go(i + 1)
+			}
+		}
+	}
+	go(0)
+}
+
+fn passRest(state, forms, i) if i < len(forms) {
+	true -> {
+		form := forms.(i)
+		h := headOf(form)
+		r := if h {
+			'table' -> collectTableForm(state, form)
+			'memory' -> collectMemoryForm(state, form)
+			'global' -> collectGlobalForm(state, form)
+			'elem' -> collectElemForm(state, form)
+			'data' -> collectDataForm(state, form)
+			'export' -> collectExportForm(state, form)
+			'start' -> watErr('start functions are unsupported by the engine profile')
+			_ -> if h = 'module' | h = 'type' | h = 'import' | h = 'func' {
+				true -> []
+				_ -> watErr('unsupported module form (' + string(h) + ' ...)')
+			}
+		}
+		if isErr(r) {
+			true -> r
+			_ -> passRest(state, forms, i + 1)
+		}
+	}
+	_ -> state
+}
+
+fn collectTypeForm(state, form) {
+	rest := form |> slice(1)
+	name := ?
+	if len(rest) > 0 {
+		true -> if isAtom(rest.0) {
+			true -> if rest.0.(0) = '$' {
+				true -> {
+					name <- rest.0
+					rest <- rest |> slice(1)
+				}
+			}
+		}
+	}
+	if len(rest) = 0 | headOf(rest.0) != 'func' {
+		true -> watErr('only (func ...) types are supported')
+		_ -> {
+			sig := rest.0
+			sigRest := sig |> slice(1)
+			bound := collectSignature(sigRest)
+			params := bound.0
+			results := bound.1
+			idx := internType(state, params, results)
+			if name != ? {
+				true -> state.typeNames.(name) <- idx
+			}
+		}
+	}
+}
+
+fn collectImportForm(state, form) {
+	rest := form |> slice(1)
+	if len(rest) < 3 | isList(rest.0) | isList(rest.1) {
+		true -> watErr('bad import form')
+		_ -> {
+			moduleName := rest.0
+			importName := rest.1
+			desc := rest.2
+			if headOf(desc) != 'func' {
+				true -> watErr('only function imports are supported')
+				_ -> {
+					descRest := desc |> slice(1)
+					name := ?
+					if len(descRest) > 0 {
+						true -> if isAtom(descRest.0) {
+							true -> if descRest.0.(0) = '$' {
+								true -> {
+									name <- descRest.0
+									descRest <- descRest |> slice(1)
+								}
+							}
+						}
+					}
+					// explicit type reference
+					if len(descRest) > 0 {
+						true -> if isList(descRest.0) {
+							true -> if headOf(descRest.0) = 'type' {
+								true -> {
+									tref := descRest.0
+									tidx := resolveIndex(tref.(1), state.typeNames)
+									if isErr(tidx) {
+										true -> tidx
+										_ -> registerImport(state, moduleName, importName, name, tidx)
+									}
+								}
+								_ -> {
+									bound := collectSignature(descRest)
+									tidx := internType(state, bound.0, bound.1)
+									registerImport(state, moduleName, importName, name, tidx)
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+fn registerImport(state, moduleName, importName, name, tidx) {
+	state.imports << { module: moduleName, name: importName, typeIndex: tidx }
+	if name != ? {
+		true -> state.funcNames.(name) <- len(state.imports) - 1
+	}
+}
+
+// collectLocalForms strips leading (local ...) forms from a function body.
+// Returns [groups, remainingBody] where each group is {names, types}.
+fn collectLocalForms(items) {
+	fn scan(i, groups) if i < len(items) {
+		true -> {
+			item := items.(i)
+			if isList(item) & headOf(item) = 'local' {
+				true -> {
+					b := collectBinding(item)
+					scan(i + 1, groups |> append([{ names: b.0, types: b.1 }]))
+				}
+				_ -> [groups, items |> slice(i)]
+			}
+		}
+		_ -> [groups, items]
+	}
+	scan(0, [])
+}
+
+fn collectFuncForm(state, form) {
+	rest := form |> slice(1)
+	name := ?
+	if len(rest) > 0 {
+		true -> if isAtom(rest.0) {
+			true -> if rest.0.(0) = '$' {
+				true -> {
+					name <- rest.0
+					rest <- rest |> slice(1)
+				}
+			}
+		}
+	}
+	// inline exports
+	inlineExports := []
+	fn gatherExports(i) if i < len(rest) {
+		true -> {
+			item := rest.(i)
+			if isList(item) & headOf(item) = 'export' {
+				true -> {
+					inlineExports <- inlineExports |> append([item.(1)])
+					gatherExports(i + 1)
+				}
+				_ -> [i]
+			}
+		}
+	}
+	gr := gatherExports(0)
+	rest <- rest |> slice(gr.0)
+	bound := collectSignature(rest)
+	if isErr(bound) {
+		true -> bound
+		_ -> {
+			tidx := internType(state, bound.0, bound.1)
+			bodyRest := rest |> slice(bound.3)
+			// a leading (type $name) form pins the signature to a named type
+			if len(bodyRest) > 0 {
+				true -> if isList(bodyRest.0) {
+					true -> if headOf(bodyRest.0) = 'type' {
+						true -> {
+							tidx <- resolveIndex(bodyRest.0.(1), state.typeNames)
+							bodyRest <- bodyRest |> slice(1)
+						}
+					}
+				}
+			}
+			idx := len(state.imports) + len(state.funcs)
+			loc := collectLocalForms(bodyRest)
+			state.funcs << { typeIndex: tidx, body: loc.1, params: bound.2, locals: loc.0 }
+			if name != ? {
+				true -> state.funcNames.(name) <- idx
+			}
+			inlineExports |> each(fn(e) {
+				state.exports << { name: e, kind: 0, index: idx }
+			})
+		}
+	}
+}
+
+fn collectTableForm(state, form) {
+	rest := form |> slice(1)
+	if rest.0.(0) = '$' {
+		true -> rest <- rest |> slice(1)
+	}
+	min := int(rest.0)
+	max := ?
+	if len(rest) = 3 {
+		true -> {
+			max <- int(rest.1)
+			rest <- [rest.0, rest.2]
+		}
+	}
+	if rest.(len(rest) - 1) != 'funcref' {
+		true -> watErr('only funcref tables are supported')
+		_ -> {
+			if max != ? {
+				true -> state.tables << { min: min, max: max }
+				_ -> state.tables << { min: min, max: ? }
+			}
+		}
+	}
+}
+
+fn collectMemoryForm(state, form) {
+	rest := form |> slice(1)
+	if rest.0.(0) = '$' {
+		true -> rest <- rest |> slice(1)
+	}
+	min := int(rest.0)
+	max := ?
+	if len(rest) = 2 {
+		true -> max <- int(rest.1)
+	}
+	if max != ? {
+		true -> state.memories << { min: min, max: max }
+		_ -> state.memories << { min: min, max: ? }
+	}
+}
+
+fn collectGlobalForm(state, form) {
+	rest := form |> slice(1)
+	name := ?
+	if rest.0.(0) = '$' {
+		true -> {
+			name <- rest.0
+			rest <- rest |> slice(1)
+		}
+	}
+	typ := rest.0
+	mut := false
+	if isList(typ) & typ.0 = 'mut' {
+		true -> {
+			mut <- true
+			typ <- typ.(1)
+		}
+	}
+	vt := parseValtype(typ)
+	initForm := rest.(1)
+	initBytes := emitSeq([initForm], { funcs: {}, funcNames: {}, localNames: {}, globalNames: {}, typeNames: {}, labelStack: [] })
+	if isErr(initBytes) {
+		true -> initBytes
+		_ -> {
+			state.globals << { type: vt, mut: mut, init: initBytes |> append([0x0b]) }
+			if name != ? {
+				true -> state.globalNames.(name) <- len(state.globals) - 1
+			}
+		}
+	}
+}
+
+fn collectElemForm(state, form) {
+	rest := form |> slice(1)
+	if rest.0.(0) = '$' {
+		true -> rest <- rest |> slice(1)
+	}
+	// (elem (i32.const N) func? $a $b ...)
+	offsetForm := rest.0
+	refs := rest |> slice(1)
+	if len(refs) > 0 {
+		true -> if refs.0 = 'func' {
+			true -> refs <- refs |> slice(1)
+		}
+	}
+	offsetBytes := emitSeq([offsetForm], { funcs: {}, funcNames: {}, localNames: {}, globalNames: {}, typeNames: {}, labelStack: [] })
+	if isErr(offsetBytes) {
+		true -> offsetBytes
+		_ -> {
+			fidxs := refs |> map(fn(r) resolveIndex(r, state.funcNames))
+			bad := fidxs |> filter(fn(x) isErr(x))
+			if len(bad) > 0 {
+				true -> bad.0
+				_ -> state.elems << { offset: offsetBytes |> append([0x0b]), funcs: fidxs }
+			}
+		}
+	}
+}
+
+fn collectDataForm(state, form) {
+	rest := form |> slice(1)
+	if rest.0.(0) = '$' {
+		true -> rest <- rest |> slice(1)
+	}
+	offsetForm := rest.0
+	text := rest.(1)
+	offsetBytes := emitSeq([offsetForm], { funcs: {}, funcNames: {}, localNames: {}, globalNames: {}, typeNames: {}, labelStack: [] })
+	if isErr(offsetBytes) {
+		true -> offsetBytes
+		_ -> state.datas << { offset: offsetBytes |> append([0x0b]), bytes: text }
+	}
+}
+
+fn collectExportForm(state, form) {
+	rest := form |> slice(1)
+	name := rest.0
+	desc := rest.(1)
+	if headOf(desc) != 'func' {
+		true -> watErr('only function exports are supported')
+		_ -> {
+			idx := resolveIndex(desc.(1), state.funcNames)
+			if isErr(idx) {
+				true -> idx
+				_ -> state.exports << { name: name, kind: 0, index: idx }
+			}
+		}
+	}
+}
+
+// ---- section encoders ------------------------------------------------------
+
+fn encodeSection(id, payload) if payload {
+	[] -> []
+	_ -> [id] |> append(uleb(len(payload))) |> append(payload)
+}
+
+fn encodeTypeSection(state) if len(state.types) {
+	0 -> []
+	_ -> {
+		payload := uleb(len(state.types)) |> append(state.types |> reduce([], fn(acc, t) {
+		b := [0x60] |> append(uleb(len(t.params)))
+		b <- b |> append(t.params)
+		b <- b |> append(uleb(len(t.results)))
+		acc |> append(b |> append(t.results))
+	}))
+		encodeSection(1, payload)
+	}
+}
+
+fn encodeImportSection(state) if len(state.imports) {
+	0 -> []
+	_ -> {
+		payload := uleb(len(state.imports)) |> append(state.imports |> reduce([], fn(acc, imp) {
+		b := uleb(len(imp.module))
+		b <- b |> append(strBytes(imp.module))
+		b <- b |> append(uleb(len(imp.name)))
+		b <- b |> append(strBytes(imp.name))
+		b <- b |> append([0])
+		b <- b |> append(uleb(imp.typeIndex))
+		acc |> append(b)
+	}))
+		encodeSection(2, payload)
+	}
+}
+
+fn encodeFuncSection(state) if len(state.funcs) {
+	0 -> []
+	_ -> {
+		payload := uleb(len(state.funcs)) |> append(state.funcs |> map(fn(f) uleb(f.typeIndex)) |> reduce([], fn(acc, l) acc |> append(l)))
+		encodeSection(3, payload)
+	}
+}
+
+fn encodeTableSection(state) if len(state.tables) {
+	0 -> []
+	_ -> {
+		payload := uleb(len(state.tables)) |> append(state.tables |> reduce([], fn(acc, t) {
+		b := [0x70, if t.max != ? { true -> 1, _ -> 0 }]
+		b <- b |> append(uleb(t.min))
+		if t.max != ? {
+			true -> b <- b |> append(uleb(t.max))
+		}
+		acc |> append(b)
+	}))
+		encodeSection(4, payload)
+	}
+}
+
+fn encodeMemorySection(state) if len(state.memories) {
+	0 -> []
+	_ -> {
+		payload := uleb(len(state.memories)) |> append(state.memories |> reduce([], fn(acc, m) {
+		b := [if m.max != ? { true -> 1, _ -> 0 }]
+		b <- b |> append(uleb(m.min))
+		if m.max != ? {
+			true -> b <- b |> append(uleb(m.max))
+		}
+		acc |> append(b)
+	}))
+		encodeSection(5, payload)
+	}
+}
+
+fn encodeGlobalSection(state) if len(state.globals) {
+	0 -> []
+	_ -> {
+		payload := uleb(len(state.globals)) |> append(state.globals |> reduce([], fn(acc, g) {
+		b := [g.type, if g.mut { true -> 1, _ -> 0 }]
+		acc |> append(b |> append(g.init))
+	}))
+		encodeSection(6, payload)
+	}
+}
+
+fn encodeExportSection(state) if len(state.exports) {
+	0 -> []
+	_ -> {
+		payload := uleb(len(state.exports)) |> append(state.exports |> reduce([], fn(acc, e) {
+		b := uleb(len(e.name))
+		b <- b |> append(strBytes(e.name))
+		b <- b |> append([e.kind])
+		acc |> append(b |> append(uleb(e.index)))
+	}))
+		encodeSection(7, payload)
+	}
+}
+
+fn encodeElemSection(state) if len(state.elems) {
+	0 -> []
+	_ -> {
+		payload := uleb(len(state.elems)) |> append(state.elems |> reduce([], fn(acc, e) {
+		b := [0]
+		b <- b |> append(e.offset)
+		b <- b |> append(uleb(len(e.funcs)))
+		b <- b |> append(e.funcs |> map(fn(f) uleb(f)) |> reduce([], fn(a, l) a |> append(l)))
+		acc |> append(b)
+	}))
+		encodeSection(9, payload)
+	}
+}
+
+fn encodeDataSection(state) if len(state.datas) {
+	0 -> []
+	_ -> {
+		payload := uleb(len(state.datas)) |> append(state.datas |> reduce([], fn(acc, d) {
+		b := [0]
+		b <- b |> append(d.offset)
+		b <- b |> append(uleb(len(d.bytes)))
+		acc |> append(b |> append(strBytes(d.bytes)))
+	}))
+		encodeSection(11, payload)
+	}
+}
+
+// strBytes converts a string to its UTF-8 byte values.
+fn strBytes(s) {
+	fn go(i, acc) if i >= len(s) {
+		true -> acc
+		_ -> go(i + 1, acc |> append([codepoint(s.(i))]))
+	}
+	go(0, [])
+}
+
+// encodeFuncBody emits one function body: local groups + instructions + end.
+fn encodeFuncBody(f) {
+	body := emitSeq(f.body, f)
+	if isErr(body) {
+		true -> body
+		_ -> {
+			localsBytes := encodeLocalGroups(f.locals)
+			all := localsBytes |> append(body) |> append([0x0b])
+			uleb(len(all)) |> append(all)
+		}
+	}
+}
+
+fn encodeLocalGroups(groups) {
+	// the locals vector always emits its count byte, even when empty
+	payload := groups |> reduce([], fn(acc, g) {
+		acc |> append(uleb(len(g.types))) |> append([g.types.0])
+	})
+	uleb(len(groups)) |> append(payload)
+}
+
+// ---- public API ------------------------------------------------------------
+
+fn compile(text) {
+	forms := parseSexprs(text)
+	if isErr(forms) {
+		true -> forms
+		_ -> {
+			r := if len(forms) {
+				0 -> watErr('empty module')
+				_ -> {
+					moduleForm := forms.0
+					if headOf(moduleForm) != 'module' {
+						true -> watErr('expected (module ...)')
+						_ -> assembleModule(moduleForm |> slice(1))
+					}
+				}
+			}
+			if isErr(r) {
+				true -> r
+				_ -> r
+			}
+		}
+	}
+}
+
+// assembleModule walks the parsed module body and emits the binary.
+fn assembleModule(forms) {
+	state := collectModule(forms)
+	if isErr(state) {
+		true -> state
+		_ -> {
+			badSig := state.funcs |> filter(fn(f) isErr(f.body))
+			if len(badSig) > 0 {
+				true -> badSig.0.body
+				_ -> {
+					ctxs := state.funcs |> map(fn(f) {
+						localNames := {}
+						allGroups := f.params |> append(f.locals)
+						allGroups |> each(fn(g) {
+							g.names |> each(fn(n) {
+								localNames.(n) <- len(localNames)
+							})
+						})
+						{
+							body: f.body
+							locals: f.locals
+							localNames: localNames
+							funcNames: state.funcNames
+							globalNames: state.globalNames
+							typeNames: state.typeNames
+							labelStack: []
+						}
+					})
+					bodies := ctxs |> map(fn(f) encodeFuncBody(f))
+					badBody := bodies |> filter(fn(b) isErr(b))
+					if len(badBody) > 0 {
+						true -> badBody.0
+						_ -> {
+							bytes := []
+							bytes <- bytes |> append([0, 97, 115, 109, 1, 0, 0, 0])
+							bytes <- bytes |> append(encodeTypeSection(state))
+							bytes <- bytes |> append(encodeImportSection(state))
+							bytes <- bytes |> append(encodeFuncSection(state))
+							bytes <- bytes |> append(encodeTableSection(state))
+							bytes <- bytes |> append(encodeMemorySection(state))
+							bytes <- bytes |> append(encodeGlobalSection(state))
+							bytes <- bytes |> append(encodeExportSection(state))
+							bytes <- bytes |> append(encodeElemSection(state))
+							codePayload := uleb(len(bodies)) |> append(bodies |> reduce([], fn(acc, b) acc |> append(b)))
+							bytes <- bytes |> append(encodeSection(10, codePayload))
+							bytes <- bytes |> append(encodeDataSection(state))
+							bits(bytes)
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+{
+	compile: compile
+	tokenize: tokenize
+}
