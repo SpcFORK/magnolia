@@ -3,6 +3,7 @@ package main
 import (
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 )
@@ -420,5 +421,88 @@ func TestEngineOwnedConnectionRegistries(t *testing.T) {
 	invObj = inv.(ObjectValue)
 	if len(*invObj["sockets"].(*ListValue)) != 0 || len(*invObj["websockets"].(*ListValue)) != 0 {
 		t.Fatalf("expected empty inventory after close-all: %v", invObj)
+	}
+}
+
+func TestRuntimeInventoryBuiltins(t *testing.T) {
+	c := NewContext(".")
+	c.LoadBuiltins()
+
+	// Channels: registered handles appear with capacity/queue metadata.
+	chanFn, _ := c.scope.get("make_chan")
+	mk := chanFn.(BuiltinFnValue).fn
+	_, rerr := mk([]Value{IntValue(4)})
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	inv, rerr := c.rtChans(nil)
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	chans := inv.(ObjectValue)["channels"].(*ListValue)
+	if len(*chans) != 1 {
+		t.Fatalf("expected one channel, got %s", inv)
+	}
+	entry := (*chans)[0].(ObjectValue)
+	if entry["cap"] != IntValue(4) || entry["queued"] != IntValue(0) {
+		t.Fatalf("unexpected channel entry: %v", entry)
+	}
+
+	// Drop clears the registry.
+	dropped, _ := c.rtDropChans(nil)
+	if dropped != IntValue(1) {
+		t.Fatalf("expected 1 dropped, got %s", dropped)
+	}
+	inv, _ = c.rtChans(nil)
+	if len(*inv.(ObjectValue)["channels"].(*ListValue)) != 0 {
+		t.Fatal("expected empty channel registry")
+	}
+
+	// Files: open one through the builtin path, then inventory and close-all.
+	cEng := NewContext(".")
+	cEng.LoadBuiltins()
+	dir := t.TempDir()
+	path := dir + "/runtime-inventory.txt"
+	if err := os.WriteFile(path, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	openFn, _ := cEng.scope.get("open")
+	of := openFn.(BuiltinFnValue).fn
+	_, rerr = of([]Value{MakeString(path)})
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	inv, rerr = cEng.rtFiles(nil)
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	files := inv.(ObjectValue)["files"].(*ListValue)
+	if len(*files) != 1 {
+		t.Fatalf("expected one open file, got %s", inv)
+	}
+	entryName, _ := (*files)[0].(ObjectValue)["name"].(*StringValue)
+	if !strings.HasSuffix(entryName.stringContent(), "runtime-inventory.txt") {
+		t.Fatalf("unexpected file entry: %v", (*files)[0])
+	}
+	closed, _ := cEng.rtCloseFiles(nil)
+	if closed != IntValue(1) {
+		t.Fatalf("expected 1 closed, got %s", closed)
+	}
+	inv, _ = cEng.rtFiles(nil)
+	if len(*inv.(ObjectValue)["files"].(*ListValue)) != 0 {
+		t.Fatal("expected empty file registry")
+	}
+
+	// Wasm state reflects the engine registry.
+	_, rerr = c.oakWasmCompile([]Value{MakeString(wasm42)})
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	state, rerr := c.oakWasmState(nil)
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	if state.(ObjectValue)["modules"] != IntValue(1) {
+		t.Fatalf("expected 1 module, got %s", state)
 	}
 }

@@ -76,6 +76,9 @@ var libsocket string
 //go:embed lib/wasm.oak
 var libwasm string
 
+//go:embed lib/runtime.oak
+var libruntime string
+
 //go:embed lib/email-smtp.oak
 var libemailsmtp string
 
@@ -839,6 +842,7 @@ var stdlibs = map[string]string{
 	"http":                            libhttp,
 	"socket":                          libsocket,
 	"wasm":                            libwasm,
+	"runtime":                         libruntime,
 	"email-smtp":                      libemailsmtp,
 	"email-pop":                       libemailpop,
 	"email-imap":                      libemailimap,

@@ -48,6 +48,29 @@ Standard-library wrappers:
 - Full `go test ./...` PASS (root 67.121s, internal/wasm 0.335s);
   `go test -race ./internal/wasm` and `go vet ./internal/wasm` PASS.
 
+## Channel and file registries
+
+The remaining engine registries got the same treatment: `chanMap` (Go-interop
+channels) and `fileMap` (open file descriptors) are now inventoried and
+controllable from Magnolia:
+
+- `___runtime_chans()` → `{channels: [{id, cap, queued}]}` (sorted by id)
+- `___runtime_drop_chans()` → removes all channel handles (orphaned channels
+  are collected; the underlying Go channels are not force-closed, avoiding
+  send-on-closed panics)
+- `___runtime_files()` → `{files: [{fd, name}]}`
+- `___runtime_close_files()` → force-closes and drops every engine-owned fd
+
+## The `runtime` library facade
+
+`lib/runtime.oak` is the single reusable Magnolia-facing control surface over
+all engine-owned state — `sockets()`, `websockets()`, `channels()`, `files()`,
+`wasmModules()` and one bounded `closeAll()` covering every registry. The
+`socket` and `websocket` libraries expose the same engine state through their
+own inventory/lifecycle functions, so programs reach the same state from the
+surface that fits the problem. `wasm` state is reported via `___wasm_state()`;
+compiled-module handles live in the registry described below.
+
 ## Compiled Wasm module registry
 
 The same pattern now covers Wasm: `___wasm_compile` registers decoded+validated

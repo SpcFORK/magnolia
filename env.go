@@ -176,12 +176,17 @@ func (c *Context) LoadBuiltins() {
 	c.LoadFunc("___runtime_sys_info", c.rtSysInfo)
 	c.LoadFunc("___runtime_sockets", c.rtSockets)
 	c.LoadFunc("___runtime_close_all", c.rtCloseAll)
+	c.LoadFunc("___runtime_chans", c.rtChans)
+	c.LoadFunc("___runtime_drop_chans", c.rtDropChans)
+	c.LoadFunc("___runtime_files", c.rtFiles)
+	c.LoadFunc("___runtime_close_files", c.rtCloseFiles)
 
 	// native Wasm engine host surface
 	c.LoadFunc("___wasm_compile", c.oakWasmCompile)
 	c.LoadFunc("___wasm_call", c.oakWasmCall)
 	c.LoadFunc("___wasm_free", c.oakWasmFree)
 	c.LoadFunc("___wasm_exports", c.oakWasmExports)
+	c.LoadFunc("___wasm_state", c.oakWasmState)
 
 	// execution mode switching
 	c.LoadFunc("bytecode", c.oakBytecodeCall)
@@ -3424,6 +3429,81 @@ func (c *Context) rtSockets(_ []Value) (Value, *runtimeError) {
 		"sockets":    &sockets,
 		"websockets": &websockets,
 	}, nil
+}
+
+// ___runtime_chans inventories the engine's Go-interop channels so Magnolia
+// code can see live channel state from inside the language.
+func (c *Context) rtChans(_ []Value) (Value, *runtimeError) {
+	c.eng.chanLock.Lock()
+	ids := make([]int, 0, len(c.eng.chanMap))
+	for id := range c.eng.chanMap {
+		ids = append(ids, int(id))
+	}
+	sort.Ints(ids)
+	chans := ListValue{}
+	for _, id := range ids {
+		ch := c.eng.chanMap[int64(id)]
+		chans = append(chans, ObjectValue{
+			"id":     IntValue(id),
+			"cap":    IntValue(cap(ch)),
+			"queued": IntValue(len(ch)),
+		})
+	}
+	c.eng.chanLock.Unlock()
+
+	return ObjectValue{"channels": &chans}, nil
+}
+
+// ___runtime_drop_chans removes every channel handle from the engine registry
+// without closing the underlying Go channels; orphaned channels become
+// unreachable and are collected. Returns how many handles were dropped.
+func (c *Context) rtDropChans(_ []Value) (Value, *runtimeError) {
+	c.eng.chanLock.Lock()
+	dropped := len(c.eng.chanMap)
+	c.eng.chanMap = map[int64]chan Value{}
+	c.eng.chanLock.Unlock()
+
+	return IntValue(dropped), nil
+}
+
+// ___runtime_files inventories the engine's open file descriptors.
+func (c *Context) rtFiles(_ []Value) (Value, *runtimeError) {
+	c.eng.fdLock.Lock()
+	fds := make([]int, 0, len(c.eng.fileMap))
+	for fd := range c.eng.fileMap {
+		fds = append(fds, int(fd))
+	}
+	sort.Ints(fds)
+	files := ListValue{}
+	for _, fd := range fds {
+		f := c.eng.fileMap[uintptr(fd)]
+		entry := ObjectValue{"fd": IntValue(fd)}
+		if f != nil {
+			entry["name"] = MakeString(f.Name())
+		}
+		files = append(files, entry)
+	}
+	c.eng.fdLock.Unlock()
+
+	return ObjectValue{"files": &files}, nil
+}
+
+// ___runtime_close_files force-closes every file descriptor the engine owns
+// and empties the registry; later operations on those files fail, which is the
+// point of unconditional control. Returns how many files were closed.
+func (c *Context) rtCloseFiles(_ []Value) (Value, *runtimeError) {
+	c.eng.fdLock.Lock()
+	closed := 0
+	for fd, f := range c.eng.fileMap {
+		if f != nil {
+			f.Close()
+		}
+		delete(c.eng.fileMap, fd)
+		closed++
+	}
+	c.eng.fdLock.Unlock()
+
+	return IntValue(closed), nil
 }
 
 // ___runtime_close_all force-closes every live connection the engine owns and

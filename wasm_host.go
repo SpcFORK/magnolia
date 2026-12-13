@@ -152,6 +152,16 @@ func (c *Context) oakWasmCall(args []Value) (Value, *runtimeError) {
 	return &out, nil
 }
 
+// oakWasmState implements ___wasm_state(): how many compiled Wasm modules the
+// engine currently owns, so Magnolia code can observe registry size.
+func (c *Context) oakWasmState(_ []Value) (Value, *runtimeError) {
+	c.eng.wasmLock.Lock()
+	count := len(c.eng.wasmMods)
+	c.eng.wasmLock.Unlock()
+
+	return ObjectValue{"modules": IntValue(count)}, nil
+}
+
 // oakWasmFree implements ___wasm_free(module): drop a compiled module from the
 // engine registry. The handle becomes permanently invalid for every context
 // sharing this engine.
