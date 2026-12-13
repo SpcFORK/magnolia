@@ -1,0 +1,393 @@
+// Finite SWF5 root timeline executor for the uploaded-movie profile.
+// It executes the original preloader/Play AVM1 actions via existing modules,
+// then applies root display-list PlaceObject2/RemoveObject2 one frame at a time.
+// No rasterizer, nested sprite scheduler, physical hit test, audio clock or
+// wall-clock scheduling is provided. Unrecognized controls fail closed.
+std := import\('std'\)
+{ error: _err } := import("'std'")
+bytes := import\('bytes'\)
+{ at: _at, u16: _u16, u32: _u32 } := import("'bytes'")
+first := import('avm1-swf-timeline-prefix')
+button := import('avm1-swf-button-prefix')
+bitwise := import('bitwise')
+
+
+fn _bits(r, n) {
+    value := 0
+    if n < 0 | n > 31 | r.pos + n > r.end * 8 {
+        true -> r.problem <- 'truncated or oversized matrix field'
+        _ -> std.range(n) |> std.each(fn(_) {
+            value <- value * 2 + ((_at(r.raw, int(r.pos / 8)) >> (7 - r.pos % 8)) & 1)
+            r.pos <- r.pos + 1
+        })
+    }
+    value
+}
+fn _signed(r, n) {
+    value := _bits(r, n)
+    if n > 0 & value >= bitwise.pow2(n) / 2 {
+        true -> value - bitwise.pow2(n)
+        _ -> value
+    }
+}
+fn _matrix(raw, start, end) {
+    r := {raw: raw, pos: start * 8, end: end, problem: ?}
+    a := 65536
+    d := 65536
+    b := 0
+    c := 0
+    if _bits(r, 1) = 1 {
+        true -> {
+            n := _bits(r, 5)
+            if n = 0 -> r.problem <- 'zero scale width'
+            a <- _signed(r, n)
+            d <- _signed(r, n)
+        }
+    }
+    if _bits(r, 1) = 1 {
+        true -> {
+            n := _bits(r, 5)
+            if n = 0 -> r.problem <- 'zero rotation width'
+            b <- _signed(r, n)
+            c <- _signed(r, n)
+        }
+    }
+    n := _bits(r, 5)
+    x := _signed(r, n)
+    y := _signed(r, n)
+    next := int((r.pos + 7) / 8)
+    if r.problem != ? {
+        true -> _err(r.problem)
+        _ -> {type: :ok, next: next, value: {scaleXFixed: a, scaleYFixed: d,
+            rotate0Fixed: b, rotate1Fixed: c, translateXTwips: x, translateYTwips: y}}
+    }
+}
+fn _identity() {scaleXFixed: 65536, scaleYFixed: 65536, rotate0Fixed: 0,
+    rotate1Fixed: 0, translateXTwips: 0, translateYTwips: 0}
+fn _isDefinition(code) code = 2 | code = 11 | code = 21 | code = 22 |
+    code = 32 | code = 34 | code = 39 | code = 46 | code = 48
+
+// Apply a frame to a fresh list of depth slots. Failed operations expose no
+// partial next state. Shape/text definitions remain opaque, not rendered.
+fn _apply(old, ops) {
+    layers := old |> std.map(fn(x) x)
+    problem := ?
+    ops |> std.each(fn(op) if problem = ? {
+        true -> {
+            oldLayer := layers.(op.depth)
+            if op.kind = 'remove' {
+                true -> if oldLayer = ? {
+                    true -> problem <- 'RemoveObject2 references empty depth'
+                    _ -> layers.(op.depth) := ?
+                }
+                _ -> {
+                    if op.move & oldLayer = ? -> problem <- 'move references empty depth'
+                    if !op.move & oldLayer != ? -> problem <- 'new placement overlaps occupied depth'
+                    if problem = ? {
+                        true -> {
+                            previous := if oldLayer = ? {
+                                true -> {id: 0, definitionCode: 0, definitionOffset: 0,
+                                    matrix: _identity(), ratio: 0, clipDepth: 0}
+                                _ -> oldLayer
+                            }
+                            id := if op.hasCharacter {true -> op.id, _ -> previous.id}
+                            defCode := if op.hasCharacter {true -> op.definitionCode, _ -> previous.definitionCode}
+                            defOffset := if op.hasCharacter {true -> op.definitionOffset, _ -> previous.definitionOffset}
+                            m := if op.hasMatrix {true -> op.matrix, _ -> previous.matrix}
+                            ratio := if op.hasRatio {true -> op.ratio, _ -> previous.ratio}
+                            clip := if op.hasClipDepth {true -> op.clipDepth, _ -> previous.clipDepth}
+                            if id = 0 | (clip != 0 & clip <= op.depth) {
+                                true -> problem <- 'missing character or invalid mask extent'
+                                _ -> layers.(op.depth) := {depth: op.depth, id: id,
+                                    definitionCode: defCode, definitionOffset: defOffset,
+                                    matrix: m, ratio: ratio, clipDepth: clip}
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    })
+    if problem != ? {true -> _err(problem), _ -> {type: :ok, layers: layers}}
+}
+
+fn start(raw) {
+    initial := first.firstFrame(raw, 1, 1)
+    if initial.type != :ok {
+        true -> _err(initial.message)
+        _ -> if !initial.rootStopped? | !initial.pendingGotoLoaded? |
+            std.slice(raw, 8, 26) != '\x78\x00\x04\xe2\x00\x00\x0d\xac\x00\x00\x14\x5c\x08\x43\x02\x00\x00\x00' {
+            true -> _err('preloader or original stage/background profile differs')
+            _ -> {
+                defs := std.range(1024) |> std.map(fn(_) ?)
+                frames := []
+                ops := []
+                at := 8 + ((5 + 4 * (_at(raw, 8) >> 3) + 7) >> 3) + 4
+                problem := ?
+                ended := false
+                std.range(10000) |> std.each(fn(_) if problem = ? & !ended {
+                    true -> {
+                        offset := at
+                        h := _u16(raw, at)
+                        code := h >> 6
+                        size := h & 63
+                        at <- at + 2
+                        if size = 63 -> {size <- _u32(raw, at), at <- at + 4}
+                        payload := at
+                        end := at + size
+                        // firstFrame already scanned the entire envelope, but
+                        // retain local guards before interpreting tag bytes.
+                        if end > len(raw) | end < payload -> problem <- 'tag exceeds original envelope'
+                        if code = 9 & offset != 21 -> problem <- 'later background change is unsupported'
+                        if problem = ? & _isDefinition(code) {
+                            true -> if size < 2 {
+                                true -> problem <- 'truncated definition ID'
+                                _ -> {
+                                    id := _u16(raw, payload)
+                                    if id < 1 | id >= len(defs) | defs.(id) != ? {
+                                        true -> problem <- 'duplicate or unsupported definition ID'
+                                        _ -> defs.(id) := {id: id, code: code, offset: offset,
+                                            payload: payload, size: size}
+                                    }
+                                }
+                            }
+                        }
+                        if problem = ? & code = 26 {
+                            true -> if size < 3 {
+                                true -> problem <- 'short PlaceObject2'
+                                _ -> {
+                                    flags := _at(raw, payload)
+                                    depth := _u16(raw, payload + 1)
+                                    cursor := payload + 3
+                                    hasId := (flags & 2) != 0
+                                    hasM := (flags & 4) != 0
+                                    hasRatio := (flags & 16) != 0
+                                    hasClip := (flags & 64) != 0
+                                    if depth < 1 | depth > 16 | (flags & 168) != 0 |
+                                        ((flags & 1) = 0 & !hasId) -> problem <- 'unsupported PlaceObject2 flags/depth'
+                                    def := ?
+                                    if problem = ? & hasId {
+                                        true -> if cursor + 2 > end {
+                                            true -> problem <- 'short placement character'
+                                            _ -> {
+                                                id := _u16(raw, cursor)
+                                                cursor <- cursor + 2
+                                                if id >= len(defs) | defs.(id) = ? {
+                                                    true -> problem <- 'placement references undefined character'
+                                                    _ -> def <- defs.(id)
+                                                }
+                                            }
+                                        }
+                                    }
+                                    m := ?
+                                    if problem = ? & hasM {
+                                        true -> {
+                                            decoded := _matrix(raw, cursor, end)
+                                            if decoded.type != :ok {
+                                                true -> problem <- decoded.message
+                                                _ -> {m <- decoded.value, cursor <- decoded.next}
+                                            }
+                                        }
+                                    }
+                                    ratio := 0
+                                    if problem = ? & hasRatio {
+                                        true -> if cursor + 2 > end {
+                                            true -> problem <- 'short placement ratio'
+                                            _ -> {ratio <- _u16(raw, cursor), cursor <- cursor + 2}
+                                        }
+                                    }
+                                    clip := 0
+                                    if problem = ? & hasClip {
+                                        true -> if cursor + 2 > end {
+                                            true -> problem <- 'short clip depth'
+                                            _ -> {clip <- _u16(raw, cursor), cursor <- cursor + 2}
+                                        }
+                                    }
+                                    if problem = ? & cursor != end -> problem <- 'unexpected PlaceObject2 trailing bytes'
+                                    if problem = ? {
+                                        true -> {
+                                            id := if hasId {true -> def.id, _ -> 0}
+                                            dc := if hasId {true -> def.code, _ -> 0}
+                                            off := if hasId {true -> def.offset, _ -> 0}
+                                            ops << {kind: 'place', depth: depth, move: (flags & 1) != 0,
+                                                hasCharacter: hasId, id: id, definitionCode: dc, definitionOffset: off,
+                                                hasMatrix: hasM, matrix: m, hasRatio: hasRatio, ratio: ratio,
+                                                hasClipDepth: hasClip, clipDepth: clip}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if problem = ? & code = 28 {
+                            true -> if size != 2 | _u16(raw, payload) < 1 | _u16(raw, payload) > 16 {
+                                true -> problem <- 'unsupported RemoveObject2'
+                                _ -> ops << {kind: 'remove', depth: _u16(raw, payload)}
+                            }
+                        }
+                        if code = 1 -> {frames << ops, ops <- []}
+                        if code = 0 -> ended <- true
+                        if code != 0 & code != 1 & code != 9 & code != 18 & code != 19 &
+                            code != 26 & code != 28 & !_isDefinition(code) ->
+                            problem <- 'unsupported root timeline tag'
+                        at <- end
+                    }
+                })
+                if problem = ? & (!ended | at != len(raw) | len(frames) != 2140 | len(ops) != 0) ->
+                    problem <- 'root timeline did not terminate at frame count'
+                // Admission preflights every display-list operation, including
+                // later depths, before returning a session to the caller.
+                layers := std.range(17) |> std.map(fn(_) ?)
+                if problem = ? {
+                    true -> frames |> std.each(fn(operations) if problem = ? {
+                        true -> {
+                            result := _apply(layers, operations)
+                            if result.type != :ok {true -> problem <- result.message, _ -> layers <- result.layers}
+                        }
+                    })
+                }
+                if problem != ? {
+                    true -> _err(problem)
+                    _ -> {
+                        root0 := _apply(std.range(17) |> std.map(fn(_) ?), frames.(0))
+                        {type: :ok, raw: raw, frames: frames, definitions: defs,
+                            layers: root0.layers, frame: 0, playing: false,
+                            loadedLabelRequested: true, buttonReleaseExecuted: false,
+                            buttonDown: false, finished: false}
+                    }
+                }
+            }
+        }
+    }
+}
+
+// The caller must deliver a real, hit-tested release before using this API;
+// this function itself does not perform hit testing. It executes the SWF's
+// actual six-record release action and verifies its _root.play call.
+fn release(session) if session.type != :ok | session.frame != 0 |
+    session.buttonReleaseExecuted | session.finished {
+    true -> _err('Play release is not valid in this state')
+    _ -> {
+        result := button.releasePlay(session.raw)
+        if result.type != :ok {
+            true -> _err(result.message)
+            _ -> {
+                session.buttonReleaseExecuted <- true
+                session.playing <- true
+                {type: :ok, frame: session.frame, actionResult: result.actionResult}
+            }
+        }
+    }
+}
+
+// Narrow actual pointer hit test for the original loaded-frame Play button.
+// Its transparent hit-state character 8 is an exact rectangular DefineShape3.
+// Both this shape and Button2 state/action records are checked byte-for-byte;
+// nested placement matrices are read from the original input. Coordinates are
+// stage pixels at 1:1 (500x350), not CSS/device coordinates.
+fn _hitProfile(raw) {
+    std.slice(raw, 1559, 1598) = '\x3f\x08\x21\x00\x00\x00\x08\x00\x69\x84\x12\x58\x0c\x82\x26\x00\x01\x00\xff\xff\xff\x00\x00\x10\x15\xa9\x2c\x22\x67\x92\x72\x72\xc7\xce\x46\x39\xca\xe1\x00' &
+    std.slice(raw, 1859, 1950) = '\xbf\x08\x55\x00\x00\x00\x0a\x00\x00\x2e\x00\x0f\x08\x00\x01\x00\x00\x04\x01\x09\x00\x02\x00\xc9\x0e\x52\x43\xad\x88\x94\xe3\x04\x02\x09\x00\x02\x00\xc9\x1f\x82\x48\x17\x89\x89\xef\x80\x04\x0c\x09\x00\x02\x00\x00\x04\x00\x00\x00\x08\x00\x96\x10\x00\x06\x00\x00\x00\x00\x00\x00\x00\x00\x00\x5f\x72\x6f\x6f\x74\x00\x1c\x96\x06\x00\x00\x70\x6c\x61\x79\x00\x52\x17\x00' &
+    std.slice(raw, 2301, 2318) = '\x8f\x06\x06\x02\x00\x0b\x00\xcd\x55\x2e\x90\x00\x03\xae\x4b\xee\x34' &
+    std.slice(raw, 2260, 2279) = '\x91\x06\x16\x06\x00\x0a\x00\xc9\x00\x01\x40\x00\x4d\xf6\xcb\x61\x00\x02\x00'
+}
+fn hit(session, x, y) {
+    if session.type != :ok | session.frame != 0 | session.buttonReleaseExecuted |
+        !_hitProfile(session.raw) | (type(x) != :int & type(x) != :float) |
+        (type(y) != :int & type(y) != :float) | x < -1000 | x > 1500 |
+        y < -1000 | y > 1500 {
+        true -> _err('pointer or loaded button profile outside bounds')
+        _ -> {
+            root := session.layers.(3)
+            child := _matrix(session.raw, 2308, 2318)
+            placed := _matrix(session.raw, 2267, 2277)
+            if root = ? | root.id != 12 | child.type != :ok | placed.type != :ok {
+                true -> _err('loaded button placement unavailable')
+                _ -> {
+                    matrices := [root.matrix, child.value, placed.value]
+                    tx := x * 20
+                    ty := y * 20
+                    problem := ?
+                    matrices |> std.each(fn(m) if problem = ? {
+                        true -> if m.rotate0Fixed != 0 | m.rotate1Fixed != 0 |
+                            m.scaleXFixed <= 0 | m.scaleYFixed <= 0 {
+                            true -> problem <- 'rotated, reflected or singular button transform'
+                            _ -> {
+                                tx <- (tx - m.translateXTwips) * 65536 / m.scaleXFixed
+                                ty <- (ty - m.translateYTwips) * 65536 / m.scaleYFixed
+                            }
+                        }
+                    })
+                    if problem != ? {
+                        true -> _err(problem)
+                        _ -> {type: :ok, inside: x >= 0 & x < 500 & y >= 0 & y < 350 &
+                            tx >= 1552 & tx <= 2348 & ty >= 200 & ty <= 1100}
+                    }
+                }
+            }
+        }
+    }
+}
+
+// A host supplies real stage coordinates and pointer transitions. A release
+// activates only after a press in the original button hit shape, and only if
+// released over it. This is a single-button admission, not generic hit testing.
+fn pointer(session, kind, x, y) {
+    if kind != 'move' & kind != 'down' & kind != 'up' {
+        true -> _err('unsupported pointer transition')
+        _ -> {
+            test := hit(session, x, y)
+            if test.type != :ok {
+                true -> test
+                _ -> {
+                    wasDown := session.buttonDown
+                    if kind = 'down' -> session.buttonDown <- test.inside
+                    dispatch := kind = 'up' & wasDown & test.inside
+                    if kind = 'up' -> session.buttonDown <- false
+                    if dispatch {
+                        true -> {
+                            action := release(session)
+                            if action.type != :ok {
+                                true -> action
+                                _ -> {type: :ok, hit: test.inside, pressed: false,
+                                    dispatched: true, actionResult: action.actionResult}
+                            }
+                        }
+                        _ -> {type: :ok, hit: test.inside, pressed: session.buttonDown,
+                            dispatched: false}
+                    }
+                }
+            }
+        }
+    }
+}
+
+// One caller-supplied tick, not a wall-clock scheduler. Stop at the last frame
+// rather than pretending loop/re-entry semantics have been implemented.
+fn tick(session) if session.type != :ok {
+    true -> _err('invalid session')
+    _ -> if !session.playing | session.finished {
+        true -> {type: :ok, frame: session.frame, advanced: false, finished: session.finished}
+        _ -> if session.frame + 1 >= len(session.frames) {
+            true -> {session.playing <- false, session.finished <- true,
+                {type: :ok, frame: session.frame, advanced: false, finished: true}}
+            _ -> {
+                next := session.frame + 1
+                result := _apply(session.layers, session.frames.(next))
+                if result.type != :ok {
+                    true -> result
+                    _ -> {
+                        session.layers <- result.layers
+                        session.frame <- next
+                        {type: :ok, frame: next, advanced: true, finished: false}
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn snapshot(session) {
+    visible := []
+    session.layers |> std.each(fn(layer) if layer != ? -> visible << layer)
+    {frame: session.frame, layers: visible}
+}

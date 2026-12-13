@@ -1,0 +1,214 @@
+// Generic trusted-host scheduler for EXISTING bounded JVM method slices.
+// No Flash, audio, OS threads, device callbacks, or normal Applet lifecycle.
+// One lane owns one retained VM state. Multiple lanes have distinct states.
+// At most one preflighted ()V slice can be live in any lane; other jobs wait.
+// All public calls must be serialized by the trusted host. This is not a
+// security boundary against mutation of the retained VM/session objects.
+std := import('std')
+vm := import('./applet-runtime.oak')
+shared := import('./jvm-shared-lanes.oak')
+
+// Multiple bounded continuations on one retained VM; distinct from open().
+fn openShared(session) shared.open(session)
+
+// Fixed resource policy: up to 8 VM lanes, 8 waiting jobs per lane; one
+// additional active job per lane. IDs are monotonically allocated per pool.
+fn open() {
+    lanes := std.range(8) |> std.map(fn(_) ?)
+    cursor := 0
+    nextLane := 1
+    nextTicket := 1
+    running? := false
+    closed? := false
+    fn findLane(id) {
+        found := ?
+        lanes |> std.each(fn(lane) if lane != ? & lane.handle = id -> found <- lane)
+        found
+    }
+    fn freeLane() {
+        result := ?
+        std.range(8) |> std.each(fn(i) if result = ? & lanes.(i) = ? -> result <- i)
+        result
+    }
+    fn freeJob(lane) {
+        result := ?
+        std.range(8) |> std.each(fn(i) if result = ? & lane.jobs.(i) = ? -> result <- i)
+        result
+    }
+    fn oldestJob(lane) {
+        result := ?
+        std.range(8) |> std.each(fn(i) if lane.jobs.(i) != ? {
+            true -> if result = ? {true -> result <- i,
+                _ -> if lane.jobs.(i).id < lane.jobs.(result).id -> result <- i}
+        })
+        result
+    }
+    fn usable(lane) lane.session.state.jvmLaneManaged? = true
+    fn attach(session) if closed? | running? {
+        true -> std.error('lane pool is closed or running')
+        _ -> if type(session) != :object | session.kind != 'bounded-method' |
+            type(session.program) != :object | session.program.kind != 'method' |
+            type(session.state) != :object | type(session.object) != :object {
+            true -> std.error('lane requires a retained JVM method session')
+            _ -> {
+                state := session.state
+                slot := freeLane()
+                if slot = ? | state.jvmLaneManaged? = true | state.depth != 0 |
+                    state.currentThreadRef != ? | state.sliceActive? = true |
+                    state.sliceRunning? = true | state.error != ? | state.thrown != ? |
+                    nextLane > 2147483647 {
+                    true -> std.error('lane capacity, ownership or idle-state refusal')
+                    _ -> {
+                        id := nextLane
+                        nextLane <- nextLane + 1
+                        handle := {id:id}
+                        state.jvmLaneManaged? <- true
+                        lanes.(slot) <- {handle:handle, session:session,
+                            active:?, failed?:false,
+                            jobs:std.range(8) |> std.map(fn(_) ?)}
+                        {type: :ok, lane:handle}
+                    }
+                }
+            }
+        }
+    }
+    fn submit(id, name) if closed? | running? {
+        true -> std.error('lane pool is closed or running')
+        _ -> if lane := findLane(id) {
+            ? -> std.error('unknown lane')
+            _ -> {
+                slot := freeJob(lane)
+                if !usable(lane) | lane.failed? | slot = ? |
+                    type(name) != :string | len(name) = 0 |
+                    name = '<init>' | name = '<clinit>' | nextTicket > 2147483647 {
+                    true -> std.error('invalid job, failed lane or queue full')
+                    _ -> {
+                        sequence := nextTicket
+                        nextTicket <- nextTicket + 1
+                        ticket := {id:sequence}
+                        lane.jobs.(slot) <- {id:sequence, ticket:ticket, name:name}
+                        {type: :ok, ticket:ticket}
+                    }
+                }
+            }
+        }
+    }
+    // One cooperative turn, round-robin across runnable lanes. A paused job
+    // retains its VM frame; other jobs for that SAME VM remain queued.
+    fn pump(allowance) if closed? | running? | type(allowance) != :int |
+        allowance < 1 | allowance > 10000 {
+        true -> std.error('lane pool closed, busy or invalid allowance')
+        _ -> {
+            chosen := ?
+            blocked? := false
+            std.range(8) |> std.each(fn(n) {
+                i := (cursor + n) % 8
+                lane := lanes.(i)
+                if lane != ? & lane.failed? {
+                    true -> if lane.active != ? | oldestJob(lane) != ? -> blocked? <- true
+                }
+                if chosen = ? & lane != ? & !lane.failed? {
+                    true -> if lane.active != ? | oldestJob(lane) != ? -> chosen <- i
+                }
+            })
+            if chosen = ? {
+                true -> if blocked? {true -> std.error('queued jobs belong to a failed lane'), _ -> {type: :idle}}
+                _ -> {
+                    lane := lanes.(chosen)
+                    cursor <- (chosen + 1) % 8
+                    if !usable(lane) {
+                        true -> {lane.failed? <- true, std.error('lane ownership lost')}
+                        _ -> {
+                            job := lane.active
+                            first? := job = ?
+                            if first? {
+                                true -> {
+                                    slot := oldestJob(lane)
+                                    job <- lane.jobs.(slot)
+                                    lane.jobs.(slot) <- ?
+                                    lane.active <- job
+                                }
+                            }
+                            running? <- true
+                            result := if first? {
+                                true -> vm.startMethodSlice(lane.session, job.name, allowance)
+                                _ -> vm.resumeMethodSlice(lane.session, allowance)
+                            }
+                            running? <- false
+                            if result.type != :paused -> lane.active <- ?
+                            if lane.session.state.error != ? | lane.session.state.thrown != ? ->
+                                lane.failed? <- true
+                            {type:result.type, lane:lane.handle, ticket:job.ticket,
+                                steps:result.steps, message:result.message}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fn cancel(id, ticket) if closed? | running? {
+        true -> std.error('lane pool is closed or running')
+        _ -> if lane := findLane(id) {
+            ? -> std.error('unknown lane')
+            _ -> if !usable(lane) {
+                true -> std.error('lane ownership lost')
+                _ -> if lane.active != ? & lane.active.ticket = ticket {
+                    true -> {
+                        result := vm.stopMethodSlice(lane.session)
+                        if result.type != :stopped {
+                            true -> std.error('active job cannot be safely cancelled')
+                            _ -> {lane.active <- ?, {type: :cancelled, lane:id, ticket:ticket}}
+                        }
+                    }
+                    _ -> {
+                        slot := ?
+                        std.range(8) |> std.each(fn(i) if lane.jobs.(i) != ? &
+                            lane.jobs.(i).ticket = ticket -> slot <- i)
+                        if slot = ? {
+                            true -> std.error('unknown or completed job')
+                            _ -> {lane.jobs.(slot) <- ?, {type: :cancelled, lane:id, ticket:ticket}}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Cancellation does not roll back guest writes and does not run finally.
+    // Existing slice admission forbids guest monitors/handlers/host callbacks.
+    fn detach(id) if closed? | running? {
+        true -> std.error('lane pool is closed or running')
+        _ -> if lane := findLane(id) {
+            ? -> std.error('unknown lane')
+            _ -> if !usable(lane) {
+                true -> std.error('lane ownership lost')
+                _ -> {
+                    result := if lane.active != ? {
+                        true -> vm.stopMethodSlice(lane.session)
+                        _ -> {type: :stopped}
+                    }
+                    if result.type != :stopped {
+                        true -> std.error('active job cannot be safely detached')
+                        _ -> {
+                            discarded := 0
+                            lane.jobs |> std.each(fn(job) if job != ? -> discarded <- discarded + 1)
+                            if lane.active != ? -> discarded <- discarded + 1
+                            lane.session.state.jvmLaneManaged? <- false
+                            std.range(8) |> std.each(fn(i) if lanes.(i) != ? & lanes.(i).handle = id -> lanes.(i) <- ?)
+                            {type: :ok, cancelled:discarded}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Closing is explicit per lane so a failed stop never silently abandons a
+    // live VM frame. A pool can close only after all lanes have been detached.
+    fn close() if closed? | running? {
+        true -> std.error('lane pool is closed or running')
+        _ -> if lanes |> std.some(fn(lane) lane != ?) {
+            true -> std.error('detach all lanes before closing')
+            _ -> {closed? <- true, {type: :ok}}
+        }
+    }
+    {attach:attach, submit:submit, pump:pump, cancel:cancel, detach:detach, close:close}
+}
