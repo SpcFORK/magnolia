@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os/exec"
@@ -1083,4 +1084,158 @@ func TestFloatOps(t *testing.T) {
 	if v := invoke(t, bin); v[0] != Int32(0x3FC00000) {
 		t.Fatalf("f32 load/store: %v", v)
 	}
+}
+
+// importSection builds a function-import section; entries are (module, name, typeidx).
+func importSection(entries ...[]byte) []byte {
+	b := []byte{byte(len(entries))}
+	for _, e := range entries {
+		b = append(b, e...)
+	}
+	return sec(2, b)
+}
+
+func importEntry(module, name string, typeIdx uint32) []byte {
+	out := []byte{byte(len(module))}
+	out = append(out, module...)
+	out = append(out, byte(len(name)))
+	out = append(out, name...)
+	out = append(out, 0)
+	out = append(out, uleb(typeIdx)...)
+	return out
+}
+
+func TestHostImports(t *testing.T) {
+	// (import "host" "inc" (func $inc (param i32) (result i32)))
+	// (func (export "main") (param i32) (result i32) local.get 0; call $inc)
+	// imports occupy index 0; defined func is index 1.
+	mainBody := []byte{0, 0x20, 0, 0x10, 0, 0x0b}
+	bin := mod(
+		typeSection(one32, one32),
+		importSection(importEntry("host", "inc", 0)),
+		sec(3, []byte{1, 0}),
+		sec(7, []byte{1, 4, 'm', 'a', 'i', 'n', 0, 1}),
+		bodySection(mainBody),
+	)
+	m, err := Decode(bin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(m.Imports()) != 1 || m.Imports()[0].Module != "host" || m.Imports()[0].Name != "inc" {
+		t.Fatalf("unexpected imports: %v", m.Imports())
+	}
+	if _, err := m.Instantiate(); err == nil || !strings.Contains(err.Error(), "missing host function") {
+		t.Fatalf("expected missing host function error, got %v", err)
+	}
+	inst, err := m.InstantiateWithHost(map[string]HostFunc{
+		"host.inc": func(args []uint64) ([]uint64, error) {
+			return []uint64{uint64(uint32(args[0]) + 1)}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := inst.Call("main", Int32(41))
+	if err != nil || out[0] != Int32(42) {
+		t.Fatalf("host import call: %v %v", out, err)
+	}
+
+	// Host errors surface as traps.
+	inst2, err := m.InstantiateWithHost(map[string]HostFunc{
+		"host.inc": func(args []uint64) ([]uint64, error) {
+			return nil, errors.New("host refused")
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = inst2.Call("main", Int32(1))
+	if err == nil || !strings.Contains(err.Error(), "host refused") {
+		t.Fatalf("expected host error trap, got %v", err)
+	}
+
+	// Imported functions can sit in the table and be called indirectly.
+	//   type0 (i32)->i32 (import + table func), type1 (i32,i32)->i32 (main).
+	//   main(selector, arg): call_indirect table[selector] on arg.
+	selectorMain := []byte{0, 0x20, 1, 0x20, 0, 0x11, 0, 0, 0x0b}
+	bin2 := mod(
+		sec(1, []byte{2, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 2, 0x7f, 0x7f, 1, 0x7f}),
+		importSection(importEntry("host", "inc", 0)),
+		sec(3, []byte{2, 0, 1}), // defined: helper (type0), main (type1)
+		tableSection(2, false, 0),
+		sec(7, []byte{1, 4, 'm', 'a', 'i', 'n', 0, 2}), // absolute index: 1 import + 1 = defined main
+		elemSection(0, 0, 1),                           // table[0]=import, table[1]=defined func
+		multiCode(
+			[]byte{0, 0x20, 0, 0x41, 0x0a, 0x6a, 0x0b}, // defined: arg + 10
+			selectorMain,
+		),
+	)
+	m2, err := Decode(bin2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst3, err := m2.InstantiateWithHost(map[string]HostFunc{
+		"host.inc": func(args []uint64) ([]uint64, error) {
+			return []uint64{args[0] + 100}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out, err := inst3.Call("main", Int32(0), Int32(1)); err != nil || out[0] != Int32(101) {
+		t.Fatalf("indirect host call: %v %v", out, err)
+	}
+	if out, err := inst3.Call("main", Int32(1), Int32(1)); err != nil || out[0] != Int32(11) {
+		t.Fatalf("indirect defined call: %v %v", out, err)
+	}
+
+	// Validation rejects unknown import kinds and bad type indices.
+	if _, err := Decode(mod(sec(2, []byte{1, 4, 'e', 'n', 'v', 1, 'm', 1, 1}))); err == nil {
+		t.Fatal("memory import accepted")
+	}
+	if _, err := Decode(mod(
+		importSection(importEntry("host", "x", 9)),
+	)); err == nil {
+		t.Fatal("bad import type index accepted")
+	}
+
+	// Imported function indices work in direct calls from other functions and
+	// in element segments pointing at imports (covered above), and exported
+	// functions can be imports themselves.
+	exportedImport := mod(
+		typeSection(one32, one32),
+		importSection(importEntry("host", "inc", 0)),
+		sec(7, []byte{1, 2, 'f', 'n', 0, 0}),
+	)
+	if m3, err := Decode(exportedImport); err != nil || m3 == nil {
+		t.Fatalf("exported import: %v", err)
+	}
+}
+
+func TestHostImportsNodeDifferential(t *testing.T) {
+	node, e := exec.LookPath("node")
+	if e != nil {
+		t.Skip("independent Node runtime unavailable")
+	}
+	mainBody := []byte{0, 0x20, 0, 0x10, 0, 0x0b}
+	bin := mod(
+		typeSection(one32, one32),
+		importSection(importEntry("host", "inc", 0)),
+		sec(3, []byte{1, 0}),
+		sec(7, []byte{1, 4, 'm', 'a', 'i', 'n', 0, 1}),
+		bodySection(mainBody),
+	)
+	data, _ := json.Marshal([]map[string]any{{
+		"binary": base64.StdEncoding.EncodeToString(bin),
+		"args":   []string{"41"},
+		"wide":   []bool{false},
+	}})
+	script := `const rows=JSON.parse(require('fs').readFileSync(0,'utf8'));let n=0;for(const r of rows){const bytes=Buffer.from(r.binary,'base64');const m=new WebAssembly.Module(bytes);const i=new WebAssembly.Instance(m,{host:{inc:(x)=>x+1}});const got=String(i.exports.main(...(r.args||[]).map((v,j)=>r.wide[j]?BigInt(v):Number(v))));if(got!=='42')throw Error('case '+n+': '+got);n++}console.log(n+' import cases passed');`
+	cmd := exec.Command(node, "-e", script)
+	cmd.Stdin = bytes.NewReader(data)
+	output, e := cmd.CombinedOutput()
+	if e != nil {
+		t.Fatalf("independent import differential: %s: %v", output, e)
+	}
+	t.Log(strings.TrimSpace(string(output)))
 }

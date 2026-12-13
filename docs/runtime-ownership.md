@@ -76,7 +76,11 @@ compiled-module handles live in the registry described below.
 The same pattern now covers Wasm: `___wasm_compile` registers decoded+validated
 modules in an engine-owned map (`wasmMods`, `nextWasmID`, `wasmLock`) instead of
 returning unmanaged values. Handles are `{type: 'wasm', id}` objects; `free` is
-permanent engine-wide; child contexts share the registry. This is registered on
+permanent engine-wide; child contexts share the registry. Persistent
+instances (`___wasm_instantiate`) live in a second engine-owned registry with
+`{type: 'wasm-instance', id}` handles, and host-function imports let compiled
+modules call back into Magnolia synchronously — the first step toward running
+generated modules natively with Magnolia-mediated I/O. This is registered on
 the bytecode VM as well (`lib/Virtual.oak`), and the C24 connection builtins
 were retroactively registered there too, so both engines expose identical
 runtime-control surfaces. Generated `--go` bundles intentionally omit these

@@ -14,10 +14,38 @@ type Instance struct {
 	globals []uint64
 	// table holds function indices; -1 marks an unset (null) funcref entry.
 	table []int64
+	// hosts holds one resolved host callable per function import, in import
+	// order. Entries are never nil after a successful instantiation.
+	hosts []HostFunc
 }
 
+// HostFunc is a Magnolia-registered host implementation of a Wasm function
+// import. Arguments and results are raw value bits; the declared signature is
+// available from Module.Imports so embedders can encode/decode correctly.
+type HostFunc func(args []uint64) ([]uint64, error)
+
 func (m *Module) Instantiate() (*Instance, error) {
+	return m.InstantiateWithHost(nil)
+}
+
+// InstantiateWithHost binds every function import to the host callable named
+// "module.name" in the given map (nil is allowed only for import-free
+// modules). Host calls share the caller's fuel budget via the instruction
+// that invoked them; the callable itself is unbounded — embedders must bound
+// their own host work.
+func (m *Module) InstantiateWithHost(hosts map[string]HostFunc) (*Instance, error) {
 	i := &Instance{module: m, globals: make([]uint64, len(m.globals))}
+	if len(m.imports) > 0 {
+		i.hosts = make([]HostFunc, len(m.imports))
+		for idx, imp := range m.imports {
+			key := imp.module + "." + imp.name
+			fn, ok := hosts[key]
+			if !ok {
+				return nil, fmt.Errorf("wasm: missing host function %q", key)
+			}
+			i.hosts[idx] = fn
+		}
+	}
 	for gi, g := range m.globals {
 		i.globals[gi] = g.init
 	}
@@ -47,6 +75,33 @@ func (m *Module) Instantiate() (*Instance, error) {
 	return i, nil
 }
 
+// Module exposes the underlying compiled module for handle bookkeeping.
+func (i *Instance) Module() *Module { return i.module }
+
+// MemRead returns a bounds-checked copy of len bytes at addr from the
+// instance's linear memory. It errors when memory is not declared or the
+// range is out of bounds.
+func (i *Instance) MemRead(addr uint64, n uint64) ([]byte, error) {
+	if uint64(len(i.memory)) < addr+n {
+		return nil, fmt.Errorf("wasm trap: out of bounds memory access")
+	}
+	out := make([]byte, n)
+	copy(out, i.memory[addr:addr+n])
+	return out, nil
+}
+
+// MemWrite bounds-checks and copies bytes into the instance's linear memory.
+func (i *Instance) MemWrite(addr uint64, data []byte) error {
+	if uint64(len(i.memory)) < addr+uint64(len(data)) {
+		return fmt.Errorf("wasm trap: out of bounds memory access")
+	}
+	copy(i.memory[addr:], data)
+	return nil
+}
+
+// MemoryPages reports the current size of linear memory in 64KiB pages.
+func (i *Instance) MemoryPages() uint64 { return uint64(len(i.memory) / pageSize) }
+
 // Call gives each invocation its own bounded instruction budget. Calls share
 // this budget across all frames, including recursive calls.
 func (i *Instance) Call(name string, args ...Value) ([]Value, error) {
@@ -57,7 +112,7 @@ func (i *Instance) CallWithFuel(name string, fuel uint64, args ...Value) ([]Valu
 	if !ok || e.kind != 0 {
 		return nil, fmt.Errorf("wasm: no exported function %q", name)
 	}
-	sig := i.module.types[i.module.functions[e.index].typeIndex]
+	sig := *i.module.funcSignature(e.index)
 	if len(args) != len(sig.params) {
 		return nil, fmt.Errorf("wasm: expected %d arguments, got %d", len(sig.params), len(args))
 	}
@@ -71,9 +126,20 @@ func (i *Instance) CallWithFuel(name string, fuel uint64, args ...Value) ([]Valu
 			vals[n] = uint64(uint32(v.Bits))
 		}
 	}
-	result, err := i.execute(e.index, vals, &fuel, 0)
-	if err != nil {
-		return nil, fmt.Errorf("wasm trap: %w", err)
+	var result []uint64
+	var err error
+	if e.index < uint32(len(i.module.imports)) {
+		// The export names a host function: call straight into the host.
+		result, err = i.hosts[e.index](vals)
+		if err != nil {
+			return nil, fmt.Errorf("wasm trap: host function: %w", err)
+		}
+	} else {
+		definedIndex := e.index - uint32(len(i.module.imports))
+		result, err = i.execute(definedIndex, vals, &fuel, 0)
+		if err != nil {
+			return nil, fmt.Errorf("wasm trap: %w", err)
+		}
 	}
 	out := make([]Value, len(sig.results))
 	for n, t := range sig.results {
@@ -185,11 +251,20 @@ func (i *Instance) execute(index uint32, args []uint64, fuel *uint64, depth int)
 		case 0x0f:
 			return result(), nil
 		case 0x10:
-			target := m.types[m.functions[ins.x].typeIndex]
+			target := m.funcSignature(ins.x)
 			base := len(stack) - len(target.params)
-			out, err := i.execute(ins.x, stack[base:], fuel, depth+1)
-			if err != nil {
-				return nil, err
+			var out []uint64
+			var err error
+			if uint64(ins.x) < uint64(len(m.imports)) {
+				out, err = i.hosts[ins.x](stack[base:])
+				if err != nil {
+					return nil, fmt.Errorf("wasm trap: host function: %w", err)
+				}
+			} else {
+				out, err = i.execute(ins.x-uint32(len(m.imports)), stack[base:], fuel, depth+1)
+				if err != nil {
+					return nil, err
+				}
 			}
 			stack = append(stack[:base], out...)
 		case 0x11:
@@ -198,14 +273,29 @@ func (i *Instance) execute(index uint32, args []uint64, fuel *uint64, depth int)
 				return nil, fmt.Errorf("wasm trap: undefined element")
 			}
 			fidx := i.table[tidx]
-			if m.typeIDs[m.functions[fidx].typeIndex] != m.typeIDs[ins.x] {
+			var declared uint32
+			if fidx < int64(len(m.imports)) {
+				declared = m.imports[fidx].typeIndex
+			} else {
+				declared = m.functions[fidx-int64(len(m.imports))].typeIndex
+			}
+			if m.typeIDs[declared] != m.typeIDs[ins.x] {
 				return nil, fmt.Errorf("wasm trap: indirect call type mismatch")
 			}
 			target := m.types[ins.x]
 			base := len(stack) - len(target.params)
-			out, err := i.execute(uint32(fidx), stack[base:], fuel, depth+1)
-			if err != nil {
-				return nil, err
+			var out []uint64
+			var err error
+			if fidx < int64(len(m.imports)) {
+				out, err = i.hosts[fidx](stack[base:])
+				if err != nil {
+					return nil, fmt.Errorf("wasm trap: host function: %w", err)
+				}
+			} else {
+				out, err = i.execute(uint32(fidx)-uint32(len(m.imports)), stack[base:], fuel, depth+1)
+				if err != nil {
+					return nil, err
+				}
 			}
 			stack = append(stack[:base], out...)
 		case 0x1a:

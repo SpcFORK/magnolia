@@ -92,6 +92,12 @@ type segment struct {
 	bytes  []byte
 }
 
+type importFunc struct {
+	module    string
+	name      string
+	typeIndex uint32
+}
+
 type global struct {
 	typ  Type
 	mut  bool
@@ -103,12 +109,47 @@ type elem struct {
 	funcs  []uint32
 }
 
+// Import is a decoded function import: the host must provide one callable per
+// "module.name" pair at instantiation.
+type Import struct {
+	Module  string
+	Name    string
+	Params  []Type
+	Results []Type
+}
+
+func (m *Module) Imports() []Import {
+	out := make([]Import, len(m.imports))
+	for i, imp := range m.imports {
+		sig := m.types[imp.typeIndex]
+		out[i] = Import{
+			Module:  imp.module,
+			Name:    imp.name,
+			Params:  append([]Type(nil), sig.params...),
+			Results: append([]Type(nil), sig.results...),
+		}
+	}
+	return out
+}
+
+// TotalFuncs is the size of the function index space: imports first, then
+// defined functions.
+func (m *Module) TotalFuncs() uint32 { return uint32(len(m.imports) + len(m.functions)) }
+
+func (m *Module) funcSignature(index uint32) *signature {
+	if uint64(index) < uint64(len(m.imports)) {
+		return &m.types[m.imports[index].typeIndex]
+	}
+	return &m.types[m.functions[index-uint32(len(m.imports))].typeIndex]
+}
+
 // Module is immutable after Decode. Each Instance owns its memory independently.
 type Module struct {
 	types     []signature
 	functions []function
 	exports   map[string]export
 	globals   []global
+	imports   []importFunc
 	table     bool
 	tmin      uint32
 	elems     []elem
@@ -124,7 +165,7 @@ func (m *Module) FunctionType(name string) (params, results []Type, err error) {
 	if !ok || e.kind != 0 {
 		return nil, nil, fmt.Errorf("wasm: no exported function %q", name)
 	}
-	s := m.types[m.functions[e.index].typeIndex]
+	s := m.funcSignature(e.index)
 	return append([]Type(nil), s.params...), append([]Type(nil), s.results...), nil
 }
 
@@ -347,7 +388,7 @@ func Decode(data []byte) (*Module, error) {
 		m.typeIDs[i] = id
 	}
 	for name, e := range m.exports {
-		if e.kind == 0 && uint64(e.index) >= uint64(len(m.functions)) {
+		if e.kind == 0 && uint64(e.index) >= uint64(len(m.imports)+len(m.functions)) {
 			return nil, fmt.Errorf("wasm: export %q function index out of range", name)
 		}
 		if e.kind == 2 && (!m.memory || e.index != 0) {
@@ -382,12 +423,34 @@ func (m *Module) section(id byte, r *reader, hasCode *bool, total *int) error {
 			m.types = append(m.types, signature{p, out})
 		}
 	case 2:
-		n, e := r.u32()
+		n, e := r.count(maxItems)
 		if e != nil {
 			return e
 		}
-		if n != 0 {
-			return fmt.Errorf("imports are unsupported by this profile")
+		for i := uint32(0); i < n; i++ {
+			modName, e := r.name()
+			if e != nil {
+				return e
+			}
+			name, e := r.name()
+			if e != nil {
+				return e
+			}
+			kind, e := r.byte()
+			if e != nil {
+				return e
+			}
+			if kind != 0 {
+				return fmt.Errorf("unsupported import kind %d", kind)
+			}
+			tidx, e := r.u32()
+			if e != nil {
+				return e
+			}
+			if uint64(tidx) >= uint64(len(m.types)) {
+				return fmt.Errorf("import type index out of range")
+			}
+			m.imports = append(m.imports, importFunc{module: modName, name: name, typeIndex: tidx})
 		}
 	case 3:
 		n, e := r.count(maxItems)
@@ -598,7 +661,7 @@ func (m *Module) section(id byte, r *reader, hasCode *bool, total *int) error {
 				if e != nil {
 					return e
 				}
-				if uint64(fidx) >= uint64(len(m.functions)) {
+				if uint64(fidx) >= uint64(len(m.imports)+len(m.functions)) {
 					return fmt.Errorf("element function index out of range")
 				}
 				seg.funcs = append(seg.funcs, fidx)

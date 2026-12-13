@@ -433,10 +433,10 @@ func (m *Module) decodeFunction(index int, body []byte, total *int) error {
 			if e != nil {
 				return e
 			}
-			if uint64(ins.x) >= uint64(len(m.functions)) {
+			if uint64(ins.x) >= uint64(len(m.imports)+len(m.functions)) {
 				return fmt.Errorf("call index out of range")
 			}
-			s := m.types[m.functions[ins.x].typeIndex]
+			s := m.funcSignature(ins.x)
 			if e = apply(s.params, s.results); e != nil {
 				return e
 			}

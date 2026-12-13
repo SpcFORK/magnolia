@@ -796,9 +796,11 @@ type engine struct {
 	// stable integer handles surfaced to Magnolia as {type, id} objects.
 	// Runtime state lives here, not in package variables, so every compiled
 	// module is inspectable and freeable from inside the language.
-	wasmLock   sync.Mutex
-	wasmMods   map[int64]*wasm.Module
-	nextWasmID int64
+	wasmLock       sync.Mutex
+	wasmMods       map[int64]*wasm.Module
+	nextWasmID     int64
+	wasmInsts      map[int64]*wasm.Instance
+	nextWasmInstID int64
 	// live network connections owned by the engine: raw sockets and
 	// websockets keyed by the stable integer handles surfaced to Magnolia as
 	// {type, id} objects. Runtime state lives here, not in package variables,
@@ -851,6 +853,7 @@ func NewContext(rootPath string) Context {
 		namePtrs:      map[string]uintptr{},
 		chanMap:       map[int64]chan Value{},
 		wasmMods:      map[int64]*wasm.Module{},
+		wasmInsts:     map[int64]*wasm.Instance{},
 		socketConns:   map[int64]*oakSocketConn{},
 		wsConns:       map[int64]*websocket.Conn{},
 		bytecodeCache: map[*fnNode]*bytecodeChunk{},

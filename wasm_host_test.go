@@ -1,6 +1,7 @@
 package main
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -222,5 +223,123 @@ func TestWasmHostFloatArgs(t *testing.T) {
 	res := callHost(t, &c, "___wasm_call", mod, MakeString("add"), MakeList(IntValue(1), IntValue(2)))
 	if !strings.Contains(errText(t, res), "must be a float") {
 		t.Fatalf("expected float arg error, got %s", res)
+	}
+}
+
+func TestWasmHostImportsAndInstances(t *testing.T) {
+	c := NewContext(".")
+	c.LoadBuiltins()
+
+	// (import "host" "add" (func (param i32 i32) (result i32)))
+	// (func (export "main") (param i32) (result i32)
+	//   local.get 0; i32.const 40; call 0)
+	var importBin string
+	{
+		var b []byte
+		b = append(b, 0, 97, 115, 109, 1, 0, 0, 0)
+		sec := func(id byte, body []byte) {
+			b = append(b, id, byte(len(body)))
+			b = append(b, body...)
+		}
+		sec(1, []byte{2, 0x60, 2, 0x7f, 0x7f, 1, 0x7f, 0x60, 1, 0x7f, 1, 0x7f})
+		sec(2, []byte{1, 4, 'h', 'o', 's', 't', 3, 'a', 'd', 'd', 0, 0})
+		sec(3, []byte{1, 1})
+		sec(5, []byte{1, 0, 1})
+		sec(7, []byte{1, 4, 'm', 'a', 'i', 'n', 0, 1})
+		body := []byte{0, 0x20, 0, 0x41, 40, 0x10, 0, 0x0b}
+		sec(10, append(append([]byte{1}, byte(len(body))), body...))
+		importBin = string(b)
+	}
+
+	mod := callHost(t, &c, "___wasm_compile", MakeString(importBin))
+
+	// Missing host function is a runtime error object.
+	res := callHost(t, &c, "___wasm_instantiate", mod, ObjectValue{})
+	if !strings.Contains(errText(t, res), "no host function") {
+		t.Fatalf("expected missing-host error, got %s", res)
+	}
+
+	// Magnolia function as the host implementation: called synchronously.
+	addFn := BuiltinFnValue{name: "magAdd", fn: func(args []Value) (Value, *runtimeError) {
+		a, _ := args[0].(IntValue)
+		bv, _ := args[1].(IntValue)
+		return IntValue(a + bv), nil
+	}}
+	c.scope.put("magAdd", addFn)
+
+	inst := callHost(t, &c, "___wasm_instantiate", mod, ObjectValue{"host.add": addFn})
+	if instObj, ok := inst.(ObjectValue); !ok || instObj["type"] != AtomValue("wasm-instance") {
+		t.Fatalf("expected instance handle, got %s", inst)
+	}
+
+	results := callHost(t, &c, "___wasm_call", inst, MakeString("main"), MakeList(IntValue(2)))
+	list, ok := results.(*ListValue)
+	if !ok || len(*list) != 1 || (*list)[0] != IntValue(42) {
+		t.Fatalf("persistent instance via Magnolia host fn: %s", results)
+	}
+
+	// Memory survives across calls on a persistent instance.
+	callHost(t, &c, "___wasm_mem_write", inst, IntValue(16), MakeString("hello"))
+	mem := callHost(t, &c, "___wasm_mem_read", inst, IntValue(16), IntValue(5))
+	if s, ok := mem.(*StringValue); !ok || s.stringContent() != "hello" {
+		t.Fatalf("mem roundtrip: %s", mem)
+	}
+
+	// Out-of-bounds read is an error object.
+	res = callHost(t, &c, "___wasm_mem_read", inst, IntValue(1<<30), IntValue(8))
+	if !strings.Contains(errText(t, res), "out of bounds") {
+		t.Fatalf("expected OOB read error, got %s", res)
+	}
+
+	// State reports both modules and instances.
+	state := callHost(t, &c, "___wasm_state")
+	stateObj := state.(ObjectValue)
+	if stateObj["instances"] != IntValue(1) {
+		t.Fatalf("unexpected state: %s", state)
+	}
+
+	// Free invalidates the instance handle engine-wide.
+	if res := callHost(t, &c, "___wasm_free_instance", inst); res != null {
+		t.Fatalf("expected null from free instance, got %s", res)
+	}
+	fnv, _ := c.scope.get("___wasm_call")
+	_, rerr := fnv.(BuiltinFnValue).fn([]Value{inst, MakeString("main"), MakeList()})
+	if rerr == nil || !strings.Contains(rerr.reason, "not available") {
+		t.Fatalf("expected freed instance runtime error, got %v", rerr)
+	}
+
+	// Host functions that return floats and take i64s round-trip correctly.
+	var fbin string
+	{
+		var b []byte
+		b = append(b, 0, 97, 115, 109, 1, 0, 0, 0)
+		sec := func(id byte, body []byte) {
+			b = append(b, id, byte(len(body)))
+			b = append(b, body...)
+		}
+		// (import "host" "scale" (func (param i64 f64) (result f64)))
+		sec(1, []byte{2, 0x60, 2, 0x7e, 0x7c, 1, 0x7c, 0x60, 0, 1, 0x7c})
+		sec(2, []byte{1, 4, 'h', 'o', 's', 't', 5, 's', 'c', 'a', 'l', 'e', 0, 0})
+		sec(3, []byte{1, 1})
+		sec(5, []byte{1, 0, 1})
+		sec(7, []byte{1, 4, 'm', 'a', 'i', 'n', 0, 1})
+		body := []byte{0, 0x42, 10, 0x44, 0, 0, 0, 0, 0, 0, 0, 0x40, 0x10, 0, 0x0b}
+		sec(10, append(append([]byte{1}, byte(len(body))), body...))
+		fbin = string(b)
+	}
+	scaleMod := callHost(t, &c, "___wasm_compile", MakeString(fbin))
+	scaleFn := BuiltinFnValue{name: "magScale", fn: func(args []Value) (Value, *runtimeError) {
+		i, _ := args[0].(IntValue)
+		f, _ := args[1].(FloatValue)
+		return FloatValue(float64(f) * float64(i)), nil
+	}}
+	res = callHost(t, &c, "___wasm_instantiate", scaleMod, ObjectValue{"host.scale": scaleFn})
+	if strings.Contains(fmt.Sprint(res), "error") {
+		t.Fatalf("float/i64 host instantiation failed: %s", res)
+	}
+	// (main) i64.const 10; f64.const 2.0; call 0 -> scale(10, 2.0) = 20
+	results = callHost(t, &c, "___wasm_call", res, MakeString("main"), MakeList())
+	if list, ok = results.(*ListValue); !ok || len(*list) != 1 || (*list)[0] != FloatValue(20) {
+		t.Fatalf("i64/f64 host conversion: %s", results)
 	}
 }

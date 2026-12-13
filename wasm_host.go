@@ -19,6 +19,263 @@ func wasmModuleObj(id int64) ObjectValue {
 	}
 }
 
+// valueAsFloat extracts a float from a Magnolia number value.
+func valueAsFloat(v Value) (float64, bool) {
+	switch n := v.(type) {
+	case IntValue:
+		return float64(n), true
+	case FloatValue:
+		return float64(n), true
+	}
+	return 0, false
+}
+
+// valueAsInt extracts an integer from a Magnolia number value.
+func valueAsInt(v Value) int64 {
+	switch n := v.(type) {
+	case IntValue:
+		return int64(n)
+	case FloatValue:
+		return int64(n)
+	}
+	return 0
+}
+
+func wasmInstanceObj(id int64) ObjectValue {
+	return ObjectValue{
+		"type": AtomValue("wasm-instance"),
+		"id":   IntValue(id),
+	}
+}
+
+// getWasmHandle accepts either a compiled-module handle (fresh instance per
+// call) or a persistent-instance handle created by ___wasm_instantiate.
+func (c *Context) getWasmHandle(arg Value, fnName string) (*wasm.Module, *wasm.Instance, int64, bool, *runtimeError) {
+	modObj, ok := arg.(ObjectValue)
+	if !ok {
+		return nil, nil, 0, false, &runtimeError{
+			reason: fmt.Sprintf("First argument to %s must be a wasm module or instance, got %s", fnName, arg),
+		}
+	}
+
+	typeVal, ok := modObj["type"].(AtomValue)
+	if !ok {
+		return nil, nil, 0, false, &runtimeError{
+			reason: fmt.Sprintf("First argument to %s must be a wasm module or instance, got %s", fnName, arg),
+		}
+	}
+
+	id, ok := modObj["id"].(IntValue)
+	if !ok {
+		return nil, nil, 0, false, &runtimeError{
+			reason: fmt.Sprintf("Wasm handle %s is malformed", arg),
+		}
+	}
+
+	c.eng.wasmLock.Lock()
+	defer c.eng.wasmLock.Unlock()
+	switch typeVal {
+	case AtomValue("wasm"):
+		mod, ok := c.eng.wasmMods[int64(id)]
+		if !ok {
+			return nil, nil, 0, false, &runtimeError{
+				reason: fmt.Sprintf("Wasm module %s is not available", arg),
+			}
+		}
+		return mod, nil, int64(id), false, nil
+	case AtomValue("wasm-instance"):
+		inst, ok := c.eng.wasmInsts[int64(id)]
+		if !ok {
+			return nil, nil, 0, false, &runtimeError{
+				reason: fmt.Sprintf("Wasm instance %s is not available", arg),
+			}
+		}
+		return inst.Module(), inst, int64(id), true, nil
+	}
+	return nil, nil, 0, false, &runtimeError{
+		reason: fmt.Sprintf("First argument to %s must be a wasm module or instance, got %s", fnName, arg),
+	}
+}
+
+// wasmHostFuncs binds a Magnolia object {"module.name": fn} to every function
+// import the module declares. Host calls run synchronously through the
+// context; a Magnolia runtime error inside the host function becomes a Wasm
+// trap with the same message.
+func (c *Context) wasmHostFuncs(mod *wasm.Module, importsValue Value) (map[string]wasm.HostFunc, *runtimeError) {
+	declared := mod.Imports()
+	hosts := map[string]wasm.HostFunc{}
+	if len(declared) == 0 {
+		if importsValue == nil || importsValue == null {
+			return hosts, nil
+		}
+		if obj, ok := importsValue.(ObjectValue); !ok || len(obj) != 0 {
+			return nil, &runtimeError{
+				reason: "wasm module declares no imports; the imports argument must be omitted or an empty object",
+			}
+		}
+		return hosts, nil
+	}
+	obj, ok := importsValue.(ObjectValue)
+	if !ok {
+		return nil, &runtimeError{
+			reason: fmt.Sprintf("wasm module declares %d imports; the imports argument must be an object keyed by %q", len(declared), declared[0].Module+"."+declared[0].Name),
+		}
+	}
+	for _, imp := range declared {
+		key := imp.Module + "." + imp.Name
+		fn, ok := obj[key]
+		if !ok {
+			return nil, &runtimeError{
+				reason: fmt.Sprintf("wasm import %q has no host function in the imports object", key),
+			}
+		}
+		if !c.isCallableValue(fn) {
+			return nil, &runtimeError{
+				reason: fmt.Sprintf("wasm import %q must map to a function, got %s", key, fn),
+			}
+		}
+		params, results := imp.Params, imp.Results
+		hosts[key] = func(args []uint64) ([]uint64, error) {
+			callArgs := make([]Value, len(params))
+			for i, t := range params {
+				switch t {
+				case wasm.F32:
+					callArgs[i] = FloatValue(float64(math.Float32frombits(uint32(args[i]))))
+				case wasm.F64:
+					callArgs[i] = FloatValue(math.Float64frombits(args[i]))
+				case wasm.I64:
+					callArgs[i] = IntValue(int64(args[i]))
+				default:
+					callArgs[i] = IntValue(int64(int32(args[i])))
+				}
+			}
+			result, rerr := c.EvalFnValue(fn, false, callArgs...)
+			if rerr != nil {
+				return nil, fmt.Errorf("%s", rerr.reason)
+			}
+			out := make([]uint64, len(results))
+			if len(results) == 0 {
+				return out, nil
+			}
+			switch result.(type) {
+			case ObjectValue, *ListValue, NullValue:
+				return nil, fmt.Errorf("host function must return a number, got %s", result)
+			}
+			f, isFloat := valueAsFloat(result)
+			if !isFloat && results[0] == wasm.F32 || !isFloat && results[0] == wasm.F64 {
+				return nil, fmt.Errorf("host function must return a float for %s result", results[0])
+			}
+			switch results[0] {
+			case wasm.F32:
+				out[0] = uint64(math.Float32bits(float32(f)))
+			case wasm.F64:
+				out[0] = math.Float64bits(f)
+			case wasm.I64:
+				out[0] = uint64(valueAsInt(result))
+			default:
+				out[0] = uint64(uint32(int32(valueAsInt(result))))
+			}
+			return out, nil
+		}
+	}
+	return hosts, nil
+}
+
+// oakWasmInstantiate implements ___wasm_instantiate(module, imports): binds
+// host functions and registers a persistent instance (memory, globals and
+// table survive across ___wasm_call invocations).
+func (c *Context) oakWasmInstantiate(args []Value) (Value, *runtimeError) {
+	if err := c.requireArgLen("___wasm_instantiate", args, 2); err != nil {
+		return nil, err
+	}
+
+	mod, _, rerr := c.getWasmModule(args[0], "___wasm_instantiate")
+	if rerr != nil {
+		return nil, rerr
+	}
+
+	hosts, rerr := c.wasmHostFuncs(mod, args[1])
+	if rerr != nil {
+		return errObj(rerr.reason), nil
+	}
+
+	instance, err := mod.InstantiateWithHost(hosts)
+	if err != nil {
+		return errObj(err.Error()), nil
+	}
+
+	c.eng.wasmLock.Lock()
+	id := c.eng.nextWasmInstID
+	c.eng.nextWasmInstID++
+	c.eng.wasmInsts[id] = instance
+	c.eng.wasmLock.Unlock()
+
+	return wasmInstanceObj(id), nil
+}
+
+// oakWasmFreeInstance drops a persistent instance handle engine-wide.
+func (c *Context) oakWasmFreeInstance(args []Value) (Value, *runtimeError) {
+	if err := c.requireArgLen("___wasm_free_instance", args, 1); err != nil {
+		return nil, err
+	}
+
+	_, _, id, persistent, rerr := c.getWasmHandle(args[0], "___wasm_free_instance")
+	if rerr != nil {
+		return nil, rerr
+	}
+	if !persistent {
+		return errObj("___wasm_free_instance requires an instance handle, not a module handle"), nil
+	}
+
+	c.eng.wasmLock.Lock()
+	delete(c.eng.wasmInsts, id)
+	c.eng.wasmLock.Unlock()
+
+	return null, nil
+}
+
+// oakWasmMemRead implements ___wasm_mem_read(inst, addr, len): a
+// bounds-checked copy of guest memory as a Magnolia byte string.
+func (c *Context) oakWasmMemRead(args []Value) (Value, *runtimeError) {
+	if err := c.requireArgLen("___wasm_mem_read", args, 3); err != nil {
+		return nil, err
+	}
+	_, inst, _, _, rerr := c.getWasmHandle(args[0], "___wasm_mem_read")
+	if rerr != nil {
+		return nil, rerr
+	}
+	addr, ok1 := args[1].(IntValue)
+	n, ok2 := args[2].(IntValue)
+	if !ok1 || !ok2 || addr < 0 || n < 0 {
+		return errObj("wasm memory address and length must be non-negative integers"), nil
+	}
+	data, err := inst.MemRead(uint64(addr), uint64(n))
+	if err != nil {
+		return errObj(err.Error()), nil
+	}
+	return MakeString(string(data)), nil
+}
+
+// oakWasmMemWrite implements ___wasm_mem_write(inst, addr, bytes).
+func (c *Context) oakWasmMemWrite(args []Value) (Value, *runtimeError) {
+	if err := c.requireArgLen("___wasm_mem_write", args, 3); err != nil {
+		return nil, err
+	}
+	_, inst, _, _, rerr := c.getWasmHandle(args[0], "___wasm_mem_write")
+	if rerr != nil {
+		return nil, rerr
+	}
+	addr, ok1 := args[1].(IntValue)
+	data, ok2 := args[2].(*StringValue)
+	if !ok1 || !ok2 || addr < 0 {
+		return errObj("wasm memory address must be a non-negative integer and data a byte string"), nil
+	}
+	if err := inst.MemWrite(uint64(addr), []byte(*data)); err != nil {
+		return errObj(err.Error()), nil
+	}
+	return null, nil
+}
+
 func (c *Context) getWasmModule(arg Value, fnName string) (*wasm.Module, int64, *runtimeError) {
 	modObj, ok := arg.(ObjectValue)
 	if !ok {
@@ -93,7 +350,7 @@ func (c *Context) oakWasmCall(args []Value) (Value, *runtimeError) {
 		return nil, err
 	}
 
-	mod, _, rerr := c.getWasmModule(args[0], "___wasm_call")
+	mod, inst, _, persistent, rerr := c.getWasmHandle(args[0], "___wasm_call")
 	if rerr != nil {
 		return nil, rerr
 	}
@@ -146,9 +403,15 @@ func (c *Context) oakWasmCall(args []Value) (Value, *runtimeError) {
 		}
 	}
 
-	instance, err := mod.Instantiate()
-	if err != nil {
-		return errObj(err.Error()), nil
+	var instance *wasm.Instance
+	if persistent {
+		instance = inst
+	} else {
+		var err error
+		instance, err = mod.Instantiate()
+		if err != nil {
+			return errObj(err.Error()), nil
+		}
 	}
 	results, err := instance.Call(name.stringContent(), values...)
 	if err != nil {
@@ -176,9 +439,10 @@ func (c *Context) oakWasmCall(args []Value) (Value, *runtimeError) {
 func (c *Context) oakWasmState(_ []Value) (Value, *runtimeError) {
 	c.eng.wasmLock.Lock()
 	count := len(c.eng.wasmMods)
+	instances := len(c.eng.wasmInsts)
 	c.eng.wasmLock.Unlock()
 
-	return ObjectValue{"modules": IntValue(count)}, nil
+	return ObjectValue{"modules": IntValue(count), "instances": IntValue(instances)}, nil
 }
 
 // oakWasmFree implements ___wasm_free(module): drop a compiled module from the

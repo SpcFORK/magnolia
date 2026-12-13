@@ -49,6 +49,15 @@ both the tree-walking and bytecode-VM engines (no package-level globals):
 - `___wasm_compile(data)` decodes and validates a Wasm binary (given as a
   Magnolia byte string, e.g. via `bits([...])`) and returns a stable
   `{type: 'wasm', id}` handle.
+- `___wasm_instantiate(module, imports)` binds Magnolia functions (an object
+  keyed by `"module.name"`) to every function import and returns a persistent
+  instance handle. Host calls run synchronously through the context; a
+  Magnolia runtime error inside a host function becomes a Wasm trap. Persistent
+  instances keep memory, globals and the table across calls; `___wasm_call`
+  accepts either a module handle (fresh instance per call) or an instance
+  handle. `___wasm_free_instance` drops the handle engine-wide, and
+  `___wasm_mem_read`/`___wasm_mem_write` give Magnolia bounds-checked access to
+  the instance's linear memory as byte strings.
 - `___wasm_call(module, export, args)` instantiates a fresh instance and calls
   the export with signed integer arguments from a list; returns the results as
   a list of signed integers. Every call gets zeroed memory and the default
@@ -58,7 +67,8 @@ both the tree-walking and bytecode-VM engines (no package-level globals):
   sharing the engine.
 
 The standard-library wrapper `wasm` (`lib/wasm.oak`) exposes these as
-`compile`, `call`, `call0`, `free`, `exports` and a one-shot `run`. Compiled
+`compile`, `call`, `call0`, `free`, `exports`, `instantiate`, `freeInstance`,
+`memRead`, `memWrite` and a one-shot `run`. Compiled
 module handles live in the same engine-owned registry pattern as network
 connections (see `docs/runtime-ownership.md`).
 
@@ -115,6 +125,11 @@ A valid Wasm module outside it is rejected as unsupported or over-limit.
   and signed/unsigned `i64.extend_i32`. Wrapping, signed overflow traps,
   divide-by-zero traps and masked shift counts have independent differential
   coverage.
+- Function imports: the import section accepts `func` imports (module name,
+  import name, type index); other kinds are rejected. Every function import
+  must be bound to a host callable at instantiation. Imports occupy the first
+  function-index space, participate in direct/indirect calls, element segments
+  and may themselves be exported. Host calls surface host errors as traps.
 - At most one ordinary 32-bit linear memory, bounded limits, memory.size/grow,
   all MVP integer loads/stores including narrow/sign-extending forms, and
   active data segments using `i32.const` offsets into memory zero.
@@ -123,8 +138,8 @@ A valid Wasm module outside it is rejected as unsupported or over-limit.
   on profile/declared-limit failure, preserves old bytes and zeroes new bytes.
 - Empty import sections are accepted; any actual import is rejected.
 
-**Not implemented:** WAT parsing/assembly; start functions; host imports;
-WASI; reference types; passive/declarative elements; table growth; multiple
+**Not implemented:** WAT parsing/assembly; start functions; memory/global/
+table imports; WASI; reference types; passive/declarative elements; table growth; multiple
 tables; typed select; bulk memory; SIMD; threads; memory64; exception
 handling; multi-value or components/WIT.
 Table/global/start/element sections are rejected even if a particular empty
@@ -198,8 +213,8 @@ Oak-to-Wasm execution claim or full-WABT replacement claim in this milestone.
 
 ## Next milestones toward replacing external tooling
 
-1. Exported globals/memory/table handles, an explicit host-import registry and
-   host-function calls;
+1. Exported globals/memory/table handles, memory/global/table imports and
+   start functions;
    run and compare Magnolia's generated VM with deterministic I/O oracles.
 2. Native WAT frontend or direct binary emission from Magnolia's Wasm backend,
    plus persistent instances (memory/imports across calls) behind explicit
