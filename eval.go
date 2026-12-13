@@ -13,6 +13,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"unsafe"
+
+	"github.com/gorilla/websocket"
 )
 
 // byte slice helpers from the Ink interpreter source code,
@@ -184,8 +186,8 @@ const oakFalse = BoolValue(false)
 // so that makeIntValue returns zero-allocation interface values for loop
 // counters, indices, codepoints, and small arithmetic results (M1 TODO-07, §7.1).
 var (
-	intCacheLo = int64(-4096)
-	intCacheHi = int64(65535)
+	intCacheLo  = int64(-4096)
+	intCacheHi  = int64(65535)
 	intValCache []Value
 )
 
@@ -788,6 +790,16 @@ type engine struct {
 	chanMap    map[int64]chan Value
 	chanLock   sync.Mutex
 	nextChanID int64
+	// live network connections owned by the engine: raw sockets and
+	// websockets keyed by the stable integer handles surfaced to Magnolia as
+	// {type, id} objects. Runtime state lives here, not in package variables,
+	// so each engine (and everything reachable from it) can be fully
+	// introspected and controlled from inside the language.
+	netLock     sync.Mutex
+	socketConns map[int64]*oakSocketConn
+	nextSockID  int64
+	wsConns     map[int64]*websocket.Conn
+	nextWsID    int64
 	// log async error streams through this
 	reportErr func(error)
 	// bytecode() builtin: cache compiled chunks keyed by *fnNode pointer
@@ -829,6 +841,8 @@ func NewContext(rootPath string) Context {
 		nameRefs:      map[uintptr]*StringValue{},
 		namePtrs:      map[string]uintptr{},
 		chanMap:       map[int64]chan Value{},
+		socketConns:   map[int64]*oakSocketConn{},
+		wsConns:       map[int64]*websocket.Conn{},
 		bytecodeCache: map[*fnNode]*bytecodeChunk{},
 		reportErr: func(err error) {
 			fmt.Println(err)

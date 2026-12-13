@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -173,6 +174,8 @@ func (c *Context) LoadBuiltins() {
 	c.LoadFunc("___runtime_proc", c.rtProc)
 	c.LoadFunc("___runtime_go_version", c.rtGoVersion)
 	c.LoadFunc("___runtime_sys_info", c.rtSysInfo)
+	c.LoadFunc("___runtime_sockets", c.rtSockets)
+	c.LoadFunc("___runtime_close_all", c.rtCloseAll)
 
 	// execution mode switching
 	c.LoadFunc("bytecode", c.oakBytecodeCall)
@@ -196,14 +199,7 @@ func syscallErrObj(message string) ObjectValue {
 	}
 }
 
-var (
-	wsConnMu      sync.Mutex
-	wsConnMap     = map[int64]*websocket.Conn{}
-	wsNextConnID  int64
-	socketConnMu  sync.Mutex
-	socketConnMap = map[int64]*oakSocketConn{}
-	socketNextID  int64
-)
+var ()
 
 type oakSocketConn struct {
 	conn      net.Conn
@@ -298,9 +294,9 @@ func (c *Context) getWebsocket(arg Value, fnName string) (*websocket.Conn, int64
 		}
 	}
 
-	wsConnMu.Lock()
-	conn, ok := wsConnMap[int64(id)]
-	wsConnMu.Unlock()
+	c.eng.netLock.Lock()
+	conn, ok := c.eng.wsConns[int64(id)]
+	c.eng.netLock.Unlock()
 	if !ok {
 		return nil, 0, &runtimeError{
 			reason: fmt.Sprintf("Websocket %s is not available", arg),
@@ -310,35 +306,41 @@ func (c *Context) getWebsocket(arg Value, fnName string) (*websocket.Conn, int64
 	return conn, int64(id), nil
 }
 
-func storeWebsocket(conn *websocket.Conn) ObjectValue {
-	wsConnMu.Lock()
-	id := wsNextConnID
-	wsNextConnID++
-	wsConnMap[id] = conn
-	wsConnMu.Unlock()
+// storeWebsocket registers a live websocket with the engine and returns its
+// stable handle object. State is engine-owned; nothing is global.
+func (c *Context) storeWebsocket(conn *websocket.Conn) ObjectValue {
+	c.eng.netLock.Lock()
+	id := c.eng.nextWsID
+	c.eng.nextWsID++
+	c.eng.wsConns[id] = conn
+	c.eng.netLock.Unlock()
 
 	return websocketObj(id)
 }
 
-func storeSocket(conn net.Conn, isTLS bool, serverTLS bool) ObjectValue {
-	socketConnMu.Lock()
-	id := socketNextID
-	socketNextID++
-	socketConnMap[id] = &oakSocketConn{
+// storeSocket registers a live raw socket with the engine and returns its
+// stable handle object.
+func (c *Context) storeSocket(conn net.Conn, isTLS bool, serverTLS bool) ObjectValue {
+	c.eng.netLock.Lock()
+	id := c.eng.nextSockID
+	c.eng.nextSockID++
+	c.eng.socketConns[id] = &oakSocketConn{
 		conn:      conn,
 		reader:    bufio.NewReader(conn),
 		isTLS:     isTLS,
 		serverTLS: serverTLS,
 	}
-	socketConnMu.Unlock()
+	c.eng.netLock.Unlock()
 
 	return socketObj(id)
 }
 
-func removeSocket(id int64) {
-	socketConnMu.Lock()
-	delete(socketConnMap, id)
-	socketConnMu.Unlock()
+// removeSocket drops a raw socket from the engine registry. The handle becomes
+// permanently invalid for every context sharing this engine.
+func (c *Context) removeSocket(id int64) {
+	c.eng.netLock.Lock()
+	delete(c.eng.socketConns, id)
+	c.eng.netLock.Unlock()
 }
 
 func (c *Context) getSocket(arg Value, fnName string) (*oakSocketConn, int64, *runtimeError) {
@@ -363,9 +365,9 @@ func (c *Context) getSocket(arg Value, fnName string) (*oakSocketConn, int64, *r
 		}
 	}
 
-	socketConnMu.Lock()
-	conn, ok := socketConnMap[int64(id)]
-	socketConnMu.Unlock()
+	c.eng.netLock.Lock()
+	conn, ok := c.eng.socketConns[int64(id)]
+	c.eng.netLock.Unlock()
 	if !ok {
 		return nil, 0, &runtimeError{
 			reason: fmt.Sprintf("Socket %s is not available", arg),
@@ -375,10 +377,10 @@ func (c *Context) getSocket(arg Value, fnName string) (*oakSocketConn, int64, *r
 	return conn, int64(id), nil
 }
 
-func removeWebsocket(id int64) {
-	wsConnMu.Lock()
-	delete(wsConnMap, id)
-	wsConnMu.Unlock()
+func (c *Context) removeWebsocket(id int64) {
+	c.eng.netLock.Lock()
+	delete(c.eng.wsConns, id)
+	c.eng.netLock.Unlock()
 }
 
 func (c *Context) getGoChan(arg Value, fnName string) (chan Value, *runtimeError) {
@@ -2502,7 +2504,7 @@ func (c *Context) oakSocketConnect(args []Value) (Value, *runtimeError) {
 		return errObj(fmt.Sprintf("Could not connect socket: %s", dialErr.Error())), nil
 	}
 
-	socket := storeSocket(conn, options.useTLS, false)
+	socket := c.storeSocket(conn, options.useTLS, false)
 	return socketInfo(socket, conn, options.useTLS), nil
 }
 
@@ -2561,7 +2563,7 @@ func (c *Context) oakSocketRecv(args []Value) (Value, *runtimeError) {
 			if count > 0 {
 				return socketDataEvent(buf[:count]), nil
 			}
-			removeSocket(id)
+			c.removeSocket(id)
 			return socketClosedEvent(), nil
 		}
 		return errObj(fmt.Sprintf("Could not read socket data: %s", readErr.Error())), nil
@@ -2594,7 +2596,7 @@ func (c *Context) oakSocketRecvExact(args []Value) (Value, *runtimeError) {
 	c.Lock()
 	if readErr != nil {
 		if readErr == io.EOF || readErr == io.ErrUnexpectedEOF {
-			removeSocket(id)
+			c.removeSocket(id)
 		}
 		return errObj(fmt.Sprintf("Could not read exact socket data: %s", readErr.Error())), nil
 	}
@@ -2620,7 +2622,7 @@ func (c *Context) oakSocketRecvLine(args []Value) (Value, *runtimeError) {
 			if line != "" {
 				return socketDataEvent([]byte(strings.TrimRight(line, "\r\n"))), nil
 			}
-			removeSocket(id)
+			c.removeSocket(id)
 			return socketClosedEvent(), nil
 		}
 		return errObj(fmt.Sprintf("Could not read socket line: %s", readErr.Error())), nil
@@ -2687,7 +2689,7 @@ func (c *Context) oakSocketClose(args []Value) (Value, *runtimeError) {
 	c.Unlock()
 	closeErr := socketConn.conn.Close()
 	c.Lock()
-	removeSocket(id)
+	c.removeSocket(id)
 	if closeErr != nil {
 		return errObj(fmt.Sprintf("Could not close socket: %s", closeErr.Error())), nil
 	}
@@ -2759,7 +2761,7 @@ func (ctx *Context) oakSocketListen(args []Value) (Value, *runtimeError) {
 				return
 			}
 
-			socket := storeSocket(conn, options.useTLS, options.useTLS)
+			socket := ctx.storeSocket(conn, options.useTLS, options.useTLS)
 
 			ctx.Lock()
 			_, cbErr := ctx.EvalFnValueAsync(cb, false, ObjectValue{
@@ -2854,7 +2856,7 @@ func (c *Context) oakWSDial(args []Value) (Value, *runtimeError) {
 
 	return ObjectValue{
 		"type":    AtomValue("ok"),
-		"socket":  storeWebsocket(conn),
+		"socket":  c.storeWebsocket(conn),
 		"status":  status,
 		"headers": respHeaders,
 	}, nil
@@ -2918,7 +2920,7 @@ func (c *Context) oakWSRecv(args []Value) (Value, *runtimeError) {
 		// marks the connection as permanently failed after any read error,
 		// and a subsequent ReadMessage will panic with "repeated read on
 		// failed websocket connection".
-		removeWebsocket(id)
+		c.removeWebsocket(id)
 
 		if closeErr, ok := readErr.(*websocket.CloseError); ok {
 			return websocketClosedEvent(closeErr.Code, closeErr.Text), nil
@@ -2963,7 +2965,7 @@ func (c *Context) oakWSClose(args []Value) (Value, *runtimeError) {
 
 	// Remove from map first so concurrent ws_recv callers get "not available"
 	// instead of racing with conn.Close() (which panics in gorilla/websocket).
-	removeWebsocket(id)
+	c.removeWebsocket(id)
 
 	frame := websocket.FormatCloseMessage(closeCode, closeText)
 	c.Unlock()
@@ -3017,7 +3019,7 @@ func (ctx *Context) oakWSListen(args []Value) (Value, *runtimeError) {
 			return
 		}
 
-		socket := storeWebsocket(conn)
+		socket := ctx.storeWebsocket(conn)
 		headers := makeHeaderObject(r.Header)
 
 		ctx.Lock()
@@ -3379,6 +3381,71 @@ func (c *Context) rtSysInfo(_ []Value) (Value, *runtimeError) {
 		"os":   MakeString(runtime.GOOS),
 		"arch": MakeString(runtime.GOARCH),
 		"cpus": IntValue(runtime.NumCPU()),
+	}, nil
+}
+
+// ___runtime_sockets inventories every live connection the engine owns, so
+// Magnolia code can introspect runtime state from inside the language without
+// reaching into host internals. Lists are sorted by id for determinism.
+func (c *Context) rtSockets(_ []Value) (Value, *runtimeError) {
+	c.eng.netLock.Lock()
+	socketIDs := make([]int, 0, len(c.eng.socketConns))
+	for id := range c.eng.socketConns {
+		socketIDs = append(socketIDs, int(id))
+	}
+	sort.Ints(socketIDs)
+	sockets := ListValue{}
+	for _, id := range socketIDs {
+		conn := c.eng.socketConns[int64(id)]
+		sockets = append(sockets, ObjectValue{
+			"id":     IntValue(id),
+			"tls":    BoolValue(conn.isTLS),
+			"server": BoolValue(conn.serverTLS),
+		})
+	}
+	wsIDs := make([]int, 0, len(c.eng.wsConns))
+	for id := range c.eng.wsConns {
+		wsIDs = append(wsIDs, int(id))
+	}
+	sort.Ints(wsIDs)
+	websockets := ListValue{}
+	for _, id := range wsIDs {
+		websockets = append(websockets, ObjectValue{"id": IntValue(id)})
+	}
+	c.eng.netLock.Unlock()
+
+	return ObjectValue{
+		"sockets":    &sockets,
+		"websockets": &websockets,
+	}, nil
+}
+
+// ___runtime_close_all force-closes every live connection the engine owns and
+// drops the handles, giving Magnolia code unconditional runtime control over
+// the network state. Returns how many connections were closed per kind.
+func (c *Context) rtCloseAll(_ []Value) (Value, *runtimeError) {
+	c.eng.netLock.Lock()
+	closedSockets := 0
+	for id, conn := range c.eng.socketConns {
+		if conn.conn != nil {
+			conn.conn.Close()
+		}
+		delete(c.eng.socketConns, id)
+		closedSockets++
+	}
+	closedWebsockets := 0
+	for id, conn := range c.eng.wsConns {
+		if conn != nil {
+			conn.Close()
+		}
+		delete(c.eng.wsConns, id)
+		closedWebsockets++
+	}
+	c.eng.netLock.Unlock()
+
+	return ObjectValue{
+		"sockets":    IntValue(closedSockets),
+		"websockets": IntValue(closedWebsockets),
 	}, nil
 }
 
