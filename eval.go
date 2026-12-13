@@ -15,6 +15,8 @@ import (
 	"unsafe"
 
 	"github.com/gorilla/websocket"
+
+	"github.com/spcfork/magnolia/internal/wasm"
 )
 
 // byte slice helpers from the Ink interpreter source code,
@@ -790,6 +792,13 @@ type engine struct {
 	chanMap    map[int64]chan Value
 	chanLock   sync.Mutex
 	nextChanID int64
+	// compiled Wasm modules loaded through the native engine, keyed by the
+	// stable integer handles surfaced to Magnolia as {type, id} objects.
+	// Runtime state lives here, not in package variables, so every compiled
+	// module is inspectable and freeable from inside the language.
+	wasmLock   sync.Mutex
+	wasmMods   map[int64]*wasm.Module
+	nextWasmID int64
 	// live network connections owned by the engine: raw sockets and
 	// websockets keyed by the stable integer handles surfaced to Magnolia as
 	// {type, id} objects. Runtime state lives here, not in package variables,
@@ -841,6 +850,7 @@ func NewContext(rootPath string) Context {
 		nameRefs:      map[uintptr]*StringValue{},
 		namePtrs:      map[string]uintptr{},
 		chanMap:       map[int64]chan Value{},
+		wasmMods:      map[int64]*wasm.Module{},
 		socketConns:   map[int64]*oakSocketConn{},
 		wsConns:       map[int64]*websocket.Conn{},
 		bytecodeCache: map[*fnNode]*bytecodeChunk{},
