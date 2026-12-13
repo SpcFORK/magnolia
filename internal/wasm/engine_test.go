@@ -278,7 +278,7 @@ func TestRejectMalformedAndUnsupported(t *testing.T) {
 		"underflow": {0x6a, 0x0b}, "extra-stack": {0x41, 1, 0x41, 2, 0x0b},
 		"type-mismatch": {0x42, 1, 0x0b}, "call-index": {0x10, 1, 0x0b}, "local-index": {0x20, 0, 0x0b},
 		"missing-end": {0x41, 1}, "after-end": {0x41, 1, 0x0b, 0x01}, "float": {0x43, 0, 0, 0, 0, 0x0b},
-		"structured-control": {0x02, 0x40, 0x0b, 0x41, 1, 0x0b}, "no-memory": {0x3f, 0, 0x0b},
+		"structured-control": {0x02, 0x40, 0x0c, 5, 0x0b, 0x41, 1, 0x0b}, "no-memory": {0x3f, 0, 0x0b},
 		"bad-i32-leb": {0x41, 128, 128, 128, 128, 8, 0x0b}, "long-i32-leb": {0x41, 128, 128, 128, 128, 128, 0, 0x0b},
 		"bad-i64-leb": {0x42, 128, 128, 128, 128, 128, 128, 128, 128, 128, 1, 0x0b},
 		"bad-select":  {0x41, 0, 0x42, 0, 0x41, 0, 0x1b, 0x0b},
@@ -399,6 +399,47 @@ func TestDifferentialNodeIntegerProfile(t *testing.T) {
 		}
 		r := row{Binary: base64.StdEncoding.EncodeToString(bin)}
 		v, e := instantiate(t, m).Call("main")
+		if e != nil {
+			r.Want = "trap"
+		} else {
+			r.Want = v[0].String()
+		}
+		rows = append(rows, r)
+	}
+	// Structured-control differential rows (block/loop/if/br_table).
+	control := []struct {
+		bin  []byte
+		args []Value
+	}{}
+	control = append(control, struct {
+		bin  []byte
+		args []Value
+	}{single(none, one32, []byte{0x02, 0x7f, 0x41, 7, 0x0b, 0x0b}, nil, nil), nil})
+	loopBody := []byte{1, 1, 0x7f, 0x02, 0x40, 0x03, 0x40, 0x20, 0, 0x45, 0x0d, 1, 0x20, 1, 0x20, 0, 0x6a, 0x21, 1, 0x20, 0, 0x41, 1, 0x6b, 0x21, 0, 0x0c, 0, 0x0b, 0x0b, 0x20, 1, 0x0b}
+	loopBin := mod(typeSection(one32, one32), sec(3, []byte{1, 0}), sec(7, []byte{1, 4, 'm', 'a', 'i', 'n', 0, 0}), bodySection(loopBody))
+	control = append(control, struct {
+		bin  []byte
+		args []Value
+	}{loopBin, []Value{Int32(5)}})
+	control = append(control, struct {
+		bin  []byte
+		args []Value
+	}{single(one32, one32, []byte{0x20, 0, 0x04, 0x7f, 0x41, 10, 0x05, 0x41, 20, 0x0b, 0x0b}, nil, nil), []Value{Int32(0)}})
+	control = append(control, struct {
+		bin  []byte
+		args []Value
+	}{single(one32, one32, []byte{0x02, 0x40, 0x02, 0x40, 0x02, 0x40, 0x20, 0, 0x0e, 2, 0, 1, 2, 0x0b, 0x41, 1, 0x0f, 0x0b, 0x41, 2, 0x0f, 0x0b, 0x41, 3, 0x0b}, nil, nil), []Value{Int32(1)}})
+	for _, c := range control {
+		m, e := Decode(c.bin)
+		if e != nil {
+			t.Fatal(e)
+		}
+		r := row{Binary: base64.StdEncoding.EncodeToString(c.bin)}
+		for _, arg := range c.args {
+			r.Args = append(r.Args, arg.String())
+			r.Wide = append(r.Wide, arg.Type == I64)
+		}
+		v, e := instantiate(t, m).Call("main", c.args...)
 		if e != nil {
 			r.Want = "trap"
 		} else {
@@ -539,5 +580,67 @@ func TestUnusedFunctionStillValidated(t *testing.T) {
 	bin := mod(typeSection(none, none), sec(3, []byte{2, 0, 0}), sec(7, []byte{1, 4, 'm', 'a', 'i', 'n', 0, 0}), sec(10, code))
 	if _, e := Decode(bin); e == nil || !strings.Contains(e.Error(), "function 1") {
 		t.Fatalf("unused invalid function accepted: %v", e)
+	}
+}
+
+func TestStructuredControl(t *testing.T) {
+	// (block (result i32) (i32.const 7))
+	b := single(none, one32, []byte{0x02, 0x7f, 0x41, 7, 0x0b, 0x0b}, nil, nil)
+	if v := invoke(t, b); v[0] != Int32(7) {
+		t.Fatal(v)
+	}
+	// Sum 1..n with block/loop/br_if/br. One i32 local (index 1) is the accumulator.
+	body := []byte{1, 1, 0x7f,
+		0x02, 0x40, 0x03, 0x40,
+		0x20, 0, 0x45, 0x0d, 1,
+		0x20, 1, 0x20, 0, 0x6a, 0x21, 1,
+		0x20, 0, 0x41, 1, 0x6b, 0x21, 0,
+		0x0c, 0, 0x0b, 0x0b, 0x20, 1, 0x0b}
+	bin := mod(typeSection(one32, one32), sec(3, []byte{1, 0}), sec(7, []byte{1, 4, 'm', 'a', 'i', 'n', 0, 0}), bodySection(body))
+	if v := invoke(t, bin, Int32(5)); v[0] != Int32(15) {
+		t.Fatal(v)
+	}
+	if v := invoke(t, bin, Int32(0)); v[0] != Int32(0) {
+		t.Fatal(v)
+	}
+	// if/else with a result.
+	b = single(one32, one32, []byte{0x20, 0, 0x04, 0x7f, 0x41, 10, 0x05, 0x41, 20, 0x0b, 0x0b}, nil, nil)
+	if v := invoke(t, b, Int32(1)); v[0] != Int32(10) {
+		t.Fatal(v)
+	}
+	if v := invoke(t, b, Int32(0)); v[0] != Int32(20) {
+		t.Fatal(v)
+	}
+	// br_table over three nested blocks.
+	code := []byte{0x02, 0x40, 0x02, 0x40, 0x02, 0x40, 0x20, 0, 0x0e, 2, 0, 1, 2,
+		0x0b, 0x41, 1, 0x0f, 0x0b, 0x41, 2, 0x0f, 0x0b, 0x41, 3, 0x0b}
+	b = single(one32, one32, code, nil, nil)
+	for in, want := range map[int32]int32{0: 1, 1: 2, 2: 3, 99: 3} {
+		if v := invoke(t, b, Int32(in)); v[0] != Int32(want) {
+			t.Fatalf("br_table %d: %v", in, v)
+		}
+	}
+	// Branching to the implicit function label returns the function result.
+	b = single(none, one32, []byte{0x41, 9, 0x0c, 0, 0x00, 0x0b}, nil, nil)
+	if v := invoke(t, b); v[0] != Int32(9) {
+		t.Fatal(v)
+	}
+}
+
+func TestStructuredControlRejects(t *testing.T) {
+	cases := map[string][]byte{
+		"branch depth":         single(none, none, []byte{0x0c, 1, 0x0b}, nil, nil),
+		"if result no else":    single(none, one32, []byte{0x41, 1, 0x04, 0x7f, 0x41, 2, 0x0b, 0x0b}, nil, nil),
+		"else without if":      single(none, none, []byte{0x05, 0x0b}, nil, nil),
+		"block result missing": single(none, one32, []byte{0x02, 0x7f, 0x0b, 0x0b}, nil, nil),
+		"extra at end":         single(none, none, []byte{0x02, 0x40, 0x41, 1, 0x0b, 0x0b}, nil, nil),
+		"bad block type":       single(none, none, []byte{0x02, 0x00, 0x0b, 0x0b}, nil, nil),
+	}
+	for name, bin := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, e := Decode(bin); e == nil {
+				t.Fatal("invalid structured control accepted")
+			}
+		})
 	}
 }

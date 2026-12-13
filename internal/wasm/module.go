@@ -53,9 +53,14 @@ func (v Value) String() string {
 
 type signature struct{ params, results []Type }
 type instruction struct {
-	op   byte
-	x, y uint32
-	bits uint64
+	op      byte
+	x, y    uint32
+	bits    uint64
+	targets []uint32
+	jump    uint32
+	end     uint32
+	params  []Type
+	results []Type
 }
 type function struct {
 	typeIndex uint32

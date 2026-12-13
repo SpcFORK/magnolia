@@ -8,7 +8,7 @@ modules. There are no new Go dependencies.
 This is a deliberately restricted **experimental integer profile**, not full
 WebAssembly 1.0 support, a production security sandbox, or a replacement for
 all of WABT. In particular, it cannot yet execute Magnolia's generated Oak Wasm
-VM: that runtime needs unsupported structured control, imports and other
+VM: that runtime needs unsupported imports, globals, tables, floats and other
 instructions. Unsupported features fail at module validation, before execution.
 
 ## Use
@@ -57,6 +57,11 @@ A valid Wasm module outside it is rejected as unsupported or over-limit.
 - `unreachable`, `nop`, `return`, `drop`, untyped integer `select`, local
   get/set/tee and integer constants. Stack validation includes polymorphic
   unreachable code and validates every function, not only the selected export.
+- Structured control: nested `block`/`loop`/`if`/`else` with typed block
+  parameters (empty or single `i32`/`i64` result), `br`, `br_if` and `br_table`
+  with label-type agreement, `if` without `else` only when input and output
+  types match, function-level labels, correct stack preservation across
+  branches and loop restarts.
 - All MVP integer comparisons, bit counts, arithmetic, signed/unsigned
   division/remainder, bitwise operators, shifts and rotations. `i32.wrap_i64`
   and signed/unsigned `i64.extend_i32`. Wrapping, signed overflow traps,
@@ -70,10 +75,10 @@ A valid Wasm module outside it is rejected as unsupported or over-limit.
   on profile/declared-limit failure, preserves old bytes and zeroes new bytes.
 - Empty import sections are accepted; any actual import is rejected.
 
-**Not implemented:** WAT parsing/assembly; blocks, loops, if/else, branches or
-branch tables; tables/indirect calls; globals; start functions; element
-segments; floating point; host imports; WASI; reference types; bulk memory;
-SIMD; threads; memory64; exception handling; multi-value or components/WIT.
+**Not implemented:** WAT parsing/assembly; tables/indirect calls; globals;
+start functions; element segments; floating point; host imports; WASI;
+reference types; bulk memory; SIMD; threads; memory64; exception handling;
+multi-value or components/WIT.
 Table/global/start/element sections are rejected even if a particular empty
 section could otherwise be harmless. Newer section IDs are rejected.
 
@@ -115,11 +120,13 @@ go test ./...
 
 Recorded implementation-turn evidence:
 
-- **2,933 independent Node v22.22.3 differential cases passed**: numeric edge
-  cases across every admitted numeric opcode plus selected memory/data/growth
-  and trap cases. Fixtures are binary-encoded directly; no WABT is used.
-- Final decoder fuzz run: **690,039 executions**, two workers, 15 seconds, PASS
-  (129 previously discovered corpus inputs replayed first).
+- **2,937 independent Node v22.22.3 differential cases passed**: numeric edge
+  cases across every admitted numeric opcode plus selected memory/data/growth,
+  trap and structured-control cases (blocks, loops, if/else, br_table),
+  compared against the independent runtime. Fixtures are binary-encoded
+  directly; no WABT is used.
+- Final decoder fuzz run: **811,725 executions**, two workers, 15 seconds, PASS
+  over a 186-entry corpus that now includes structured-control shapes.
   Accepted fuzz inputs are also invoked with a small fuel budget where bounded
   initial memory permits. This is finite testing, not exhaustive validation.
 - Positive tests: direct calls, recursion limits/fuel, argument typing, integer
@@ -142,15 +149,13 @@ Oak-to-Wasm execution claim or full-WABT replacement claim in this milestone.
 
 ## Next milestones toward replacing external tooling
 
-1. Structured control validation/execution: nested block/loop/if labels,
-   branching, `br_table`, result-stack discipline and adversarial tests.
-2. Globals, tables, indirect calls, floats and an explicit host-import registry;
+1. Globals, tables, indirect calls, floats and an explicit host-import registry;
    run and compare Magnolia's generated VM with deterministic I/O oracles.
-3. Native WAT frontend or direct binary emission from Magnolia's Wasm backend.
+2. Native WAT frontend or direct binary emission from Magnolia's Wasm backend.
    This is what removes the separate `wat2wasm` assembly dependency; a binary
    execution engine alone does not do so.
-4. Pin and run the applicable official spec-test corpus alongside an independent
+3. Pin and run the applicable official spec-test corpus alongside an independent
    runtime; publish supported-profile counts, rejections and failures separately.
-5. Add Wasm-specific decode/validate/instantiate/execute/allocation benchmarks
+4. Add Wasm-specific decode/validate/instantiate/execute/allocation benchmarks
    to the entity-cost lab before making optimization or competitiveness claims.
    WASI and newer proposals need separate compatibility/security profiles.

@@ -108,13 +108,28 @@ func (m *Module) decodeFunction(index int, body []byte, total *int) error {
 			f.locals = append(f.locals, Type(t))
 		}
 	}
+	type ctrl struct {
+		op       byte
+		start    []Type
+		end      []Type
+		height   int
+		unreach  bool
+		elseSeen bool
+		code     int
+		elseCode int
+	}
 	stack := []Type{}
-	unreachable := false
+	frames := []ctrl{{op: 0, start: none, end: sig.results, height: 0, code: -1, elseCode: -1}}
+	frame := func() *ctrl { return &frames[len(frames)-1] }
 	pop := func(want Type) (Type, error) {
-		if len(stack) == 0 {
-			if unreachable {
+		fr := frame()
+		if len(stack) == fr.height {
+			if fr.unreach {
 				return want, nil
 			}
+			return 0, fmt.Errorf("operand stack underflow")
+		}
+		if len(stack) < fr.height {
 			return 0, fmt.Errorf("operand stack underflow")
 		}
 		got := stack[len(stack)-1]
@@ -124,14 +139,75 @@ func (m *Module) decodeFunction(index int, body []byte, total *int) error {
 		}
 		return got, nil
 	}
-	apply := func(in, out []Type) error {
-		for i := len(in) - 1; i >= 0; i-- {
-			if _, e := pop(in[i]); e != nil {
-				return e
+	popTypes := func(types []Type) ([]Type, error) {
+		out := make([]Type, len(types))
+		for i := len(types) - 1; i >= 0; i-- {
+			t, e := pop(types[i])
+			if e != nil {
+				return nil, e
 			}
+			if t == 0 {
+				t = types[i]
+			}
+			out[i] = t
+		}
+		return out, nil
+	}
+	apply := func(in, out []Type) error {
+		if _, e := popTypes(in); e != nil {
+			return e
 		}
 		stack = append(stack, out...)
 		return nil
+	}
+	setUnreachable := func() {
+		fr := frame()
+		fr.unreach = true
+		stack = stack[:fr.height]
+	}
+	pushFrame := func(op byte, params, results []Type, code int) error {
+		if _, e := popTypes(params); e != nil {
+			return e
+		}
+		frames = append(frames, ctrl{op: op, start: params, end: results, height: len(stack), code: code, elseCode: -1})
+		stack = append(stack, params...)
+		return nil
+	}
+	labelTypes := func(depth uint32) ([]Type, error) {
+		if uint64(depth) >= uint64(len(frames)) {
+			return nil, fmt.Errorf("branch depth out of range")
+		}
+		fr := frames[len(frames)-1-int(depth)]
+		if fr.op == 0x03 {
+			return fr.start, nil
+		}
+		return fr.end, nil
+	}
+	sameTypes := func(a, b []Type) bool {
+		if len(a) != len(b) {
+			return false
+		}
+		for i := range a {
+			if a[i] != b[i] {
+				return false
+			}
+		}
+		return true
+	}
+	blockType := func() ([]Type, []Type, error) {
+		v, e := r.signed(33)
+		if e != nil {
+			return nil, nil, e
+		}
+		switch int64(v) {
+		case -64:
+			return none, none, nil
+		case -1:
+			return none, one32, nil
+		case -2:
+			return none, one64, nil
+		}
+		return nil, nil, fmt.Errorf("unsupported block type")
 	}
 	for r.pos < len(r.data) {
 		op, e := r.byte()
@@ -144,29 +220,158 @@ func (m *Module) decodeFunction(index int, body []byte, total *int) error {
 		}
 		ins := instruction{op: op}
 		if op == 0x0b {
-			if e := apply(sig.results, none); e != nil {
+			if len(frames) == 1 {
+				if e := apply(sig.results, none); e != nil {
+					return e
+				}
+				if len(stack) != 0 {
+					return fmt.Errorf("extra operands at function end")
+				}
+				if r.pos != len(r.data) {
+					return fmt.Errorf("bytes after function end")
+				}
+				f.code = append(f.code, ins)
+				return nil
+			}
+			fr := frame()
+			if fr.op == 0x04 && !fr.elseSeen && !sameTypes(fr.start, fr.end) {
+				return fmt.Errorf("if without else must have matching input and output types")
+			}
+			if _, e := popTypes(fr.end); e != nil {
 				return e
 			}
-			if len(stack) != 0 {
-				return fmt.Errorf("extra operands at function end")
+			if len(stack) != fr.height {
+				return fmt.Errorf("extra operands at block end")
 			}
-			if r.pos != len(r.data) {
-				return fmt.Errorf("bytes after function end")
+			endIndex := len(f.code)
+			if fr.code >= 0 {
+				f.code[fr.code].end = uint32(endIndex)
 			}
+			if fr.elseCode >= 0 {
+				f.code[fr.elseCode].end = uint32(endIndex)
+			}
+			frames = frames[:len(frames)-1]
+			stack = append(stack, fr.end...)
 			f.code = append(f.code, ins)
-			return nil
+			continue
 		}
 		switch op {
 		case 0x00:
-			unreachable = true
-			stack = stack[:0]
+			setUnreachable()
 		case 0x01:
+		case 0x02, 0x03:
+			params, results, e := blockType()
+			if e != nil {
+				return e
+			}
+			ins.params, ins.results = params, results
+			if e := pushFrame(op, params, results, len(f.code)); e != nil {
+				return e
+			}
+		case 0x04:
+			params, results, e := blockType()
+			if e != nil {
+				return e
+			}
+			if _, e := pop(I32); e != nil {
+				return e
+			}
+			ins.params, ins.results = params, results
+			if e := pushFrame(op, params, results, len(f.code)); e != nil {
+				return e
+			}
+		case 0x05:
+			fr := frame()
+			if fr.op != 0x04 || fr.elseSeen {
+				return fmt.Errorf("else without matching if")
+			}
+			if _, e := popTypes(fr.end); e != nil {
+				return e
+			}
+			if len(stack) != fr.height {
+				return fmt.Errorf("extra operands at else")
+			}
+			fr.elseSeen = true
+			fr.unreach = false
+			stack = stack[:fr.height]
+			stack = append(stack, fr.start...)
+			if fr.code >= 0 {
+				f.code[fr.code].jump = uint32(len(f.code))
+			}
+			fr.elseCode = len(f.code)
+		case 0x0c:
+			ins.x, e = r.u32()
+			if e != nil {
+				return e
+			}
+			types, e := labelTypes(ins.x)
+			if e != nil {
+				return e
+			}
+			if _, e := popTypes(types); e != nil {
+				return e
+			}
+			setUnreachable()
+		case 0x0d:
+			ins.x, e = r.u32()
+			if e != nil {
+				return e
+			}
+			if _, e := pop(I32); e != nil {
+				return e
+			}
+			types, e := labelTypes(ins.x)
+			if e != nil {
+				return e
+			}
+			popped, e := popTypes(types)
+			if e != nil {
+				return e
+			}
+			stack = append(stack, popped...)
+		case 0x0e:
+			n, e := r.count(maxItems)
+			if e != nil {
+				return e
+			}
+			ins.targets = make([]uint32, 0, n+1)
+			for i := uint32(0); i < n; i++ {
+				d, e := r.u32()
+				if e != nil {
+					return e
+				}
+				ins.targets = append(ins.targets, d)
+			}
+			def, e := r.u32()
+			if e != nil {
+				return e
+			}
+			ins.targets = append(ins.targets, def)
+			if _, e := pop(I32); e != nil {
+				return e
+			}
+			types, e := labelTypes(ins.targets[0])
+			if e != nil {
+				return e
+			}
+			for _, d := range ins.targets[1:] {
+				other, e := labelTypes(d)
+				if e != nil {
+					return e
+				}
+				if !sameTypes(types, other) {
+					return fmt.Errorf("br_table targets have mismatched label types")
+				}
+			}
+			if _, e := popTypes(types); e != nil {
+				return e
+			}
+			setUnreachable()
 		case 0x0f:
 			if e = apply(sig.results, none); e != nil {
 				return e
 			}
-			unreachable = true
-			stack = stack[:0]
+			setUnreachable()
 		case 0x10:
 			ins.x, e = r.u32()
 			if e != nil {

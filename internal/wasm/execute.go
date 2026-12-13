@@ -78,7 +78,34 @@ func (i *Instance) execute(index uint32, args []uint64, fuel *uint64, depth int)
 		}
 		return []uint64{stack[len(stack)-1]}
 	}
-	for _, ins := range f.code {
+	type execCtrl struct {
+		op          byte
+		start       int
+		end         int
+		stackHeight int
+		labelArity  int
+	}
+	controls := []execCtrl{{op: 0, start: 0, end: len(f.code) - 1, stackHeight: 0, labelArity: len(sig.results)}}
+	branch := func(depth uint32) (int, []uint64, bool) {
+		targetIndex := len(controls) - 1 - int(depth)
+		target := controls[targetIndex]
+		var preserved []uint64
+		if target.labelArity > 0 {
+			preserved = append([]uint64(nil), stack[len(stack)-target.labelArity:]...)
+		}
+		stack = append(stack[:target.stackHeight], preserved...)
+		if target.op == 0 {
+			return 0, result(), true
+		}
+		if target.op == 0x03 {
+			controls = controls[:targetIndex+1]
+			return target.start - 1, nil, false
+		}
+		controls = controls[:targetIndex]
+		return target.end, nil, false
+	}
+	for pc := 0; pc < len(f.code); pc++ {
+		ins := f.code[pc]
 		if *fuel == 0 {
 			return nil, fmt.Errorf("instruction budget exhausted")
 		}
@@ -87,7 +114,54 @@ func (i *Instance) execute(index uint32, args []uint64, fuel *uint64, depth int)
 		case 0x00:
 			return nil, fmt.Errorf("unreachable")
 		case 0x01:
-		case 0x0b, 0x0f:
+		case 0x02, 0x03:
+			controls = append(controls, execCtrl{op: ins.op, start: pc + 1, end: int(ins.end), stackHeight: len(stack), labelArity: len(ins.results)})
+		case 0x04:
+			cond := pop()
+			if uint32(cond) != 0 {
+				controls = append(controls, execCtrl{op: ins.op, start: pc + 1, end: int(ins.end), stackHeight: len(stack), labelArity: len(ins.results)})
+			} else if ins.jump != 0 {
+				controls = append(controls, execCtrl{op: ins.op, start: pc + 1, end: int(ins.end), stackHeight: len(stack), labelArity: len(ins.results)})
+				pc = int(ins.jump)
+			} else {
+				pc = int(ins.end)
+			}
+		case 0x05:
+			top := controls[len(controls)-1]
+			controls = controls[:len(controls)-1]
+			pc = top.end
+		case 0x0b:
+			if len(controls) == 1 {
+				return result(), nil
+			}
+			controls = controls[:len(controls)-1]
+		case 0x0c:
+			next, out, done := branch(ins.x)
+			if done {
+				return out, nil
+			}
+			pc = next
+		case 0x0d:
+			cond := pop()
+			if uint32(cond) != 0 {
+				next, out, done := branch(ins.x)
+				if done {
+					return out, nil
+				}
+				pc = next
+			}
+		case 0x0e:
+			idx := uint32(pop())
+			depth := ins.targets[len(ins.targets)-1]
+			if uint64(idx) < uint64(len(ins.targets)-1) {
+				depth = ins.targets[idx]
+			}
+			next, out, done := branch(depth)
+			if done {
+				return out, nil
+			}
+			pc = next
+		case 0x0f:
 			return result(), nil
 		case 0x10:
 			target := m.types[m.functions[ins.x].typeIndex]
