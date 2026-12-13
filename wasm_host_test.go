@@ -196,3 +196,31 @@ func TestWasmHostFuel(t *testing.T) {
 		t.Fatalf("expected fuel exhaustion, got %s", res)
 	}
 }
+
+func TestWasmHostFloatArgs(t *testing.T) {
+	c := NewContext(".")
+	c.LoadBuiltins()
+
+	// (func (param f32 f32) (result f64) promote both, add)
+	add := minimalWasm(
+		[]byte{1, 0x60, 2, 0x7d, 0x7d, 1, 0x7c},
+		[]byte{1, 0},
+		[]byte{1, 3, 'a', 'd', 'd', 0, 0},
+		[]byte{1, 9, 0, 0x20, 0, 0xbb, 0x20, 1, 0xbb, 0xa0, 0x0b},
+	)
+	mod := callHost(t, &c, "___wasm_compile", MakeString(add))
+	results := callHost(t, &c, "___wasm_call", mod, MakeString("add"), MakeList(FloatValue(1.5), FloatValue(2.5)))
+	list, ok := results.(*ListValue)
+	if !ok || len(*list) != 1 {
+		t.Fatalf("expected one result, got %s", results)
+	}
+	if f, ok := (*list)[0].(FloatValue); !ok || f != 4.0 {
+		t.Fatalf("expected 4.0, got %s", results)
+	}
+
+	// Integer args for a float param must be rejected.
+	res := callHost(t, &c, "___wasm_call", mod, MakeString("add"), MakeList(IntValue(1), IntValue(2)))
+	if !strings.Contains(errText(t, res), "must be a float") {
+		t.Fatalf("expected float arg error, got %s", res)
+	}
+}
