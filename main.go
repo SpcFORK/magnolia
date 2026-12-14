@@ -14,6 +14,15 @@ func main() {
 		return
 	}
 
+	// --no-hints (anywhere in argv): skip the pre-run hints pass.
+	for i := 1; i < len(os.Args); i++ {
+		if os.Args[i] == "--no-hints" {
+			runHintsEnabled = false
+			os.Args = append(os.Args[:i], os.Args[i+1:]...)
+			break
+		}
+	}
+
 	if len(os.Args) > 1 {
 		arg := os.Args[1]
 		argsLen := len(os.Args)

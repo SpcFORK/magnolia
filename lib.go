@@ -214,6 +214,9 @@ var libstate string
 //go:embed lib/wat.oak
 var libwat string
 
+//go:embed lib/hints.oak
+var libhints string
+
 //go:embed lib/pack-utils.oak
 var libpackutils string
 
@@ -874,6 +877,7 @@ var stdlibs = map[string]string{
 	"smtp":                            libsmtp,
 	"state":                           libstate,
 	"wat":                             libwat,
+	"hints":                           libhints,
 	"pop":                             libpop,
 	"imap":                            libimap,
 	"test":                            libtest,
@@ -1154,6 +1158,7 @@ var stdlibAutoLoadOrder = []string{
 	"thread",
 	"state",
 	"wat",
+	"hints",
 	"debug",
 	"cli",
 	"md",

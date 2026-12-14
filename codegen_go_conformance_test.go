@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"math/rand"
@@ -23,11 +24,17 @@ func TestGoCodegenConformance(t *testing.T) {
 	dir := t.TempDir()
 	run := func(t *testing.T, cmd string, args ...string) string {
 		t.Helper()
-		out, err := exec.CommandContext(ctx, cmd, args...).CombinedOutput()
+		c := exec.CommandContext(ctx, cmd, args...)
+		var stdout, stderr bytes.Buffer
+		c.Stdout = &stdout
+		c.Stderr = &stderr
+		err := c.Run()
 		if err != nil {
-			t.Fatalf("%s %v: %v\n%s", cmd, args, err, out)
+			t.Fatalf("%s %v: %v\nstdout:\n%s\nstderr:\n%s", cmd, args, err, stdout.String(), stderr.String())
 		}
-		return string(out)
+		// Diagnostics (the pre-run hints pass) go to stderr; assertions
+		// compare program stdout only.
+		return stdout.String()
 	}
 	bin := filepath.Join(dir, "magnolia")
 	run(t, goCmd, "build", "-o", bin, ".")

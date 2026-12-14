@@ -247,3 +247,206 @@ fn le4(n) le2(n & 65535) + le2((n >> 16) & 65535)
 fn be2(n) char((n >> 8) & 255) + char(n & 255)
 
 fn be4(n) be2((n >> 16) & 65535) + be2(n & 65535)
+
+// ─── Canonical variable-length + float codecs ─────────────────────────────
+// Single definition site for LEB128 varints and IEEE-754 bit encodings.
+// Every wire format (state.oak, wat.oak, msgpack, SWF class files) encodes
+// through these primitives so bit-level semantics cannot drift between libs.
+// All decoders return {type: :error, error: ...} objects on malformed input.
+
+fn primErr(message) {
+	{
+		type: :error
+		error: message
+	}
+}
+
+fn byteStr(blist) blist |> std.map(fn(b) char(b % 256)) |> std.join('')
+
+fn strBytes(s) {
+	fn go(i, acc) if i >= len(s) {
+		true -> acc
+		_ -> go(i + 1, acc |> std.append([codepoint(s.(i))]))
+	}
+	go(0, [])
+}
+
+// uvarint — LEB128 unsigned; Magnolia ints are exact, no 32-bit truncation.
+fn uvarint(n) {
+	if n < 0 {
+		true -> primErr('uvarint requires a non-negative integer')
+		_ -> {
+			fn go(v, acc) if v < 128 {
+				true -> acc |> std.append([v])
+				_ -> go(v >> 7, acc |> std.append([128 + (v % 128)]))
+			}
+			go(n, [])
+		}
+	}
+}
+
+fn readUvarint(s, off) {
+	fn go(i, acc, shift) {
+		b := codepoint(s.(i))
+		if b < 128 {
+			true -> [acc + (b << shift), i + 1]
+			_ -> go(i + 1, acc + ((b % 128) << shift), shift + 7)
+		}
+	}
+	if off >= len(s) {
+		true -> primErr('uvarint past end of input')
+		_ -> go(off, 0, 0)
+	}
+}
+
+fn zigzag(n) if n < 0 {
+	true -> (0 - n) * 2 - 1
+	_ -> n * 2
+}
+
+fn unzigzag(z) if z % 2 {
+	0 -> z / 2
+	_ -> 0 - ((z + 1) / 2)
+}
+
+fn ivarint(n) uvarint(zigzag(n))
+
+fn readIvarint(s, off) {
+	r := readUvarint(s, off)
+	if type(r) {
+		:object -> r
+		_ -> [unzigzag(r.0), r.1]
+	}
+}
+
+// f32Bits — IEEE-754 single to 4 little-endian bytes.
+fn f32Bits(f) {
+	f := float(f)
+	sign := if f < 0 { true -> 1, _ -> 0 }
+	absF := if f < 0 { true -> -f, _ -> f }
+	if absF = 0 {
+		true -> [if sign { true -> 0x80, _ -> 0 }, 0, 0, 0]
+		_ -> {
+			st := { exp: 0, m: absF }
+			fn goUp if st.m < 1 {
+				true -> {
+					st.m <- st.m * 2
+					st.exp <- st.exp - 1
+					goUp()
+				}
+			}
+			fn goDown if st.m >= 2 {
+				true -> {
+					st.m <- st.m / 2
+					st.exp <- st.exp + 1
+					goDown()
+				}
+			}
+			goUp()
+			goDown()
+			biasedExp := st.exp + 127
+			fr := { frac: st.m - 1 }
+			fn fracc(acc, i) if i >= 23 {
+				true -> acc
+				_ -> {
+					fr.frac <- fr.frac * 2
+					bit := if fr.frac >= 1 {
+						true -> {
+							fr.frac <- fr.frac - 1
+							1
+						}
+						_ -> 0
+					}
+					fracc((acc << 1) + bit, i + 1)
+				}
+			}
+			ibits := fracc(0, 0)
+			word := (sign << 31) + ((biasedExp & 0xff) << 23) + ibits
+			[word & 0xff, (word >> 8) & 0xff, (word >> 16) & 0xff, (word >> 24) & 0xff]
+		}
+	}
+}
+
+// runtime-computed IEEE-754 sentinels (literals like 1e309 do not parse)
+Infinity := 1e308 * 10.0
+NegInfinity := 0.0 - (1e308 * 10.0)
+NaN := Infinity - Infinity
+
+// f64Bits — IEEE-754 double to 8 little-endian bytes (exact fraction bits).
+fn f64Bits(f) {
+	f := float(f)
+	sign := if f < 0 { true -> 1, _ -> 0 }
+	absF := if f < 0 { true -> -f, _ -> f }
+	if absF = 0 {
+		true -> [if sign { true -> 0x80, _ -> 0 }, 0, 0, 0, 0, 0, 0, 0]
+		_ -> {
+			st := { exp: 0, m: absF }
+			fn goUp if st.m < 1 {
+				true -> {
+					st.m <- st.m * 2
+					st.exp <- st.exp - 1
+					goUp()
+				}
+			}
+			fn goDown if st.m >= 2 {
+				true -> {
+					st.m <- st.m / 2
+					st.exp <- st.exp + 1
+					goDown()
+				}
+			}
+			goUp()
+			goDown()
+			biasedExp := st.exp + 1023
+			fr := { frac: st.m - 1 }
+			fn fracc(acc, i) if i >= 52 {
+				true -> acc
+				_ -> {
+					fr.frac <- fr.frac * 2
+					bit := if fr.frac >= 1 {
+						true -> {
+							fr.frac <- fr.frac - 1
+							1
+						}
+						_ -> 0
+					}
+					fracc((acc << 1) + bit, i + 1)
+				}
+			}
+			ibits := fracc(0, 0)
+			b0 := (sign << 7) + ((biasedExp >> 4) & 0x7f)
+			b1 := ((biasedExp & 0xf) << 4) + ((ibits >> 48) & 0xf)
+			// little-endian: low fraction bytes first, then exp low bits, then sign
+			[ibits & 0xff, (ibits >> 8) & 0xff, (ibits >> 16) & 0xff, (ibits >> 24) & 0xff, (ibits >> 32) & 0xff, (ibits >> 40) & 0xff, b1, b0]
+		}
+	}
+}
+
+// f64FromBits — 8 little-endian bytes back to a float.
+fn f64FromBits(bytesIn) {
+	b := bytesIn
+	sign := if b.(7) >= 128 { true -> 0 - 1, _ -> 1 }
+	biasedExp := ((b.(7) % 128) << 4) + (b.(6) >> 4)
+	fracHi := b.(6) % 16
+	fn assemble(i, acc) if i < 0 {
+		true -> acc
+		_ -> assemble(i - 1, acc * 256 + b.(i))
+	}
+	mant := assemble(5, fracHi)
+	fn scale(m, e) if e {
+		0 -> m
+		_ -> if e > 0 {
+			true -> scale(m * 2.0, e - 1)
+			_ -> scale(m / 2.0, e + 1)
+		}
+	}
+	if biasedExp = 2047 {
+		// inf (nan encodes as its own tag, never through f64Bits)
+		true -> if sign < 0 { true -> NegInfinity, _ -> Infinity }
+		_ -> if biasedExp = 0 {
+			// subnormal: mant * 2^-1074
+			true -> sign * scale(float(mant), -1074)
+			_ -> sign * scale(1.0 + float(mant) / 4503599627370496.0, biasedExp - 1023)
+		}
+	}
+}

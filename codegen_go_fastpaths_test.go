@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"os/exec"
@@ -24,11 +25,16 @@ func TestGoCodegenFastPaths(t *testing.T) {
 		t.Helper()
 		c := exec.CommandContext(ctx, cmd, args...)
 		c.Dir = cwd
-		out, err := c.CombinedOutput()
+		var stdout, stderr bytes.Buffer
+		c.Stdout = &stdout
+		c.Stderr = &stderr
+		err := c.Run()
 		if err != nil {
-			t.Fatalf("%s %v: %v\n%s", cmd, args, err, out)
+			t.Fatalf("%s %v: %v\nstdout:\n%s\nstderr:\n%s", cmd, args, err, stdout.String(), stderr.String())
 		}
-		return string(out)
+		// Diagnostics (the pre-run hints pass) go to stderr; assertions
+		// compare program stdout only.
+		return stdout.String()
 	}
 	write := func(name, text string) {
 		t.Helper()
