@@ -23,19 +23,21 @@
 
 {
 	map: map
-	each: each
 	len: len
 	reduce: reduce
+	sorted: sorted
+	append: append
+	slice: slice
 } := import('std')
 
 fn uvarint(n) {
 	// LEB128 unsigned; Magnolia ints are exact, no 32-bit truncation.
 	if n < 0 {
-		true -> watErr('uvarint requires a non-negative integer')
+		true -> stateErr('uvarint requires a non-negative integer')
 		_ -> {
 			fn go(v, acc) if v < 128 {
 				true -> acc |> append([v])
-				_ -> go(v >> 7, acc |> append([128 | (v % 128)]))
+				_ -> go(v >> 7, acc |> append([128 + (v % 128)]))
 			}
 			go(n, [])
 		}
@@ -46,8 +48,8 @@ fn readUvarint(s, off) {
 	fn go(i, acc, shift) {
 		b := codepoint(s.(i))
 		if b < 128 {
-			true -> [acc | (b << shift), i + 1]
-			_ -> go(i + 1, acc | ((b % 128) << shift), shift + 7)
+			true -> [acc + (b << shift), i + 1]
+			_ -> go(i + 1, acc + ((b % 128) << shift), shift + 7)
 		}
 	}
 	if off >= len(s) {
@@ -62,8 +64,8 @@ fn zigzag(n) if n < 0 {
 }
 
 fn unzigzag(z) if z % 2 {
-	0 -> (0 - z) / 2
-	_ -> (z - 1) / 2
+	0 -> z / 2
+	_ -> 0 - ((z + 1) / 2)
 }
 
 fn ivarint(n) uvarint(zigzag(n))
@@ -76,8 +78,8 @@ fn readIvarint(s, off) {
 	}
 }
 
-// _f64Bits — IEEE-754 double to 8 little-endian bytes (exact fraction bits).
-fn _f64Bits(f) {
+// f64Bits — IEEE-754 double to 8 little-endian bytes (exact fraction bits).
+fn f64Bits(f) {
 	f := float(f)
 	sign := if f < 0 { true -> 1, _ -> 0 }
 	absF := if f < 0 { true -> -f, _ -> f }
@@ -86,10 +88,18 @@ fn _f64Bits(f) {
 		_ -> {
 			st := { exp: 0, m: absF }
 			fn goUp if st.m < 1 {
-				true -> { st.m <- st.m * 2, st.exp <- st.exp - 1, goUp() }
+				true -> {
+					st.m <- st.m * 2
+					st.exp <- st.exp - 1
+					goUp()
+				}
 			}
 			fn goDown if st.m >= 2 {
-				true -> { st.m <- st.m / 2, st.exp <- st.exp + 1, goDown() }
+				true -> {
+					st.m <- st.m / 2
+					st.exp <- st.exp + 1
+					goDown()
+				}
 			}
 			goUp()
 			goDown()
@@ -106,22 +116,22 @@ fn _f64Bits(f) {
 						}
 						_ -> 0
 					}
-					fracc((acc << 1) | bit, i + 1)
+					fracc((acc << 1) + bit, i + 1)
 				}
 			}
 			ibits := fracc(0, 0)
-			b0 := (sign << 7) | ((biasedExp >> 4) & 0x7f)
-			b1 := ((biasedExp & 0xf) << 4) | ((ibits >> 48) & 0xf)
+			b0 := (sign << 7) + ((biasedExp >> 4) & 0x7f)
+			b1 := ((biasedExp & 0xf) << 4) + ((ibits >> 48) & 0xf)
 			[ibits & 0xff, (ibits >> 8) & 0xff, (ibits >> 16) & 0xff, (ibits >> 24) & 0xff, (ibits >> 32) & 0xff, (ibits >> 40) & 0xff, b1, b0]
 		}
 	}
 }
 
-// _f64FromBits — 8 little-endian bytes back to a float.
-fn _f64FromBits(bytes) {
+// f64FromBits — 8 little-endian bytes back to a float.
+fn f64FromBits(bytes) {
 	b := bytes
 	sign := if b.(7) >= 128 { true -> 0 - 1, _ -> 1 }
-	biasedExp := ((b.(7) % 128) << 4) | (b.(6) >> 4)
+	biasedExp := ((b.(7) % 128) << 4) + (b.(6) >> 4)
 	fracHi := b.(6) % 16
 	fn assemble(i, acc) if i < 0 {
 		true -> acc
@@ -152,11 +162,10 @@ stateErr := fn(msg) { error: msg, type: :error }
 Infinity := 1e308 * 10.0
 NegInfinity := 0.0 - (1e308 * 10.0)
 NaN := Infinity - Infinity
-watErr := stateErr
 
-fn _byteStr(blist) blist |> map(fn(b) char(b % 256)) |> reduce('', fn(acc, c) acc << c)
+fn byteStr(blist) blist |> map(fn(b) char(b % 256)) |> reduce('', fn(acc, c) acc << c)
 
-fn _strBytes(s) {
+fn strBytes(s) {
 	fn go(i, acc) if i >= len(s) {
 		true -> acc
 		_ -> go(i + 1, acc |> append([codepoint(s.(i))]))
@@ -174,14 +183,17 @@ fn encode(v) {
 		:float -> {
 			if v != v {
 				true -> [8]
-				_ -> if v = Infinity | v = NegInfinity {
-					true -> [if v > 0 { true -> 9, _ -> 10 }]
-					_ -> [4] |> append(_f64Bits(v))
+				_ -> if v = Infinity {
+					true -> [9]
+					_ -> if v = NegInfinity {
+						true -> [10]
+						_ -> [4] |> append(f64Bits(v))
+					}
 				}
 			}
 		}
 		:string -> {
-			bs := _strBytes(v)
+			bs := strBytes(v)
 			[5] |> append(uvarint(len(bs))) |> append(bs)
 		}
 		:list -> {
@@ -189,13 +201,13 @@ fn encode(v) {
 			encAll(v, head)
 		}
 		:object -> {
-			keys := keys(v) |> sort()
+			keys := keys(v) |> sorted()
 			head := [7] |> append(uvarint(len(keys)))
 			fn goK(i, acc) if i >= len(keys) {
 				true -> acc
 				_ -> {
 					k := keys.(i)
-					encAll([k, v.(k)], acc)
+					goK(i + 1, encAll([k, v.(k)], acc))
 				}
 			}
 			goK(0, head)
@@ -203,6 +215,9 @@ fn encode(v) {
 		_ -> stateErr('encode: unsupported value type ' + string(t))
 	}
 }
+
+// encodeStr — encode to a binary string (what sockets and files want).
+fn encodeStr(v) byteStr(encode(v))
 
 fn encAll(xs, acc) if len(xs) {
 	0 -> acc
@@ -218,6 +233,7 @@ fn encAll(xs, acc) if len(xs) {
 // decode — wire bytes back to a value; returns an error object on malformed
 // input rather than trapping.
 fn decode(s) {
+	s <- if type(s) = :list { true -> byteStr(s), _ -> s }
 	r := decodeAt(s, 0)
 	if type(r) {
 		:object -> r
@@ -252,7 +268,7 @@ fn decodeAt(s, off) if off >= len(s) {
 							_ -> goB(i + 1, acc |> append([codepoint(s.(off + 1 + i))]))
 						}
 						bytes := goB(0, [])
-						[_f64FromBits(bytes), off + 9]
+						[f64FromBits(bytes), off + 9]
 					}
 				}
 			}
@@ -265,7 +281,7 @@ fn decodeAt(s, off) if off >= len(s) {
 						start := rl.1
 						if start + n > len(s) {
 							true -> stateErr('decode: truncated string')
-							_ -> [[s |> slice(start, start + n), start + n]]
+							_ -> [s |> slice(start, start + n), start + n]
 						}
 					}
 				}
@@ -310,7 +326,10 @@ fn decodePairs(s, off, n, acc) if n {
 				rv := decodeAt(s, rk.1)
 				if type(rv) {
 					:object -> rv
-					_ -> decodePairs(s, rv.1, n - 1, acc << { (rk.0): rv.0 })
+					_ -> {
+						acc.(rk.0) <- rv.0
+						decodePairs(s, rv.1, n - 1, acc)
+					}
 				}
 			}
 		}
@@ -334,6 +353,7 @@ fn roundtripOk(v) {
 
 {
 	encode: encode
+	encodeStr: encodeStr
 	decode: decode
 	uvarint: uvarint
 	readUvarint: readUvarint
@@ -341,9 +361,9 @@ fn roundtripOk(v) {
 	unzigzag: unzigzag
 	ivarint: ivarint
 	readIvarint: readIvarint
-	f64Bits: _f64Bits
-	f64FromBits: _f64FromBits
-	strBytes: _strBytes
-	byteStr: _byteStr
+	f64Bits: f64Bits
+	f64FromBits: f64FromBits
+	strBytes: strBytes
+	byteStr: byteStr
 	roundtripOk: roundtripOk
 }
