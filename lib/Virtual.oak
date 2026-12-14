@@ -32,94 +32,11 @@ syntax := import('syntax')
 vbc := import('Virtual-Bytecode')
 
 // VirtualMachine holds the execution state for running Oak code
-cs VirtualMachine {
+fn VirtualMachine {
 	globalScope := {}
 	stdlibs := ___stdlibs()
 	callStack := []
 	macros := {}
-
-	// Scope chains: a scope is an object with an optional __parent key.
-	// Lookup walks the chain; non-local (<-) assignment writes through to the
-	// scope where the name is bound (upvalue semantics); local (:=) assignment
-	// always shadows in the current scope. Closures capture their defining
-	// scope by reference.
-	// memberKey resolves a property-access right-hand node to a key value:
-	// bare identifiers are static keys; anything else (including the
-	// block-wrapped computed form xs.(i)) is evaluated and kept raw so
-	// lists/strings can index by int and objects coerce to string.
-	fn memberKey(node, sc) if node.type {
-		:identifier -> node.val
-		_ -> evalExpr(node, sc)
-	}
-
-	fn scopeGet(sc, name) if sc.(name) != ? {
-		true -> sc.(name)
-		_ -> if sc.__parent != ? {
-			true -> scopeGet(sc.__parent, name)
-			_ -> ?
-		}
-	}
-
-	fn scopeSet(sc, name, val) if sc.(name) != ? {
-		true -> sc.(name) := val
-		_ -> if sc.__parent != ? {
-			true -> scopeSet(sc.__parent, name, val)
-			_ -> sc.(name) := val
-		}
-	}
-
-	// deep structural equality -- mirrors the Go host's Value.Eq used by
-	// ==/!= (Oak's own = via shallowEqual would compare containers by
-	// identity and report false for equal-valued distinct lists/objects)
-	fn deepEq(l, r) if type(l) {
-		:list -> {
-			if type(r) = :list {
-				true -> {
-					if len(l) = len(r) {
-						true -> {
-							fn eqAt(i) if i < len(l) {
-								true -> {
-									if deepEq(l.(i), r.(i)) {
-										true -> eqAt(i + 1)
-										_ -> false
-									}
-								}
-								_ -> true
-							}
-							eqAt(0)
-						}
-						_ -> false
-					}
-				}
-				_ -> false
-			}
-		}
-		:object -> {
-			if type(r) = :object {
-				true -> {
-					lk := builtinKeys(l)
-					rk := builtinKeys(r)
-					if len(lk) = len(rk) {
-						true -> {
-							fn eqKey(i) if i < len(lk) {
-								true -> {
-									if rk |> contains?(lk.(i)) & deepEq(l.(lk.(i)), r.(lk.(i))) {
-										true -> eqKey(i + 1)
-										_ -> false
-									}
-								}
-								_ -> true
-							}
-							eqKey(0)
-						}
-						_ -> false
-					}
-				}
-				_ -> false
-			}
-		}
-		_ -> l = r
-	}
 
 	fn evalBinaryOp(op, left, right) if op {
 		:plus -> if type(left) {
@@ -137,14 +54,12 @@ cs VirtualMachine {
 		:and -> left & right
 		:or -> left | right
 		:xor -> left ^ right
-		:pushArrow -> left << right
 		:greater -> left > right
 		:less -> left < right
-		:eq -> deepEq(left, right)
-		:deepEq -> deepEq(left, right)
+		:eq -> left = right
 		:geq -> left >= right
 		:leq -> left <= right
-		:neq -> !deepEq(left, right)
+		:neq -> left != right
 		_ -> ?
 	}
 
@@ -164,7 +79,7 @@ cs VirtualMachine {
 		:string -> node.val
 		:atom -> atom(node.val)
 		:bool -> node.val
-		:identifier -> scopeGet(sc, node.val)
+		:identifier -> sc.(node.val) |> default(?)
 		:list -> node.elems |> map(fn(el) evalExpr(el, sc))
 		:object -> {
 			result := {}
@@ -173,23 +88,16 @@ cs VirtualMachine {
 					true -> entry.key.val
 					_ -> evalExpr(entry.key, sc) |> string()
 				}
-				result.(key) := evalExpr(entry.val, sc)
+				result.(key) <- evalExpr(entry.val, sc)
 			})
 			result
 		}
 		:function -> {
-			clos := {
-				type: :function
-				params: node.args
-				restArg: node.restArg
-				body: node.body
-				closure: sc
-			}
-			if node.name {
-				?, '' -> ?
-				_ -> sc.(node.name) := clos
-			}
-			clos
+			type: :function
+			params: node.args
+			restArg: node.restArg
+			body: node.body
+			closure: clone(sc)
 		}
 		:fnCall -> if node.function.type = :identifier & node.function.val = 'import' {
 			true -> {
@@ -197,30 +105,10 @@ cs VirtualMachine {
 				name := arg0.val
 				source := stdlibs.(name)
 				if source = ? {
-					true -> {
-						std.error('Module not found: ' + name)
+					true -> std.error('Module not found: ' + name)
 					_ -> {
 						parsed := parseSource(source)
-						modScope := merge(clone(globalScope), {})
-						evalAst(parsed, modScope)
-						// Synthesize the module's exports object: every binding
-						// the module created at its top level (the bundler does
-						// the same when packing modules). For 'std', also expose
-						// the interpreter globals for packed-bundle parity.
-						exports := {}
-						modScope |> builtinKeys() |> each(fn(k) if k {
-							'__parent' -> ?
-							_ -> if modScope.(k) != ? {
-								true -> if globalScope.(k) != ? {
-									// global builtin: only re-export for 'std'
-									// (host parity: import('std') exposes globals)
-									true -> if name = 'std' -> exports.(k) := modScope.(k)
-									_ -> exports.(k) := modScope.(k)
-								}
-								_ -> exports.(k) := modScope.(k)
-							}
-						})
-						exports
+						evalAst(parsed, {})
 					}
 				}
 			}
@@ -229,9 +117,9 @@ cs VirtualMachine {
 				args := node.args |> map(fn(arg) evalExpr(arg, sc))
 				if type(callee) = :object & callee.type = :function {
 					true -> {
-						fnScope := { __parent: callee.closure }
+						fnScope := clone(callee.closure)
 						callee.params |> each(fn(param, i) {
-							fnScope.(param) := args.(i) |> default(?)
+							fnScope.(param) <- args.(i) |> default(?)
 						})
 						if callee.restArg {
 							? -> ?
@@ -261,26 +149,23 @@ cs VirtualMachine {
 		}
 		:propertyAccess -> {
 			obj := evalExpr(node.left, sc)
-			key := memberKey(node.right, sc)
-			if type(obj) = :list | type(obj) = :string {
-				true -> obj.(key)
-				_ -> obj.(string(key))
+			key := if node.right.type = :identifier {
+				true -> node.right.val
+				_ -> string(evalExpr(node.right, sc))
 			}
+			obj.(key)
 		}
 		:assignment -> {
 			val := evalExpr(node.right, sc)
 			if node.left.type {
-				:identifier -> if node.local? {
-					false -> scopeSet(sc, node.left.val, val)
-					_ -> sc.(node.left.val) := val
-				}
+				:identifier -> sc.(node.left.val) <- val
 				:propertyAccess -> {
 					obj := evalExpr(node.left.left, sc)
-					key := memberKey(node.left.right, sc)
-					if type(obj) = :list | type(obj) = :string {
-						true -> obj.(key) <- val
-						_ -> obj.(string(key)) <- val
+					key := if node.left.right.type = :identifier {
+						true -> node.left.right.val
+						_ -> string(evalExpr(node.left.right, sc))
 					}
+					obj.(key) <- val
 				}
 				_ -> val
 			}
@@ -303,11 +188,10 @@ cs VirtualMachine {
 			result
 		}
 		:block -> {
-			// Oak blocks do not introduce a scope; bindings inside a block
-			// belong to the enclosing function scope
+			blockScope := clone(sc)
 			result := ?
 			node.exprs |> each(fn(expr) {
-				result <- evalExpr(expr, sc)
+				result <- evalExpr(expr, blockScope)
 			})
 			result
 		}
@@ -406,8 +290,7 @@ cs VirtualMachine {
 		ast := syntax.parse(source)
 		if type(ast) {
 			:object -> if ast.type {
-				:error -> {
-					std.error(format('Parse error at {{0}}:{{1}}: {{2}}', ast.pos.(0), ast.pos.(1), ast.error))
+				:error -> std.error(format('Parse error at {{0}}:{{1}}: {{2}}', ast.pos.(0), ast.pos.(1), ast.error))
 				_ -> ast
 			}
 			_ -> ast
@@ -426,12 +309,12 @@ cs VirtualMachine {
 
 		// registers a builtin function in the global scope
 		registerBuiltin: fn(name, f) {
-			globalScope.(name) := f
+			globalScope.(name) <- f
 		}
 
 		// registers a macro expander by the callee identifier it rewrites
 		registerMacro: fn(name, f) {
-			macros.(name) := f
+			macros.(name) <- f
 		}
 
 		// parses Oak source code and returns AST
@@ -496,7 +379,7 @@ cs VirtualMachine {
 fn createVM() VirtualMachine()
 
 // StandardVM creates a VM with standard library functions pre-loaded
-cs StandardVM {
+fn StandardVM {
 	vm := createVM()
 
 	// -- core language and reflection --
@@ -624,23 +507,6 @@ cs StandardVM {
 	vm.registerBuiltin('___runtime_proc', fn() ___runtime_proc())
 	vm.registerBuiltin('___runtime_go_version', fn() ___runtime_go_version())
 	vm.registerBuiltin('___runtime_sys_info', fn() ___runtime_sys_info())
-	vm.registerBuiltin('___runtime_sockets', fn() ___runtime_sockets())
-	vm.registerBuiltin('___runtime_close_all', fn() ___runtime_close_all())
-	vm.registerBuiltin('___runtime_chans', fn() ___runtime_chans())
-	vm.registerBuiltin('___runtime_drop_chans', fn() ___runtime_drop_chans())
-	vm.registerBuiltin('___runtime_files', fn() ___runtime_files())
-	vm.registerBuiltin('___runtime_close_files', fn() ___runtime_close_files())
-
-	// -- native Wasm engine host surface --
-	vm.registerBuiltin('___wasm_compile', fn(data) ___wasm_compile(data))
-	vm.registerBuiltin('___wasm_call', fn(module, name, args) ___wasm_call(module, name, args))
-	vm.registerBuiltin('___wasm_free', fn(module) ___wasm_free(module))
-	vm.registerBuiltin('___wasm_exports', fn(module) ___wasm_exports(module))
-	vm.registerBuiltin('___wasm_state', fn() ___wasm_state())
-	vm.registerBuiltin('___wasm_instantiate', fn(module, imports) ___wasm_instantiate(module, imports))
-	vm.registerBuiltin('___wasm_free_instance', fn(inst) ___wasm_free_instance(inst))
-	vm.registerBuiltin('___wasm_mem_read', fn(inst, addr, n) ___wasm_mem_read(inst, addr, n))
-	vm.registerBuiltin('___wasm_mem_write', fn(inst, addr, data) ___wasm_mem_write(inst, addr, data))
 
 	// -- execution mode switching --
 	vm.registerBuiltin('bytecode', fn(f, args...) bytecode(f, args...))
@@ -652,7 +518,7 @@ cs StandardVM {
 fn createStandardVM() StandardVM()
 
 // VirtualContext provides a high-level interface for running Oak in Oak
-cs VirtualContext(initialScope) {
+fn VirtualContext(initialScope) {
 	vm := createStandardVM()
 	scope := initialScope |> default({})
 	scope |> merge(clone(vm.globalScope))
@@ -670,12 +536,12 @@ cs VirtualContext(initialScope) {
 
 		// define a variable
 		define: fn(name, value) {
-			scope.(name) := value
+			scope.(name) <- value
 		}
 
 		// implement a function
 		defineFunction: fn(name, params, body) {
-			scope.(name) := {
+			scope.(name) <- {
 				type: :function
 				params: params
 				restArg: ''
@@ -703,12 +569,9 @@ cs VirtualContext(initialScope) {
 		}
 
 		// import and execute an Oak file
-		importOak: fn(path) {
-			if source := fs.readFile(path) {
-				? -> {
-					std.error('Could not read Oak source file: ' << path)
-				_ -> vm.run(source, clone(scope))
-			}
+		importOak: fn(path) if (source := fs.readFile(path)) = ? {
+			true -> std.error('Could not read Oak source file: ' + path)
+			_ -> vm.run(source, clone(scope))
 		}
 	}
 
@@ -738,10 +601,10 @@ cs VirtualContext(initialScope) {
 		TYPE = :object & vfn.type = :function -> {
 			fnScope := clone(vfn.closure)
 			vfn.params |> each(fn(param, i) {
-				fnScope.(param) := args.(i) |> default(?)
+				fnScope.(param) <- args.(i) |> default(?)
 			})
 			if vfn.restArg != ? & vfn.restArg != '' -> {
-				fnScope.(vfn.restArg) := args |> slice(len(vfn.params))
+				fnScope.(vfn.restArg) <- args |> slice(len(vfn.params))
 			}
 			vm.evalExpr(vfn.body, fnScope)
 		}
@@ -755,7 +618,7 @@ fn createVirtualContext(initialScope) VirtualContext(initialScope)
 
 // VirtualFS provides an in-memory file system for packed binaries
 // This allows bundled programs to access files across platforms
-cs VirtualFS(initialFiles) {
+fn VirtualFS(initialFiles) {
 	files := initialFiles |> default({})
 
 	// Normalize path separators to forward slashes and clean via libpath
@@ -820,7 +683,7 @@ cs VirtualFS(initialFiles) {
 	// Write file contents to the VFS
 	fn writeFile(path, content, withResult) {
 		normalizedPath := normalizePath(path)
-		files.(normalizedPath) := content
+		files.(normalizedPath) <- content
 		if withResult {
 			? -> true
 			_ -> withResult(true)
@@ -901,7 +764,7 @@ cs VirtualFS(initialFiles) {
 						0 -> ?
 						1 -> if seen.(segs.0) {
 							? -> {
-								seen.(segs.0) := true
+								seen.(segs.0) <- true
 								entriesList << {
 									name: segs.0
 									dir: false
@@ -913,7 +776,7 @@ cs VirtualFS(initialFiles) {
 							key := segs.0 + '/'
 							if seen.(key) {
 								? -> {
-									seen.(key) := true
+									seen.(key) <- true
 									entriesList << {
 										name: segs.0
 										dir: true
@@ -939,7 +802,7 @@ cs VirtualFS(initialFiles) {
 		files |> keys() |> each(fn(k) if underPrefix?(k, prefix) {
 			true -> toRemove << k
 		})
-		toRemove |> each(fn(k) files.(k) := ?)
+		toRemove |> each(fn(k) files.(k) <- ?)
 		removed := len(toRemove)
 		if withResult {
 			? -> removed
@@ -953,7 +816,7 @@ cs VirtualFS(initialFiles) {
 		result := false
 		if files.(normalizedPath) != ? {
 			true -> {
-				files.(normalizedPath) := ?
+				files.(normalizedPath) <- ?
 				result <- true
 			}
 			_ -> ?

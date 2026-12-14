@@ -208,6 +208,12 @@ var libvirtualtoken string
 //go:embed lib/Virtual-Bytecode.oak
 var libvirtualbytecode string
 
+//go:embed lib/state.oak
+var libstate string
+
+//go:embed lib/wat.oak
+var libwat string
+
 //go:embed lib/pack-utils.oak
 var libpackutils string
 
@@ -866,6 +872,8 @@ var stdlibs = map[string]string{
 	"email-imap":                      libemailimap,
 	"email":                           libemail,
 	"smtp":                            libsmtp,
+	"state":                           libstate,
+	"wat":                             libwat,
 	"pop":                             libpop,
 	"imap":                            libimap,
 	"test":                            libtest,
@@ -1113,10 +1121,6 @@ var stdlibs = map[string]string{
 	"avm1-swf-timeline-prefix":        libavm1swftimelineprefix,
 	"avm1-swf-button-prefix":          libavm1swfbuttonprefix,
 	"avm1-root-timeline":              libavm1roottimeline,
-	"gui-render-core":                 libguirendercore,
-	"gui-window-nest":                 libguiwindownest,
-	"obj":                             libobj,
-	"web-pipeline":                    libwebpipeline,
 }
 
 var stdlibAutoLoadOrder = []string{
@@ -1148,6 +1152,8 @@ var stdlibAutoLoadOrder = []string{
 	"email-imap",
 	"test",
 	"thread",
+	"state",
+	"wat",
 	"debug",
 	"cli",
 	"md",
