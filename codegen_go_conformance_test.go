@@ -1,0 +1,100 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"math/rand"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// Each fixture has an explicit oracle: agreement alone can hide shared bugs.
+func TestGoCodegenConformance(t *testing.T) {
+	goCmd, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("Go compiler not on PATH")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+	dir := t.TempDir()
+	run := func(t *testing.T, cmd string, args ...string) string {
+		t.Helper()
+		c := exec.CommandContext(ctx, cmd, args...)
+		var stdout, stderr bytes.Buffer
+		c.Stdout = &stdout
+		c.Stderr = &stderr
+		err := c.Run()
+		if err != nil {
+			t.Fatalf("%s %v: %v\nstdout:\n%s\nstderr:\n%s", cmd, args, err, stdout.String(), stderr.String())
+		}
+		// Diagnostics (the pre-run hints pass) go to stderr; assertions
+		// compare program stdout only.
+		return stdout.String()
+	}
+	bin := filepath.Join(dir, "magnolia")
+	run(t, goCmd, "build", "-o", bin, ".")
+	tests := []struct{ name, source, want string }{
+		{"local-shadow", `x := 1; fn f() { x := 8; x }; print(string(f()) + ':' + string(x))`, "8:1"},
+		{"captured-shadow", `x := 1; fn f() { x := 8; fn g() x; g() }; print(string(f()) + ':' + string(x))`, "8:1"},
+		{"builtin-function", `fn len(xs) 10; print(string(len([])))`, "10"},
+		{"builtin-param", `fn f(len) len([]); print(string(f(fn(xs) 7)))`, "7"},
+		{"builtin-captured", `fn outer() { len := fn(xs) 9; fn f() len([]); f() }; print(string(outer()))`, "9"},
+		{"builtin-forward", `fn f() len([]); fn len(xs) 11; print(string(f()))`, "11"},
+		{"builtin-spread", `print(string(len([ [1, 2, 3] ]...)))`, "3"},
+		{"rhs-before-target", `xs := [{a: 1}]; fn rhs() { xs <- [{a: 8}]; 10 }; xs.(0).a <- rhs(); print(string(xs.(0).a))`, "10"},
+		{"pure-rhs-before-key", `o := {a: 1}; x := 7; fn key() { x <- 9; 'a' }; o.(key()) <- x; print(string(o.a))`, "7"},
+		{"write-base-before-key", `o := {a: 1}; old := o; fn key() { o <- {a: 9}; 'a' }; o.(key()) <- 7; print(string(old.a) + ':' + string(o.a))`, "7:9"},
+		{"placeholder-param", `fn f(_, x) x; print(string(f(1, 7)))`, "7"},
+		{"computed-destructure", `key := 'a'; { (key): x } := { a: 7 }; print(string(x))`, "7"},
+		{"rhs-before-key", `o := {a: 1}; n := 0; fn rhs() { n <- 1; 7 }; fn key() { n <- n * 10 + 2; 'a' }; o.(key()) <- rhs(); print(string(n) + ':' + string(o.a))`, "12:7"},
+		{"read-before-key", `xs := [{a: 1}]; fn key() { xs <- [{a: 8}]; 0 }; print(string(xs.(key()).a) + ':' + string(xs.(0).a))`, "1:8"},
+		{"local-before-call", `fn f() { x := 1; fn g() { x <- 8; 2 }; x + g() }; print(string(f()))`, "3"},
+		{"duplicate-keys", `o := {a: 1, a: 2}; print(string(o.a))`, "2"},
+		{"duplicate-effects", `n := 0; fn v() { n <- n + 1; n }; o := {a: v(), a: v()}; print(string(n) + ':' + string(o.a))`, "2:2"},
+		{"duplicate-key-types", `o := {1: 2, '1': 3}; print(string(o.('1')))`, "3"},
+		{"duplicate-inline-access", `print(string({a: 1, a: 2}.a))`, "2"},
+		{"list-sibling-effects", `n := 0; x := [1, { n <- 8; 2 }].0; print(string(x) + ':' + string(n))`, "1:8"},
+		{"object-sibling-effects", `n := 0; x := {a: 1, b: { n <- 8; 2 }}.a; print(string(x) + ':' + string(n))`, "1:8"},
+		{"float-exponent", `x := 1e-9; print(string(x > 0.0))`, "true"},
+		{"bitwise-not", `fn f(x) ~x; print(string(f(5)))`, "-6"},
+		{"deep-equality", `xs := [1, 2]; print(string(xs == [1, 2]))`, "true"},
+		{"numeric-member-chain", `o := [{a: 7}]; print(string(o.0.a))`, "7"},
+	}
+	// One generated bundle exercises 32 reproducible reentrant-write cases,
+	// with explicit expected results rather than engine agreement alone.
+	rng := rand.New(rand.NewSource(20))
+	var program, expected, observations []string
+	for i := 0; i < 32; i++ {
+		initial, replacement, result := rng.Intn(1000), rng.Intn(1000), rng.Intn(1000)
+		name := fmt.Sprintf("sample%d", i)
+		program = append(program, fmt.Sprintf("fn %s() { xs := [{a: %d}]; fn rhs() { xs <- [{a: %d}]; %d }; xs.(0).a <- rhs(); xs.(0).a }", name, initial, replacement, result))
+		observations = append(observations, "string("+name+"())")
+		expected = append(expected, fmt.Sprint(result))
+	}
+	program = append(program, "print("+strings.Join(observations, " + ':' + ")+")")
+	tests = append(tests, struct{ name, source, want string }{"seeded-reentrant-writes", strings.Join(program, ";"), strings.Join(expected, ":")})
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			entry := filepath.Join(dir, tt.name+".oak")
+			bundle := filepath.Join(dir, tt.name+".go")
+			if err := os.WriteFile(entry, []byte(strings.ReplaceAll(tt.source, ";", "\n")), 0600); err != nil {
+				t.Fatal(err)
+			}
+			for _, engine := range []string{"-n", "-b"} {
+				if got := run(t, bin, engine, entry); got != tt.want {
+					t.Fatalf("%s got %q, want %q", engine, got, tt.want)
+				}
+			}
+			run(t, bin, "build", "--entry", entry, "--output", bundle, "--go")
+			if got := run(t, goCmd, "run", bundle); got != tt.want {
+				t.Fatalf("Go got %q, want %q", got, tt.want)
+			}
+		})
+	}
+}

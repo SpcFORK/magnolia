@@ -2,6 +2,14 @@
 
 **Historical design snapshot (2026-10-26).** This document records the cross-technology strategy and the **earlier** eight-input ablation; its snapshot preflight and GUI statements below are not a fresh status report. Later bounded Fliplay/JDK gates, the distinct [three-input later applet report and Oracle AWT gap analysis](later-applet-corpus.md), and separate [FLA/FLI/SWF tasks](ActionScript TODO roadmap) are tracked in their own files. None of them establishes general Flash, ActionScript or AWT support. The existing work queues remain the [JVM queue](JVM TODO roadmap), [JVM acceptance plan](jvm-compatibility-plan.md), and [ActionScript queue](ActionScript TODO roadmap); static format research can proceed alongside, while execution and host parity have independent gates.
 
+**C23 implementation update:** a native Go Wasm binary decoder/validator/interpreter
+now executes a restricted no-import integer/linear-memory profile. CLI:
+`magnolia wasm`. This is independent of the historical Oak→WAT output paths.
+The 2,933 Node differential cases are local fixtures, not an official spec-suite
+pass count. Structured control, imports, full generated-VM execution and native
+WAT assembly remain open. See [exact engine evidence and limits](wasm-engine.md).
+The historical portfolio/priority snapshot below is otherwise unchanged.
+
 ## 1. Decision and vocabulary
 
 **Decision:** build a *portfolio of separately verified language/bytecode profiles*, sharing Magnolia's bounded input, provenance, dependency, host-capability, Builder and differential-test infrastructure. Do **not** pour JVM instructions, ActionScript values, Wasm linear memory, DEX registers and CLI types into one purportedly universal Oak AST. Keep the current Oak-based JVM bridge; add each new input frontend behind an explicit, independently tested adapter and semantic runtime. Prioritize a real reference oracle and an honest small runnable profile over large parse counts.

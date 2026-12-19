@@ -1,0 +1,388 @@
+// editbinary — binary edit suite for every binary form Magnolia produces or
+// consumes: ELF executables, PE/COFF (EXE + DLL), Mach-O (and fat binaries),
+// WebAssembly modules, and SWF. Pure Oak byte work over fs byte strings, so
+// tooling can update/optimize shipped binaries without rebuilding from Go.
+//
+// Usage:
+//   eb := import('editbinary')
+//   eb.detect(data)          // { format, bits, endian, machine, ... }
+//   eb.byteScan(data, 8, 2)  // repeated byte n-grams (pattern abstraction)
+//   eb.patch(data, off, rep) // splice bytes at an offset
+//
+// Bytes are 1-char strings; byte VALUES come from the 0..255 char table
+// built once below (Oak strings are byte strings, chars compare by value).
+
+{
+	sorted: sorted
+	default: default
+	slice: slice
+	range: range
+	each: each
+} := import('std')
+str := import('str')
+
+// BVAL.(char) -> numeric byte value for every byte 0..255
+BVAL := {}
+fn fillBVAL(i) if i > 255 {
+	true -> ?
+	_ -> {
+		BVAL.(char(i)) <- i
+		fillBVAL(i + 1)
+	}
+}
+fillBVAL(0)
+
+// byteAt — numeric value of the byte at index i
+fn byteAt(data, i) BVAL.(slice(data, i, i + 1))
+
+// u16le / u32le / u16be / u32be — little/big-endian integer readers
+fn u16le(data, i) byteAt(data, i) + byteAt(data, i + 1) * 256
+fn u32le(data, i) byteAt(data, i) + byteAt(data, i + 1) * 256 + byteAt(data, i + 2) * 65536 + byteAt(data, i + 3) * 16777216
+fn u16be(data, i) byteAt(data, i) * 256 + byteAt(data, i + 1)
+fn u32be(data, i) byteAt(data, i) * 16777216 + byteAt(data, i + 1) * 65536 + byteAt(data, i + 2) * 256 + byteAt(data, i + 3)
+
+// C0 — magic bytes by code (chars that are awkward to spell literally)
+C_7F := char(127)
+C_FE := char(254)
+C_FA := char(250)
+C_ED := char(237)
+C_CE := char(206)
+C_CF := char(207)
+C_CA := char(202)
+C_BA := char(186)
+C_BE := char(190)
+C_00 := char(0)
+
+// detect — format sniffing with per-format detail
+fn detect(data) {
+	h := slice(data, 0, 4)
+	if h {
+		C_7F + 'ELF' -> elfInfo(data)
+		'MZ' -> peInfo(data)
+		C_CF + C_FA + C_ED + C_FE -> machoInfo(data, 64, 'Mach-O 64')
+		C_CE + C_FA + C_ED + C_FE -> machoInfo(data, 32, 'Mach-O 32')
+		C_CA + C_FE + C_BA + C_BE -> {
+			format: 'Mach-O fat'
+			bits: ?
+			endian: ?
+			machine: ?
+			size: len(data)
+		}
+		C_00 + 'asm' -> wasmInfo(data)
+		_ -> if slice(data, 0, 3) {
+			'FWS' -> swfInfo(data, 'SWF uncompressed')
+			'CWS' -> swfInfo(data, 'SWF zlib')
+			'ZWS' -> swfInfo(data, 'SWF lzma')
+			_ -> {
+				format: 'unknown'
+				bits: ?
+				endian: ?
+				machine: ?
+				size: len(data)
+			}
+		}
+	}
+}
+
+fn baseInfo(format, bits, endian, machine) {
+	format: format
+	bits: bits
+	endian: endian
+	machine: machine
+	size: ?
+}
+
+// elfInfo — ELF: class (1=32, 2=64), endian (1=LE, 2=BE), machine at 0x12
+fn elfInfo(data) {
+	cls := byteAt(data, 4)
+	end := byteAt(data, 5)
+	machine := if end = 1 {
+		true -> u16le(data, 18)
+		_ -> u16be(data, 18)
+	}
+	baseInfo('ELF', if cls = 2 {
+		true -> 64
+		_ -> 32
+	}, if end = 1 {
+		true -> 'le'
+		_ -> 'be'
+	}, elfMachine(machine))
+}
+
+ELF_MACHINES := {
+	'62': 'x86-64'
+	'3': 'x86'
+	'40': 'arm'
+	'183': 'aarch64'
+	'243': 'riscv'
+	'8': 'mips'
+	'21': 'ppc'
+	'21x': 'ppc64'
+}
+
+fn elfMachine(m) default(ELF_MACHINES.(string(m)), 'machine ' + string(m))
+
+// peInfo — PE/COFF: machine at PE header + 4 (0x3c pointer), DLL bit in
+// the characteristics at +18
+fn peInfo(data) {
+	peOff := u32le(data, 60)
+	machine := u16le(data, peOff + 4)
+	chars := u16le(data, peOff + 18)
+	{
+		format: if chars & 8192 {
+			true -> 'PE DLL'
+			_ -> 'PE EXE'
+		}
+		bits: if machine = 34404 {
+			true -> 64
+			_ -> 32
+		}
+		endian: 'le'
+		machine: peMachine(machine)
+		size: len(data)
+	}
+}
+
+PE_MACHINES := {
+	'34404': 'x86-64'
+	'332': 'i386'
+	'448': 'arm'
+	'18744': 'arm64'
+}
+
+fn peMachine(m) default(PE_MACHINES.(string(m)), 'machine ' + string(m))
+
+// machoInfo — cputype at offset 4 (LE); 7=x86-64, 12=arm64
+fn machoInfo(data, bits, label) {
+	cpu := u32le(data, 4)
+	{
+		format: label
+		bits: bits
+		endian: 'le'
+		machine: if cpu = 7 {
+			true -> 'x86-64'
+			_ -> if cpu = 12 {
+				true -> 'arm64'
+				_ -> 'cpu ' + string(cpu)
+			}
+		}
+		size: len(data)
+	}
+}
+
+// wasmInfo — version u32le at 4
+fn wasmInfo(data) {
+	baseInfo('WASM', 32, 'le', 'wasm v' + string(u32le(data, 4)))
+}
+
+// swfInfo — version byte at 3
+fn swfInfo(data, label) {
+	baseInfo(label, 32, 'le', 'swf v' + string(byteAt(data, 3)))
+}
+
+// patch — splice `rep` over [off, off + len(rep)) and return the new bytes
+fn patch(data, off, rep) slice(data, 0, off) + rep + slice(data, off + len(rep), len(data))
+
+// patchFromList — apply { off, bytes } patches back-to-front (no reflow)
+fn patchFromList(data, patches) {
+	out := data
+	desc := sorted(patches, fn(a, b) a.off > b.off)
+	desc |> with each() fn(p) {
+		out <- patch(out, p.off, p.bytes)
+	}
+	out
+}
+
+// byteScan — repeated non-overlapping byte n-grams of length win with
+// count >= minCount, sorted by count desc (binary twin of the Subroutine
+// Pattern Abstractor: same-shape byte runs become dedupe/abstraction
+// candidates). Returns [{ bytes, count, sites }]
+fn byteScan(data, win, minCount) {
+	seen := {}
+	n := len(data)
+	// host-driven loop: per-position recursion here once built a
+	// million-deep call stack on large inputs
+	if n >= win {
+		true -> range(n - win + 1) |> with each() fn(i) {
+			key := slice(data, i, i + win)
+			sites := default(seen.(key), [])
+			ok := len(sites) = 0 | i - sites.(len(sites) - 1) >= win
+			if ok {
+				true -> {
+					sites << i
+					seen.(key) <- sites
+				}
+				_ -> ?
+			}
+		}
+		_ -> ?
+	}
+	out := []
+	scanKeys(keys(seen), seen, win, minCount, out)
+	sorted(out, fn(a, b) a.count > b.count)
+}
+
+fn scanKeys(ks, seen, win, minCount, out) {
+	// index loop: slicing the tail per key was O(n^2) list copying
+	range(len(ks)) |> with each() fn(i) {
+		k := ks.(i)
+		sites := seen.(k)
+		if len(sites) >= minCount {
+			true -> out << {
+				bytes: k
+				count: len(sites)
+				sites: sites
+			}
+			_ -> ?
+		}
+	}
+}
+
+// find — all occurrences of a byte pattern (list of offsets)
+fn find(data, pat) {
+	out := []
+	n := len(data)
+	m := len(pat)
+	if m = 0 {
+		true -> out
+		_ -> {
+			// host-driven loop, not recursion (see byteScan)
+			if n >= m {
+				true -> range(n - m + 1) |> with each() fn(i) {
+					if slice(data, i, i + m) = pat {
+						true -> out << i
+						_ -> ?
+					}
+				}
+				_ -> ?
+			}
+		}
+	}
+	out
+}
+
+// replaceEq — replace every exact occurrence of `old` with `new`
+// (equal-length in-place patches only, so offsets never reflow)
+fn replaceEq(data, old, new) {
+	if len(old) != len(new) {
+		true -> ?
+		_ -> {
+			sites := find(data, old)
+			patches := []
+			sites |> with each() fn(off) {
+				patches << { off: off, bytes: new }
+			}
+			patchFromList(data, patches)
+		}
+	}
+}
+
+// splice — insert `ins` at `off`, GROWING the buffer (structure edits:
+// adding sections/entries; reflows everything after `off`)
+fn splice(data, off, ins) slice(data, 0, off) + ins + slice(data, off, len(data))
+
+// u16leFrom / u32leFrom — integer -> LE bytes (writers; byte i of 0..255)
+fn u16leFrom(v) char(v % 256) + char((v / 256) % 256)
+fn u32leFrom(v) char(v % 256) + char((v / 256) % 256) + char((v / 65536) % 256) + char((v / 16777216) % 256)
+
+// elfSections — ELF section-header table walk (name, type, offset, size)
+// for in-place section patching. Returns [] for non-ELF.
+fn elfSections(data) {
+	out := []
+	if slice(data, 0, 4) != char(127) + 'ELF' {
+		true -> out
+		_ -> {
+			bits := byteAt(data, 4)
+			// 64-bit: e_shoff u64le at 0x28, e_shentsize u16le at 0x3a,
+			// e_shnum u16le at 0x3c, e_shstrndx u16le at 0x3e
+			shoff := byteAt(data, 40) + byteAt(data, 41) * 256 + byteAt(data, 42) * 65536 + byteAt(data, 43) * 16777216 + byteAt(data, 44) * 256 * 16777216
+			shentsize := u16le(data, 58)
+			shnum := u16le(data, 60)
+			fn go(i) if i >= shnum {
+				true -> ?
+				_ -> {
+					base := shoff + i * shentsize
+					nameOff := u32le(data, base)
+					typ := u32le(data, base + 4)
+					offset := u32le(data, base + 24)
+					size := u32le(data, base + 32)
+					out << {
+						index: i
+						nameOff: nameOff
+						type: typ
+						offset: offset
+						size: size
+						hdrOff: base
+					}
+					go(i + 1)
+				}
+			}
+			if shnum > 0 & shoff > 0 {
+				true -> go(0)
+				_ -> ?
+			}
+		}
+	}
+	out
+}
+
+// strFromBytes — hex view for logs
+fn hexlify(data) {
+	HEX := '0123456789abcdef'
+	// host loop + join: per-byte recursion and O(n^2) string append both
+	// blow up on real buffers; v / 16 needs int() (Oak / is float division)
+	parts := []
+	range(len(data)) |> with each() fn(i) {
+		v := byteAt(data, i)
+		parts << slice(HEX, int(v / 16), int(v / 16) + 1) + slice(HEX, v % 16, v % 16 + 1)
+	}
+	str.join(parts, '')
+}
+
+// patchString — replace a printable string in place (pad/truncate with
+// NULs to the original length; offsets never reflow)
+fn patchString(data, old, new) {
+	if len(new) > len(old) {
+		true -> ?
+		_ -> {
+			padded := new + repeat(char(0), len(old) - len(new))
+			replaceEq(data, old, padded)
+		}
+	}
+}
+
+fn repeat(s, k) {
+	fn go(i, out) if i >= k {
+		true -> out
+		_ -> go(i + 1, out + s)
+	}
+	go(0, '')
+}
+
+// summary — one-line overview for tooling logs
+fn summary(data) {
+	d := detect(data)
+	d.format + ' ' + string(default(d.bits, 0)) + '-bit ' + string(default(d.machine, '')) + ' (' + string(len(data)) + ' bytes)'
+}
+
+{
+	detect: detect
+	byteAt: byteAt
+	u16le: u16le
+	u32le: u32le
+	u16be: u16be
+	u32be: u32be
+	patch: patch
+	patchFromList: patchFromList
+	byteScan: byteScan
+	find: find
+	replaceEq: replaceEq
+	splice: splice
+	u16leFrom: u16leFrom
+	u32leFrom: u32leFrom
+	elfSections: elfSections
+	hexlify: hexlify
+	patchString: patchString
+	repeat: repeat
+	summary: summary
+}

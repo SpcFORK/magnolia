@@ -4,10 +4,107 @@ std := import('std')
 each := std.each
 len := std.len
 reduce := std.reduce
+map := std.map
+filter := std.filter
+range := std.range
+default := std.default
+string := std.string
+type := std.type
+slice := std.slice
 
 buildIncludes := import('build-includes')
 SupportedExts := buildIncludes.SupportedExts
 hasOakExt? := buildIncludes.hasOakExt?
+
+// expandModuleMacros — bundle-time macro pass (compile-time metaprogramming
+// surfaced from Virtual.oak's interpreter to the language proper). Top-level
+// `fn macro_*` defs in a module are macros: they are NOT shipped — they run
+// in the Virtual interpreter at bundle time, and their call sites expand
+// through syntax-macros (the ONE walker the interpreter uses too). Arguments
+// reach the macro two ways: __macroArg(i) is the argument evaluated to a
+// VALUE in the interpreter (literals and pure expressions over the
+// registered builtins); __macroArgAst(i) is the raw AST node object for
+// introspective macros. A macro returns Oak SOURCE TEXT (parsed at the
+// expansion site; a parse error aborts the build — no unverified output
+// ever ships) or a ready AST node/list, e.g. assembled with the
+// VirtualToken constructors. Macro defs are stripped from the program
+// afterwards.
+fn expandModuleMacros(path, nodes, log, abort, syntax, format) {
+	mdefs := syntax.macroDefs(nodes)
+	if len(mdefs) = 0 {
+		true -> nodes
+		_ -> {
+			Virtual := import('Virtual')
+			vm := Virtual.createVM()
+			// safe core builtins for macro bodies — pure value helpers only
+			vm.registerBuiltin('len', len)
+			vm.registerBuiltin('string', string)
+			vm.registerBuiltin('int', int)
+			vm.registerBuiltin('float', float)
+			vm.registerBuiltin('type', type)
+			vm.registerBuiltin('keys', keys)
+			vm.registerBuiltin('slice', slice)
+			macroMap := {}
+			mdefs |> with each() fn(d) {
+				pnames := d.node.params |> map(fn(p) if type(p) = :object {
+					true -> p.val
+					_ -> p
+				})
+				// bind the macro fn directly as a Virtual function value over
+				// the VM's global scope (closure = globalScope: bodies see the
+				// registered builtins; nothing else leaks in)
+				vm.globalScope.(d.name) <- {
+					type: :function
+					params: pnames
+					body: d.node.body
+					restArg: default(d.node.restArg, '')
+					closure: vm.globalScope
+				}
+				macroMap.(d.name) := syntax.Macro(fn(args, callNode, macros) {
+					vm.registerBuiltin('__macroArg', fn(i) vm.evalAst(args.(i), vm.globalScope))
+					vm.registerBuiltin('__macroArgAst', fn(i) args.(i))
+					parts := ''
+					range(len(args)) |> with each() fn(i) {
+						sep := if i = 0 {
+							true -> ''
+							_ -> ', '
+						}
+						parts <- parts + sep + '__macroArg(' + string(i) + ')'
+					}
+				ret := vm.run(d.name + '(' + parts + ')')
+				rt := type(ret)
+				// two return forms: source text (parsed here — no unverified
+				// output ships) or a ready AST node/list (e.g. built with
+				// VirtualToken constructors), passed through verbatim
+				exp := if rt = :string {
+					true -> {
+						e := syntax.parse(ret)
+						if type(e) = :object & e.type = :error {
+							true -> abort(format('[macro {{0}}] {{1}}: expansion does not parse: {{2}}', d.name, path, e.error))
+							_ -> e
+						}
+					}
+					_ -> if rt = :list | rt = :object {
+						true -> ret
+						_ -> abort(format('[macro {{0}}] {{1}}: macro must return source text or AST, got {{2}}', d.name, path, rt))
+					}
+				}
+				if type(exp) = :list {
+					true -> if len(exp) = 1 {
+						true -> exp.(0)
+						_ -> exp
+					}
+					_ -> exp
+				}
+				})
+			}
+			log(format('[oak build] {{0}}: {{1}} macro(s) expanded at bundle time', path, len(mdefs)))
+			expanded := syntax.expandMacros(nodes, macroMap)
+			// macros are compile-time only — strip the defs from the program
+			expanded |> filter(fn(n) !(type(n) = :object & n.type = :function & n.name != ? & slice(string(n.name), 0, 6) = 'macro_'))
+		}
+	}
+}
 
 fn cachedParse(path, text, moduleNodes, log, abort, syntax, format) if cached := moduleNodes.(path) {
 	? -> {
@@ -17,8 +114,9 @@ fn cachedParse(path, text, moduleNodes, log, abort, syntax, format) if cached :=
 				abort(format('[oak build] Parse error at {{0}}:{{1}}:{{2}}: {{3}}', path, nodes.pos.1, nodes.pos.2, nodes.error))
 			}
 			_ -> {
-				moduleNodes.(path) := nodes
-				nodes
+				expanded := expandModuleMacros(path, nodes, log, abort, syntax, format)
+				moduleNodes.(path) := expanded
+				expanded
 			}
 		}
 	}

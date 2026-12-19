@@ -307,10 +307,11 @@ func TestIMAPLibStartTLSFetchBody(t *testing.T) {
 
 func TestMailLibSourcesLoad(t *testing.T) {
 	for _, name := range []string{"socket", "smtp", "pop", "imap", "email-smtp", "email-pop", "email-imap", "email"} {
-		if _, ok := stdlibs[name]; !ok {
+		src, ok := stdlibSource(name)
+		if !ok {
 			t.Fatalf("Expected stdlib %s to be registered", name)
 		}
-		if strings.TrimSpace(stdlibs[name]) == "" {
+		if strings.TrimSpace(src) == "" {
 			t.Fatalf("Expected stdlib %s source to be non-empty", name)
 		}
 	}
