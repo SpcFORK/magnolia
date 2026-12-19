@@ -227,6 +227,9 @@ func errObj(message string) ObjectValue {
 	return ObjectValue{
 		"type":  AtomValue("error"),
 		"error": MakeString(message),
+		// typed-error kind (errors.oak hierarchy) as an ATOM so Oak-side
+		// errors.is()/kind() match engine errors exactly like lib-made ones.
+		"kind": AtomValue(classifyReason(message)),
 	}
 }
 
@@ -234,6 +237,7 @@ func syscallErrObj(message string) ObjectValue {
 	return ObjectValue{
 		"type":  AtomValue("error"),
 		"error": MakeString(message),
+		"kind":  AtomValue(classifyReason(message)),
 		"errno": IntValue(0),
 		"r1":    IntValue(0),
 		"r2":    IntValue(0),
@@ -1510,6 +1514,7 @@ func (c *Context) oakSyscall(args []Value) (Value, *runtimeError) {
 		return ObjectValue{
 			"type":  AtomValue("error"),
 			"error": MakeString(err.Error()),
+			"kind":  AtomValue(classifyReason(err.Error())),
 			"errno": IntValue(err),
 			"r1":    IntValue(r1),
 			"r2":    IntValue(r2),
@@ -1577,6 +1582,7 @@ func (c *Context) oakWinMsgLoop(args []Value) (Value, *runtimeError) {
 			return ObjectValue{
 				"type":  AtomValue("error"),
 				"error": MakeString(callErr.Error()),
+				"kind":  AtomValue(classifyReason(callErr.Error())),
 				"errno": IntValue(callErr),
 				"r1":    IntValue(r1),
 				"r2":    IntValue(0),
@@ -1673,6 +1679,7 @@ func (c *Context) oakGoFuture(args []Value) (Value, *runtimeError) {
 			goCh <- ObjectValue{
 				"type":  AtomValue("error"),
 				"error": MakeString(err.Error()),
+				"kind":  AtomValue(classifyReason(err.Error())),
 			}
 			return
 		}
@@ -1883,6 +1890,7 @@ func (c *Context) oakInput(_ []Value) (Value, *runtimeError) {
 		return ObjectValue{
 			"type":  AtomValue("error"),
 			"error": MakeString("EOF"),
+			"kind":  AtomValue("io"),
 			"data":  MakeString(""),
 		}, nil
 	}
@@ -1892,6 +1900,7 @@ func (c *Context) oakInput(_ []Value) (Value, *runtimeError) {
 		return ObjectValue{
 			"type":  AtomValue("error"),
 			"error": MakeString("EOF"),
+			"kind":  AtomValue("io"),
 			// if any data was read before encountering EOF, ensure the caller
 			// still gets that data.
 			"data": MakeString(str),
