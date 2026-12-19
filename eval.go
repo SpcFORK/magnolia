@@ -1067,6 +1067,10 @@ type runtimeError struct {
 	reason string
 	pos
 	stackTrace []stackEntry
+	// kind is the typed-error classification (errors.oak hierarchy:
+	// index/key/type/value/math/domain/io/network/parse/syntax). Empty = the
+	// display layer classifies from the reason text.
+	kind string
 }
 
 func (e *runtimeError) Error() string {

@@ -254,6 +254,25 @@ func runFileBinary(filePath string) {
 	}
 }
 
+// backfillErrorFile attaches the known run target to errors whose position
+// lost the file name (EOF/unterminated-source parse errors carry zero pos),
+// so the box shows File: and can render source context.
+func backfillErrorFile(err error, fileName string) error {
+	switch e := err.(type) {
+	case parseError:
+		if e.pos.fileName == "" {
+			e.pos.fileName = fileName
+		}
+		return e
+	case *runtimeError:
+		if e.pos.fileName == "" {
+			e.pos.fileName = fileName
+		}
+		return e
+	}
+	return err
+}
+
 func runFileWithMode(filePath string, bytecodeMode bool) {
 	absFilePath, err := filepath.Abs(filePath)
 	if err != nil {
@@ -275,13 +294,13 @@ func runFileWithMode(filePath string, bytecodeMode bool) {
 
 	if bytecodeMode {
 		if _, err = ctx.EvalBytecode(file); err != nil {
-			DisplayError(err, DefaultErrorConfig())
+			DisplayError(backfillErrorFile(err, absFilePath), DefaultErrorConfig())
 			os.Exit(1)
 		}
 	} else {
 		printRunHints(absFilePath)
 		if _, err = ctx.Eval(file); err != nil {
-			DisplayError(err, DefaultErrorConfig())
+			DisplayError(backfillErrorFile(err, absFilePath), DefaultErrorConfig())
 			os.Exit(1)
 		}
 	}
@@ -294,7 +313,7 @@ func runStdin() {
 	ctx.LoadBuiltins()
 
 	if _, err := ctx.Eval(os.Stdin); err != nil {
-		DisplayError(err, DefaultErrorConfig())
+		DisplayError(backfillErrorFile(err, "(stdin)"), DefaultErrorConfig())
 		os.Exit(1)
 	}
 }
