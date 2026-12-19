@@ -8,12 +8,47 @@ import (
 // optimizeAST applies constant folding to a list of parsed AST nodes.
 // This is called between parsing and evaluation to simplify expressions
 // that can be computed at compile time.
+// foldIdenticalCount reports how many duplicate zero-arg functions the last
+// foldIdentical pass collapsed (selfopt + tests).
+var foldIdenticalCount int
+
+// foldIdentical dedups top-level zero-arg functions with identical bodies
+// (L2/L3 fold): later duplicates become aliases of the first declaration.
+func foldIdentical(nodes []astNode) []astNode {
+	foldIdenticalCount = 0
+	canonical := map[string]string{}
+	out := make([]astNode, 0, len(nodes))
+	for _, n := range nodes {
+		if a, ok := n.(assignmentNode); ok {
+			if fn, ok2 := a.right.(fnNode); ok2 && len(fn.args) == 0 && fn.restArg == "" && fn.name != "" {
+				key := fn.body.String()
+				if canon, seen := canonical[key]; seen && canon != fn.name {
+					foldIdenticalCount++
+					out = append(out, assignmentNode{
+						isLocal: true,
+						left:    identifierNode{payload: fn.name, tok: a.tok},
+						right:   identifierNode{payload: canon, tok: a.tok},
+						tok:     a.tok,
+					})
+					continue
+				}
+				if _, seen := canonical[key]; !seen {
+					canonical[key] = fn.name
+				}
+			}
+		}
+		out = append(out, n)
+	}
+	return out
+}
+
 func optimizeAST(nodes []astNode) []astNode {
 	optimized := make([]astNode, len(nodes))
 	for i, node := range nodes {
 		optimized[i] = foldConstants(node)
 	}
-	return optimized
+	// L2/L3 fold: collapse duplicate zero-arg functions to canonical aliases.
+	return foldIdentical(optimized)
 }
 
 // foldConstants recursively walks an AST node and folds constant expressions

@@ -28,6 +28,14 @@ func main() {
 	if len(os.Args) > 1 {
 		arg := os.Args[1]
 		argsLen := len(os.Args)
+		if arg == "--repl-html" {
+			addr := "0.0.0.0:8099"
+			if argsLen > 2 && strings.Contains(os.Args[2], ":") {
+				addr = os.Args[2]
+			}
+			os.Exit(runReplHTML(addr))
+		}
+
 		if arg == "wasm" {
 			os.Exit(runWasmCLI(os.Args[2:], os.Stdout, os.Stderr))
 		}
