@@ -36,6 +36,18 @@ fn fail(state, message) {
 	state.error <- message
 }
 
+// loopWhile — canonical index loop (the engine parser has no while form).
+// more? is re-evaluated every iteration, matching while semantics exactly.
+fn loopWhile(i, more?, body) {
+	if more?(i) {
+		true -> {
+			body(i)
+			loopWhile(i + 1, more?, body)
+		}
+		_ -> ?
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Term representation
 //
@@ -184,11 +196,7 @@ fn createState(options) {
 		trace: options.trace? |> default(false)
 	}
 	// Seed X0..X1023 so register access never reads ?.
-	i := 0
-	while i < 1024 {
-		state.x.(i) <- ?
-		i <- i + 1
-	}
+	loopWhile(0, fn(i) i < 1024, fn(i) state.x.(i) <- ?)
 	state
 }
 
@@ -223,17 +231,11 @@ fn setY(state, idx, value) if idx < 0 | idx >= len(state.y) {
 
 fn pushFrame(state, cp, need, fnIdx) {
 	// Allocate a frame of `need` Y slots, pushing the previous frame.
-	if state.depth >= state.maxDepth {
-		fail(state, 'maximum BEAM call depth exceeded')
-	}
-	frame := {cp: cp, fp: len(state.y), size: need, fn: fnIdx}
+	if state.depth >= state.maxDepth -> fail(state, 'maximum BEAM call depth exceeded')
+	frame := {cp: cp, fp: len(state.y), size: need, fun: fnIdx}
 	state.frames.(len(state.frames)) <- frame
 	// Grow the Y slot array to hold the new frame.
-	i := len(state.y)
-	while i < len(state.y) + need {
-		state.y.(i) <- ?
-		i <- i + 1
-	}
+	loopWhile(len(state.y), fn(i) i < len(state.y) + need, fn(i) state.y.(i) <- ?)
 	state.fp <- frame.fp
 	state.e <- len(state.y)
 }
@@ -261,8 +263,11 @@ fn popFrame(state) {
 fn chargeReduction(state) {
 	state.fcalls <- state.fcalls + 1
 	if state.fcalls >= state.maxSteps {
-		state.fcalls <- 0
-		fail(state, 'BEAM reduction budget exceeded')
+		true -> {
+			state.fcalls <- 0
+			fail(state, 'BEAM reduction budget exceeded')
+		}
+		_ -> ?
 	}
 }
 
@@ -275,20 +280,21 @@ fn chargeReduction(state) {
 
 fn send(state, to, payload) {
 	msg := {from: state.pid, to: to, payload: payload}
-	if len(state.mailbox) >= state.maxMailbox {
-		fail(state, 'BEAM mailbox overflow')
-	}
+	if len(state.mailbox) >= state.maxMailbox -> fail(state, 'BEAM mailbox overflow')
 	state.mailbox.(len(state.mailbox)) <- msg
 }
 
 fn receiveOne(state) {
-	if len(state.mailbox) {
-		msg := state.mailbox.(0)
-		state.mailbox <- state.mailbox |> slice(1)
-		msg.payload
-	} {
-		// No message: block would yield a timeout/after; return a nil marker.
-		?
+	if len(state.mailbox) > 0 {
+		true -> {
+			msg := state.mailbox.(0)
+			state.mailbox <- state.mailbox |> slice(1)
+			msg.payload
+		}
+		_ -> {
+			// No message: block would yield a timeout/after; return a nil marker.
+			?
+		}
 	}
 }
 
@@ -298,22 +304,28 @@ fn receiveOne(state) {
 
 fn makeTuple(state, size) {
 	elems := []
-	i := 0
-	while i < size {
-		elems.(i) <- ?
-		i <- i + 1
-	}
+	loopWhile(0, fn(i) i < size, fn(i) elems.(i) <- ?)
 	_tuple(elems)
 }
 
 fn makeList(state, size, start) {
 	out := []
-	i := 0
-	while i < size {
-		out.(i) <- ySlot(state, start + i)
-		i <- i + 1
-	}
+	loopWhile(0, fn(i) i < size, fn(i) out.(i) <- ySlot(state, start + i))
 	out
+}
+
+// scanFun — first program.functions index matching (module, name, arity), -1 if none.
+fn scanFun(program, f, i) {
+	if i < len(program.functions) {
+		true -> {
+			cand := program.functions.(i)
+			if cand.module = f.module & cand.name = f.name & cand.arity = f.arity {
+				true -> i
+				_ -> scanFun(program, f, i + 1)
+			}
+		}
+		_ -> -1
+	}
 }
 
 fn gte(state, tupleVal, idx) {
@@ -376,27 +388,31 @@ fn callFunction(state, program, target, pc) {
 }
 
 fn doReturn(state, ret) {
-	if len(state.frames) {
-		popFrame(state)
-		state.i <- state.cp
-		if len(state.frames) {
-			state.cp <- state.frames.(len(state.frames) - 1).cp
+	if len(state.frames) > 0 {
+		true -> {
+			popFrame(state)
+			state.i <- state.cp
+			if len(state.frames) > 0 -> state.cp <- state.frames.(len(state.frames) - 1).cp
+			setX(state, 0, ret)
 		}
-		setX(state, 0, ret)
-	} {
-		state.result <- ret
-		state.depth <- state.depth - 1
+		_ -> {
+			state.result <- ret
+			state.depth <- state.depth - 1
+		}
 	}
 }
 
 fn doCallExt(state, ret) {
-	if len(state.frames) {
-		popFrame(state)
-		state.i <- state.cp
-		setX(state, 0, ret)
-	} {
-		state.result <- ret
-		state.depth <- state.depth - 1
+	if len(state.frames) > 0 {
+		true -> {
+			popFrame(state)
+			state.i <- state.cp
+			setX(state, 0, ret)
+		}
+		_ -> {
+			state.result <- ret
+			state.depth <- state.depth - 1
+		}
 	}
 }
 
@@ -404,17 +420,7 @@ fn doApply(state, program, f, pc) {
 	if type(f) != :object | f.type != :fun {
 		true -> fail(state, 'BEAM apply on non-fun')
 		_ -> {
-			target := -1
-			i := 0
-			while i < len(program.functions) {
-				cand := program.functions.(i)
-				if cand.module = f.module & cand.name = f.name &
-					cand.arity = f.arity {
-					true -> target <- i
-					_ -> {}
-				}
-				i <- i + 1
-			}
+			target := scanFun(program, f, 0)
 			if target < 0 {
 				true -> fail(state, 'BEAM apply: fun not found')
 				_ -> callFunction(state, program, target, pc)
@@ -440,17 +446,16 @@ fn execute(program, index, args, state) if {
 
 fn _execute(program, index, args, state) {
 	state.depth <- state.depth - (0 - 1)
-	fn := program.functions.(index)
-	if fn = ? {
-		state.depth <- state.depth - 1
-		fail(state, 'BEAM function not found: ' + string(index))
+	fndef := program.functions.(index)
+	if fndef = ? {
+		true -> {
+			state.depth <- state.depth - 1
+			fail(state, 'BEAM function not found: ' + string(index))
+		}
+		_ -> ?
 	}
 	// Place arguments in X0..X(arity-1).
-	i := 0
-	while i < len(args) & i < fn.arity {
-		state.x.(i) <- args.(i)
-		i <- i + 1
-	}
+	loopWhile(0, fn(i) i < len(args) & i < fndef.arity, fn(i) state.x.(i) <- args.(i))
 	// Reset the working registers and frame for the top-level call.
 	state.i <- 0
 	state.cp <- -1
@@ -467,7 +472,7 @@ fn _execute(program, index, args, state) {
 fn currentFn(state, program) {
 	// The active function is the top frame's fn index.
 	if len(state.frames) {
-		true -> program.functions.(state.frames.(len(state.frames) - 1).fn)
+		true -> program.functions.(state.frames.(len(state.frames) - 1).fun)
 		_ -> program.functions.(0)
 	}
 }
@@ -475,8 +480,8 @@ fn currentFn(state, program) {
 fn tick(state, program, pc) if state.error != ? | state.thrown != ? {
 	true -> state.result
 	_ -> {
-		fn := currentFn(state, program)
-		if pc < 0 | pc >= len(fn.code) {
+		fndef := currentFn(state, program)
+		if pc < 0 | pc >= len(fndef.code) {
 			true -> fail(state, 'BEAM program counter out of bounds')
 			_ -> step(state, program, pc)
 		}
@@ -484,13 +489,11 @@ fn tick(state, program, pc) if state.error != ? | state.thrown != ? {
 }
 
 fn step(state, program, pc) {
-	fn := currentFn(state, program)
-	if state.steps >= state.maxSteps {
-		fail(state, 'BEAM instruction budget exceeded')
-	}
+	fndef := currentFn(state, program)
+	if state.steps >= state.maxSteps -> fail(state, 'BEAM instruction budget exceeded')
 	state.steps <- state.steps + 1
 	chargeReduction(state)
-	inst := fn.code.(pc)
+	inst := fndef.code.(pc)
 	op := inst.(0)
 	arg := inst.(1)
 	ref := inst.(2)
@@ -710,12 +713,8 @@ fn run(program, options) {
 	})
 	entry := options.entry |> default(0)
 	args := options.args |> default([])
-	if type(args) != :list {
-		fail(state, 'BEAM run args must be a list')
-	}
-	if state.error = ? {
-		execute(program, entry, args, state)
-	}
+	if type(args) != :list -> fail(state, 'BEAM run args must be a list')
+	if state.error = ? -> execute(program, entry, args, state)
 	{
 		result: state.result
 		error: state.error
@@ -736,17 +735,17 @@ fn run(program, options) {
 // ---------------------------------------------------------------------------
 
 fn compileFunction(c, node) {
-	fn := BeamFunction()
-	fn.module <- c.module
-	fn.name <- node.name
-	fn.arity <- len(node.args)
-	fn.code <- []
-	fn.pool <- c.pool
-	c.current <- fn
+	fndef := BeamFunction()
+	fndef.module <- c.module
+	fndef.name <- node.name
+	fndef.arity <- len(node.args)
+	fndef.code <- []
+	fndef.pool <- c.pool
+	c.current <- fndef
 	compileBody(c, node.body)
 	// return
 	emit(c, 45, 0, 0)
-	fn
+	fndef
 }
 
 fn emit(c, op, arg, ref) {
@@ -760,13 +759,12 @@ fn emitConst(c, value) {
 
 fn compileBody(c, node) {
 	if type(node) = :list {
-		node |> each(fn(expr) {
+		true -> node |> each(fn(expr) {
 			compileNode(c, expr)
 			// Discard non-final results.
 			emit(c, 8, 0, 0)
 		})
-	} {
-		compileNode(c, node)
+		_ -> compileNode(c, node)
 	}
 }
 
@@ -847,9 +845,12 @@ fn compileNode(c, node) if node = ? {
 fn resolveLocal(c, name) {
 	idx := c.locals.(name)
 	if idx = ? {
-		idx := c.localCount
-		c.localCount <- c.localCount + 1
-		c.locals.(name) <- idx
+		true -> {
+			idx <- c.localCount
+			c.localCount <- c.localCount + 1
+			c.locals.(name) <- idx
+		}
+		_ -> ?
 	}
 	idx
 }
@@ -868,8 +869,8 @@ fn compileProgram(ast) {
 	}
 	ast |> each(fn(node) if node.type = :function {
 		true -> {
-			fn := compileFunction(c, node)
-			c.functions.(len(c.functions)) <- fn
+			fndef := compileFunction(c, node)
+			c.functions.(len(c.functions)) <- fndef
 			c.exports.(len(c.exports)) <- len(c.functions) - 1
 		}
 		_ -> {}
