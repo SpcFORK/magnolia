@@ -1075,4 +1075,24 @@ Magnolia is under active development. Some features are experimental or have kno
 - **Class inheritance**: Classes with constructors and static members are supported; multiple inheritance syntax is still being refined.
 - **Memory operations**: Low-level `memread`/`memwrite` primitives are exposed for systems programming but require careful usage.
 
+
+## Building the engine binary (one-time toolchain)
+
+The engine is Go; a stock `go` >= 1.26 builds it directly:
+
+```
+go build -o magnolia .
+```
+
+When no modern toolchain is available (sandboxed/offline machines),
+`tools/toolchain-all.sh` bootstraps the full chain from source — go1.4 →
+1.19.13 → 1.20.6 → 1.22.12 → 1.24.6 → 1.26.0 — then builds the binary.
+It is idempotent (finished stages are skipped); expect ~40 minutes cold.
+The built toolchain lands in `/tmp/ref/go_pkg/go`; export
+`PATH=/tmp/ref/go_pkg/go/bin:$PATH GOROOT=/tmp/ref/go_pkg/go` for builds.
+Oak-level changes to `lib/` and `cmd/` need no rebuild at all: run
+`magnolia selfupdate` to splice them into the existing binary (see
+`lib/selfupdate.oak`; `--only`/`--except` narrow the update to specific
+files).
+
 For the latest updates, check the [GitHub issues](https://github.com/SpcFORK/magnolia/issues) and [documentation](docs/).
