@@ -246,6 +246,23 @@ func init() {
 // n lies inside the cached range. Integers are not pointer-shaped, so a bare
 // IntValue(n) conversion allocates on every call; the cache removes that
 // allocation for the overwhelming majority of runtime integers.
+// maxEvalDepth bounds nested user-fn body evaluations (recursion guard).
+// Tail-optimized self-recursion is a legal infinite loop and never grows
+// the stack; NON-tail recursion (1 + f(n-1)) grows it linearly until the
+// Go runtime kills the whole process — the guard converts that into a
+// runtime error the host can display.
+const maxEvalDepth = 20000
+
+func (c *Context) guardCallDepth() *runtimeError {
+	if c.eng.evalDepth.Add(1) > maxEvalDepth {
+		c.eng.evalDepth.Add(-1)
+		return &runtimeError{
+			reason: fmt.Sprintf("recursion depth exceeded: more than %d nested calls", maxEvalDepth),
+		}
+	}
+	return nil
+}
+
 // makeBoolValue returns the shared bool singleton (zero alloc). Comparison
 // sites used to return BoolValue(...) directly — boxing a fresh bool per
 // test (MAGALLOC/alloc_objects: ~4M objects per fib25 iteration).
@@ -946,6 +963,12 @@ type engine struct {
 	// hosts can police runaway scripts deterministically.
 	stepBudget atomic.Int64
 	steps      atomic.Int64
+
+	// evalDepth counts nested user-fn body evaluations. Non-tail recursion
+	// grows the Go goroutine stack linearly; past ~1GB the runtime KILLS the
+	// process with an uncatchable fatal stack-overflow dump. maxEvalDepth
+	// turns that kill into a typed runtime error well before the limit.
+	evalDepth atomic.Int64
 }
 
 type Context struct {
@@ -1378,7 +1401,11 @@ func (c *Context) evalFnCall(maybeFn Value, thunkable bool, args []Value) (Value
 		}
 
 		// Direct evaluation — skip thunk wrapper for non-thunkable calls
+		if derr := c.guardCallDepth(); derr != nil {
+			return nil, derr
+		}
 		v, err := c.evalExprWithOpt(fn.defn.body, fnScope, true)
+		c.eng.evalDepth.Add(-1)
 		if err != nil {
 			err.stackTrace = append(err.stackTrace, stackEntry{
 				name: fn.defn.name,
@@ -2545,7 +2572,11 @@ func (c *Context) evalExprWithOpt(node astNode, sc scope, thunkable bool) (Value
 			if thunkable {
 				return thunkValue{defn: fn.defn, scope: fnScope}, nil
 			}
+			if derr := c.guardCallDepth(); derr != nil {
+				return nil, derr
+			}
 			v, err := c.evalExprWithOpt(fn.defn.body, fnScope, true)
+			c.eng.evalDepth.Add(-1)
 			if err != nil {
 				err.stackTrace = append(err.stackTrace, stackEntry{
 					name: fn.defn.name, pos: fn.defn.pos(),

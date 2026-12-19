@@ -65,3 +65,21 @@ Five Handlebars-style (`{{ key }}`) HTML templates shared between the generator 
 - Playground (powerful but simple online IDE)
 - Source link -> github.com/thesephist/oak
 
+### Magnolia additions
+
+- **Notebook** (`/notebook/`): an in-browser Oak notebook styled with the
+  site theme. Cells POST to `/notebook/eval`, which stages the source to a
+  temp file (the engine's stdin reader blocks until EOF, so a piped child
+  would hang on a live connection) and runs the real engine binary with a
+  std prelude — every import works, stdout is captured, errors return as
+  JSON. Responds exactly once per exec event (`:end`).
+- **Genre-grouped library index** (`/lib/`): the generator groups all
+  `lib/*.oak` files by the filename prefix before the first `-`
+  (`ai-data.oak` → `ai`, `syntax-macros.oak` → `syntax`), with undashed
+  files under `core` — 200+ pages sortable by genre instead of one flat list.
+- **Regenerating the static copy**: run the generator from the repo root
+  (`magnolia www/src/gen.oak`); it re-highlights every library and re-renders
+  all posts. It runs on the current engine, so newly added libs (mir,
+  comptime, audit, editbinary, sugar-hints, wasm, state, runtime, ...) get
+  pages automatically.
+- GitHub links point at SpcFORK/magnolia.

@@ -21,6 +21,7 @@
 	printf: printf
 } := import('fmt')
 fs := import('fs')
+{ serialize: jsonSerialize } := import('json')
 fmt := import('fmt')
 path := import('path')
 http := import('http')
@@ -38,6 +39,7 @@ server := http.Server()
 	'/lib/': './static/lib/index.html'
 	'/posts/': './static/posts/index.html'
 	'/highlight/': './static/highlight.html'
+	'/notebook/': './static/notebook/index.html'
 	'/favicon.ico': './static/favicon.ico'
 } |> entries() |> with each() fn(entry) {
 	[reqPath, fsPath] := entry
@@ -147,6 +149,53 @@ with server.route('/highlight/*proxyPath') fn(params) fn(request, end) if reques
 						})
 					}
 				}
+			}
+		}
+	}
+	_ -> end(http.MethodNotAllowed)
+}
+
+// notebook eval: run a snippet through the engine binary, capture stdout.
+// The same exec pattern the highlight proxy uses — the notebook page posts
+// the cell source here and renders the program's stdout (and any error).
+EvalCounter := 0
+with server.route('/notebook/eval') fn(params) fn(request, end) if request.method {
+	'POST' -> {
+		// write the cell to a unique temp file and run it by path: the
+		// engine's stdin reader blocks until EOF, and exec keeps the pipe
+		// open — a stdin-fed child would hang forever on a live connection
+		EvalCounter <- EvalCounter + 1
+		cellPath := '/tmp/oak-notebook-' + string(EvalCounter) + '.oak'
+		// std prelude: cells behave like script code without boilerplate
+		// imports (same prelude the engine's --repl-html notebook serves)
+		Q := char(39)
+		prelude := '{\n\tprintln: println\n\tstring: string\n\tkeys: keys\n\tlen: len\n\ttype: type\n\tmap: map\n\tfilter: filter\n\teach: each\n\trange: range\n\tslice: slice\n\tdefault: default\n\tappend: append\n\tclone: clone\n\tmerge: merge\n\treduce: reduce\n\tcontains?: contains?\n} := import(' + Q + 'std' + Q + ')\n'
+		with fs.writeFile(cellPath, prelude + request.body) fn(wres) if wres {
+			? -> end({
+				status: 500
+				headers: { 'Content-Type': 'application/json' }
+				body: jsonSerialize({ ok: false, output: '', error: 'could not stage cell' })
+			})
+			_ -> with exec(OakExec, ['--no-hints', cellPath], '') fn(evt) if evt.type {
+				// exec fires per event (:start, :end) — respond exactly once
+				:end -> end({
+					status: 200
+					headers: { 'Content-Type': 'application/json' }
+					body: jsonSerialize({
+						ok: evt.status = 0
+						output: evt.stdout
+						error: if evt.status = 0 {
+							true -> ''
+							_ -> evt.stderr
+						}
+					})
+				})
+				:error -> end({
+					status: 500
+					headers: { 'Content-Type': 'application/json' }
+					body: jsonSerialize({ ok: false, output: '', error: 'engine exec failed' })
+				})
+				_ -> ?
 			}
 		}
 	}
