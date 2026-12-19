@@ -246,6 +246,16 @@ func init() {
 // n lies inside the cached range. Integers are not pointer-shaped, so a bare
 // IntValue(n) conversion allocates on every call; the cache removes that
 // allocation for the overwhelming majority of runtime integers.
+// makeBoolValue returns the shared bool singleton (zero alloc). Comparison
+// sites used to return BoolValue(...) directly — boxing a fresh bool per
+// test (MAGALLOC/alloc_objects: ~4M objects per fib25 iteration).
+func makeBoolValue(b bool) Value {
+	if b {
+		return oakTrue
+	}
+	return oakFalse
+}
+
 func makeIntValue(n int64) Value {
 	if n >= intCacheLo {
 		if n <= intCacheHi {
@@ -1485,13 +1495,13 @@ func intBinaryOp(op tokKind, left, right IntValue) (Value, *runtimeError) {
 		}
 		return makeIntValue(int64(left >> uint(right))), nil
 	case greater:
-		return BoolValue(left > right), nil
+		return makeBoolValue(left > right), nil
 	case less:
-		return BoolValue(left < right), nil
+		return makeBoolValue(left < right), nil
 	case geq:
-		return BoolValue(left >= right), nil
+		return makeBoolValue(left >= right), nil
 	case leq:
-		return BoolValue(left <= right), nil
+		return makeBoolValue(left <= right), nil
 	}
 	return nil, &runtimeError{
 		reason: fmt.Sprintf("Invalid binary operator %s for ints %s, %s", token{kind: op}, left, right),
@@ -1519,13 +1529,13 @@ func floatBinaryOp(op tokKind, left, right FloatValue) (Value, *runtimeError) {
 	case power:
 		return FloatValue(math.Pow(float64(left), float64(right))), nil
 	case greater:
-		return BoolValue(left > right), nil
+		return makeBoolValue(left > right), nil
 	case less:
-		return BoolValue(left < right), nil
+		return makeBoolValue(left < right), nil
 	case geq:
-		return BoolValue(left >= right), nil
+		return makeBoolValue(left >= right), nil
 	case leq:
-		return BoolValue(left <= right), nil
+		return makeBoolValue(left <= right), nil
 	}
 	return nil, &runtimeError{
 		reason: fmt.Sprintf("Invalid binary operator %s for floats %s, %s", token{kind: op}, left, right),
@@ -1594,7 +1604,7 @@ func (c *Context) evalExprWithOpt(node astNode, sc scope, thunkable bool) (Value
 	case floatNode:
 		return FloatValue(n.payload), nil
 	case boolNode:
-		return BoolValue(n.payload), nil
+		return makeBoolValue(n.payload), nil
 	case atomNode:
 		return AtomValue(n.payload), nil
 	case listNode:
@@ -2190,17 +2200,17 @@ func (c *Context) evalExprWithOpt(node astNode, sc scope, thunkable bool) (Value
 
 		switch n.op {
 		case eq:
-			return BoolValue(shallowEqual(leftComputed, rightComputed)), nil
+			return makeBoolValue(shallowEqual(leftComputed, rightComputed)), nil
 		case deepEq:
-			return BoolValue(leftComputed.Eq(rightComputed)), nil
+			return makeBoolValue(leftComputed.Eq(rightComputed)), nil
 		case neq:
 			// Fast path: int != int (very common in loop guards)
 			if li, ok := leftComputed.(IntValue); ok {
 				if ri, ok := rightComputed.(IntValue); ok {
-					return BoolValue(li != ri), nil
+					return makeBoolValue(li != ri), nil
 				}
 			}
-			return BoolValue(!leftComputed.Eq(rightComputed)), nil
+			return makeBoolValue(!leftComputed.Eq(rightComputed)), nil
 		}
 
 		// Fast path: int op int (dominant case in arithmetic-heavy code)
@@ -2214,13 +2224,13 @@ func (c *Context) evalExprWithOpt(node astNode, sc scope, thunkable bool) (Value
 				case times:
 					return makeIntValue(int64(leftInt * rightInt)), nil
 				case less:
-					return BoolValue(leftInt < rightInt), nil
+					return makeBoolValue(leftInt < rightInt), nil
 				case greater:
-					return BoolValue(leftInt > rightInt), nil
+					return makeBoolValue(leftInt > rightInt), nil
 				case leq:
-					return BoolValue(leftInt <= rightInt), nil
+					return makeBoolValue(leftInt <= rightInt), nil
 				case geq:
-					return BoolValue(leftInt >= rightInt), nil
+					return makeBoolValue(leftInt >= rightInt), nil
 				case divide:
 					if rightInt == 0 {
 						return nil, &runtimeError{reason: "Division by zero", pos: n.pos()}
@@ -2260,13 +2270,13 @@ func (c *Context) evalExprWithOpt(node astNode, sc scope, thunkable bool) (Value
 					}
 					return FloatValue(leftFloat / rightFloat), nil
 				case less:
-					return BoolValue(leftFloat < rightFloat), nil
+					return makeBoolValue(leftFloat < rightFloat), nil
 				case greater:
-					return BoolValue(leftFloat > rightFloat), nil
+					return makeBoolValue(leftFloat > rightFloat), nil
 				case leq:
-					return BoolValue(leftFloat <= rightFloat), nil
+					return makeBoolValue(leftFloat <= rightFloat), nil
 				case geq:
-					return BoolValue(leftFloat >= rightFloat), nil
+					return makeBoolValue(leftFloat >= rightFloat), nil
 				default:
 					val, err := floatBinaryOp(n.op, leftFloat, rightFloat)
 					if err != nil {
@@ -2302,13 +2312,13 @@ func (c *Context) evalExprWithOpt(node astNode, sc scope, thunkable bool) (Value
 				case minus:
 					return PointerValue(uintptr(ptr) - uintptr(left)), nil
 				case greater:
-					return BoolValue(uintptr(left) > uintptr(ptr)), nil
+					return makeBoolValue(uintptr(left) > uintptr(ptr)), nil
 				case less:
-					return BoolValue(uintptr(left) < uintptr(ptr)), nil
+					return makeBoolValue(uintptr(left) < uintptr(ptr)), nil
 				case geq:
-					return BoolValue(uintptr(left) >= uintptr(ptr)), nil
+					return makeBoolValue(uintptr(left) >= uintptr(ptr)), nil
 				case leq:
-					return BoolValue(uintptr(left) <= uintptr(ptr)), nil
+					return makeBoolValue(uintptr(left) <= uintptr(ptr)), nil
 				default:
 					return nil, incompatibleError(n.op, leftComputed, rightComputed, n.pos())
 				}
@@ -2404,13 +2414,13 @@ func (c *Context) evalExprWithOpt(node astNode, sc scope, thunkable bool) (Value
 				mu.Unlock()
 				return left, nil
 			case greater:
-				return BoolValue(bytes.Compare(*left, *right) > 0), nil
+				return makeBoolValue(bytes.Compare(*left, *right) > 0), nil
 			case less:
-				return BoolValue(bytes.Compare(*left, *right) < 0), nil
+				return makeBoolValue(bytes.Compare(*left, *right) < 0), nil
 			case geq:
-				return BoolValue(bytes.Compare(*left, *right) >= 0), nil
+				return makeBoolValue(bytes.Compare(*left, *right) >= 0), nil
 			case leq:
-				return BoolValue(bytes.Compare(*left, *right) <= 0), nil
+				return makeBoolValue(bytes.Compare(*left, *right) <= 0), nil
 			}
 			return nil, incompatibleError(n.op, leftComputed, rightComputed, n.pos())
 		case BoolValue:
@@ -2421,11 +2431,17 @@ func (c *Context) evalExprWithOpt(node astNode, sc scope, thunkable bool) (Value
 
 			switch n.op {
 			case plus, or:
-				return BoolValue(left || right), nil
+				if left || right {
+			return oakTrue, nil
+		}
+		return oakFalse, nil
 			case times, and:
-				return BoolValue(left && right), nil
+				if left && right {
+			return oakTrue, nil
+		}
+		return oakFalse, nil
 			case xor:
-				return BoolValue(left != right), nil
+				return makeBoolValue(left != right), nil
 			}
 		case *ListValue:
 			switch n.op {
@@ -2446,13 +2462,13 @@ func (c *Context) evalExprWithOpt(node astNode, sc scope, thunkable bool) (Value
 				case minus:
 					return PointerValue(uintptr(left) - uintptr(r)), nil
 				case greater:
-					return BoolValue(uintptr(left) > uintptr(r)), nil
+					return makeBoolValue(uintptr(left) > uintptr(r)), nil
 				case less:
-					return BoolValue(uintptr(left) < uintptr(r)), nil
+					return makeBoolValue(uintptr(left) < uintptr(r)), nil
 				case geq:
-					return BoolValue(uintptr(left) >= uintptr(r)), nil
+					return makeBoolValue(uintptr(left) >= uintptr(r)), nil
 				case leq:
-					return BoolValue(uintptr(left) <= uintptr(r)), nil
+					return makeBoolValue(uintptr(left) <= uintptr(r)), nil
 				default:
 					return nil, incompatibleError(n.op, leftComputed, rightComputed, n.pos())
 				}
@@ -2461,13 +2477,13 @@ func (c *Context) evalExprWithOpt(node astNode, sc scope, thunkable bool) (Value
 				case minus:
 					return makeIntValue(int64(uintptr(left) - uintptr(r))), nil
 				case greater:
-					return BoolValue(uintptr(left) > uintptr(r)), nil
+					return makeBoolValue(uintptr(left) > uintptr(r)), nil
 				case less:
-					return BoolValue(uintptr(left) < uintptr(r)), nil
+					return makeBoolValue(uintptr(left) < uintptr(r)), nil
 				case geq:
-					return BoolValue(uintptr(left) >= uintptr(r)), nil
+					return makeBoolValue(uintptr(left) >= uintptr(r)), nil
 				case leq:
-					return BoolValue(uintptr(left) <= uintptr(r)), nil
+					return makeBoolValue(uintptr(left) <= uintptr(r)), nil
 				default:
 					return nil, incompatibleError(n.op, leftComputed, rightComputed, n.pos())
 				}
