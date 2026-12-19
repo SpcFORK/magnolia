@@ -1,6 +1,9 @@
-# oaklang.org
+# Magnolia website
 
-The [oaklang.org](https://oaklang.org) website hosts documentation, updates, releases, and an overview of the Oak programming language project. The website is a partly dynamic web application written entirely in Oak.
+The Magnolia website hosts documentation, the generated standard-library
+browser, a live notebook, and the blog (much of it from the Oak era Magnolia
+grew out of). It is a partly dynamic web application written entirely in
+Magnolia.
 
 ## Architecture
 
@@ -10,13 +13,13 @@ The site uses a **hybrid static + dynamic** design: a build-time generator produ
 
 The static generator runs at deploy time and produces all pre-rendered HTML:
 
-1. **Library pages** — scans `lib/*.oak`, syntax-highlights each file via `oak cat --html`, wraps the output in `tpl/lib.html`, and writes it to `static/lib/{name}.html`.
+1. **Library pages** — scans `lib/*.oak`, syntax-highlights each file in-process with `lib/syntax-highlight.oak` (the engine behind `magnolia cat --html`), wraps the output in `tpl/lib.html`, and writes it to `static/lib/{name}.html`.
 2. **Blog posts** — reads Markdown files from `content/`, parses YAML frontmatter for metadata, converts Markdown to HTML with `md.parse()`, highlights embedded Oak code blocks, renders through `tpl/post.html`, and writes to `static/posts/{slug}.html`.
 3. **Blog index** — generates a reverse-chronological listing of all posts via `tpl/list.html`.
 
 ### Web server (`src/main.oak`)
 
-An Oak HTTP server on port **9898** with the following route layout:
+A Magnolia HTTP server on port **9898** with the following route layout:
 
 | Route | Behavior |
 |---|---|
@@ -67,7 +70,7 @@ Five Handlebars-style (`{{ key }}`) HTML templates shared between the generator 
 
 ### Magnolia additions
 
-- **Notebook** (`/notebook/`): an in-browser Oak notebook styled with the
+- **Notebook** (`/notebook/`): an in-browser Magnolia notebook styled with the
   site theme. Cells POST to `/notebook/eval`, which stages the source to a
   temp file (the engine's stdin reader blocks until EOF, so a piped child
   would hang on a live connection) and runs the real engine binary with a
@@ -78,8 +81,11 @@ Five Handlebars-style (`{{ key }}`) HTML templates shared between the generator 
   (`ai-data.oak` → `ai`, `syntax-macros.oak` → `syntax`), with undashed
   files under `core` — 200+ pages sortable by genre instead of one flat list.
 - **Regenerating the static copy**: run the generator from the repo root
-  (`magnolia www/src/gen.oak`); it re-highlights every library and re-renders
-  all posts. It runs on the current engine, so newly added libs (mir,
+  (`./magnolia www/src/gen.oak`, ~2 minutes for ~290 libs); it re-highlights
+  every library and re-renders all posts. Highlighting runs in-process: the
+  generator used to spawn one engine per library *concurrently* (~285 at
+  once), which got it OOM-killed on small machines and looked like a hang.
+  Restart the server afterwards — it reads `tpl/` at startup. It runs on the current engine, so newly added libs (mir,
   comptime, audit, editbinary, sugar-hints, wasm, state, runtime, ...) get
   pages automatically.
 - GitHub links point at SpcFORK/magnolia.

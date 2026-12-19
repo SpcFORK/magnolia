@@ -1621,10 +1621,15 @@ func (c *Context) evalExprWithOpt(node astNode, sc scope, thunkable bool) (Value
 	case nullNode:
 		return null, nil
 	case stringNode:
-		// alias, not copy: Oak strings are immutable, so sharing the node's
-		// payload bytes is safe — the copy allocated tens of millions of
-		// small objects per parse batch (MAGALLOC evidence) for no benefit.
-		v := StringValue(n.payload)
+		// Oak strings are MUTABLE (`s << t` appends in place, `s.(i) := c`
+		// overwrites in place), so every evaluation of a literal must yield
+		// storage the literal does not share. An earlier "alias, not copy"
+		// shortcut assumed immutability: payloads built by bytes.Buffer carry
+		// spare capacity, so `'<' << x` appended INTO the node's backing array
+		// and every result of the same literal aliased the last one (broke
+		// `magnolia cat --html` and the whole www static lib copy).
+		v := make(StringValue, len(n.payload))
+		copy(v, n.payload)
 		return &v, nil
 	case intNode:
 		return makeIntValue(int64(n.payload)), nil
@@ -2207,9 +2212,49 @@ func (c *Context) evalExprWithOpt(node astNode, sc scope, thunkable bool) (Value
 			pos:    n.pos(),
 		}
 	case binaryNode:
-		leftComputed, err := c.evalExpr(n.left, sc)
-		if err != nil {
-			return nil, err
+		// Literal-string fast paths: string literals must be copied on
+		// evaluation (Oak strings are mutable), but =, != and + only READ
+		// their operands — borrow the node payload instead of materializing
+		// a throwaway copy. Hot in tokenizers/highlighters/HTML builders
+		// (`c = '('`, `'<span' + x`).
+		var leftComputed, rightComputed Value
+		var err *runtimeError
+		haveRight := false
+		if ls, ok := n.left.(stringNode); ok && n.op == plus {
+			rightComputed, err = c.evalExpr(n.right, sc)
+			if err != nil {
+				return nil, err
+			}
+			if rs, ok := rightComputed.(*StringValue); ok {
+				base := make(StringValue, 0, len(ls.payload)+len(*rs))
+				base = append(base, ls.payload...)
+				base = append(base, *rs...)
+				return &base, nil
+			}
+			leftCopy := make(StringValue, len(ls.payload))
+			copy(leftCopy, ls.payload)
+			leftComputed = &leftCopy
+			haveRight = true
+		} else {
+			leftComputed, err = c.evalExpr(n.left, sc)
+			if err != nil {
+				return nil, err
+			}
+			if rs, ok := n.right.(stringNode); ok {
+				if lv, ok := leftComputed.(*StringValue); ok {
+					switch n.op {
+					case eq, deepEq:
+						return makeBoolValue(bytes.Equal(*lv, rs.payload)), nil
+					case neq:
+						return makeBoolValue(!bytes.Equal(*lv, rs.payload)), nil
+					case plus:
+						base := make(StringValue, 0, len(*lv)+len(rs.payload))
+						base = append(base, *lv...)
+						base = append(base, rs.payload...)
+						return &base, nil
+					}
+				}
+			}
 		}
 
 		// short-circuit boolean comparisons
@@ -2220,9 +2265,11 @@ func (c *Context) evalExprWithOpt(node astNode, sc scope, thunkable bool) (Value
 			}
 		}
 
-		rightComputed, err := c.evalExpr(n.right, sc)
-		if err != nil {
-			return nil, err
+		if !haveRight {
+			rightComputed, err = c.evalExpr(n.right, sc)
+			if err != nil {
+				return nil, err
+			}
 		}
 
 		switch n.op {
@@ -2675,6 +2722,27 @@ func (c *Context) evalExprWithOpt(node astNode, sc scope, thunkable bool) (Value
 					return c.evalExprWithOpt(branch.body, sc, thunkable)
 				}
 				if tv, ok := target.(BoolValue); ok && cv == tv {
+					return c.evalExprWithOpt(branch.body, sc, thunkable)
+				}
+			}
+		case *StringValue:
+			// literal-string arms compare against the node payload directly
+			// (no per-arm copy of the literal — tokenizer `if c { '(' -> ...}`)
+			for _, branch := range n.branches {
+				if lit, ok := branch.target.(stringNode); ok {
+					if bytes.Equal(*cv, lit.payload) {
+						return c.evalExprWithOpt(branch.body, sc, thunkable)
+					}
+					continue
+				}
+				target, err := c.evalExpr(branch.target, sc)
+				if err != nil {
+					return nil, err
+				}
+				if _, isEmpty := target.(EmptyValue); isEmpty {
+					return c.evalExprWithOpt(branch.body, sc, thunkable)
+				}
+				if cond.Eq(target) {
 					return c.evalExprWithOpt(branch.body, sc, thunkable)
 				}
 			}

@@ -147,6 +147,7 @@ func (c *Context) LoadBuiltins() {
 	c.LoadFunc("___s_slice", c.oakSNativeSlice)
 	c.LoadFunc("___s_replace", c.oakSNativeReplace)
 	c.LoadFunc("___s_join", c.oakSNativeJoin)
+	c.LoadFunc("___s_idents", c.oakSNativeIdents)
 	c.LoadFunc("rm", c.callbackify(c.oakRm))
 	c.LoadFunc("mkdir", c.callbackify(c.oakMkdir))
 	c.LoadFunc("stat", c.callbackify(c.oakStat))
@@ -2117,6 +2118,61 @@ func (c *Context) oakSNativeContains(args []Value) (Value, *runtimeError) {
 		return nil, e2
 	}
 	return BoolValue(strings.Contains(s, sub)), nil
+}
+
+// oakSNativeIdents returns the distinct identifier-shaped tokens
+// ([A-Za-z_$][A-Za-z0-9_$]*) of a string in first-occurrence order. It backs
+// reachability analyses over generated source (e.g. the JS runtime tree-shake
+// in lib/build-jsshake.oak), which a per-character Oak loop made ~1000x slower.
+func (c *Context) oakSNativeIdents(args []Value) (Value, *runtimeError) {
+	if err := c.requireArgLen("___s_idents", args, 1); err != nil {
+		return nil, err
+	}
+	sv, ok := args[0].(*StringValue)
+	if !ok {
+		return nil, &runtimeError{reason: fmt.Sprintf("___s_idents expects a string, got %s", args[0])}
+	}
+	return identTokens(*sv), nil
+}
+
+func isIdentStartByte(b byte) bool {
+	return b == '_' || b == '$' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func isIdentByte(b byte) bool {
+	return isIdentStartByte(b) || (b >= '0' && b <= '9')
+}
+
+func identTokens(s []byte) *ListValue {
+	seen := make(map[string]struct{}, 256)
+	out := ListValue{}
+	for i := 0; i < len(s); {
+		b := s[i]
+		if isIdentStartByte(b) {
+			j := i + 1
+			for j < len(s) && isIdentByte(s[j]) {
+				j++
+			}
+			tok := string(s[i:j])
+			if _, dup := seen[tok]; !dup {
+				seen[tok] = struct{}{}
+				out = append(out, MakeString(tok))
+			}
+			i = j
+			continue
+		}
+		if b >= '0' && b <= '9' {
+			// skip numeric literals whole so 0x1f / 1e9 tails are not names
+			j := i + 1
+			for j < len(s) && isIdentByte(s[j]) {
+				j++
+			}
+			i = j
+			continue
+		}
+		i++
+	}
+	return &out
 }
 
 func (c *Context) oakSNativeSplit(args []Value) (Value, *runtimeError) {

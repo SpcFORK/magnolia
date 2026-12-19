@@ -1,0 +1,152 @@
+// libbuild-jsshake tree-shakes the JavaScript runtime prelude emitted by
+// `magnolia build --web`.
+//
+// The runtime (lib/runtime-js.oak) is ~2600 lines of top-level declarations:
+// module system, value model, builtins, OS/IO shims, sockets, WebSocket, the
+// virtual filesystem. A hello-world bundle used to ship all of it. shake()
+// keeps only the declarations reachable from the emitted program:
+//
+//   roots      = identifiers of the emitted program + every top-level runtime
+//                statement that is not a simple named declaration
+//   reachable  = transitive closure over identifier mentions
+//
+// Mentions are exact identifier tokens (native ___s_idents), so `len` does not
+// keep `length`-only code alive. Over-approximation is always safe: mentions
+// inside strings or comments merely keep a declaration that was not needed.
+// When the native tokenizer is unavailable (self-hosted builder on JS) the
+// runtime is returned unchanged.
+//
+//   { shake: shake } := import('build-jsshake')
+//   shake(OakJSRuntime, programJS)
+
+{
+	default: default
+	each: each
+	filter: filter
+	map: map
+} := import('std')
+{
+	startsWith?: startsWith?
+	join: join
+	split: split
+} := import('str')
+
+DeclPrefixes := ['async function ', 'function ', 'class ', 'const ', 'let ', 'var ']
+
+fn _identStart?(c) if {
+	c >= 'a' & c <= 'z' -> true
+	c >= 'A' & c <= 'Z' -> true
+	c = '_' -> true
+	c = '$' -> true
+	_ -> false
+}
+
+// declName returns the simple name a column-0 line declares, or ? when the
+// line is not a declaration (or declares through a destructuring pattern).
+fn declName(line) {
+	prefix := DeclPrefixes |> filter(fn(p) startsWith?(line, p))
+	if len(prefix) {
+		0 -> ?
+		_ -> {
+			rest := slice(line, len(prefix.0), len(line))
+			if rest != '' & _identStart?(rest.0) {
+				true -> ___s_idents(rest).0
+				_ -> ?
+			}
+		}
+	}
+}
+
+fn slice(s, a, b) ___s_slice(s, a, b)
+
+// splitChunks splits runtime source into top-level chunks:
+// [{ name: <declared name or ?>, text: <source> }]. A chunk starts at every
+// column-0 line that is not a comment, blank, or closing bracket.
+fn splitChunks(runtime) {
+	chunks := []
+	cur := ?
+	split(runtime, '\n') |> each(fn(line) {
+		c := if line {
+			'' -> ''
+			_ -> line.0
+		}
+		starts? := if c {
+			'', '\t', ' ', '}', ']', ')', '/' -> false
+			_ -> true
+		}
+		if starts? {
+			true -> {
+				if cur != ? -> chunks << cur
+				cur <- { name: declName(line), lines: [line] }
+			}
+			_ -> if cur {
+				? -> cur <- { name: ?, lines: [line] }
+				_ -> cur.lines << line
+			}
+		}
+	})
+	if cur != ? -> chunks << cur
+	chunks |> map(fn(ch) {
+		name: ch.name
+		text: ch.lines |> join('\n')
+	})
+}
+
+// shake returns runtime with every top-level declaration that the program
+// cannot reach removed. Declaration order is preserved.
+fn shake(runtime, program) if default(___s_idents, ?) {
+	? -> runtime
+	_ -> {
+		chunks := splitChunks(runtime)
+		byName := {}
+		chunks |> each(fn(ch, i) if ch.name != ? -> {
+			list := default(byName.(ch.name), [])
+			list << i
+			byName.(ch.name) := list
+		})
+
+		live := {}
+		queue := []
+		fn markIdents(text) ___s_idents(text) |> each(fn(id) if idxs := byName.(id) {
+			? -> ?
+			_ -> idxs |> each(fn(i) if live.(i) {
+				? -> {
+					live.(i) := true
+					queue << i
+				}
+			})
+		})
+
+		markIdents(program)
+		chunks |> each(fn(ch, i) if ch.name {
+			? -> {
+				live.(i) := true
+				queue << i
+			}
+		})
+
+		fn drain(qi) if qi < len(queue) {
+			true -> {
+				markIdents(chunks.(queue.(qi)).text)
+				drain(qi + 1)
+			}
+		}
+		drain(0)
+
+		kept := []
+		chunks |> each(fn(ch, i) if live.(i) {
+			true -> kept << ch.text
+		})
+		kept |> join('\n')
+	}
+}
+
+// stats reports how much of the runtime a program keeps, for tooling.
+fn stats(runtime, program) {
+	shaken := shake(runtime, program)
+	{
+		before: len(runtime)
+		after: len(shaken)
+		chunks: len(splitChunks(runtime))
+	}
+}

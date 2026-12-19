@@ -403,6 +403,48 @@ func TestPushToString(t *testing.T) {
 	))
 }
 
+// Regression: string literals were aliased to the AST payload, so `<<` on a
+// literal appended into shared spare capacity and every evaluation of the
+// same literal aliased the last result (broke `cat --html`).
+func TestPushToStringLiteralIsFresh(t *testing.T) {
+	expectProgramToReturn(t, `
+	fn w(s) '<' << s << '>'
+	[w('a'), w('bb'), w('c')]
+	`, MakeList(
+		MakeString("<a>"),
+		MakeString("<bb>"),
+		MakeString("<c>"),
+	))
+}
+
+func TestIndexAssignStringLiteralIsFresh(t *testing.T) {
+	expectProgramToReturn(t, `
+	fn f(m?) {
+		s := 'abc'
+		if m? -> s.0 := 'X'
+		s
+	}
+	[f(true), f(false)]
+	`, MakeList(
+		MakeString("Xbc"),
+		MakeString("abc"),
+	))
+}
+
+func TestStringLiteralBorrowFastPaths(t *testing.T) {
+	expectProgramToReturn(t, `
+	c := '('
+	x := 'mid'
+	[c = '(', c != '(', '<' + x, x + '>', if c { ')' -> 1, '(' -> 2, _ -> 3 }]
+	`, MakeList(
+		oakTrue,
+		oakFalse,
+		MakeString("<mid"),
+		MakeString("mid>"),
+		IntValue(2),
+	))
+}
+
 func TestPushToList(t *testing.T) {
 	expectProgramToReturn(t, `
 	arr := [:a]
