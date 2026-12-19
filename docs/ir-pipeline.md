@@ -15,7 +15,7 @@ matching the engine's own parse→eval path where they overlap.
 | 3 | **Macro** | Ast → Ast (user rewrites) | `lib/syntax-macros.oak` `macroDefs` + `lib/build-imports.oak` `expandModuleMacros`, applied by `Virtual.expand` at bundle time | compile-time; defs stripped after expansion; Rust hygiene is the open item |
 | 4 | **Bundle** | module Asts → one bundle tree | `lib/build.oak` `runOak` (import walk, VFS, rename-keyed `formatIdent`) | statically analyzed imports; also collects the doc/docstring-tag surface |
 | 5 | **Mir** | bundle Ast → typed SSA regions | `lib/mir.oak` (`analyze`): mutability → types → fusion → regions | the SubrtOpt evidence base; typed slots come from the Plum structural-types steal |
-| 6 | **Fold** | Mir → fewer identical functions | *lost in reset, owed*: `foldIdentical`/`_fiCanonCallee` + `lib/editbinary.oak` `foldAt` | the LTO answer; `make selfopt` chains it |
+| 6 | **Fold** | Mir → fewer identical functions | `foldIdentical` in optimize.go (AST tier) + `lib/editbinary.oak` `foldAt` (binary tier, bounded scan) — reset loss repaid | the LTO answer; `make selfopt` chains it |
 | 7 | **Ground** (backend split) | bundle/Mir → target | `renderJSBundle` (JS), `renderCBundle` (`--c`, C11), `renderBinBundle` (`--bin` bytecode → `EvalBytecode`), JVM/class pipeline | engine eval is Ast→Value directly; backends lower from Bundle/Mir |
 
 ## Rules the names enforce
