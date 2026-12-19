@@ -4,9 +4,20 @@ std := import('std')
 default := std.default
 clone := std.clone
 map := std.map
+filter := std.filter
+slice := std.slice
+string := std.string
+range := std.range
+each := std.each
+contains? := std.contains?
+keys := std.keys
 {
 	parse: parse
 } := import('syntax-parse')
+
+// comptime.litOf wraps substituted runtime values as literal AST nodes
+// (quasiquote holes)
+comptime := import('comptime')
 
 // Macro wraps a macro expander function for AST transforms.
 // The expander receives `(args, callNode, macros)` and must return an AST node.
@@ -16,7 +27,9 @@ fn Macro(expand) {
 }
 
 // macro? checks whether a value is a syntax macro wrapper object.
-fn macro?(x) x.type = :macro & x.expand != ?
+// Type-guarded: lookups miss (returning ?) on every non-macro callee, so ?
+// must simply answer false rather than crash on property access.
+fn macro?(x) type(x) = :object & x.type = :macro & x.expand != ?
 
 fn expandMacros(ast, macros) {
 	macros := default(macros, {})
@@ -46,7 +59,10 @@ fn expandMacros(ast, macros) {
 						}
 						_ -> {
 							expanded := macro.expand(node.args, node, macros)
-							expandNode(expanded)
+							if macro.hygienic = true {
+								true -> expandNode(hygienize(expanded, node))
+								_ -> expandNode(expanded)
+							}
 						}
 					}
 					_ -> {
@@ -124,7 +140,402 @@ fn expandMacros(ast, macros) {
 	}
 }
 
+// --- macro hygiene -----------------------------------------------------
+// A macro's introduced bindings must not capture user variables at the call
+// site (anaphoric capture). hygienize renames every binding the expansion
+// introduces (decl LHS, fn params) that collides with an identifier used
+// inside the macro call's arguments — consistently across the whole expanded
+// subtree, and never touching the user's own argument nodes.
+
+// collectIdents gathers every identifier value in a subtree (names in USE).
+fn collectIdents(node, acc) if node = ? {
+	true -> acc
+	_ -> if type(node) = :object {
+		true -> if node.type {
+			:identifier -> {
+				acc << node.val
+				acc
+			}
+			:fnCall -> {
+				collectIdents(node.function, acc)
+				node.args |> each(fn(a) collectIdents(a, acc))
+				collectIdents(node.restArg, acc)
+				acc
+			}
+			:binary -> {
+				collectIdents(node.left, acc)
+				collectIdents(node.right, acc)
+				acc
+			}
+			:assignment -> {
+				collectIdents(node.left, acc)
+				collectIdents(node.right, acc)
+				acc
+			}
+			:propertyAccess -> {
+				collectIdents(node.left, acc)
+				collectIdents(node.right, acc)
+				acc
+			}
+			:unary -> collectIdents(node.right, acc)
+			:list -> {
+				node.elems |> each(fn(e) collectIdents(e, acc))
+				acc
+			}
+			:object -> {
+				node.entries |> each(fn(e) {
+					collectIdents(e.key, acc)
+					collectIdents(e.val, acc)
+				})
+				acc
+			}
+			:function -> {
+				node.args |> each(fn(p) acc << p)
+				collectIdents(node.body, acc)
+				acc
+			}
+			:ifExpr -> {
+				collectIdents(node.cond, acc)
+				node.branches |> each(fn(b) {
+					collectIdents(b.target, acc)
+					collectIdents(b.body, acc)
+				})
+				acc
+			}
+			:block -> {
+				node.exprs |> each(fn(e) collectIdents(e, acc))
+				acc
+			}
+			_ -> acc
+		}
+		_ -> acc
+	}
+}
+
+// collectBindings gathers names the subtree INTRODUCES: decl (`:=`) left
+// sides and fn parameter names — not ordinary uses.
+fn collectBindings(node, acc) if node = ? {
+	true -> acc
+	_ -> if type(node) = :object {
+		true -> if node.type {
+			:assignment -> {
+				if node.left != ? & node.left.type = :identifier & node.isLocal = true {
+					true -> acc << node.left.val
+					_ -> ?
+				}
+				collectBindings(node.right, acc)
+				acc
+			}
+			:function -> {
+				node.args |> each(fn(p) acc << p)
+				collectBindings(node.body, acc)
+				acc
+			}
+			:fnCall -> {
+				collectBindings(node.function, acc)
+				node.args |> each(fn(a) collectBindings(a, acc))
+				acc
+			}
+			:binary -> {
+				collectBindings(node.left, acc)
+				collectBindings(node.right, acc)
+				acc
+			}
+			:propertyAccess -> {
+				collectBindings(node.left, acc)
+				collectBindings(node.right, acc)
+				acc
+			}
+			:unary -> collectBindings(node.right, acc)
+			:list -> {
+				node.elems |> each(fn(e) collectBindings(e, acc))
+				acc
+			}
+			:object -> {
+				node.entries |> each(fn(e) {
+					collectBindings(e.key, acc)
+					collectBindings(e.val, acc)
+				})
+				acc
+			}
+			:ifExpr -> {
+				collectBindings(node.cond, acc)
+				node.branches |> each(fn(b) {
+					collectBindings(b.target, acc)
+					collectBindings(b.body, acc)
+				})
+				acc
+			}
+			:block -> {
+				node.exprs |> each(fn(e) collectBindings(e, acc))
+				acc
+			}
+			_ -> acc
+		}
+		_ -> acc
+	}
+}
+
+gensymCounter := 0
+
+// hygienize renames introduced bindings that collide with call-site names.
+// Renames are `name#gN`: unreachable from Oak source, unique per expansion.
+fn hygienize(expanded, callNode) {
+	userNames := collectIdents(callNode, [])
+	introduced := collectBindings(expanded, [])
+	renames := {}
+	introduced |> each(fn(nm) if contains?(userNames, nm) {
+		true -> {
+			gensymCounter <- gensymCounter + 1
+			renames.(nm) <- nm + '#g' + string(gensymCounter)
+		}
+		_ -> ?
+	})
+	if len(keys(renames)) = 0 {
+		true -> expanded
+		_ -> renameIdents(expanded, renames)
+	}
+}
+
+// renameIdents applies a rename map to identifier USES in a subtree. Param
+// shadows: entering a :function whose params rename a mapped name stops the
+// walk for that name below the params (the inner binding wins) — full
+// scope-correct because renamed names contain '#', impossible in source.
+fn renameIdents(node, renames) if node = ? {
+	true -> ?
+	_ -> if type(node) = :object {
+		true -> if node.type {
+			:identifier -> if mapped := renames.(node.val) {
+				? -> node
+				_ -> {
+					type: :identifier
+					val: mapped
+					tok: node.tok
+				}
+			}
+			:fnCall -> {
+				c := {
+					type: :fnCall
+					function: renameIdents(node.function, renames)
+					args: node.args |> map(fn(a) renameIdents(a, renames))
+					tok: node.tok
+				}
+				if node.restArg != ? -> c.restArg <- renameIdents(node.restArg, renames)
+				c
+			}
+			:binary -> {
+				type: node.type
+				isLocal: node.isLocal
+				left: renameIdents(node.left, renames)
+				right: renameIdents(node.right, renames)
+				tok: node.tok
+			}
+			:assignment -> {
+				type: node.type
+				isLocal: node.isLocal
+				left: renameIdents(node.left, renames)
+				right: renameIdents(node.right, renames)
+				tok: node.tok
+			}
+			:propertyAccess -> {
+				type: node.type
+				isLocal: node.isLocal
+				left: renameIdents(node.left, renames)
+				right: renameIdents(node.right, renames)
+				tok: node.tok
+			}
+			:unary -> {
+				type: :unary
+				op: node.op
+				right: renameIdents(node.right, renames)
+				tok: node.tok
+			}
+			:list -> {
+				type: :list
+				tok: node.tok
+				elems: node.elems |> map(fn(e) renameIdents(e, renames))
+			}
+			:object -> {
+				type: :object
+				tok: node.tok
+				entries: node.entries |> map(fn(e) {
+					key: renameIdents(e.key, renames)
+					val: renameIdents(e.val, renames)
+				})
+			}
+			:function -> {
+				type: :function
+				name: node.name
+				args: node.args
+				tok: node.tok
+				body: if anyParamMapped(node.args, renames) {
+					true -> node.body
+					_ -> renameIdents(node.body, renames)
+				}
+			}
+			:ifExpr -> {
+				type: :ifExpr
+				tok: node.tok
+				cond: renameIdents(node.cond, renames)
+				branches: node.branches |> map(fn(b) {
+					type: :ifBranch
+					target: renameIdents(b.target, renames)
+					body: renameIdents(b.body, renames)
+				})
+			}
+			:block -> {
+				type: :block
+				tok: node.tok
+				exprs: node.exprs |> map(fn(e) renameIdents(e, renames))
+			}
+			_ -> node
+		}
+		_ -> node
+	}
+}
+
+fn anyParamMapped(params, renames) {
+	found := [false]
+	params |> each(fn(p) if contains?(keys(renames), p) {
+		true -> found.(0) <- true
+		_ -> ?
+	})
+	found.(0)
+}
+
 // parseWithMacros parses source and applies AST macro expansion.
 fn parseWithMacros(text, macros) {
 	parse(text) |> expandMacros(macros)
+}
+
+// macroDefs extracts compile-time macro definitions from a module AST:
+// top-level fn defs whose name starts with 'macro_' are macros. They run in
+// the Virtual interpreter at bundle time and are REMOVED from the shipped
+// program. Returns a list of {name, node}.
+fn macroDefs(ast) if type(ast) = :list {
+	true -> ast |> map(fn(n) if type(n) = :object & n.type = :function & n.name != ? {
+		true -> if slice(string(n.name), 0, 6) = 'macro_' {
+			true -> {
+				name: n.name
+				node: n
+			}
+			_ -> ?
+		}
+		_ -> ?
+	}) |> filter(fn(d) d != ?)
+	_ -> []
+}
+
+// --- quote / quasiquote (P1) --------------------------------------------
+// P1 scope: library-level, no grammar change. quote(src) parses written
+// form WITHOUT evaluating it — the AST the macro author means, instead of
+// hand-built records. quasi(template, bindings) walks a quoted template and
+// substitutes every unquote(name) call site with the runtime value from
+// bindings (wrapped as a literal node), the Rust-grade macro ergonomics.
+
+fn quote(src) parse(src)
+
+// quasiSubst walks one template node replacing unquote(...) call sites.
+fn quasiSubst(node, bindings) if node = ? {
+	true -> ?
+	_ -> if type(node) = :object {
+		true -> if node.type {
+			:fnCall -> {
+				if node.function != ? & node.function.type = :identifier &
+					(node.function.val = 'unquote' | node.function.val = 'u') {
+					true -> {
+						if len(node.args) = 1 & node.args.(0).type = :identifier {
+							true -> {
+								v := bindings.(node.args.(0).val)
+								if v = ? {
+									true -> node
+									_ -> comptime.litOf(v)
+								}
+							}
+							_ -> node
+						}
+					}
+					_ -> {
+						c := {
+							type: :fnCall
+							function: node.function
+							tok: node.tok
+							args: node.args |> map(fn(a) quasiSubst(a, bindings))
+						}
+						if node.restArg != ? -> c.restArg <- quasiSubst(node.restArg, bindings)
+						c
+					}
+				}
+			}
+			:binary -> {
+				type: :binary
+				op: node.op
+				tok: node.tok
+				left: quasiSubst(node.left, bindings)
+				right: quasiSubst(node.right, bindings)
+			}
+			:unary -> {
+				type: :unary
+				op: node.op
+				tok: node.tok
+				right: quasiSubst(node.right, bindings)
+			}
+			:assignment -> {
+				type: :assignment
+				isLocal: node.isLocal
+				tok: node.tok
+				left: quasiSubst(node.left, bindings)
+				right: quasiSubst(node.right, bindings)
+			}
+			:propertyAccess -> {
+				type: :propertyAccess
+				tok: node.tok
+				left: quasiSubst(node.left, bindings)
+				right: quasiSubst(node.right, bindings)
+			}
+			:list -> {
+				type: :list
+				tok: node.tok
+				elems: node.elems |> map(fn(e) quasiSubst(e, bindings))
+			}
+			:object -> {
+				type: :object
+				tok: node.tok
+				entries: node.entries |> map(fn(e) {
+					key: quasiSubst(e.key, bindings)
+					val: quasiSubst(e.val, bindings)
+				})
+			}
+			:function -> {
+				type: :function
+				name: node.name
+				args: node.args
+				restArg: node.restArg
+				tok: node.tok
+				body: quasiSubst(node.body, bindings)
+			}
+			:ifExpr -> {
+				type: :ifExpr
+				tok: node.tok
+				cond: quasiSubst(node.cond, bindings)
+				branches: node.branches |> map(fn(b) {
+					type: :ifBranch
+					target: quasiSubst(b.target, bindings)
+					body: quasiSubst(b.body, bindings)
+				})
+			}
+			:block -> {
+				type: :block
+				tok: node.tok
+				exprs: node.exprs |> map(fn(e) quasiSubst(e, bindings))
+			}
+			_ -> node
+		}
+		_ -> node
+	}
+}
+
+fn quasi(template, bindings) if type(template) = :list {
+	true -> template |> map(fn(n) quasiSubst(n, bindings))
+	_ -> quasiSubst(template, bindings)
 }

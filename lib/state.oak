@@ -1,0 +1,270 @@
+// state — Magnolia-owned typed value serialization ("everything is a tagged
+// wire value"). This pulls the role of Go's encoding/gob inside the language:
+// any Magnolia value (null/bool/int/float/string/list/object) encodes to a
+// compact byte string and decodes back, so runtime state can be persisted,
+// shipped over sockets or hashed without any host-side codec.
+//
+// Wire format (v1):
+//   tag byte, then payload:
+//   0  null
+//   1  false
+//   2  true
+//   3  int     — zigzag LEB128 varint
+//   4  float   — 8 bytes little-endian IEEE-754
+//   8  nan
+//   9  +inf
+//   10 -inf
+//   5  string  — uvarint byte length + raw bytes
+//   6  list    — uvarint count + encoded elements
+//   7  object  — uvarint count + (string key, encoded value) pairs
+//
+// The primitives (uvarint, zigzag, f64 bits, f64 from bits) are exported so
+// other formats can reuse them instead of re-deriving them.
+
+{
+	map: map
+	len: len
+	reduce: reduce
+	sorted: sorted
+	append: append
+	slice: slice
+} := import('std')
+
+// The numeric primitives (uvarint/zigzag/f64 bits) live in lib/bytes.oak —
+// the single definition site shared with wat.oak and every wire format.
+// State wraps them 1:1 here so its public surface and error semantics
+// ({type: :error, error: ...} objects) stay stable.
+
+bytes := import('bytes')
+
+fn uvarint(n) bytes.uvarint(n)
+
+fn readUvarint(s, off) bytes.readUvarint(s, off)
+
+fn zigzag(n) bytes.zigzag(n)
+
+fn unzigzag(z) bytes.unzigzag(z)
+
+fn ivarint(n) bytes.ivarint(n)
+
+fn readIvarint(s, off) bytes.readIvarint(s, off)
+
+fn f64Bits(f) bytes.f64Bits(f)
+
+fn f64FromBits(b) bytes.f64FromBits(b)
+
+fn byteStr(blist) bytes.byteStr(blist)
+
+fn strBytes(s) bytes.strBytes(s)
+
+stateErr := fn(msg) { error: msg, type: :error }
+
+// runtime-computed IEEE-754 sentinels (literals like 1e309 do not parse)
+Infinity := 1e308 * 10.0
+NegInfinity := 0.0 - (1e308 * 10.0)
+NaN := Infinity - Infinity
+
+fn byteStr(blist) blist |> map(fn(b) char(b % 256)) |> reduce('', fn(acc, c) acc << c)
+
+fn strBytes(s) {
+	fn go(i, acc) if i >= len(s) {
+		true -> acc
+		_ -> go(i + 1, acc |> append([codepoint(s.(i))]))
+	}
+	go(0, [])
+}
+
+// encode — any Magnolia value to wire bytes.
+fn encode(v) {
+	t := type(v)
+	if t {
+		:null -> [0]
+		:bool -> if v { true -> [2], _ -> [1] }
+		:int -> [3] |> append(ivarint(v))
+		:float -> {
+			if v != v {
+				true -> [8]
+				_ -> if v = Infinity {
+					true -> [9]
+					_ -> if v = NegInfinity {
+						true -> [10]
+						_ -> [4] |> append(f64Bits(v))
+					}
+				}
+			}
+		}
+		:string -> {
+			bs := strBytes(v)
+			[5] |> append(uvarint(len(bs))) |> append(bs)
+		}
+		:list -> {
+			head := [6] |> append(uvarint(len(v)))
+			encAll(v, head)
+		}
+		:object -> {
+			keys := keys(v) |> sorted()
+			head := [7] |> append(uvarint(len(keys)))
+			fn goK(i, acc) if i >= len(keys) {
+				true -> acc
+				_ -> {
+					k := keys.(i)
+					goK(i + 1, encAll([k, v.(k)], acc))
+				}
+			}
+			goK(0, head)
+		}
+		_ -> stateErr('encode: unsupported value type ' + string(t))
+	}
+}
+
+// encodeStr — encode to a binary string (what sockets and files want).
+fn encodeStr(v) byteStr(encode(v))
+
+fn encAll(xs, acc) if len(xs) {
+	0 -> acc
+	_ -> {
+		e := encode(xs.0)
+		if type(e) {
+			:object -> e
+			_ -> encAll(xs |> slice(1), acc |> append(e))
+		}
+	}
+}
+
+// decode — wire bytes back to a value; returns an error object on malformed
+// input rather than trapping.
+fn decode(s) {
+	s <- if type(s) = :list { true -> byteStr(s), _ -> s }
+	r := decodeAt(s, 0)
+	if type(r) {
+		:object -> r
+		_ -> r.0
+	}
+}
+
+fn decodeAt(s, off) if off >= len(s) {
+	true -> stateErr('decode: past end of input')
+	_ -> {
+		tag := codepoint(s.(off))
+		if tag {
+			0 -> [null, off + 1]
+			1 -> [false, off + 1]
+			2 -> [true, off + 1]
+			8 -> [NaN, off + 1]
+			9 -> [Infinity, off + 1]
+			10 -> [NegInfinity, off + 1]
+			3 -> {
+				ri := readIvarint(s, off + 1)
+				if type(ri) {
+					:object -> ri
+					_ -> [ri.0, ri.1]
+				}
+			}
+			4 -> {
+				if off + 9 > len(s) {
+					true -> stateErr('decode: truncated float')
+					_ -> {
+						bs := fn goB(i, acc) if i >= 8 {
+							true -> acc
+							_ -> goB(i + 1, acc |> append([codepoint(s.(off + 1 + i))]))
+						}
+						bytes := goB(0, [])
+						[f64FromBits(bytes), off + 9]
+					}
+				}
+			}
+			5 -> {
+				rl := readUvarint(s, off + 1)
+				if type(rl) {
+					:object -> rl
+					_ -> {
+						n := rl.0
+						start := rl.1
+						if start + n > len(s) {
+							true -> stateErr('decode: truncated string')
+							_ -> [s |> slice(start, start + n), start + n]
+						}
+					}
+				}
+			}
+			6 -> {
+				rl := readUvarint(s, off + 1)
+				if type(rl) {
+					:object -> rl
+					_ -> decodeMany(s, rl.1, rl.0, [])
+				}
+			}
+			7 -> {
+				rl := readUvarint(s, off + 1)
+				if type(rl) {
+					:object -> rl
+					_ -> decodePairs(s, rl.1, rl.0, {})
+				}
+			}
+			_ -> stateErr('decode: unknown tag ' + string(tag))
+		}
+	}
+}
+
+fn decodeMany(s, off, n, acc) if n {
+	0 -> [acc, off]
+	_ -> {
+		r := decodeAt(s, off)
+		if type(r) {
+			:object -> r
+			_ -> decodeMany(s, r.1, n - 1, acc |> append([r.0]))
+		}
+	}
+}
+
+fn decodePairs(s, off, n, acc) if n {
+	0 -> [acc, off]
+	_ -> {
+		rk := decodeAt(s, off)
+		if type(rk) {
+			:object -> rk
+			_ -> {
+				rv := decodeAt(s, rk.1)
+				if type(rv) {
+					:object -> rv
+					_ -> {
+						acc.(rk.0) <- rv.0
+						decodePairs(s, rv.1, n - 1, acc)
+					}
+				}
+			}
+		}
+	}
+}
+
+// roundtripOk — self-check helper: encode then decode, report mismatches.
+fn roundtripOk(v) {
+	e := encode(v)
+	if type(e) {
+		:object -> false
+		_ -> {
+			d := decode(e)
+			if type(d) {
+				:object -> false
+				_ -> string(d) = string(v)
+			}
+		}
+	}
+}
+
+{
+	encode: encode
+	encodeStr: encodeStr
+	decode: decode
+	uvarint: uvarint
+	readUvarint: readUvarint
+	zigzag: zigzag
+	unzigzag: unzigzag
+	ivarint: ivarint
+	readIvarint: readIvarint
+	f64Bits: f64Bits
+	f64FromBits: f64FromBits
+	strBytes: strBytes
+	byteStr: byteStr
+	roundtripOk: roundtripOk
+}

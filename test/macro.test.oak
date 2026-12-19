@@ -37,13 +37,35 @@ fn run(t) {
 	}
 
 	{
+		'macroDefs extracts only macro_* top-level defs' |> t.assert(
+			{
+				ast := syntax.parse('fn macro_square(v) v + v\nfn id(y) y\nz := 1')
+				defs := syntax.macroDefs(ast)
+				len(defs) = 1 & defs.(0).name = 'macro_square'
+			}
+		)
+
+		'macroDefs returns empty for macro-free modules' |> t.assert(
+			{
+				ast := syntax.parse('fn id(y) y\nz := 1')
+				len(syntax.macroDefs(ast)) = 0
+			}
+		)
+	}
+
+	{
 		if ___runtime_go_version() = 'js' {
 			true -> 'virtual context macros rewrite expression before eval (skipped in js runtime)' |> t.eq(true, true)
 			_ -> {
+				// ONE macro walker is shared between the interpreter and the
+				// compiler's bundle-time pass: registerMacro/defineMacro store
+				// syntax-macros wrappers with the (args, callNode, macros)
+				// contract — args is the evaluated-argument AST list, and a
+				// macro returns a node, a node list, or source text.
 				ctx := Virtual.createVirtualContext()
 
-				ctx.defineMacro('twice', fn(call, expand) {
-					value := expand(call.args.(0))
+				ctx.defineMacro('twice', fn(args, callNode, macros) {
+					value := callNode.args.(0)
 					{
 						type: :binary
 						op: :plus
@@ -56,7 +78,89 @@ fn run(t) {
 					ctx.evalExpr('twice(4 + 1)')
 					10
 				)
+
+				vm := Virtual.createVM()
+				vm.registerMacro('tw', fn(args, callNode, macros) {
+					a := callNode.args.(0)
+					{
+						type: :binary
+						op: :plus
+						left: a
+						right: a
+					}
+				})
+				'interpreter and compiler share one macro walker' |> t.eq(
+					vm.run('tw(21) * 2')
+					84
+				)
 			}
 		}
+		'hygienize renames macro-introduced bindings that collide with call-site names' |> t.assert(
+			{
+				introducer := syntax.Macro(fn(args) {
+					type: :block
+					tok: args.(0).tok
+					exprs: [
+						{
+							type: :assignment
+							isLocal: true
+							left: {type: :identifier, val: 'tmp'}
+							right: {type: :int, val: 5}
+						}
+						{type: :identifier, val: 'tmp'}
+					]
+				})
+				introducer.hygienic <- true
+				// call site uses tmp too: the macro's own tmp must NOT capture it
+				expanded := syntax.parseWithMacros('tmp := 9\nstepped(tmp)', {
+					stepped: introducer
+				})
+				inner := expanded.(1).exprs
+				renamed := inner.(0).left.val
+				renamed = 'tmp#g1' & inner.(1).val = renamed & expanded.(0).left.val = 'tmp'
+			}
+		)
+		'non-hygienic macros keep their bindings (anaphoric capture allowed)' |> t.assert(
+			{
+				introducer := syntax.Macro(fn(args) {
+					type: :block
+					tok: args.(0).tok
+					exprs: [
+						{
+							type: :assignment
+							isLocal: true
+							left: {type: :identifier, val: 'tmp'}
+							right: {type: :int, val: 5}
+						}
+						{type: :identifier, val: 'tmp'}
+					]
+				})
+				expanded := syntax.parseWithMacros('stepped(1)', {
+					stepped: introducer
+				})
+				expanded.(0).exprs.(0).left.val = 'tmp'
+			}
+		)
+		'quote parses written form without evaluating it' |> t.assert(
+			{
+				ast := syntax.quote('x + 1')
+				ast.(0).type = :binary & ast.(0).op = :plus
+			}
+		)
+		'quasi substitutes unquote holes with literal values' |> t.assert(
+			{
+				tmpl := syntax.quote('fn area(w, h) {\n\tw * h + unquote(pad)\n}')
+				filled := syntax.quasi(tmpl, { pad: 7 })
+				bodyExpr := filled.(0).body.exprs.(0).right
+				bodyExpr.type = :int & bodyExpr.val = 7
+			}
+		)
+		'unbound unquote holes stay inert' |> t.assert(
+			{
+				tmpl := syntax.quote('pad + 1')
+				kept := syntax.quasi(tmpl, {})
+				kept.(0).type = :binary
+			}
+		)
 	}
 }

@@ -29,7 +29,7 @@ JavaScript.
 
 ## Performance
 
-The GUI renderer includes several performance optimizations for 2D and 3D rendering. See **[gui-performance.md](gui-performance.md)** for:
+The GUI renderer includes several performance optimizations for 2D and 3D rendering. See **gui-performance.md** for:
 
 - Projection parameter caching (40–50% reduction in vertex overhead)
 - Deferred lighting for culled faces (20–30% faster backface culling)

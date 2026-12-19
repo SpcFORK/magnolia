@@ -1,0 +1,328 @@
+// selfupdate — Go-free binary updates for the Magnolia engine binary.
+//? genre: toolchain
+//? stability: stable
+//? example: magnolia selfupdate
+//
+// The engine serves stdlib imports and CLI commands from a self-snapshot
+// trailer (selfsnapshot.go) BEFORE its go:embed'ed set:
+//
+//	[exe bytes][vfs msgpack map][24-byte size][10-byte magic]
+//
+// The map carries lib/*.oak and cmd/*.oak sources, so Oak-level changes —
+// stdlib fixes, the compressor, editbinary, the command set itself — ship
+// into an existing binary without any Go toolchain. Engine (.go) changes
+// still require a rebuild; tools/rebuild-toolchain.sh is the documented
+// one-time path for that.
+//
+// This module abstracts the flow so callers compose it:
+//
+//	collectSnapshotFiles(root)  enumerate lib/ + cmd/ sources
+//	gateSources(files)          parse-check every source; [] = pass
+//	buildSnapshot(files)        msgpack map + size + magic trailer
+//	stripSnapshot(exe)          locate/strip an existing trailer; detect packs
+//	update(binaryPath, root)    gate -> splice -> atomic rename -> report
+//
+// Gates: update() REFUSES to write when any source fails the parse check —
+// no unverified snapshot ever ships. Writes are atomic: the new image lands
+// at <exe>.new and is rename()d over the target. Pack-trailer binaries are
+// refused outright — this pass is for the engine binary, not packed apps.
+
+{
+	default: default
+	each: each
+	len: len
+	string: string
+	slice: slice
+	keys: keys
+	sorted: sorted
+} := import('std')
+{
+	padStart: padStart
+	replace: replace
+	startsWith?: startsWith?
+} := import('str')
+{
+	serialize: mpSerialize
+} := import('msgpack')
+{
+	parse: parse
+} := import('syntax')
+fs := import('fs')
+
+SnapshotMagic := 'mgsnap\x01\x00\x00\x00'
+PackMagic := 'oak \x19\x98\x10\x15'
+
+// collectDir — every .oak file directly under dir, as [{path, source}]
+fn collectDir(dir, prefix) {
+	files := []
+	listing := ls(dir)
+	entries := if type(listing) = :object & listing.type = :data {
+		true -> listing.data
+		_ -> []
+	}
+	entries |> with each() fn(entry) {
+		name := string(entry.name)
+		if !entry.dir & len(name) > 4 & slice(name, len(name) - 4) = '.oak' {
+			true -> {
+				source := fs.readFile(dir + '/' + name)
+				if source != ? -> files << { path: prefix + name, source: source }
+			}
+			_ -> ?
+		}
+	}
+	files
+}
+
+// collectSnapshotFiles — the update payload: lib/ + cmd/ sources under root
+fn collectSnapshotFiles(root) {
+	libs := collectDir(root + '/lib', 'lib/')
+	cmds := collectDir(root + '/cmd', 'cmd/')
+	files := {}
+	libs |> with each() fn(f) {
+		files.(f.path) := f.source
+	}
+	cmds |> with each() fn(f) {
+		files.(f.path) := f.source
+	}
+	{
+		libs: libs
+		cmds: cmds
+		files: files
+	}
+}
+
+// gateSources — parse-check every source. Returns [] when everything parses;
+// otherwise one 'path: error' string per offender. Callers must treat a
+// non-empty result as a hard stop (update() already does).
+fn gateSources(files) {
+	errors := []
+	keys(files) |> sorted() |> with each() fn(p) {
+		nodes := parse(files.(p))
+		if type(nodes) = :object & nodes.type = :error -> errors << p + ': ' + string(nodes.error)
+	}
+	errors
+}
+
+// buildSnapshot — msgpack {path: source} map + padded size + magic trailer
+fn buildSnapshot(files) {
+	vfsData := mpSerialize(files)
+	vfsData << (string(len(vfsData)) |> padStart(24, ' ')) << SnapshotMagic
+}
+
+// stripSnapshot — find an existing self-snapshot trailer in the exe image.
+// Returns {base, had?, pack?}: base is the exe length WITHOUT any snapshot
+// (the splice point); pack? marks a packed program binary, which update()
+// refuses to touch.
+fn stripSnapshot(exe) {
+	n := len(exe)
+	base := n
+	had := false
+	pack := false
+	// trailer tail = 24-byte size + 10-byte magic ('mgsnap' + 4 escape
+	// bytes) = 34 bytes; the Go loader (selfsnapshot.go tail[24:]) matches.
+	if n >= 68 -> {
+		tail := slice(exe, n - 34)
+		if slice(tail, 24) = SnapshotMagic -> {
+			oldSize := int(slice(tail, 0, 24) |> replace(' ', ''))
+			if oldSize > 0 & oldSize <= n - 68 -> {
+				base <- n - 34 - oldSize
+				had <- true
+			}
+		}
+		if slice(exe, n - 8) = PackMagic -> pack <- true
+	}
+	{
+		base: base
+		had?: had
+		pack?: pack
+	}
+}
+
+// update — the whole flow: enumerate, parse-gate, splice, atomic rename.
+// logFn (optional) receives one progress line per phase; pass fn(_) ? to
+// stay silent. Returns a report object: {ok?: true, path, libs, cmds,
+// files, vfsLen, imageSize} on success, {ok?: false, errors: [...]} on
+// refusal. The target binary is UNCHANGED whenever ok? is false.
+// pathMatch — selective-update matching. A pattern matches a file path when
+// it is the exact rel path ('lib/std.oak'), a directory prefix ending in '/'
+// ('lib/' = every lib), or a bare stem ('markerx' matches both
+// 'lib/markerx.oak' and 'cmd/markerx.oak').
+fn pathMatch(pattern, path) {
+	if pattern = path {
+		true -> true
+		_ -> {
+			if startsWith?(path, pattern) {
+				true -> true
+				_ -> {
+					if path = 'lib/' + pattern + '.oak' {
+						true -> true
+						_ -> path = 'cmd/' + pattern + '.oak'
+					}
+				}
+			}
+		}
+	}
+}
+
+// _anyMatch — does any pattern match path? (cell flag, canonical form)
+fn _anyMatch(patterns, path) {
+	found := [false]
+	patterns |> with each() fn(pat) {
+		if !found.(0) {
+			true -> if pathMatch(pat, path) -> found.(0) <- true
+			_ -> ?
+		}
+	}
+	found.(0)
+}
+
+// filterSnapshotFiles — apply the selective-update sets. only = [] means
+// everything; except always wins over only.
+fn filterSnapshotFiles(files, only, except) {
+	out := {}
+	keys(files) |> with each() fn(p) {
+		if !_anyMatch(except, p) {
+			true -> {
+				if len(only) = 0 {
+					true -> out.(p) := files.(p)
+					_ -> {
+						if _anyMatch(only, p) {
+							true -> out.(p) := files.(p)
+							_ -> ?
+						}
+					}
+				}
+			}
+			_ -> ?
+		}
+	}
+	out
+}
+
+// updateOpts — selective variant of update: opts.{only, except} narrow the
+// snapshot to precise file sets (parse gate runs on the FILTERED set, so a
+// one-file update gates in milliseconds). opts = ? means everything.
+fn updateOpts(binaryPath, root, logFn, opts) {
+	only := []
+	except := []
+	if opts != ? {
+		true -> {
+			if opts.only != ? {
+				true -> only <- opts.only
+				_ -> ?
+			}
+			if opts.except != ? {
+				true -> except <- opts.except
+				_ -> ?
+			}
+		}
+		_ -> ?
+	}
+	log := fn(msg) {
+		if logFn != ? -> logFn(msg)
+	}
+	log('scanning ' + root + '/lib and ' + root + '/cmd ...')
+	snap := collectSnapshotFiles(root)
+	files := filterSnapshotFiles(snap.files, only, except)
+	if len(files) = 0 {
+		true -> {
+			ok?: false
+			errors: ['selective filter matched no files (only=' + string(only) + ' except=' + string(except) + ')']
+		}
+		_ -> {
+			log('selected ' + string(len(files)) + ' of ' + string(len(snap.files)) + ' files — parse-gating ...')
+			report := updateFiltered(binaryPath, root, logFn, files)
+			report
+		}
+	}
+}
+
+// updateFiltered — the splice flow over an already-filtered file map.
+fn updateFiltered(binaryPath, root, logFn, files) {
+	log := fn(msg) {
+		if logFn != ? -> logFn(msg)
+	}
+	errs := gateSources(files)
+	if len(errs) > 0 {
+		true -> {
+			ok?: false
+			errors: errs
+		}
+		_ -> {
+			exe := fs.readFile(binaryPath)
+			if exe = ? {
+				true -> {
+					ok?: false
+					errors: ['could not read ' + binaryPath]
+				}
+				_ -> {
+					st := stripSnapshot(exe)
+					if st.pack? {
+						true -> {
+							ok?: false
+							errors: [binaryPath + ' is a packed program binary — selfupdate is for the engine binary']
+						}
+						_ -> {
+							log('parse gate passed — serializing ' + string(len(files)) + ' sources ...')
+							trailer := buildSnapshot(files)
+							image := slice(exe, 0, st.base) << trailer
+							log('image ' + string(len(image)) + 'B (exe ' + string(st.base) + 'B + trailer ' + string(len(trailer)) + 'B) — writing ' + binaryPath + '.new ...')
+							tmp := binaryPath + '.new'
+							w := fs.writeFile(tmp, image)
+							___runtime_chmod(tmp, 493)
+							if w = ? {
+								true -> {
+									ok?: false
+									errors: ['failed to write ' + tmp]
+								}
+								_ -> {
+									if ___runtime_move(tmp, binaryPath) {
+										true -> {
+											_cnt := [0, 0]
+											keys(files) |> with each() fn(k) {
+												if startsWith?(k, 'lib/') | startsWith?(k, 'cmd/') {
+													true -> {
+														if startsWith?(k, 'lib/') {
+															true -> _cnt.(0) <- _cnt.(0) + 1
+															_ -> _cnt.(1) <- _cnt.(1) + 1
+														}
+													}
+													_ -> ?
+												}
+											}
+											{
+												ok?: true
+												path: binaryPath
+												libs: _cnt.(0)
+												cmds: _cnt.(1)
+												files: len(files)
+												vfsLen: len(trailer) - 34
+												imageSize: len(image)
+											}
+										}
+										_ -> {
+											ok?: false
+											errors: ['rename ' + tmp + ' -> ' + binaryPath + ' failed (same filesystem required)']
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+fn update(binaryPath, root, logFn) updateOpts(binaryPath, root, logFn, ?)
+
+{
+	SnapshotMagic: SnapshotMagic
+	PackMagic: PackMagic
+	collectSnapshotFiles: collectSnapshotFiles
+	gateSources: gateSources
+	buildSnapshot: buildSnapshot
+	stripSnapshot: stripSnapshot
+	update: update
+}

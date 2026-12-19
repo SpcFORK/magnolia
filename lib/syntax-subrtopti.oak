@@ -1,0 +1,974 @@
+// syntax-subrtopti — Subroutine Pattern Abstractor.
+//
+// Finds repeated same-structure code patterns and abstracts them into named
+// subroutine "puzzle pieces": sites that share a normalized token-kind shape
+// become one fn piece(...) definition and call sites, with the tokens that
+// differ between sites lifted as parameters. Works on any Oak source; for
+// binaries use editbinary.byteScan, which applies the same repetition logic
+// to byte n-grams.
+//
+// Usage:
+//   subr := import('syntax-subrtopti')
+//   plan := subr.plan(source)
+//   plan.pieces — [{ name, params, body, count, calls }]
+//   plan.source — rewritten source (parse-verified; ? when unsafe)
+//
+// plan() is conservative: only patterns with >= 2 sites, >= 1 differing
+// identifier slot, no assignment/arrow/push tokens, and a clean parse of the
+// rewritten source are emitted.
+
+syntax := import('syntax')
+{
+	parse: parse
+} := import('syntax-parse')
+{
+	each: each
+	filter: filter
+	sorted: sorted
+	default: default
+	contains?: contains?
+	slice: slice
+	map: map
+	range: range
+} := import('std')
+{
+	join: join
+	trim: trim
+	contains?: sContains
+} := import('str')
+
+// EBUILTINS — engine-provided globals (the env.go loadShallowFunc registry).
+// Unlike imported or module-level names, these resolve at ANY def site, so
+// hoisted piece bodies may reference them safely.
+EBUILTINS := {}
+EBUILTINS.char <- true
+EBUILTINS.codepoint <- true
+EBUILTINS.float <- true
+EBUILTINS.int <- true
+EBUILTINS.keys <- true
+EBUILTINS.len <- true
+EBUILTINS.print <- true
+EBUILTINS.string <- true
+EBUILTINS.type <- true
+
+// calleeKnown? — TRUE when a callee name resolves at the piece-def insertion
+// point: an import-header name, an engine builtin, or an earlier piece
+// (defs are emitted in acceptance order, so earlier pieces are bound).
+fn calleeKnown?(cv, known, pieces) {
+	if default(known.(cv), false) {
+		true -> true
+		_ -> if default(EBUILTINS.(cv), false) {
+			true -> true
+			_ -> _pieceName?(cv, pieces)
+		}
+	}
+}
+
+fn _pieceName?(cv, pieces) if len(pieces) = 0 {
+	true -> false
+	_ -> if pieces.(0).name = cv {
+		true -> true
+		_ -> _pieceName?(cv, slice(pieces, 1, len(pieces)))
+	}
+}
+
+// kindSeq — normalized shape of tokens[from..to): kinds joined so
+// structurally identical sites compare equal (identifiers normalize to `id`)
+fn kindSeq(toks, from, to, k, out) if k >= to {
+	true -> trim(out)
+	_ -> if toks.(k).type = :identifier {
+		// callee-position identifiers carry their NAME: windows calling
+		// different fns share the bare 'id' shape but the piece body freezes
+		// the first site's callee — later sites silently call the WRONG fn
+		// (proven: range's sub(start) rewritten to string(start)). Entry-key
+		// identifiers (before ':') are static object text — same freeze
+		// hazard — so they carry their name too.
+		true -> if k + 1 < len(toks) & toks.(k + 1).type = :leftParen {
+			true -> kindSeq(toks, from, to, k + 1, out + 'callee(' + string(toks.(k).val) + ') ')
+			_ -> if k + 1 < to & toks.(k + 1).type = :colon {
+				true -> kindSeq(toks, from, to, k + 1, out + 'key(' + string(toks.(k).val) + ') ')
+				_ -> kindSeq(toks, from, to, k + 1, out + 'id ')
+			}
+		}
+		_ -> if tKindHasValue?(toks.(k).type) {
+			// TYPE-BASED SLOTS: value-bearing tokens normalize to their
+			// TOKEN TYPE, not their value — sites differing only in literal
+			// values group, and differingSlots lifts each differing value as
+			// a type-checked parameter (all sites' values share the token
+			// type by shape). The old value-bearing key guarded callee+literal
+			// fusion ('buf(1000)' vs 'fill(0)'), but callees now carry their
+			// names ('callee(name)') and entry keys theirs ('key(name)'), so
+			// value fusion is structurally impossible and the SHA-256 K-table
+			// hazard is closed for good.
+			true -> kindSeq(toks, from, to, k + 1, out + 'val:' + string(toks.(k).type) + ' ')
+			_ -> kindSeq(toks, from, to, k + 1, out + string(toks.(k).type) + ' ')
+		}
+	}
+}
+
+// shapeTok — the grouping-key token for position m. Identifiers classify by
+// position: callee (before '(') and entry-key (before ':') carry their NAME
+// — two windows calling different fns or naming different object keys share
+// the bare 'id' shape but the piece body freezes the first site's text, so
+// later sites would silently call the wrong fn / rename the entry (both
+// proven). Other identifiers normalize to 'id' — they are the parameters
+// sites may vary. Value-bearing kinds strip to their TOKEN TYPE so same-type
+// literal variance groups and differingSlots lifts values as type-checked
+// parameters.
+fn shapeTok(toks, m, n) {
+	t := toks.(m)
+	if t.type = :identifier {
+		true -> if m + 1 < n & toks.(m + 1).type = :leftParen {
+			true -> 'callee(' + string(t.val) + ') '
+			_ -> if m + 1 < n & toks.(m + 1).type = :colon {
+				true -> 'key(' + string(t.val) + ') '
+				_ -> 'id '
+			}
+		}
+		_ -> if tKindHasValue?(t.type) {
+			true -> 'val:' + string(t.type) + ' '
+			_ -> string(t.type) + ' '
+		}
+	}
+}
+
+// tKindHasValue? — token kinds whose .val is load-bearing semantics
+// (kinds verified from the tokenizer: :numberLiteral, :stringLiteral)
+fn tKindHasValue?(t) if t {
+	:numberLiteral -> true
+	:stringLiteral -> true
+	_ -> false
+}
+
+// scanPatterns — repeated normalized windows of length in [minLen, maxLen].
+// Returns [{ seq, count, sites: [[from, to]] }] sorted by count desc, then
+// seq length desc. Sites never overlap (next site starts after the last).
+fn scanPatterns(toks, n, minLen, maxLen) {
+	seen := {}
+	// build-lib style single-pass precompute: D.(m) = nesting depth BEFORE
+	// token m; sepAt.(m) = first interior-forbidden separator at/after m
+	// (newline or depth-0 comma; sentinel n). Windows never cross sepAt,
+	// so widths is bounded per start instead of scanning 21 lengths.
+	depths := []
+	d := 0
+	range(n) |> with each() fn(m) {
+		depths << d
+		if openTok?(toks.(m)) {
+			true -> d <- d + 1
+			_ -> if closeTok?(toks.(m)) {
+				true -> d <- d - 1
+				_ -> ?
+			}
+		}
+	}
+	sepAt := []
+	sepAt << n
+	range(1, n) |> with each() fn(j) {
+		sepAt << ?
+	}
+	fn fillSep(j) if j < 0 {
+		true -> ?
+		_ -> {
+			t := toks.(j)
+			isSep := t.type = :newline | (t.type = :comma & depths.(j) = 0)
+			nxt := sepAt.(j + 1)
+			sepAt.(j) <- if isSep {
+				true -> j
+				_ -> nxt
+			}
+			fillSep(j - 1)
+		}
+	}
+	if n > 0 {
+		true -> fillSep(n - 1)
+		_ -> ?
+	}
+	fn inner(k) if k + minLen > n {
+		true -> ?
+		_ -> {
+			widths(k, minLen, sepAt.(k))
+			inner(k + 1)
+		}
+	}
+	// atStmt — window starts a statement-ish unit (prev token is a
+	// statement separator; synthetic commas close statements) and ends on one
+	// atStmt — window is a real unit: starts at a non-separator token whose
+	// prev is a statement separator or an arg opener (assign/leftParen),
+	// and ends on a separator. Never starts ON a separator itself.
+	fn atStmt(k, end) if k = 0 {
+		true -> true
+		_ -> {
+			startOk := contains?(UNIT_STARTS, toks.(k).type)
+			prevOk := toks.(k - 1).type = :comma | toks.(k - 1).type = :newline | toks.(k - 1).type = :assign | toks.(k - 1).type = :leftParen
+			startOk & prevOk
+		}
+	}
+	// widths — extends the kind sequence one token at a time
+	// (kindSeq-per-length was O(n*w^2) and crawled on huge files;
+	// incremental extension keeps it O(n*w)). hasColon rides along so the
+	// object-pair guard stays O(1).
+	fn widths(k, w, S) if w > maxLen | k + w > S {
+		true -> ?
+		_ -> {
+			// widthsExt only accumulates from the window's LAST token; an
+			// empty starting seq made the first minLen window skip its
+			// prefix in the guards. Precompute the first window's prefix
+			// state (tokens k..k+w-2; widthsExt appends the last one):
+			// colon presence, depth dip, import use.
+			pre := ''
+			pc := false
+			pd := false
+			pi := false
+			range(w - 1) |> with each() fn(j) {
+				tt := toks.(k + j)
+				ex := shapeTok(toks, k + j, n)
+				pre <- pre + ex
+				if tt.type = :colon {
+					true -> pc <- true
+					_ -> ?
+				}
+				if tt.val = 'import' {
+					// imports bind module identities; abstracting them
+					// rewrote `} := import('std')` into `} := rootPieceN()`
+					// (parse-legal, semantically fatal) — never piece an
+					// import-bearing window
+					true -> pi <- true
+					_ -> ?
+				}
+				if depths.(k + j + 1) < depths.(k) {
+					// depth dip: the window left its enclosing context —
+					// never a repeatable unit
+					true -> pd <- true
+					_ -> ?
+				}
+			}
+			widthsExt(k, w, S, pre, pc, pd, pi)
+		}
+	}
+	fn widthsExt(k, w, S, seq, hasColon, dipped, hasImp) if w > maxLen | k + w > S {
+		true -> ?
+		_ -> {
+			t := toks.(k + w - 1)
+			ext := shapeTok(toks, k + w - 1, n)
+			seq2 := seq + ext
+			hc := hasColon | t.type = :colon
+			hi := hasImp | t.val = 'import'
+			e := k + w
+			// dipped: depth fell below the window's start depth at any
+			// interior point — the window left its enclosing call
+			// (balance alone misses `';') | f(` which ends at start depth)
+			d2 := dipped | depths.(e) < depths.(k)
+			// window must be bracket-balanced (depth at end = depth at
+			// start) and end at a unit boundary: the statement separator
+			// itself, or an argument-boundary comma at the start depth
+			balanced := e < n & depths.(e) = depths.(k)
+			// statement separators only: argument-boundary commas are not
+			// unit ends — they let mid-call fragments like `line, '#'`
+			// abstract into pieces whose calls splice inside argument lists
+			endsUnit := e = S
+			// no dangling tail; no colons (object pairs/atoms don't render
+			// as fn bodies)
+			// a trailing comma is the tokenizer's synthetic statement
+			// separator (zero-width, no source text): windows ending at
+			// the statement newline include it — without this, every
+			// in-fn statement window was tail-rejected and pieces only
+			// ever fired at depth 0
+			tailOk := !contains?(DANGLERS, toks.(e - 1).type) | toks.(e - 1).type = :comma
+			if balanced & endsUnit & tailOk & !hc & !d2 & !hi & atStmt(k, e) {
+				true -> {
+					sites := default(seen.(seq2), [])
+					// overlap gate: a new site must start at or after the
+					// end of the last recorded site for this shape
+					ok := len(sites) = 0 | k >= sites.(len(sites) - 1).(1)
+					if ok {
+						true -> {
+							sites << [k, k + w]
+							seen.(seq2) <- sites
+						}
+						_ -> ?
+					}
+				}
+				_ -> ?
+			}
+			widthsExt(k, w + 1, S, seq2, hc, d2, hi)
+		}
+	}
+	inner(0)
+	// count>=2 filter BEFORE any sorting — sorting every window shape
+	// (hundreds of thousands of ~60-char keys) dominated big files
+	out := []
+	keys(seen) |> with each() fn(seq) {
+		sites := seen.(seq)
+		if len(sites) >= 2 {
+			true -> out << {
+				seq: seq
+				count: len(sites)
+				sites: sites
+			}
+		}
+	}
+	sorted(out, fn(a, b) a.count > b.count | (a.count = b.count & len(a.seq) > len(b.seq)))
+}
+
+// UNSAFE — tokens that make abstraction behavior-changing. Patterns
+// containing these are skipped.
+UNSAFE := [:assign, :nonlocalAssign, :branchArrow, :pushArrow]
+
+// UNIT_STARTS — token types that may begin a piece window
+// DANGLERS — a window may not END on one of these (dangling tails render
+// unparseable bodies: `len(map(`, `xs, fn(`, ...)
+MAX_SITES := 48
+
+DANGLERS := [:leftParen, :leftBracket, :leftBrace, :comma, :plus, :minus, :times, :divide, :modulus, :xor, :and, :or, :assign, :nonlocalAssign, :eq, :greater, :less, :geq, :leq, :pipeArrow, :branchArrow, :pushArrow, :rshift, :colon, :dot, :exclam]
+
+// fnKeyword/csKeyword excluded: lambda pieces render as
+// `fn p() fn(x) ...` (unparseable) and def-statement pieces would
+// re-define the name on every call
+UNIT_STARTS := [:identifier, :ifKeyword, :leftParen, :stringLiteral, :numberLiteral, :minus, :exclam, :withKeyword]
+
+openTok? := fn(t) if t.type {
+	:leftParen -> true
+	:leftBrace -> true
+	:leftBracket -> true
+	_ -> false
+}
+
+closeTok? := fn(t) if t.type {
+	:rightParen -> true
+	:rightBrace -> true
+	:rightBracket -> true
+	_ -> false
+}
+
+// topScopes — top-level fn/cs definitions as { name, start, end } token
+// ranges. Used to prefix piece names so pieces from different scopes (or
+// files) cannot collide.
+fn topScopes(toks, n) {
+	scopes := []
+	depth := 0
+	openSc := ?
+	range(n) |> with each() fn(m) {
+		t := toks.(m)
+		if openSc = ? & depth = 0 & (t.type = :fnKeyword | t.type = :csKeyword) & m + 1 < n & toks.(m + 1).type = :identifier {
+			true -> openSc <- { name: toks.(m + 1).val, start: m }
+			_ -> ?
+		}
+		if openTok?(t) {
+			true -> depth <- depth + 1
+			_ -> ?
+		}
+		if closeTok?(t) {
+			true -> depth <- depth - 1
+			_ -> ?
+		}
+		if openSc != ? & t.type = :newline & depth <= 0 {
+			true -> {
+				scopes << { name: openSc.name, start: openSc.start, end: m }
+				openSc <- ?
+			}
+			_ -> ?
+		}
+	}
+	if openSc != ? {
+		true -> scopes << { name: openSc.name, start: openSc.start, end: n }
+		_ -> ?
+	}
+	scopes
+}
+
+// scopeFor — the top-level scope containing token index k, or ?
+fn scopeFor(scopes, k) {
+	found := ?
+	scopes |> with each() fn(sc) {
+		if k >= sc.start & k < sc.end {
+			true -> found <- sc
+			_ -> ?
+		}
+	}
+	found
+}
+
+// nameTaken? — true when a candidate piece name collides with a root-level
+// fn/cs name or an already-accepted piece name in this file
+fn nameTaken?(nm, scopes, pieces) {
+	t := false
+	scopes |> with each() fn(sc3) {
+		if sc3.name = nm {
+			true -> t <- true
+			_ -> ?
+		}
+	}
+	pieces |> with each() fn(pc3) {
+		if pc3.name = nm {
+			true -> t <- true
+			_ -> ?
+		}
+	}
+	t
+}
+
+// importHeaderEnd — token index just past the last top-level import
+// statement (0 when the file has none). Piece definitions insert after it:
+// earlier and their bodies capture the imported names as ?
+fn importHeaderEnd(toks, n) {
+	last := 0
+	fn nl(k) if k >= n {
+		true -> n
+		_ -> if toks.(k).type = :newline {
+			true -> k + 1
+			_ -> nl(k + 1)
+		}
+	}
+	fn stmtEnd(j, d) if j >= n {
+		true -> n
+		_ -> {
+			d2 := d
+			if toks.(j).type = :leftParen {
+				true -> d2 <- d + 1
+				_ -> if toks.(j).type = :rightParen {
+					true -> d2 <- d - 1
+					_ -> ?
+				}
+			}
+			if d > 0 & d2 = 0 {
+				true -> nl(j + 1)
+				_ -> stmtEnd(j + 1, d2)
+			}
+		}
+	}
+	fn walk(m, depth) if m >= n {
+		true -> ?
+		_ -> {
+			t := toks.(m)
+			m2 := m + 1
+			if t.type = :leftParen | t.type = :leftBrace | t.type = :leftBracket {
+				true -> depth <- depth + 1
+				_ -> if t.type = :rightParen | t.type = :rightBrace | t.type = :rightBracket {
+					true -> depth <- depth - 1
+					_ -> ?
+				}
+			}
+			if depth = 0 & t.type = :identifier & t.val = 'import' & m + 1 < n & toks.(m + 1).type = :leftParen {
+				true -> {
+					e := stmtEnd(m + 2, 1)
+					last <- e
+					walk(e, 0)
+					m2 <- n
+				}
+				_ -> ?
+			}
+			if m2 < n {
+				true -> walk(m2, depth)
+				_ -> ?
+			}
+		}
+	}
+	walk(0, 0)
+	last
+}
+
+// lambdaParams — names bound by fn/cs parameter lists inside [from, to)
+// (single state-machine recursion: pd 0 = scanning, pd >= 1 = inside a
+// param list at that depth)
+fn lambdaParams(toks, from, to) {
+	names := []
+	fn go(m, pd) if m >= to {
+		true -> ?
+		_ -> {
+			t := toks.(m)
+			if pd = 0 {
+				true -> {
+					nxt := if (t.type = :fnKeyword | t.type = :csKeyword) & m + 1 < to & toks.(m + 1).type = :leftParen {
+						true -> [m + 2, 1]
+						_ -> [m + 1, 0]
+					}
+					go(nxt.0, nxt.1)
+				}
+				_ -> {
+					if t.type = :identifier & pd = 1 {
+						true -> names << t.val
+						_ -> ?
+					}
+					d2 := pd
+					if t.type = :leftParen {
+						true -> d2 <- pd + 1
+						_ -> if t.type = :rightParen {
+							true -> d2 <- pd - 1
+							_ -> ?
+						}
+					}
+					go(m + 1, d2)
+				}
+			}
+		}
+	}
+	go(from, 0)
+	names
+}
+
+fn windowUnsafe(toks, from, to, k) if k >= to {
+	true -> false
+	_ -> if contains?(UNSAFE, toks.(k).type) {
+		true -> true
+		_ -> windowUnsafe(toks, from, to, k + 1)
+	}
+}
+
+// endOffs — slice-end offset per token (next real token's start; the tail
+// uses the source length). Zero-width synthetic tokens slice to ''.
+fn endOffs(toks, source, n) {
+	offs := {}
+	fn fill(k) if k >= n {
+		true -> offs.(n - 1) <- len(source)
+		_ -> {
+			if k + 1 < n {
+				true -> offs.(k) <- toks.(k + 1).pos.0
+				_ -> offs.(k) <- len(source)
+			}
+			fill(k + 1)
+		}
+	}
+	fill(0)
+	offs
+}
+
+fn srcOf(source, toks, offs, k) slice(source, toks.(k).pos.0, offs.(k))
+
+// differingSlots — identifier positions (relative to window start) whose
+// source text differs between the first two sites; those become parameters.
+fn differingSlots(toks, source, offs, siteA, siteB, win, k, out) if k >= win {
+	true -> out
+	_ -> {
+		next := differingSlots(toks, source, offs, siteA, siteB, win, k + 1, out)
+		// callee position (identifier immediately followed by `(`) is a NAME
+		// binding, not a free value — parameterizing it rebinds the call
+		// target and shadows the fn (proven crash: print received string)
+		if toks.(siteA.0 + k).type = :identifier & (siteA.0 + k + 1 >= len(toks) | toks.(siteA.0 + k + 1).type != :leftParen) {
+			true -> {
+				ta := trim(srcOf(source, toks, offs, siteA.0 + k))
+				tb := trim(srcOf(source, toks, offs, siteB.0 + k))
+				if ta != tb {
+					true -> next << [k, ta]
+					_ -> ?
+				}
+			}
+			// type-based value slots: differing literal values at the same
+			// position become parameters — the shared 'val:<type>' shape
+			// guarantees every site's value is the same token type
+			_ -> if tKindHasValue?(toks.(siteA.0 + k).type) {
+				true -> {
+					ta := trim(srcOf(source, toks, offs, siteA.0 + k))
+					tb := trim(srcOf(source, toks, offs, siteB.0 + k))
+					if ta != tb {
+						true -> next << [k, ta]
+						_ -> ?
+					}
+				}
+				_ -> ?
+			}
+		}
+		next
+	}
+}
+
+// renderBody — first site's source with differing identifier slots replaced
+// by parameter names.
+fn renderBody(toks, source, offs, site, win, slots, k, out) if k >= site.(1) {
+	true -> trim(out)
+	_ -> {
+		rel := k - site.(0)
+		piece := srcOf(source, toks, offs, k)
+		slots |> with each() fn(s) {
+			if s.0 = rel {
+				true -> piece <- s.2
+			}
+		}
+		renderBody(toks, source, offs, site, win, slots, k + 1, out + piece)
+	}
+}
+
+// renderCalls — per-site call text `name(...)` (args in slot order).
+fn renderCalls(toks, source, offs, p, slots, name) {
+	p.sites |> with map() fn(site) {
+		args := slots |> with map() fn(s) trim(srcOf(source, toks, offs, site.0 + s.0))
+		name + '(' + join(args, ', ') + ')'
+	}
+}
+
+// rewrite — replace each site after the first with its call, prepend the
+// piece definitions. Parse-verified; ? when the rewrite does not parse.
+fn rewrite(source, toks, offs, n, pieces) {
+	if len(pieces) = 0 {
+		true -> source
+		_ -> {
+			// spans: every site becomes its piece call; the piece
+			// definitions are prepended below
+			spans := []
+			pieces |> with each() fn(pc) {
+				idx := 0
+				pc.sites |> with each() fn(site) {
+					spans << {
+						start: toks.(site.0).pos.0
+						end: offs.(site.1 - 1)
+						rep: pc.calls.(idx)
+					}
+					idx <- idx + 1
+				}
+			}
+			// single-pass rebuild: sort ascending, one walk appending
+			// segments + call text (per-span slice+concat was O(spans*n))
+			asc := sorted(spans, fn(a, b) a.start < b.start)
+			out := ''
+			cur := 0
+			asc |> with each() fn(sp) {
+				out <- out + slice(source, cur, sp.start) + sp.rep
+				cur <- sp.end
+			}
+			out <- out + slice(source, cur, len(source))
+			defs := ''
+			pieces |> with each() fn(pc) {
+				defs <- defs + 'fn ' + pc.name + '(' + join(pc.params, ', ') + ') ' + pc.body + '\n'
+			}
+			out2 := defs + out
+			nodes := parse(out2)
+			parsedOk := type(nodes) = :list
+			out3 := if parsedOk {
+				true -> out2
+				_ -> ?
+			}
+			out3
+		}
+	}
+}
+
+// plan — full abstraction plan for a source string.
+// prevTok — the last token before rel within the window starting at base,
+// skipping newlines; ? when none (start of window). Return-value recursion —
+// no captured-scalar mutation (anonymous closures do not propagate it).
+fn prevTok(toks, base, rel) if rel <= 0 {
+	true -> ?
+	_ -> if toks.(base + rel - 1).type = :newline {
+		true -> prevTok(toks, base, rel - 1)
+		_ -> toks.(base + rel - 1)
+	}
+}
+
+// scanUseful — TRUE when the piece body carries a value the piece does not
+// already know: a literal, or an identifier that is none of (its own param
+// slot, a static property name after a dot, a name known at the import
+// header, a fn/cs defined in this file). Usefulness rule: a piece with NO
+// such value is pure renaming (a forwarder) and must not be born — that is
+// what stops piece-on-piece re-plan chains from diverging.
+fn scanUseful(toks, base, win, paramRels, known, localFns, rel) if rel >= win {
+	true -> false
+	_ -> {
+		t := toks.(base + rel)
+		if t.type = :numberLiteral | t.type = :stringLiteral {
+			true -> true
+			_ -> if t.type = :identifier {
+				true -> {
+					isParam := default(paramRels.(string(rel)), false)
+					pv := prevTok(toks, base, rel)
+					isProp := false
+					if pv != ? {
+						true -> if pv.type = :dot {
+							true -> isProp <- true
+							_ -> ?
+						}
+						_ -> ?
+					}
+					isKnown := default(known.(t.val), false) | default(localFns.(t.val), false)
+					if !isParam & !isProp & !isKnown {
+						true -> true
+						_ -> scanUseful(toks, base, win, paramRels, known, localFns, rel + 1)
+					}
+				}
+				_ -> scanUseful(toks, base, win, paramRels, known, localFns, rel + 1)
+			}
+			_ -> scanUseful(toks, base, win, paramRels, known, localFns, rel + 1)
+		}
+	}
+}
+
+fn planToksCore(toks, source, offs, doRewrite) {
+	n := len(toks)
+	pats := scanPatterns(toks, n, 4, 24)
+	pieces := []
+	// claimed.(idx) — token indices absorbed by accepted pieces
+	claimed := {}
+	scopes := topScopes(toks, n)
+	// names visible at the def insertion point (before the import header
+	// ends). Piece bodies keep these; anything else is promoted to a param.
+	ihTok := importHeaderEnd(toks, n)
+	known := {}
+	range(ihTok) |> with each() fn(m) {
+		if toks.(m).type = :identifier {
+			true -> known.(toks.(m).val) <- true
+			_ -> ?
+		}
+	}
+	pats |> with each() fn(p) {
+		if len(pieces) >= 8 {
+			true -> ?
+			_ -> {
+				a := p.sites.(0)
+				win := a.(1) - a.(0)
+				// skip candidates whose tokens overlap an accepted piece
+				free := true
+				p.sites |> with each() fn(st) {
+					range(st.(0), st.(1)) |> with each() fn(m) {
+						if default(claimed.(string(m)), false) {
+							true -> free <- false
+							_ -> ?
+						}
+					}
+				}
+				if !free | windowUnsafe(toks, a.0, a.1, a.0) {
+					true -> ?
+					_ -> {
+						// slots must cover EVERY site's divergence from site 0,
+						// not just the first pair — a later site differing at a
+						// position the first pair shares would freeze site 0's
+						// value into that site's call (proven hazard: len(c) * 2
+						// across two sites plus len(c) * 7 at a third)
+						slotRels := {}
+						range(len(p.sites)) |> with each() fn(si2) {
+							ds := differingSlots(toks, source, offs, a, p.sites.(si2), win, 0, [])
+							ds |> with each() fn(s) {
+								slotRels.(string(s.0)) <- true
+							}
+						}
+						slots := []
+						range(win) |> with each() fn(rel) {
+							if default(slotRels.(string(rel)), false) {
+								true -> slots << [rel, trim(srcOf(source, toks, offs, a.0 + rel))]
+								_ -> ?
+							}
+						}
+						// a differing identifier following a dot is a STATIC property
+						// name differing across sites — parameterizing renders `.vN`
+						// (static miss → ?). Reject unsound patterns.
+						slotsUnsafe := false
+						slots |> with each() fn(s) {
+							sa := a.0 + s.0
+							sb := p.sites.(1).0 + s.0
+							if (sa > 0 & toks.(sa - 1).type = :dot) | (sb > 0 & toks.(sb - 1).type = :dot) {
+								true -> slotsUnsafe <- true
+								_ -> ?
+							}
+						}
+						// v4 cure — def-site resolvability: piece defs are hoisted
+						// to module scope, so every callee name in the body must
+						// resolve THERE: an import-header name, an engine builtin,
+						// or an earlier piece. Nested fn names (sub) and enclosing
+						// params (f) are unbound after hoisting (proven crash:
+						// mapPiece6 calling sub at module scope).
+						refsBad := [false]
+						range(win) |> with each() fn(rel) {
+							m2 := a.0 + rel
+							if toks.(m2).type = :identifier & m2 + 1 < n & toks.(m2 + 1).type = :leftParen {
+								true -> if !calleeKnown?(toks.(m2).val, known, pieces) {
+									true -> refsBad.(0) <- true
+									_ -> ?
+								}
+								_ -> ?
+							}
+						}
+						// 0 slots is fine: identical statements abstract into
+						// zero-param pieces
+						if win >= 4 & !slotsUnsafe & !refsBad.(0) {
+							true -> {
+								p.sites |> with each() fn(st) {
+									// bare match-if as a closure body parses as an
+									// object literal — keep the if head
+									range(st.(0), st.(1)) |> with each() fn(m) {
+										if m >= 0 {
+											true -> claimed.(string(m)) <- true
+											_ -> ?
+										}
+									}
+								}
+								sc := scopeFor(scopes, a.0)
+								pre := 'root'
+								if sc != ? {
+									true -> pre <- sc.name
+									_ -> ?
+								}
+							// piece names must never collide with existing
+							// fn/cs names or earlier pieces — a collision
+							// shadows the original (last-wins) and rebinds
+							// calls to the wrong body
+							nb := { n: len(pieces) + 1 }
+							fn bump0() {
+								if nameTaken?(pre + 'Piece' + string(nb.n), scopes, pieces) {
+									true -> {
+										nb.n <- nb.n + 1
+										bump0()
+									}
+									_ -> ?
+								}
+							}
+							bump0()
+							name := pre + 'Piece' + string(nb.n)
+							// free locals (params/locals of enclosing scopes,
+								// globals defined after the header) become params:
+								// hoisted defs bind names by value at the def
+								// point, so unlisted free names would be ?
+								boundList := lambdaParams(toks, a.0, a.1)
+								boundSet := {}
+								boundList |> with each() fn(bn) {
+									boundSet.(bn) <- true
+								}
+								freeSlots := []
+								range(win) |> with each() fn(rel) {
+									m := a.0 + rel
+									t := toks.(m)
+								// property names (identifier after a dot) are STATIC member
+								// names — literal text, never params: `.data` must not
+								// become `.vN` (static lookup miss → ? at runtime).
+								// callee position (identifier before `(`) is a NAME
+								// binding — literal, never a param (shadowing crash).
+								if t.type = :identifier & (m = 0 | toks.(m - 1).type != :dot) & (m + 1 >= n | toks.(m + 1).type != :leftParen) & (m + 1 >= n | toks.(m + 1).type != :colon) {
+										kn := default(known.(t.val), false)
+										bn2 := default(boundSet.(t.val), false)
+										if !kn & !bn2 {
+											true -> freeSlots << [rel, trim(srcOf(source, toks, offs, m)), t.val]
+											_ -> ?
+										}
+										_ -> ?
+									}
+								}
+								// merge: differing slots keep vN names and win on
+								// rel collisions; free slots bring their own name
+								merged := []
+								rawRels := {}
+								slots |> with each() fn(s) {
+									merged << [s.0, s.1, 'v' + string(s.0)]
+									rawRels.(string(s.0)) <- true
+								}
+								freeSlots |> with each() fn(s) {
+									if default(rawRels.(string(s.0)), false) {
+										true -> ?
+										// v-names ONLY: token-text param
+										// names (println, exit, ...) shadowed
+										// module bindings — `fn p(println)`
+										// made every module-level println()
+										// call resolve null (fn params leak
+										// into module-scope resolution)
+										_ -> merged << [s.0, s.1, 'v' + string(s.0)]
+									}
+								}
+								// one param per name (repeat occurrences already
+								// carry the right text in the body)
+								nameSeen := {}
+								useSlots := []
+								merged |> with each() fn(s) {
+									if default(nameSeen.(s.2), false) {
+										true -> ?
+										_ -> {
+											nameSeen.(s.2) <- true
+											useSlots << s
+										}
+									}
+								}
+								slots <- useSlots
+								// site cap: punctuation-only shapes repeat
+								// hundreds of times — abstracting them floods
+								// the rewrite; keep the first MAX_SITES
+								if len(p.sites) > MAX_SITES {
+									true -> p.sites <- slice(p.sites, 0, MAX_SITES)
+									_ -> ?
+								}
+							p.count <- len(p.sites)
+							params := useSlots |> with map() fn(s) s.2
+							body := renderBody(toks, source, offs, a, win, useSlots, a.0, '')
+							calls := renderCalls(toks, source, offs, p, slots, name)
+							// uselessness rule (re-plan mediation): a piece is
+							// USELESS — pure renaming, reject it — when its body
+							// contains NO value that is not already known: every
+							// identifier is one of its own params, a static
+							// property name (after a dot), a name known at the
+							// import header, or a fn/cs defined in this file
+							// (itself included), and the body carries no literal
+							// values. A body referencing anything UNKNOWN (a
+							// builtin like print, an unfrozen global) does real
+							// work and is kept. This is what stops piece-on-piece
+							// re-plan chains: forwarding pieces are never born.
+							paramRels := {}
+							useSlots |> with each() fn(s) {
+								paramRels.(string(s.0)) <- true
+							}
+							localFns := {}
+							scopes |> with each() fn(sc2) {
+								localFns.(sc2.name) <- true
+							}
+							pieces |> with each() fn(pc2) {
+								localFns.(pc2.name) <- true
+							}
+							useful := scanUseful(toks, a.0, win, paramRels, known, localFns, 0)
+							if useful {
+								true -> pieces << {
+									name: name
+									seq: p.seq
+									params: params
+									paramsJoin: join(params, ', ')
+									body: body
+									count: p.count
+								calls: calls
+								sites: p.sites
+							}
+							}
+						}
+					}
+				}
+				}
+			}
+		}
+	}
+	// rewrite + verify parse only when asked: the hints flows never
+	// read sp.source (the CLI parse-gates every fix it applies), so
+	// report/fix runs skip a full extra parse per file
+	rw := source
+	if doRewrite {
+		true -> {
+			rw <- rewrite(source, toks, offs, n, pieces)
+		}
+		_ -> ?
+	}
+	{
+		pieces: pieces
+		source: rw
+	}
+}
+
+fn planToks(toks, source, offs) {
+	planToksCore(toks, source, offs, true)
+}
+
+// planToksReport — diagnostics-only variant: same piece discovery,
+// no rewrite + verify parse (plan() keeps the full path for callers
+// that want the rewritten source)
+fn planToksReport(toks, source, offs) {
+	planToksCore(toks, source, offs, false)
+}
+
+// plan — wrapper that tokenizes; prefer planToks when tokens/offsets are
+// already computed (build-lib cachedParse style: never redo work)
+fn plan(source) {
+	toks := syntax.tokenize(source)
+	n := len(toks)
+	offs := endOffs(toks, source, n)
+	planToks(toks, source, offs)
+}
+
+{
+	kindSeq: kindSeq
+	scanPatterns: scanPatterns
+	differingSlots: differingSlots
+	endOffs: endOffs
+	srcOf: srcOf
+	plan: plan
+	planToks: planToks
+	planToksReport: planToksReport
+	importHeaderEnd: importHeaderEnd
+}

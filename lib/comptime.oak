@@ -1,0 +1,355 @@
+// comptime — Macro-stage sibling (Plum steal): compile-time evaluation over
+// the syntax AST. fold rewrites pure-literal expressions into their values
+// before Bundle; specialize rewrites calls to registered comptime functions
+// whose arguments are all literals. Read-only w.r.t. user semantics: only
+// expressions the engine would evaluate to the same value are rewritten.
+// Attachment point per docs/ir-pipeline.md: between Macro and Bundle.
+//
+// Idiom notes (hard-won): arms match ATOMS (`if x { :int -> ... }`); boolean
+// conditions use `true ->`/`_ ->` arms. `if a = b { :atom -> ... }` would
+// match arms against the boolean result — never works. `c1 | c2` is bitwise,
+// not boolean OR. Multi-atom arms (`:a|:b ->`) are a bitwise-or runtime crash.
+
+std := import('std')
+string := std.string
+map := std.map
+clone := std.clone
+reduce := std.reduce
+
+// isLit reports whether a node is a literal the folder can compute with.
+fn isLit(n) {
+	if type(n) = :object {
+		true -> if n.type {
+			:int -> n.val != ?
+			:float -> n.val != ?
+			:string -> n.val != ?
+			:bool -> n.val != ?
+			:atom -> n.val != ?
+			_ -> false
+		}
+		_ -> false
+	}
+}
+
+// litOf wraps an Oak value as the matching literal AST node. Folded nodes
+// carry no tok: they fully replace the expression at their site.
+fn litOf(v) if type(v) {
+	:int -> {type: :int, val: v}
+	:float -> {type: :float, val: v}
+	:string -> {type: :string, val: v}
+	:bool -> {type: :bool, val: v}
+	_ -> {type: :atom, val: v}
+}
+
+// foldBinary folds one binary node whose operands are already literals.
+// Same-kind arithmetic only: mixed int/float promotion is the engine's job
+// and is NOT reproduced here (folding must never change a value).
+fn foldBinary(node, box) if node.op {
+	:plus -> if node.left.type = node.right.type {
+		true -> {
+			box.(0) <- box.(0) + 1
+			litOf(node.left.val + node.right.val)
+		}
+		_ -> node
+	}
+	:minus -> if node.left.type = :int & node.right.type = :int {
+		true -> {
+			box.(0) <- box.(0) + 1
+			litOf(node.left.val - node.right.val)
+		}
+		_ -> node
+	}
+	:times -> if node.left.type = :int & node.right.type = :int {
+		true -> {
+			box.(0) <- box.(0) + 1
+			litOf(node.left.val * node.right.val)
+		}
+		_ -> node
+	}
+	_ -> node
+}
+
+// foldUnary folds a unary node over a literal operand. Parenthesized
+// operands arrive as single-expression blocks — unwrap one level first.
+fn foldUnary(node, box) {
+	operand := node.right
+	if type(operand) = :object & operand.type = :block & len(operand.exprs) = 1 {
+		true -> operand <- operand.exprs.(0)
+		_ -> ?
+	}
+	if node.op = :minus {
+		true -> if isLit(operand) {
+			true -> if operand.type = :int {
+				true -> {
+					box.(0) <- box.(0) + 1
+					litOf(0 - operand.val)
+				}
+				_ -> if operand.type = :float {
+					true -> {
+						box.(0) <- box.(0) + 1
+						litOf(0 - operand.val)
+					}
+					_ -> node
+				}
+			}
+			_ -> node
+		}
+		_ -> node
+	}
+}
+
+// foldNode is the recursive walk. box (a 1-slot list) accumulates the fold
+// count; pass ? to walk without counting.
+fn foldNode(node, box) if node = ? {
+	true -> ?
+	_ -> if type(node) = :object {
+		true -> if node.type {
+			:binary -> {
+				lc := foldNode(node.left, box)
+				rc := foldNode(node.right, box)
+				if isLit(lc) & isLit(rc) {
+					true -> foldBinary({type: :binary, op: node.op, tok: node.tok, left: lc, right: rc}, box)
+					_ -> {type: :binary, op: node.op, tok: node.tok, left: lc, right: rc}
+				}
+			}
+			:unary -> foldUnary({type: :unary, op: node.op, tok: node.tok, right: foldNode(node.right, box)}, box)
+			:fnCall -> {
+				c := {
+					type: :fnCall
+					function: foldNode(node.function, box)
+					args: node.args |> map(fn(a) foldNode(a, box))
+					tok: node.tok
+				}
+				if node.restArg != ? {
+					true -> c.restArg <- foldNode(node.restArg, box)
+					_ -> ?
+				}
+				c
+			}
+			:list -> {
+				type: :list
+				tok: node.tok
+				elems: node.elems |> map(fn(e) foldNode(e, box))
+			}
+			:object -> {
+				type: :object
+				tok: node.tok
+				entries: node.entries |> map(fn(e) {
+					key: foldNode(e.key, box)
+					val: foldNode(e.val, box)
+				})
+			}
+			:function -> {
+				type: :function
+				name: node.name
+				args: node.args
+				restArg: node.restArg
+				tok: node.tok
+				body: foldNode(node.body, box)
+			}
+			:assignment -> {
+				type: :assignment
+				isLocal: node.isLocal
+				left: foldNode(node.left, box)
+				right: foldNode(node.right, box)
+				tok: node.tok
+			}
+			:propertyAccess -> {
+				type: :propertyAccess
+				left: foldNode(node.left, box)
+				right: foldNode(node.right, box)
+				tok: node.tok
+			}
+			:ifExpr -> {
+				type: :ifExpr
+				tok: node.tok
+				cond: foldNode(node.cond, box)
+				branches: node.branches |> map(fn(b) {
+					type: :ifBranch
+					target: foldNode(b.target, box)
+					body: foldNode(b.body, box)
+				})
+			}
+			:block -> {
+				type: :block
+				tok: node.tok
+				exprs: node.exprs |> map(fn(e) foldNode(e, box))
+			}
+			_ -> node
+		}
+		_ -> node
+	}
+}
+
+fn fold(ast) if type(ast) = :list {
+	true -> ast |> map(fn(n) foldNode(n, [0]))
+	_ -> foldNode(ast, [0])
+}
+
+// specializeNode rewrites one node: a call to a comptime-registered fn whose
+// arguments are all literals becomes the fn's literal result (zero runtime
+// cost — Plum value slots). Everything else folds and recurses.
+fn specializeNode(node, table, box) if node = ? {
+	true -> ?
+	_ -> if type(node) = :object {
+		true -> if node.type {
+			:fnCall -> {
+				foldedArgs := node.args |> map(fn(a) foldNode(a, box))
+				allLit := foldedArgs |> reduce(true, fn(acc, a) acc & isLit(a))
+				if node.function.type = :identifier {
+					true -> if handler := table.(node.function.val) {
+						? -> {type: :fnCall, function: node.function, args: foldedArgs, tok: node.tok}
+						_ -> if allLit {
+							true -> {
+								box.(0) <- box.(0) + 1
+								litOf(handler(foldedArgs |> map(fn(a) a.val)))
+							}
+							_ -> {type: :fnCall, function: node.function, args: foldedArgs, tok: node.tok}
+						}
+					}
+					_ -> {type: :fnCall, function: foldNode(node.function, box), args: foldedArgs, tok: node.tok}
+				}
+			}
+			:binary -> {
+				lc := foldNode(node.left, box)
+				rc := foldNode(node.right, box)
+				if isLit(lc) & isLit(rc) {
+					true -> foldBinary({type: :binary, op: node.op, tok: node.tok, left: lc, right: rc}, box)
+					_ -> {type: :binary, op: node.op, tok: node.tok, left: lc, right: rc}
+				}
+			}
+			:function -> {
+				type: :function
+				name: node.name
+				args: node.args
+				restArg: node.restArg
+				tok: node.tok
+				body: specializeNode(node.body, table, box)
+			}
+			:assignment -> {
+				type: :assignment
+				isLocal: node.isLocal
+				left: foldNode(node.left, box)
+				right: specializeNode(node.right, table, box)
+				tok: node.tok
+			}
+			:ifExpr -> {
+				type: :ifExpr
+				tok: node.tok
+				cond: foldNode(node.cond, box)
+				branches: node.branches |> map(fn(b) {
+					type: :ifBranch
+					target: foldNode(b.target, box)
+					body: specializeNode(b.body, table, box)
+				})
+			}
+			:block -> {
+				type: :block
+				tok: node.tok
+				exprs: node.exprs |> map(fn(e) specializeNode(e, table, box))
+			}
+			:list -> {
+				type: :list
+				tok: node.tok
+				elems: node.elems |> map(fn(e) foldNode(e, box))
+			}
+			:object -> {
+				type: :object
+				tok: node.tok
+				entries: node.entries |> map(fn(e) {
+					key: foldNode(e.key, box)
+					val: specializeNode(e.val, table, box)
+				})
+			}
+			_ -> node
+		}
+		_ -> node
+	}
+}
+
+fn specialize(ast, table) if type(ast) = :list {
+	true -> {
+		box := [0]
+		out := ast |> map(fn(n) specializeNode(n, table, box))
+		out
+	}
+	_ -> specializeNode(ast, table, [0])
+}
+
+// countNodes walks the whole AST (all children) for the total size.
+fn countNodes(node, box) if node = ? {
+	true -> ?
+	_ -> {
+		box.(0) <- box.(0) + 1
+		if type(node) = :object {
+			true -> if node.type {
+				:binary -> {
+					countNodes(node.left, box)
+					countNodes(node.right, box)
+					?
+				}
+				:unary -> countNodes(node.right, box)
+				:fnCall -> {
+					countNodes(node.function, box)
+					node.args |> map(fn(a) countNodes(a, box))
+					countNodes(node.restArg, box)
+					?
+				}
+				:list -> node.elems |> map(fn(e) countNodes(e, box))
+				:object -> node.entries |> map(fn(e) {
+					countNodes(e.key, box)
+					countNodes(e.val, box)
+					?
+				})
+				:function -> countNodes(node.body, box)
+				:assignment -> {
+					countNodes(node.left, box)
+					countNodes(node.right, box)
+					?
+				}
+				:propertyAccess -> {
+					countNodes(node.left, box)
+					countNodes(node.right, box)
+					?
+				}
+				:ifExpr -> {
+					countNodes(node.cond, box)
+					node.branches |> map(fn(b) {
+						countNodes(b.target, box)
+						countNodes(b.body, box)
+						?
+					})
+				}
+				:block -> node.exprs |> map(fn(e) countNodes(e, box))
+				_ -> ?
+			}
+			_ -> ?
+		}
+	}
+}
+
+// foldStats reports comptime opportunities in an AST — selfopt's fuel.
+fn foldStats(ast) {
+	box := [0]
+	nodesBox := [0]
+	if type(ast) = :list {
+		true -> ast |> map(fn(n) foldNode(n, box))
+		_ -> foldNode(ast, box)
+	}
+	if type(ast) = :list {
+		true -> ast |> map(fn(n) countNodes(n, nodesBox))
+		_ -> countNodes(ast, nodesBox)
+	}
+	{
+		folded: box.(0)
+		nodes: nodesBox.(0)
+	}
+}
+
+{
+	fold: fold
+	specialize: specialize
+	foldStats: foldStats
+	isLit: isLit
+	litOf: litOf
+}

@@ -7,11 +7,16 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"reflect"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"unsafe"
+
+	"github.com/gorilla/websocket"
+
+	"github.com/spcfork/magnolia/internal/wasm"
 )
 
 // byte slice helpers from the Ink interpreter source code,
@@ -154,6 +159,38 @@ func (v FloatValue) Eq(u Value) bool {
 // intent explicit, but many arithmetic operations between ints and pointers
 // are still permitted (e.g. pointer + int). Internally we just store a
 // uintptr.
+// BufValue is a safe managed byte buffer — the unboxed, allocation-safe
+// face of the mem*/pointer layer. Where memread/memwrite target raw
+// addresses (interoperability escape hatch), BufValue is heap-managed:
+// no segfaults, no Oak-heap corruption, and O(1) byte get/set. The VM and
+// interpreter touch a Go []byte directly; codegen-c lowers bufget/bufset
+// to plain C array indexing, making typed hot loops C-speed (A3 track).
+type BufValue struct {
+	Data []byte
+}
+
+func (v BufValue) String() string {
+	return fmt.Sprintf("buf(%d)", len(v.Data))
+}
+func (v BufValue) Eq(u Value) bool {
+	if _, ok := u.(EmptyValue); ok {
+		return true
+	}
+	w, ok := u.(BufValue)
+	if !ok {
+		return false
+	}
+	if len(v.Data) != len(w.Data) {
+		return false
+	}
+	for i := range v.Data {
+		if v.Data[i] != w.Data[i] {
+			return false
+		}
+	}
+	return true
+}
+
 type PointerValue uintptr
 
 func (v PointerValue) String() string {
@@ -178,6 +215,97 @@ type BoolValue bool
 // interned bools
 const oakTrue = BoolValue(true)
 const oakFalse = BoolValue(false)
+
+// intValCache holds pre-boxed Value interfaces for the dominant integer range
+// so that makeIntValue returns zero-allocation interface values for loop
+// counters, indices, codepoints, and small arithmetic results (M1 TODO-07, §7.1).
+//
+// intHiCache lazily extends the cache upward (65536..intHiCacheMax-1) for
+// accumulators and results that exceed the eager range (arith's running sum
+// reaches ~500k, fib results overflow 65535). Published via atomic pointer:
+// readers load once and index lock-free; growth copies-and-swaps so a
+// concurrent engine thread never sees a torn table. Boxes handed out are
+// immortal, so a reader racing a grow simply keeps its freshly-boxed value.
+var (
+	intCacheLo    = int64(-4096)
+	intCacheHi    = int64(65535)
+	intHiCacheMax = int64(1 << 20)
+	intValCache   []Value
+)
+
+func init() {
+	intValCache = make([]Value, int(intCacheHi-intCacheLo)+1)
+	for i := range intValCache {
+		// Direct construction: calling makeIntValue here would read the
+		// cache entry being filled (nil) and poison the whole table.
+		intValCache[i] = IntValue(intCacheLo + int64(i))
+	}
+}
+
+// makeIntValue returns a Value for n, reusing the pre-boxed cache entry when
+// n lies inside the cached range. Integers are not pointer-shaped, so a bare
+// IntValue(n) conversion allocates on every call; the cache removes that
+// allocation for the overwhelming majority of runtime integers.
+func makeIntValue(n int64) Value {
+	if n >= intCacheLo {
+		if n <= intCacheHi {
+			return intValCache[n-intCacheLo]
+		}
+		if n < intHiCacheMax {
+			idx := int(n - intCacheHi - 1)
+			intHiMu.RLock()
+			hit := idx < len(intHiTbl) && intHiTbl[idx] != nil
+			var cached Value
+			if hit {
+				cached = intHiTbl[idx]
+			}
+			intHiMu.RUnlock()
+			if hit {
+				return cached
+			}
+			v := IntValue(n)
+			intHiStore(idx, v)
+			return v
+		}
+	}
+	return IntValue(n)
+}
+
+// intHiStore boxes v into the high-range table, growing it as needed.
+// Fill is IN PLACE under a mutex: the previous copy-and-swap design copied
+// the WHOLE table on every first-touch of a pre-allocated (nil) slot — the
+// parser's sequential int traffic (~100K distinct offsets) paid O(n^2)
+// full-table copies, ~34GB of allocation churn on one parse batch (proven
+// via MAGALLOC alloc_space: intHiStore = 92% of all bytes). Readers take a
+// brief RLock instead of relying on an atomic snapshot; the table is
+// bounded by intHiCacheMax, so growth copies are rare and small.
+var intHiMu sync.RWMutex
+var intHiTbl []Value
+
+func intHiStore(idx int, v Value) {
+	intHiMu.Lock()
+	defer intHiMu.Unlock()
+	if idx < len(intHiTbl) {
+		if intHiTbl[idx] == nil {
+			intHiTbl[idx] = v
+		}
+		return
+	}
+	grow := len(intHiTbl) * 2
+	if grow < 4096 {
+		grow = 4096
+	}
+	if grow <= idx {
+		grow = idx + 1
+	}
+	next := make([]Value, grow)
+	copy(next, intHiTbl)
+	next[idx] = v
+	intHiTbl = next
+}
+
+// makeInt is an alias kept short at VM hot sites.
+func makeInt(n int64) Value { return makeIntValue(int64(n)) }
 
 func (v BoolValue) String() string {
 	if v {
@@ -270,10 +398,40 @@ const objMuN = 32
 
 var objMu [objMuN]sync.RWMutex
 
+// maxLiveGoroutines bounds concurrent spawned goroutines; go() runs
+// inline beyond this.
+const maxLiveGoroutines = 64
+
+// engConcurrent flips monotonically to true the first time go()/listen()
+// spawn concurrent goroutines (env.go). While false, every lock helper
+// below returns the shared serial mutex, which is uncontended in
+// single-goroutine execution, eliminating atomic lock traffic on the hot
+// path (M1 TODO-06, §7.3). The Store inside go()/listen() happens before
+// the spawned goroutine can run (goroutine-creation happens-before edge),
+// so no access can observe the transition mid-race.
+var engConcurrent atomic.Bool
+
+// serialMu is the uncontended mutex handed out while the engine is in
+// single-goroutine mode. Helpers return it already locked (readers must
+// Unlock/RUnlock exactly as with the striped path).
+var serialMu sync.RWMutex
+
+// ifaceDataPtr extracts the data word of an interface value without
+// reflection (the second machine word of an eface). For ObjectValue (a
+// map), *ListValue and *StringValue this is exactly the identity pointer
+// that reflect.ValueOf(v).Pointer() returns, at zero allocation cost.
+func ifaceDataPtr(v interface{}) uintptr {
+	return (*[2]uintptr)(unsafe.Pointer(&v))[1]
+}
+
 // objLock acquires an exclusive lock for the given ObjectValue and
 // returns the mutex so the caller can Unlock it.
 func objLock(m ObjectValue) *sync.RWMutex {
-	mu := &objMu[reflect.ValueOf(m).Pointer()/8%objMuN]
+	if !engConcurrent.Load() {
+		serialMu.Lock()
+		return &serialMu
+	}
+	mu := &objMu[ifaceDataPtr(m)/8%objMuN]
 	mu.Lock()
 	return mu
 }
@@ -281,7 +439,11 @@ func objLock(m ObjectValue) *sync.RWMutex {
 // objRLock acquires a shared read lock for the given ObjectValue and
 // returns the mutex so the caller can RUnlock it.
 func objRLock(m ObjectValue) *sync.RWMutex {
-	mu := &objMu[reflect.ValueOf(m).Pointer()/8%objMuN]
+	if !engConcurrent.Load() {
+		serialMu.RLock()
+		return &serialMu
+	}
+	mu := &objMu[ifaceDataPtr(m)/8%objMuN]
 	mu.RLock()
 	return mu
 }
@@ -294,7 +456,11 @@ var listMu [listMuN]sync.RWMutex
 // listLock acquires an exclusive lock for the given *ListValue and
 // returns the mutex so the caller can Unlock it.
 func listLock(l *ListValue) *sync.RWMutex {
-	mu := &listMu[reflect.ValueOf(l).Pointer()/8%listMuN]
+	if !engConcurrent.Load() {
+		serialMu.Lock()
+		return &serialMu
+	}
+	mu := &listMu[uintptr(unsafe.Pointer(l))/8%listMuN]
 	mu.Lock()
 	return mu
 }
@@ -302,7 +468,11 @@ func listLock(l *ListValue) *sync.RWMutex {
 // listRLock acquires a shared read lock for the given *ListValue and
 // returns the mutex so the caller can RUnlock it.
 func listRLock(l *ListValue) *sync.RWMutex {
-	mu := &listMu[reflect.ValueOf(l).Pointer()/8%listMuN]
+	if !engConcurrent.Load() {
+		serialMu.RLock()
+		return &serialMu
+	}
+	mu := &listMu[uintptr(unsafe.Pointer(l))/8%listMuN]
 	mu.RLock()
 	return mu
 }
@@ -315,7 +485,11 @@ var strMu [strMuN]sync.RWMutex
 // strLock acquires an exclusive lock for the given *StringValue and
 // returns the mutex so the caller can Unlock it.
 func strLock(s *StringValue) *sync.RWMutex {
-	mu := &strMu[reflect.ValueOf(s).Pointer()/8%strMuN]
+	if !engConcurrent.Load() {
+		serialMu.Lock()
+		return &serialMu
+	}
+	mu := &strMu[uintptr(unsafe.Pointer(s))/8%strMuN]
 	mu.Lock()
 	return mu
 }
@@ -323,7 +497,11 @@ func strLock(s *StringValue) *sync.RWMutex {
 // strRLock acquires a shared read lock for the given *StringValue and
 // returns the mutex so the caller can RUnlock it.
 func strRLock(s *StringValue) *sync.RWMutex {
-	mu := &strMu[reflect.ValueOf(s).Pointer()/8%strMuN]
+	if !engConcurrent.Load() {
+		serialMu.RLock()
+		return &serialMu
+	}
+	mu := &strMu[uintptr(unsafe.Pointer(s))/8%strMuN]
 	mu.RLock()
 	return mu
 }
@@ -342,7 +520,7 @@ func (v ObjectValue) stringWithSeen(seen map[uintptr]bool, depth int) string {
 	if depth > 64 {
 		return "{...}"
 	}
-	ptr := reflect.ValueOf(v).Pointer()
+	ptr := ifaceDataPtr(v)
 	if seen[ptr] {
 		return "{...}"
 	}
@@ -685,6 +863,15 @@ func (sc *scope) update(name string, v Value) *runtimeError {
 type engine struct {
 	// interpreter lock to ensure lack of data races
 	sync.Mutex
+	// liveGoroutines counts go()/go_future()-spawned goroutines; when it
+	// reaches maxLiveGoroutines, new go() calls run INLINE (synchronously)
+	// instead of spawning — bounded fan-out with transparent inline
+	// fallback. Nested with-pipes inside futures otherwise explode into
+	// thousands of runnable goroutines and livelock small-CPU hosts while
+	// every Future.get() blocks forever. Inline execution preserves both
+	// contracts: fire-and-forget side effects run, Future closures still
+	// chan_send their result (get() unblocks).
+	liveGoroutines atomic.Int64
 	// serializes asynchronous callback evaluation spawned from builtins
 	asyncEvalLock sync.Mutex
 	// interpreter event loop waitgroup
@@ -709,11 +896,46 @@ type engine struct {
 	chanMap    map[int64]chan Value
 	chanLock   sync.Mutex
 	nextChanID int64
+	// compiled Wasm modules loaded through the native engine, keyed by the
+	// stable integer handles surfaced to Magnolia as {type, id} objects.
+	// Runtime state lives here, not in package variables, so every compiled
+	// module is inspectable and freeable from inside the language.
+	wasmLock       sync.Mutex
+	wasmMods       map[int64]*wasm.Module
+	nextWasmID     int64
+	wasmInsts      map[int64]*wasm.Instance
+	nextWasmInstID int64
+	// live network connections owned by the engine: raw sockets and
+	// websockets keyed by the stable integer handles surfaced to Magnolia as
+	// {type, id} objects. Runtime state lives here, not in package variables,
+	// so each engine (and everything reachable from it) can be fully
+	// introspected and controlled from inside the language.
+	netLock     sync.Mutex
+	socketConns map[int64]*oakSocketConn
+	nextSockID  int64
+	wsConns     map[int64]*websocket.Conn
+	nextWsID    int64
 	// log async error streams through this
 	reportErr func(error)
 	// bytecode() builtin: cache compiled chunks keyed by *fnNode pointer
 	bytecodeCache     map[*fnNode]*bytecodeChunk
 	bytecodeCacheLock sync.RWMutex
+	// self-snapshot libs (see selfsnapshot.go): nil for a plain build
+	snapshotFiles map[string][]byte
+	// --- embedding surface (host hooks + instruction budget) ---
+	// printHook, when set, receives every print() payload instead of stdout.
+	// Set BEFORE running programs (no internal locking; engines are not
+	// safe to reconfigure concurrently with execution).
+	printHook func([]byte) int
+	// inputHook, when set, produces input() lines (return "", false for EOF)
+	// instead of the shared stdin reader.
+	inputHook func() (string, bool)
+	// stepBudget, when > 0, bounds the number of top-level node evaluations
+	// counted in evalExprWithOpt (every statement, call, and literal the
+	// evaluator dispatches on). Exceeding it raises a runtime error, so
+	// hosts can police runaway scripts deterministically.
+	stepBudget atomic.Int64
+	steps      atomic.Int64
 }
 
 type Context struct {
@@ -744,12 +966,18 @@ func normalizeRootPath(rootPath string) string {
 }
 
 func NewContext(rootPath string) Context {
+	loadSelfSnapshot()
 	eng := engine{
 		importMap:     map[string]scope{},
+		snapshotFiles: snapshotFiles,
 		fileMap:       map[uintptr]*os.File{},
 		nameRefs:      map[uintptr]*StringValue{},
 		namePtrs:      map[string]uintptr{},
 		chanMap:       map[int64]chan Value{},
+		wasmMods:      map[int64]*wasm.Module{},
+		wasmInsts:     map[int64]*wasm.Instance{},
+		socketConns:   map[int64]*oakSocketConn{},
+		wsConns:       map[int64]*websocket.Conn{},
 		bytecodeCache: map[*fnNode]*bytecodeChunk{},
 		reportErr: func(err error) {
 			fmt.Println(err)
@@ -770,6 +998,31 @@ func NewContextWithCwd() Context {
 		os.Exit(1)
 	}
 	return NewContext(cwd)
+}
+
+// SetPrintHook installs a host sink for print(); every payload the program
+// prints is handed to fn instead of os.Stdout, and the returned int becomes
+// print()'s result. Pass nil to restore stdout. Configure before running.
+func (c *Context) SetPrintHook(fn func([]byte) int) {
+	c.eng.printHook = fn
+}
+
+// SetInputHook installs a host source for input(); each call returns the
+// next line and whether data was available (false = EOF, surfaced to the
+// program as the standard {type: :error, error: 'EOF'} object). Pass nil to
+// restore the shared stdin reader. Configure before running.
+func (c *Context) SetInputHook(fn func() (string, bool)) {
+	c.eng.inputHook = fn
+}
+
+// SetStepBudget bounds the number of top-level node evaluations a program
+// may perform (0 = unlimited). Runaway scripts — infinite recursion, hot
+// loops — abort with a runtime error instead of hanging the host. The
+// counter resets on every call, so one Context can run many bounded
+// programs.
+func (c *Context) SetStepBudget(n int64) {
+	c.eng.stepBudget.Store(n)
+	c.eng.steps.Store(0)
 }
 
 func (c *Context) ChildContext(rootPath string) Context {
@@ -814,6 +1067,10 @@ type runtimeError struct {
 	reason string
 	pos
 	stackTrace []stackEntry
+	// kind is the typed-error classification (errors.oak hierarchy:
+	// index/key/type/value/math/domain/io/network/parse/syntax). Empty = the
+	// display layer classifies from the reason text.
+	kind string
 }
 
 func (e *runtimeError) Error() string {
@@ -1176,24 +1433,24 @@ var divisionByZeroErr = runtimeError{
 func intBinaryOp(op tokKind, left, right IntValue) (Value, *runtimeError) {
 	switch op {
 	case plus:
-		return IntValue(left + right), nil
+		return makeIntValue(int64(left + right)), nil
 	case minus:
-		return IntValue(left - right), nil
+		return makeIntValue(int64(left - right)), nil
 	case times:
-		return IntValue(left * right), nil
+		return makeIntValue(int64(left * right)), nil
 	case divide:
 		if right == 0 {
 			return nil, &divisionByZeroErr
 		}
 		if left%right == 0 {
-			return IntValue(left / right), nil
+			return makeIntValue(int64(left / right)), nil
 		}
 		return FloatValue(float64(left) / float64(right)), nil
 	case modulus:
 		if right == 0 {
 			return nil, &divisionByZeroErr
 		}
-		return IntValue(left % right), nil
+		return makeIntValue(int64(left % right)), nil
 	case power:
 		// int ** int can produce a float if exponent is negative
 		if right < 0 {
@@ -1204,13 +1461,13 @@ func intBinaryOp(op tokKind, left, right IntValue) (Value, *runtimeError) {
 		if result > math.MaxInt64 || result < math.MinInt64 {
 			return FloatValue(result), nil
 		}
-		return IntValue(int64(result)), nil
+		return makeIntValue(int64(result)), nil
 	case xor:
-		return IntValue(left ^ right), nil
+		return makeIntValue(int64(left ^ right)), nil
 	case and:
-		return IntValue(left & right), nil
+		return makeIntValue(int64(left & right)), nil
 	case or:
-		return IntValue(left | right), nil
+		return makeIntValue(int64(left | right)), nil
 	case pushArrow:
 		// bitwise left shift
 		if right < 0 {
@@ -1218,7 +1475,7 @@ func intBinaryOp(op tokKind, left, right IntValue) (Value, *runtimeError) {
 				reason: fmt.Sprintf("Shift amount must be non-negative, got %d", right),
 			}
 		}
-		return IntValue(left << uint(right)), nil
+		return makeIntValue(int64(left << uint(right))), nil
 	case rshift:
 		// bitwise right shift
 		if right < 0 {
@@ -1226,7 +1483,7 @@ func intBinaryOp(op tokKind, left, right IntValue) (Value, *runtimeError) {
 				reason: fmt.Sprintf("Shift amount must be non-negative, got %d", right),
 			}
 		}
-		return IntValue(left >> uint(right)), nil
+		return makeIntValue(int64(left >> uint(right))), nil
 	case greater:
 		return BoolValue(left > right), nil
 	case less:
@@ -1305,25 +1562,35 @@ func shallowEqual(left, right Value) bool {
 		if !ok {
 			return false
 		}
-		return reflect.ValueOf(l).Pointer() == reflect.ValueOf(r).Pointer()
+		return ifaceDataPtr(l) == ifaceDataPtr(r)
 	default:
 		return left.Eq(right)
 	}
 }
 
 func (c *Context) evalExprWithOpt(node astNode, sc scope, thunkable bool) (Value, *runtimeError) {
+	// instruction budget: one counted evaluation per dispatched node. Cheap
+	// (two atomic ops) and coarse enough not to dominate dispatch cost.
+	if b := c.eng.stepBudget.Load(); b > 0 {
+		if c.eng.steps.Add(1) > b {
+			return nil, &runtimeError{
+				reason: fmt.Sprintf("instruction budget exceeded: more than %d evaluations", b),
+			}
+		}
+	}
 	switch n := node.(type) {
 	case emptyNode:
 		return empty, nil
 	case nullNode:
 		return null, nil
 	case stringNode:
-		payload := make([]byte, len(n.payload))
-		copy(payload, n.payload)
-		v := StringValue(payload)
+		// alias, not copy: Oak strings are immutable, so sharing the node's
+		// payload bytes is safe — the copy allocated tens of millions of
+		// small objects per parse batch (MAGALLOC evidence) for no benefit.
+		v := StringValue(n.payload)
 		return &v, nil
 	case intNode:
-		return IntValue(n.payload), nil
+		return makeIntValue(int64(n.payload)), nil
 	case floatNode:
 		return FloatValue(n.payload), nil
 	case boolNode:
@@ -1941,11 +2208,11 @@ func (c *Context) evalExprWithOpt(node astNode, sc scope, thunkable bool) (Value
 			if rightInt, ok := rightComputed.(IntValue); ok {
 				switch n.op {
 				case plus:
-					return IntValue(leftInt + rightInt), nil
+					return makeIntValue(int64(leftInt + rightInt)), nil
 				case minus:
-					return IntValue(leftInt - rightInt), nil
+					return makeIntValue(int64(leftInt - rightInt)), nil
 				case times:
-					return IntValue(leftInt * rightInt), nil
+					return makeIntValue(int64(leftInt * rightInt)), nil
 				case less:
 					return BoolValue(leftInt < rightInt), nil
 				case greater:
@@ -1959,14 +2226,14 @@ func (c *Context) evalExprWithOpt(node astNode, sc scope, thunkable bool) (Value
 						return nil, &runtimeError{reason: "Division by zero", pos: n.pos()}
 					}
 					if leftInt%rightInt == 0 {
-						return IntValue(leftInt / rightInt), nil
+						return makeIntValue(int64(leftInt / rightInt)), nil
 					}
 					return FloatValue(float64(leftInt) / float64(rightInt)), nil
 				case modulus:
 					if rightInt == 0 {
 						return nil, &runtimeError{reason: "Division by zero", pos: n.pos()}
 					}
-					return IntValue(leftInt % rightInt), nil
+					return makeIntValue(int64(leftInt % rightInt)), nil
 				default:
 					val, err := intBinaryOp(n.op, leftInt, rightInt)
 					if err != nil {
@@ -2192,7 +2459,7 @@ func (c *Context) evalExprWithOpt(node astNode, sc scope, thunkable bool) (Value
 			case PointerValue:
 				switch n.op {
 				case minus:
-					return IntValue(int64(uintptr(left) - uintptr(r))), nil
+					return makeIntValue(int64(uintptr(left) - uintptr(r))), nil
 				case greater:
 					return BoolValue(uintptr(left) > uintptr(r)), nil
 				case less:

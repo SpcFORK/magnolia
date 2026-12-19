@@ -95,7 +95,7 @@ later [bounded one-array read](jvm-bulk-stream-preflight.md) changes static
 coverage to **233/277, 56** without changing that selected refusal. That still does **not** construct or play the
 Flash Applet. The Java player needs a Flash-2-compatible movie and whole
 lifecycle/graphics/audio/input reference before any playback claim.
-The 2020 Adobe ActiveX [CAB analysis](adobe-swflash-cab.md) is a *separate*
+The 2020 Adobe ActiveX [CAB analysis](archive/adobe-swflash-cab.md) is a *separate*
 Windows runtime track, not a substitute for these Java host contracts.
 
 Reproduce these three document/bgcolor comparisons from the repository root:
@@ -124,6 +124,6 @@ Without `FLASH_ZIP`, that script runs the four JDK differentials and reports
 a **skip** for the original-archive check, not an original-player pass. It is
 not part of `test/main.oak applet`: the JDK 11, Xvfb and Node requirements,
 external proprietary input, and multi-minute runtime do not belong in the
-ordinary focused Oak stdlib suite. The [signed CAB inspector](adobe-swflash-cab.md)
+ordinary focused Oak stdlib suite. The [signed CAB inspector](archive/adobe-swflash-cab.md)
 is a distinct, opt-in **offline artifact** review, not a JVM regression or a
 player run.

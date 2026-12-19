@@ -1,119 +1,59 @@
-# WebAssembly (WASM) Support
+# WebAssembly support
 
-Oak now has experimental support for compiling to WebAssembly. This allows Oak programs to run in any environment that supports WebAssembly, including browsers, Node.js, and other WASM runtimes.
+Magnolia has two distinct Wasm paths. They are not interchangeable:
 
-## Overview
+1. **Native binary execution (new, restricted):** Magnolia's own Go decoder,
+   validator and interpreter run a bounded, no-import integer Wasm profile.
+2. **Oak-to-WAT generation:** the build pipeline emits WebAssembly text and can
+   generate an embedded Oak-bytecode interpreter. That generated runtime needs
+   features not yet implemented by the new native engine.
 
-The WASM implementation in Oak works in two stages:
+## Run binary Wasm with Magnolia's engine
 
-1. **Build Stage**: `oak build --wasm` compiles Oak source to WebAssembly Text (WAT) format
-2. **Runtime Stage**: The WASM module can then be executed by a WASM host that provides the `oak.run` function
-
-## Building to WASM
-
-To compile an Oak program to WebAssembly:
-
-```bash
-oak build --entry main.oak --output program.wat --wasm
+```sh
+magnolia wasm module.wasm [export-name [signed-integer-args...]]
+magnolia module.wasm [export-name [signed-integer-args...]]
 ```
 
-This generates a `.wat` (WebAssembly Text) file that embeds your Oak source code in the WASM linear memory and exports several functions:
+The selected export defaults to `main`. The first slice supports `i32`/`i64`
+arithmetic, direct function calls, locals and bounded linear memory. It rejects
+unsupported modules before executing them. It **does not** shell out to WABT,
+Node or another engine. See [the exact engine profile, example and tests](wasm-engine.md).
 
-- `main()` - Entry point, calls `__oak_run_bundle()`
-- `run()` - The bundled module runner
-- `bundle_ptr()` - Returns the memory offset of the bundled source code
-- `bundle_len()` - Returns the length of the bundled source code
+It does not yet support structured control, floating point, host imports or
+WASI, and cannot run the full generated Oak Wasm VM. Historical documentation
+claimed a general-purpose `oak wasm` host supplying `oak.run`; that CLI host did
+not exist. The new native command is real, but does not implement that import.
 
-## Running WASM Modules
+## Generate WAT from Oak
 
-### Prerequisites
+```sh
+magnolia build --entry main.oak --output program.wat --wasm
+```
 
-Since the Oak build system outputs `.wat` (text format), you need to convert it to binary `.wasm` format:
+The current compiler emits **text**, not a binary `.wasm` module. External
+assembly is still required, for example:
 
-**Option 1: Using WABT (WebAssembly Binary Toolkit)**
-
-```bash
-# Install WABT from https://github.com/WebAssembly/wabt
+```sh
 wat2wasm program.wat -o program.wasm
 ```
 
-**Option 2: Using wasm-interp (included in WABT)**
+WABT is optional external build/test tooling, not a dependency of the new native
+engine. `wasm-interp` takes binary Wasm, not the `.wat` text shown in older docs.
+Assembling a generated module does not prove Magnolia's engine supports it or
+that its required imports have been supplied. No arbitrary generated-program
+execution claim is made here.
 
-```bash
-# For testing and debugging
-wasm-interp program.wat
-```
+Related generator documentation:
 
-### Executing with Oak
+- [Wasm VM architecture](wasm-vm.md)
+- [Wasm VM runtime generator](wasm-vm-runtime.md)
+- [Runtime code generation](runtime-codegen.md)
 
-Once you have a binary `.wasm` file, you can execute it using:
+## Removing the remaining external-tool dependency
 
-```bash
-oak wasm program.wasm
-```
-
-Or directly by passing the file as an argument:
-
-```bash
-oak program.wasm
-```
-
-## How It Works
-
-When Oak executes a WASM module:
-
-1. The WASM host runtime is initialized
-2. An `oak` module is loaded that exports the `run` function
-3. The `run` function is the interface between WASM and the Oak interpreter:
-   - Takes a pointer (`i32`) and length (`i32`) of source code in WASM linear memory
-   - Reads the source code from memory
-   - Executes it using the full Oak interpreter
-   - Returns an exit code
-4. The WASM module's entrypoint (typically `main()`) is called
-5. Results and output are captured and displayed
-
-## Current Limitations
-
-- The runtime currently only supports binary WASM format (`.wasm` files)
-- WAT (text) files must be converted to binary using external tools
-- Graphics/GUI rendering requires appropriate middleware setup
-- Future versions may include:
-  - Direct WAT parsing support
-  - Browser-based WASM hosts
-  - Node.js WASM integration
-  - Optimized WASM output
-
-## Example
-
-```oak
-// hello.oak
-println('Hello from WASM!')
-println('1 + 2 = ' << (1 + 2))
-```
-
-Build it:
-
-```bash
-oak build --entry hello.oak --output hello.wat --wasm
-wat2wasm hello.wat -o hello.wasm
-```
-
-Run it:
-
-```bash
-oak hello.wasm
-```
-
-Output:
-
-```
-Hello from WASM!
-1 + 2 = 3
-```
-
-## Future Directions
-
-- **Binary WASM Output**: Integrate WAT-to-WASM conversion into the build system
-- **Browser Support**: Implement JavaScript interop for browser-based WASM
-- **WASI Support**: Expand WASI bindings for file I/O and system access
-- **Optimization**: Bytecode compilation and optimization for WASM targets
+The next engine milestones are structured control, globals/tables/floats and
+explicit host imports, followed by generated-VM differential tests. A separate
+native WAT frontend or direct Wasm binary emitter is needed to replace
+`wat2wasm`. Full Wasm/WASI support requires additional validation and conformance
+work; the first integer profile is not completion of those milestones.

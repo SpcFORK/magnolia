@@ -721,6 +721,12 @@ magnolia build --entry src/main.oak --output dist/program.wat --wasm  # WebAssem
 magnolia build --entry src/main.oak --output dist/deps.mmd --graph    # Dependency graph
 ```
 
+Magnolia also has its own experimental binary Wasm engine:
+`magnolia wasm module.wasm [export-name [integer-args...]]`. It runs a bounded
+no-import integer profile without WABT or another runtime. It cannot yet run the
+full generated Oak Wasm VM, and does not assemble WAT. See
+[engine support and limits](docs/wasm-engine.md).
+
 Features: module bundling, dependency resolution, tree-shaking, code minification, virtual filesystem embedding, and transpile middleware hooks.
 
 See [docs/build.md](docs/build.md), [docs/wasm.md](docs/wasm.md), and [docs/mermaid.md](docs/mermaid.md).
@@ -896,7 +902,8 @@ magnolia/
 | `make test-oak` / `make tk` | Run Magnolia standard library tests |
 | `make test-bundle` | Test via the build/bundle system |
 | `make test-js` | Run tests compiled to JavaScript (Node.js) |
-| `make test-wasm` | Run WebAssembly target tests |
+| `make test-wasm` | Test the native Wasm engine's restricted integer profile (no WABT) |
+| `make test-wasm-wabt` | Optional external generated-WAT assembly/validation (requires WABT; not execution) |
 | `make test-pack` | Test pack functionality |
 | `make build` | Cross-platform release builds |
 | `make build-linux` / `make build-darwin` / `make build-windows` | OS-specific builds |
@@ -938,26 +945,26 @@ Comprehensive docs for every module live in [docs/](docs/). The [docs/spec/](doc
 
 The [docs/spec/](docs/spec/) directory provides per-module API specifications organized by category:
 
-- **Syntax & AST** — [syntax.md](docs/spec/syntax.md) · [syntax-tokenize.md](docs/spec/syntax-tokenize.md) · [syntax-parse.md](docs/spec/syntax-parse.md) · [syntax-print.md](docs/spec/syntax-print.md) · [syntax-macros.md](docs/spec/syntax-macros.md) · [syntaxfmt.md](docs/spec/syntaxfmt.md) · [ast-analyze.md](docs/spec/ast-analyze.md) · [ast-transform.md](docs/spec/ast-transform.md)
-- **Build & Bundling** — [build.md](docs/spec/build.md) · [build-analyze.md](docs/spec/build-analyze.md) · [build-ast.md](docs/spec/build-ast.md) · [build-config.md](docs/spec/build-config.md) · [build-ident.md](docs/spec/build-ident.md) · [build-imports.md](docs/spec/build-imports.md) · [build-includes.md](docs/spec/build-includes.md) · [build-render.md](docs/spec/build-render.md) · [build-render-node.md](docs/spec/build-render-node.md) · [bundle-ast.md](docs/spec/bundle-ast.md) · [bundle-utils.md](docs/spec/bundle-utils.md) · [pack.md](docs/spec/pack.md) · [pack-utils.md](docs/spec/pack-utils.md)
-- **Audio** — [audio.md](docs/spec/audio.md) · [audio-aiff.md](docs/spec/audio-aiff.md) · [audio-au.md](docs/spec/audio-au.md) · [audio-wav.md](docs/spec/audio-wav.md) · [audio-ogg.md](docs/spec/audio-ogg.md) · [audio-raw.md](docs/spec/audio-raw.md) · [audio-dsp.md](docs/spec/audio-dsp.md) · [audio-fft.md](docs/spec/audio-fft.md) · [audio-complex.md](docs/spec/audio-complex.md)
-- **AI & Machine Learning** — [ai.md](docs/spec/ai.md) · [ai-data.md](docs/spec/ai-data.md) · [ai-decode.md](docs/spec/ai-decode.md) · [ai-linalg.md](docs/spec/ai-linalg.md) · [ai-ml.md](docs/spec/ai-ml.md) · [ai-nn.md](docs/spec/ai-nn.md) · [ai-optim.md](docs/spec/ai-optim.md) · [ai-text.md](docs/spec/ai-text.md) · [ai-vec.md](docs/spec/ai-vec.md)
-- **GUI Core** — [GUI.md](docs/spec/GUI.md) · [gui-2d.md](docs/spec/gui-2d.md) · [gui-3dmath.md](docs/spec/gui-3dmath.md) · [gui-audio.md](docs/spec/gui-audio.md) · [gui-canvas.md](docs/spec/gui-canvas.md) · [gui-color.md](docs/spec/gui-color.md) · [gui-common.md](docs/spec/gui-common.md) · [gui-draw.md](docs/spec/gui-draw.md) · [gui-graph.md](docs/spec/gui-graph.md) · [gui-lighting.md](docs/spec/gui-lighting.md) · [gui-loop.md](docs/spec/gui-loop.md) · [gui-menus.md](docs/spec/gui-menus.md) · [gui-mesh.md](docs/spec/gui-mesh.md) · [gui-raster.md](docs/spec/gui-raster.md) · [gui-render.md](docs/spec/gui-render.md) · [gui-resolution.md](docs/spec/gui-resolution.md) · [gui-theme.md](docs/spec/gui-theme.md) · [gui-thread.md](docs/spec/gui-thread.md) · [gui-video.md](docs/spec/gui-video.md) · [gui-web.md](docs/spec/gui-web.md)
-- **GUI Shaders** — [gui-shader.md](docs/spec/gui-shader.md) · [gui-shader-codegen.md](docs/spec/gui-shader-codegen.md) · [gui-shader-color.md](docs/spec/gui-shader-color.md) · [gui-shader-math.md](docs/spec/gui-shader-math.md) · [gui-shader-noise.md](docs/spec/gui-shader-noise.md) · [gui-shader-sdf.md](docs/spec/gui-shader-sdf.md)
-- **GUI Input & Interaction** — [gui-input.md](docs/spec/gui-input.md) · [gui-form.md](docs/spec/gui-form.md) · [gui-events.md](docs/spec/gui-events.md) · [gui-gamepad.md](docs/spec/gui-gamepad.md) · [gui-filedrop.md](docs/spec/gui-filedrop.md) · [gui-clipboard.md](docs/spec/gui-clipboard.md) · [gui-dialogs.md](docs/spec/gui-dialogs.md) · [gui-accessibility.md](docs/spec/gui-accessibility.md) · [gui-systray.md](docs/spec/gui-systray.md) · [gui-fonts.md](docs/spec/gui-fonts.md)
-- **GUI Rendering Backends** — [gui-aa.md](docs/spec/gui-aa.md) · [gui-print.md](docs/spec/gui-print.md) · [gui-leak-detect.md](docs/spec/gui-leak-detect.md) · [gui-gpu-info.md](docs/spec/gui-gpu-info.md) · [gui-draw-ops.md](docs/spec/gui-draw-ops.md) · [gui-test.md](docs/spec/gui-test.md)
-- **GUI Native Windows** — [gui-native-win.md](docs/spec/gui-native-win.md) · [gui-native-win-close.md](docs/spec/gui-native-win-close.md) · [gui-native-win-frame.md](docs/spec/gui-native-win-frame.md) · [gui-native-win-icons.md](docs/spec/gui-native-win-icons.md) · [gui-native-win-opengl.md](docs/spec/gui-native-win-opengl.md) · [gui-native-win-poll.md](docs/spec/gui-native-win-poll.md) · [gui-native-win-present.md](docs/spec/gui-native-win-present.md) · [gui-native-win-ddraw.md](docs/spec/gui-native-win-ddraw.md) · [gui-native-win-d3d11.md](docs/spec/gui-native-win-d3d11.md) · [gui-native-win-vulkan.md](docs/spec/gui-native-win-vulkan.md) · [gui-native-win-vulkan-init.md](docs/spec/gui-native-win-vulkan-init.md) · [gui-native-win-vulkan-swapchain.md](docs/spec/gui-native-win-vulkan-swapchain.md) · [gui-native-win-vulkan-present.md](docs/spec/gui-native-win-vulkan-present.md) · [gui-native-win-vulkan-constants.md](docs/spec/gui-native-win-vulkan-constants.md) · [gui-native-win-probe.md](docs/spec/gui-native-win-probe.md)
-- **GUI Native Linux** — [gui-native-linux.md](docs/spec/gui-native-linux.md)
-- **Data Formats** — [data.md](docs/spec/data.md) · [data-csv.md](docs/spec/data-csv.md) · [data-ini.md](docs/spec/data-ini.md) · [data-toml.md](docs/spec/data-toml.md) · [data-xml.md](docs/spec/data-xml.md) · [data-yaml.md](docs/spec/data-yaml.md) · [json.md](docs/spec/json.md) · [md.md](docs/spec/md.md) · [msgpack.md](docs/spec/msgpack.md)
-- **Image Formats** — [image.md](docs/spec/image.md) · [image-bmp.md](docs/spec/image-bmp.md) · [image-ico.md](docs/spec/image-ico.md) · [image-ppm.md](docs/spec/image-ppm.md) · [image-qoi.md](docs/spec/image-qoi.md) · [image-tga.md](docs/spec/image-tga.md)
-- **Compression** — [compression.md](docs/spec/compression.md) · [compression-huffman.md](docs/spec/compression-huffman.md) · [compression-lzw.md](docs/spec/compression-lzw.md) · [compression-rle.md](docs/spec/compression-rle.md)
-- **Networking** — [socket.md](docs/spec/socket.md) · [websocket.md](docs/spec/websocket.md) · [http.md](docs/spec/http.md) · [p2p.md](docs/spec/p2p.md) · [email.md](docs/spec/email.md) · [email-smtp.md](docs/spec/email-smtp.md) · [email-imap.md](docs/spec/email-imap.md) · [email-pop.md](docs/spec/email-pop.md) · [smtp.md](docs/spec/smtp.md) · [imap.md](docs/spec/imap.md) · [pop.md](docs/spec/pop.md) · [WLAN.md](docs/spec/WLAN.md)
-- **Crypto & Security** — [crypto.md](docs/spec/crypto.md) · [dataprot.md](docs/spec/dataprot.md)
-- **Math** — [math.md](docs/spec/math.md) · [math-base.md](docs/spec/math-base.md) · [math-geo.md](docs/spec/math-geo.md) · [math-stats.md](docs/spec/math-stats.md)
-- **Runtime & VMs** — [Virtual.md](docs/spec/Virtual.md) · [Virtual-Bytecode.md](docs/spec/Virtual-Bytecode.md) · [VirtualToken.md](docs/spec/VirtualToken.md) · [wasm-vm.md](docs/spec/wasm-vm.md) · [wasm-vm-runtime.md](docs/spec/wasm-vm-runtime.md) · [runtime-native.md](docs/spec/runtime-native.md) · [runtime-js.md](docs/spec/runtime-js.md) · [runtime-codegen.md](docs/spec/runtime-codegen.md) · [codegen-common.md](docs/spec/codegen-common.md)
-- **Platform — Windows** — [windows.md](docs/spec/windows.md) · [windows-constants.md](docs/spec/windows-constants.md) · [windows-core.md](docs/spec/windows-core.md) · [windows-flags.md](docs/spec/windows-flags.md) · [windows-kernel.md](docs/spec/windows-kernel.md) · [windows-gdi.md](docs/spec/windows-gdi.md) · [windows-fonts.md](docs/spec/windows-fonts.md) · [windows-windowing.md](docs/spec/windows-windowing.md) · [windows-registry.md](docs/spec/windows-registry.md) · [windows-net.md](docs/spec/windows-net.md) · [windows-loader.md](docs/spec/windows-loader.md) · [win-common.md](docs/spec/win-common.md)
-- **Platform — Linux** — [Linux.md](docs/spec/Linux.md) · [linux-constants.md](docs/spec/linux-constants.md) · [linux-core.md](docs/spec/linux-core.md) · [linux-libc.md](docs/spec/linux-libc.md) · [linux-fonts.md](docs/spec/linux-fonts.md) · [linux-loader.md](docs/spec/linux-loader.md) · [linux-windowing.md](docs/spec/linux-windowing.md)
-- **Core & Utilities** — [std.md](docs/spec/std.md) · [str.md](docs/spec/str.md) · [fmt.md](docs/spec/fmt.md) · [fs.md](docs/spec/fs.md) · [path.md](docs/spec/path.md) · [cli.md](docs/spec/cli.md) · [shell.md](docs/spec/shell.md) · [sort.md](docs/spec/sort.md) · [random.md](docs/spec/random.md) · [datetime.md](docs/spec/datetime.md) · [bitwise.md](docs/spec/bitwise.md) · [test.md](docs/spec/test.md) · [debug.md](docs/spec/debug.md) · [sys.md](docs/spec/sys.md) · [thread.md](docs/spec/thread.md) · [async-event-bus.md](docs/spec/async-event-bus.md) · [video.md](docs/spec/video.md) · [writes.md](docs/spec/writes.md) · [codecols.md](docs/spec/codecols.md) · [gpu.md](docs/spec/gpu.md) · [gpus.md](docs/spec/gpus.md) · [transpile.md](docs/spec/transpile.md)
+- **Syntax & AST** — syntax.md · syntax-tokenize.md · syntax-parse.md · syntax-print.md · syntax-macros.md · syntaxfmt.md · ast-analyze.md · ast-transform.md
+- **Build & Bundling** — build.md · build-analyze.md · build-ast.md · build-config.md · build-ident.md · build-imports.md · build-includes.md · build-render.md · build-render-node.md · bundle-ast.md · bundle-utils.md · pack.md · pack-utils.md
+- **Audio** — audio.md · audio-aiff.md · audio-au.md · audio-wav.md · audio-ogg.md · audio-raw.md · audio-dsp.md · audio-fft.md · audio-complex.md
+- **AI & Machine Learning** — ai.md · ai-data.md · ai-decode.md · ai-linalg.md · ai-ml.md · ai-nn.md · ai-optim.md · ai-text.md · ai-vec.md
+- **GUI Core** — GUI.md · gui-2d.md · gui-3dmath.md · gui-audio.md · gui-canvas.md · [gui-color.md](docs/spec/gui-color.md) · gui-common.md · gui-draw.md · gui-graph.md · gui-lighting.md · gui-loop.md · gui-menus.md · gui-mesh.md · gui-raster.md · gui-render.md · gui-resolution.md · gui-theme.md · gui-thread.md · gui-video.md · gui-web.md
+- **GUI Shaders** — gui-shader.md · gui-shader-codegen.md · gui-shader-color.md · gui-shader-math.md · gui-shader-noise.md · gui-shader-sdf.md
+- **GUI Input & Interaction** — [gui-input.md](docs/spec/gui-input.md) · gui-form.md · gui-events.md · gui-gamepad.md · gui-filedrop.md · gui-clipboard.md · gui-dialogs.md · gui-accessibility.md · gui-systray.md · gui-fonts.md
+- **GUI Rendering Backends** — gui-aa.md · gui-print.md · gui-leak-detect.md · gui-gpu-info.md · gui-draw-ops.md · gui-test.md
+- **GUI Native Windows** — gui-native-win.md · gui-native-win-close.md · gui-native-win-frame.md · gui-native-win-icons.md · gui-native-win-opengl.md · gui-native-win-poll.md · gui-native-win-present.md · gui-native-win-ddraw.md · gui-native-win-d3d11.md · gui-native-win-vulkan.md · gui-native-win-vulkan-init.md · gui-native-win-vulkan-swapchain.md · gui-native-win-vulkan-present.md · gui-native-win-vulkan-constants.md · gui-native-win-probe.md
+- **GUI Native Linux** — gui-native-linux.md
+- **Data Formats** — data.md · data-csv.md · data-ini.md · data-toml.md · data-xml.md · data-yaml.md · json.md · md.md · msgpack.md
+- **Image Formats** — image.md · image-bmp.md · image-ico.md · image-ppm.md · image-qoi.md · image-tga.md
+- **Compression** — compression.md · compression-huffman.md · compression-lzw.md · compression-rle.md
+- **Networking** — [socket.md](docs/spec/socket.md) · [websocket.md](docs/spec/websocket.md) · http.md · p2p.md · email.md · email-smtp.md · email-imap.md · email-pop.md · smtp.md · imap.md · pop.md · WLAN.md
+- **Crypto & Security** — crypto.md · dataprot.md
+- **Math** — math.md · [math-base.md](docs/spec/math-base.md) · [math-geo.md](docs/spec/math-geo.md) · math-stats.md
+- **Runtime & VMs** — Virtual.md · Virtual-Bytecode.md · VirtualToken.md · wasm-vm.md · wasm-vm-runtime.md · [runtime-native.md](docs/spec/runtime-native.md) · [runtime-js.md](docs/spec/runtime-js.md) · runtime-codegen.md · codegen-common.md
+- **Platform — Windows** — windows.md · [windows-constants.md](docs/spec/windows-constants.md) · windows-core.md · [windows-flags.md](docs/spec/windows-flags.md) · windows-kernel.md · windows-gdi.md · windows-fonts.md · windows-windowing.md · windows-registry.md · windows-net.md · windows-loader.md · win-common.md
+- **Platform — Linux** — Linux.md · [linux-constants.md](docs/spec/linux-constants.md) · linux-core.md · linux-libc.md · linux-fonts.md · linux-loader.md · linux-windowing.md
+- **Core & Utilities** — std.md · str.md · fmt.md · fs.md · path.md · cli.md · shell.md · sort.md · random.md · datetime.md · [bitwise.md](docs/spec/bitwise.md) · test.md · debug.md · sys.md · thread.md · async-event-bus.md · video.md · [writes.md](docs/spec/writes.md) · codecols.md · gpu.md · gpus.md · transpile.md
 
 </details>
 
@@ -1027,14 +1034,14 @@ The [docs/spec/](docs/spec/) directory provides per-module API specifications or
 <details>
 <summary><strong>Core Language & Misc</strong> (27 docs)</summary>
 
-[spec.md](docs/spec.md) · [cs.md](docs/cs.md) · [std.md](docs/std.md) · [str.md](docs/str.md) · [fmt.md](docs/fmt.md) · [fs.md](docs/fs.md) · [path.md](docs/path.md) · [cli.md](docs/cli.md) · [shell.md](docs/shell.md) · [shell-simple.md](docs/shell-simple.md) · [debug.md](docs/debug.md) · [error-display.md](docs/error-display.md) · [bitwise.md](docs/bitwise.md) · [int64.md](docs/int64.md) · [ieee754.md](docs/ieee754.md) · [bytes.md](docs/bytes.md) · [sample.md](docs/sample.md) · [beam-vm.md](docs/beam-vm.md) · [unicode-units.md](docs/unicode-units.md) · [hex.md](docs/hex.md) · [transpile.md](docs/transpile.md) · [virtual-fs.md](docs/virtual-fs.md) · [pack.md](docs/pack.md) · [pack-utils.md](docs/pack-utils.md) · [ai.md](docs/ai.md) · [codecols.md](docs/codecols.md) · [random.md](docs/random.md) · [sort.md](docs/sort.md) · [test.md](docs/test.md) · [writes.md](docs/writes.md)
+[spec.md](docs/spec.md) · [cs.md](docs/cs.md) · [std.md](docs/std.md) · [str.md](docs/str.md) · [fmt.md](docs/fmt.md) · [fs.md](docs/fs.md) · [path.md](docs/path.md) · [cli.md](docs/cli.md) · [shell.md](docs/shell.md) · [shell-simple.md](docs/shell-simple.md) · [debug.md](docs/debug.md) · [error-display.md](docs/error-display.md) · [bitwise.md](docs/bitwise.md) · [int64.md](docs/int64.md) · [ieee754.md](docs/ieee754.md) · [bytes.md](docs/bytes.md) · [sample.md](docs/sample.md) · beam-vm.md · [unicode-units.md](docs/unicode-units.md) · [hex.md](docs/hex.md) · [transpile.md](docs/transpile.md) · [virtual-fs.md](docs/virtual-fs.md) · [pack.md](docs/pack.md) · [pack-utils.md](docs/pack-utils.md) · [ai.md](docs/ai.md) · [codecols.md](docs/codecols.md) · [random.md](docs/random.md) · [sort.md](docs/sort.md) · [test.md](docs/test.md) · [writes.md](docs/writes.md)
 
 </details>
 
 <details>
 <summary><strong>Dependency Graphs</strong> (189 <code>.mmd</code> files)</summary>
 
-The [docs/spec/](docs/spec/) directory also contains Mermaid dependency graphs for every stdlib module generated at the last regeneration (`magnolia build --graph`). Each `.mmd` file shows the full transitive import tree with modules grouped into family subgraphs. GitHub renders these natively. The small 2026-11-16 support modules (`int64`, `ieee754`, `unicode-units`, `hex`), the 2026-11-17 byte-order primitive module (`bytes`), the audio sample-converter primitive (`sample`), and the 2026-11-18 BEAM register-machine VM (`beam-vm`) predate the next regeneration and have hand-written pages ([int64.md](docs/int64.md) · [ieee754.md](docs/ieee754.md) · [bytes.md](docs/bytes.md) · [sample.md](docs/sample.md) · [beam-vm.md](docs/beam-vm.md) · [unicode-units.md](docs/unicode-units.md) · [hex.md](docs/hex.md)) instead of generated spec/graph files.
+The [docs/spec/](docs/spec/) directory also contains Mermaid dependency graphs for every stdlib module generated at the last regeneration (`magnolia build --graph`). Each `.mmd` file shows the full transitive import tree with modules grouped into family subgraphs. GitHub renders these natively. The small 2026-11-16 support modules (`int64`, `ieee754`, `unicode-units`, `hex`), the 2026-11-17 byte-order primitive module (`bytes`), the audio sample-converter primitive (`sample`), and the 2026-11-18 BEAM register-machine VM (`beam-vm`) predate the next regeneration and have hand-written pages ([int64.md](docs/int64.md) · [ieee754.md](docs/ieee754.md) · [bytes.md](docs/bytes.md) · [sample.md](docs/sample.md) · beam-vm.md · [unicode-units.md](docs/unicode-units.md) · [hex.md](docs/hex.md)) instead of generated spec/graph files.
 
 - **Syntax & AST** — [syntax.mmd](docs/spec/syntax.mmd) · [syntax-tokenize.mmd](docs/spec/syntax-tokenize.mmd) · [syntax-parse.mmd](docs/spec/syntax-parse.mmd) · [syntax-print.mmd](docs/spec/syntax-print.mmd) · [syntax-macros.mmd](docs/spec/syntax-macros.mmd) · [syntaxfmt.mmd](docs/spec/syntaxfmt.mmd) · [ast-analyze.mmd](docs/spec/ast-analyze.mmd) · [ast-transform.mmd](docs/spec/ast-transform.mmd) · [ast-java.mmd](docs/spec/ast-java.mmd) · [ast-js.mmd](docs/spec/ast-js.mmd) · [ast-lua.mmd](docs/spec/ast-lua.mmd) · [ast-ts.mmd](docs/spec/ast-ts.mmd)
 - **Build & Bundling** — [build.mmd](docs/spec/build.mmd) · [build-analyze.mmd](docs/spec/build-analyze.mmd) · [build-ast.mmd](docs/spec/build-ast.mmd) · [build-config.mmd](docs/spec/build-config.mmd) · [build-ident.mmd](docs/spec/build-ident.mmd) · [build-imports.mmd](docs/spec/build-imports.mmd) · [build-includes.mmd](docs/spec/build-includes.mmd) · [build-render.mmd](docs/spec/build-render.mmd) · [build-render-node.mmd](docs/spec/build-render-node.mmd) · [bundle-ast.mmd](docs/spec/bundle-ast.mmd) · [bundle-utils.mmd](docs/spec/bundle-utils.mmd)
@@ -1067,5 +1074,25 @@ Magnolia is under active development. Some features are experimental or have kno
 - **Channel operations**: Low-level channel primitives for async communication are under development. Some edge cases in async patterns may not be fully supported.
 - **Class inheritance**: Classes with constructors and static members are supported; multiple inheritance syntax is still being refined.
 - **Memory operations**: Low-level `memread`/`memwrite` primitives are exposed for systems programming but require careful usage.
+
+
+## Building the engine binary (one-time toolchain)
+
+The engine is Go; a stock `go` >= 1.26 builds it directly:
+
+```
+go build -o magnolia .
+```
+
+When no modern toolchain is available (sandboxed/offline machines),
+`tools/toolchain-all.sh` bootstraps the full chain from source — go1.4 →
+1.19.13 → 1.20.6 → 1.22.12 → 1.24.6 → 1.26.0 — then builds the binary.
+It is idempotent (finished stages are skipped); expect ~40 minutes cold.
+The built toolchain lands in `/tmp/ref/go_pkg/go`; export
+`PATH=/tmp/ref/go_pkg/go/bin:$PATH GOROOT=/tmp/ref/go_pkg/go` for builds.
+Oak-level changes to `lib/` and `cmd/` need no rebuild at all: run
+`magnolia selfupdate` to splice them into the existing binary (see
+`lib/selfupdate.oak`; `--only`/`--except` narrow the update to specific
+files).
 
 For the latest updates, check the [GitHub issues](https://github.com/SpcFORK/magnolia/issues) and [documentation](docs/).

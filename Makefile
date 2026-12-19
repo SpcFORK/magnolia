@@ -1,6 +1,6 @@
 RUN = go run -race .
 LDFLAGS = -ldflags="-s -w"
-INCLUDES = runners:test/runners,std.test:test/std.test,build:test/build,bitwise.test:test/bitwise.test.oak,bmp.test:test/bmp.test.oak,ico.test:test/ico.test.oak,ppm.test:test/ppm.test.oak,tga.test:test/tga.test.oak,qoi.test:test/qoi.test.oak,build.test:test/build.test.oak,class.test:test/class.test.oak,cli.test:test/cli.test.oak,compression.test:test/compression.test.oak,compression-ans.test:test/compression-ans.test.oak,rmqr.test:test/rmqr.test.oak,crypto.test:test/crypto.test.oak,dataprot.test:test/dataprot.test.oak,datetime.test:test/datetime.test.oak,debug.test:test/debug.test.oak,fmt.test:test/fmt.test.oak,go.test:test/go.test.oak,gpu.test:test/gpu.test.oak,gui.test:test/gui.test.oak,http.test:test/http.test.oak,import-ext.test:test/import-ext.test.oak,json.test:test/json.test.oak,mg.test:test/mg.test.oak,msgpack.test:test/msgpack.test.oak,macro.test:test/macro.test.oak,math.test:test/math.test.oak,md.test:test/md.test.oak,pack.test:test/pack.test.oak,path.test:test/path.test.oak,random.test:test/random.test.oak,shell.test:test/shell.test.oak,sort.test:test/sort.test.oak,std.test:test/std.test.oak,str.test:test/str.test.oak,syntax.test:test/syntax.test.oak,syscall.test:test/syscall.test.oak,thread.test:test/thread.test.oak,transpile.test:test/transpile.test.oak,vfs-bundle.test:test/vfs-bundle.test,video.test:test/video.test.oak,virtual.test:test/virtual.test,VirtualToken.test:test/VirtualToken.test,websocket.test:test/websocket.test,windows.test:test/windows.test.oak,Linux.test:test/Linux.test.oak,writes.test:test/writes.test.oak,audio.test:test/audio.test.oak,ast-targets.test:test/ast-targets.test.oak,applet.test:test/applet.test.oak,ast-js:lib/ast-js.oak,ast-ts:lib/ast-ts.oak,ast-lua:lib/ast-lua.oak,ast-java:lib/ast-java.oak
+INCLUDES = runners:test/runners,std.test:test/std.test,build:test/build,bitwise.test:test/bitwise.test.oak,bmp.test:test/bmp.test.oak,ico.test:test/ico.test.oak,ppm.test:test/ppm.test.oak,tga.test:test/tga.test.oak,qoi.test:test/qoi.test.oak,build.test:test/build.test.oak,class.test:test/class.test.oak,cli.test:test/cli.test.oak,compression.test:test/compression.test.oak,compression-ans.test:test/compression-ans.test.oak,rmqr.test:test/rmqr.test.oak,crypto.test:test/crypto.test.oak,dataprot.test:test/dataprot.test.oak,datetime.test:test/datetime.test.oak,debug.test:test/debug.test.oak,fmt.test:test/fmt.test.oak,go.test:test/go.test.oak,gpu.test:test/gpu.test.oak,gui.test:test/gui.test.oak,http.test:test/http.test.oak,import-ext.test:test/import-ext.test.oak,json.test:test/json.test.oak,mg.test:test/mg.test.oak,msgpack.test:test/msgpack.test.oak,macro.test:test/macro.test.oak,mir.test:test/mir.test.oak,comptime.test:test/comptime.test.oak,errors.test:test/errors.test.oak,math.test:test/math.test.oak,md.test:test/md.test.oak,pack.test:test/pack.test.oak,path.test:test/path.test.oak,random.test:test/random.test.oak,shell.test:test/shell.test.oak,sort.test:test/sort.test.oak,std.test:test/std.test.oak,str.test:test/str.test.oak,syntax.test:test/syntax.test.oak,syscall.test:test/syscall.test.oak,thread.test:test/thread.test.oak,transpile.test:test/transpile.test.oak,vfs-bundle.test:test/vfs-bundle.test,video.test:test/video.test.oak,virtual.test:test/virtual.test,VirtualToken.test:test/VirtualToken.test,websocket.test:test/websocket.test,windows.test:test/windows.test.oak,Linux.test:test/Linux.test.oak,writes.test:test/writes.test.oak,audio.test:test/audio.test.oak,ast-targets.test:test/ast-targets.test.oak,applet.test:test/applet.test.oak,ast-js:lib/ast-js.oak,ast-ts:lib/ast-ts.oak,ast-lua:lib/ast-lua.oak,ast-java:lib/ast-java.oak
 
 all: ci
 
@@ -38,10 +38,23 @@ test-js:
 	${RUN} build --entry test/main.oak --output /tmp/oak-test.js --web --include ${INCLUDES}
 	node /tmp/oak-test.js
 
-# run oak build --wasm tests
-test-wasm:
+# Native engine's declared binary integer profile; no WABT required.
+# This does not imply the engine can execute the generated Oak Wasm VM yet.
+.PHONY: test-wasm-engine
+test-wasm-engine:
+	go test -v ./internal/wasm
+	go test -run '^TestWasmCLI$$' .
+
+# Default Wasm tests exercise the native engine, not the generated Oak VM.
+.PHONY: test-wasm test-wasm-wabt
+test-wasm: test-wasm-engine
+
+# Optional external assembly/validation only (not an execution/oracle test).
+# wasm-interp consumes binary Wasm, not the WAT previously passed here.
+test-wasm-wabt:
 	${RUN} build --entry test/main.oak --output /tmp/oak-test.wat --wasm --include ${INCLUDES}
-	wasm-interp /tmp/oak-test.wat
+	wat2wasm /tmp/oak-test.wat -o /tmp/oak-test.wasm
+	wasm-validate /tmp/oak-test.wasm
 
 # build for a specific GOOS target
 build-%:
@@ -70,3 +83,11 @@ install:
 
 # ci in travis
 ci: tests test-oak test-bundle test-pack
+
+.PHONY: selfopt selfaudit
+
+selfopt:
+	${RUN} cmd/selfopt.oak
+
+selfaudit:
+	go run ./tools/runtimeaudit -output -
