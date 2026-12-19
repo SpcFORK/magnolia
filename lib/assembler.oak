@@ -1,3 +1,26 @@
+// assembler -- Multi-architecture assembler for Magnolia
+//
+// Assembles textual assembly source (x86-64 and ARM64) into machine code
+// bytes.  The x86-64 assembler parses a dst-first (Intel operand order)
+// dialect: registers written with a '%' prefix (rax, r8), immediates with
+// '$' or bare digits, memory operands as disp(base) like -8(%rbp).
+// Supported mnemonics: mov (reg/imm/mem forms), add/or/and/sub/xor/cmp,
+// not/neg, test, idiv, imul, cqo, leave, movzx, movsxd, shl/shr/sar,
+// setcc, cmovcc, push/pop, call/jmp/jcc family, ret, nop, syscall, int3,
+// hlt.  Labels end with ':'; branch targets resolve through rel32
+// relocations after emission.
+//
+// Implementation notes:
+//   - All state (code bytes, labels, relocations) is threaded as explicit
+//     parameters through the emission routines — captured mutation is
+//     unreliable at fn-in-fn-in-fn depth in this dialect.
+//   - Match arms evaluate pattern expressions and compare them to the
+//     matched value, so boolean helper calls cannot be arm patterns;
+//     classification uses sequential arrow-ifs instead.
+//
+// This module is used by the native codegen target and can also be
+// called directly from Oak programs for inline assembly or JIT scenarios.
+
 {
 	default: default
 	map: map
@@ -25,29 +48,6 @@
 	format: format
 	printf: printf
 } := import('fmt')
-// assembler -- Multi-architecture assembler for Magnolia
-//
-// Assembles textual assembly source (x86-64 and ARM64) into machine code
-// bytes.  The x86-64 assembler parses a dst-first (Intel operand order)
-// dialect: registers written with a '%' prefix (rax, r8), immediates with
-// '$' or bare digits, memory operands as disp(base) like -8(%rbp).
-// Supported mnemonics: mov (reg/imm/mem forms), add/or/and/sub/xor/cmp,
-// not/neg, test, idiv, imul, cqo, leave, movzx, movsxd, shl/shr/sar,
-// setcc, cmovcc, push/pop, call/jmp/jcc family, ret, nop, syscall, int3,
-// hlt.  Labels end with ':'; branch targets resolve through rel32
-// relocations after emission.
-//
-// Implementation notes:
-//   - All state (code bytes, labels, relocations) is threaded as explicit
-//     parameters through the emission routines — captured mutation is
-//     unreliable at fn-in-fn-in-fn depth in this dialect.
-//   - Match arms evaluate pattern expressions and compare them to the
-//     matched value, so boolean helper calls cannot be arm patterns;
-//     classification uses sequential arrow-ifs instead.
-//
-// This module is used by the native codegen target and can also be
-// called directly from Oak programs for inline assembly or JIT scenarios.
-
 
 // ---------------------------------------------------------------------------
 // Architecture constants
@@ -132,8 +132,7 @@ fn tokenizeAsm(source) {
 					if startsWith?(part, '.') -> kind <- 'directive'
 					if startsWith?(part, '$') | startsWith?(part, '#') -> kind <- 'imm'
 					if startsWith?(part, '%') -> kind <- 'reg'
-					if startsWith?(part, '-') | startsWith?(part, '0') | startsWith?(part, '1') | startsWith?(part, '2') | startsWith?(part, '3') | startsWith?(part, '4') | startsWith?(part, '5') | startsWith?(part, '6') | startsWith?(part, '7') | startsWith?(part, '8') | startsWith?(part, '9') -> kind <-
-						 'imm'
+					if startsWith?(part, '-') | startsWith?(part, '0') | startsWith?(part, '1') | startsWith?(part, '2') | startsWith?(part, '3') | startsWith?(part, '4') | startsWith?(part, '5') | startsWith?(part, '6') | startsWith?(part, '7') | startsWith?(part, '8') | startsWith?(part, '9') -> kind <- 'imm'
 					// memory operands last: -8(%rbp) also matches the '-' check
 					if strContains?(part, '(') -> kind <- 'mem'
 					if kind {
@@ -173,7 +172,7 @@ fn tokenizeAsm(source) {
 // x86-64 assembler
 // ---------------------------------------------------------------------------
 
-cs assembleX86_64(source) {
+fn assembleX86_64(source) {
 	tokens := tokenizeAsm(source)
 	code := []
 	labels := {}
@@ -205,20 +204,21 @@ cs assembleX86_64(source) {
 	}
 
 	// operand kinds: 0 = register, 1 = immediate, 2 = memory, 3 = symbol
-	cs parseMem(tok) {
+	fn parseMem(tok) {
 		parts := tok.val |> split('(')
 		dispPart := parts.(0) |> trim()
 		disp := 0
-		if dispPart != '' -> disp <- parseImm(dispPart)
+		if dispPart != '' {
+			true -> disp <- parseImm(dispPart)
+		}
 		inner := '?'
 		if len(parts) > 1 {
-			true -> inner <- parts.(1) |> split(')') |> slice(0, 1) |> join('') |> trim() |> replace('%', '') |>
-				 lower()
+			true -> inner <- parts.(1) |> split(')') |> slice(0, 1) |> join('') |> trim() |> replace('%', '') |> lower()
 		}
 		{
 			disp: disp
 			base: x86_64Regs.(inner) |> default(-1)
-			sib?: inner = :rsp | inner = :esp
+			sib?: inner = 'rsp' | inner = 'esp'
 		}
 	}
 	fn classifyOp(tok) if tok.type {
@@ -231,7 +231,7 @@ cs assembleX86_64(source) {
 		true -> { op: classifyOp(tokens.(i + 1)), next: i + 2 }
 		_ -> { op: classifyOp(tokens.(i)), next: i + 1 }
 	}
-	cs twoOps(tokens, i) {
+	fn twoOps(tokens, i) {
 		a := oneOp(tokens, i)
 		b := oneOp(tokens, a.next)
 		{ a: a.op, b: b.op, next: b.next }
@@ -261,9 +261,15 @@ cs assembleX86_64(source) {
 					_ -> mBase
 				}
 				emitByte(lst, modRM(mod, regField, rm))
-				if mem.sib? -> emitByte(lst, 0x24) // SIB: no index, base rsp
-				if mod = 1 -> emitByte(lst, disp & 255)
-				if mod = 2 -> emitDword(lst, disp)
+				if mem.sib? {
+					true -> emitByte(lst, 0x24) // SIB: no index, base rsp
+				}
+				if mod = 1 {
+					true -> emitByte(lst, disp & 255)
+				}
+				if mod = 2 {
+					true -> emitDword(lst, disp)
+				}
 			}
 		}
 	}
@@ -752,7 +758,7 @@ cs assembleX86_64(source) {
 // ARM64 assembler
 // ---------------------------------------------------------------------------
 
-cs assembleARM64(source) {
+fn assembleARM64(source) {
 	tokens := tokenizeAsm(source)
 	code := []
 	labels := {}
@@ -810,12 +816,14 @@ cs assembleARM64(source) {
 					// MOVZ Xd, #imm16
 					emit32(0xD2800000 | ((imm & 0xFFFF) << 5) | (rd & 31))
 				}
-				_ -> if src.type = TOK_REG -> {
+				_ -> if src.type = TOK_REG {
+					true -> {
 						rd := regNum(dst.val)
 						rm := regNum(src.val)
 						// MOV Xd, Xm (encoded as ORR Xd, XZR, Xm)
 						emit32(0xAA0003E0 | ((rm & 31) << 16) | (rd & 31))
 					}
+				}
 			}
 		}
 		'add' -> {
@@ -829,14 +837,12 @@ cs assembleARM64(source) {
 				true -> {
 					// ADD Xd, Xn, Xm
 					emit32(0x8B000000 | ((regNum(rm.val) & 31) << 16) | ((regNum(rn.val) & 31) << 5) | (regNum(rd.val) & 31))
-						
 				}
 				_ -> if rm.type = TOK_IMM {
 					true -> {
 						// ADD Xd, Xn, #imm12
 						imm := parseImm(rm.val)
 						emit32(0x91000000 | ((imm & 0xFFF) << 10) | ((regNum(rn.val) & 31) << 5) | (regNum(rd.val) & 31))
-							
 					}
 				}
 			}
@@ -850,12 +856,10 @@ cs assembleARM64(source) {
 			rm := advance()
 			if rm.type = TOK_REG {
 				true -> emit32(0xCB000000 | ((regNum(rm.val) & 31) << 16) | ((regNum(rn.val) & 31) << 5) | (regNum(rd.val) & 31))
-					
 				_ -> if rm.type = TOK_IMM {
 					true -> {
 						imm := parseImm(rm.val)
 						emit32(0xD1000000 | ((imm & 0xFFF) << 10) | ((regNum(rn.val) & 31) << 5) | (regNum(rd.val) & 31))
-							
 					}
 				}
 			}
@@ -901,7 +905,8 @@ cs assembleARM64(source) {
 			if tok.type {
 				:label -> labels.(tok.val) <- len(code)
 				:mnemonic -> assembleInstruction(tok.val)
-				:directive, :newline -> ?
+				:directive -> ?
+				:newline -> ?
 				:comment -> ?
 			}
 			assembleLoop()
@@ -917,7 +922,6 @@ cs assembleARM64(source) {
 				target := labels.(rel.symbol)
 				offset := (target - rel.offset) / 4  // ARM64 uses instruction-sized offsets
 				existing := code.(rel.offset) | (code.(rel.offset + 1) << 8) | (code.(rel.offset + 2) << 16) | (code.(rel.offset + 3) << 24)
-					
 				patched := if rel.type {
 					:rel26 -> existing | (offset & 0x3FFFFFF)
 					:rel19 -> existing | ((offset & 0x7FFFF) << 5)

@@ -70,7 +70,7 @@ The standard-library wrapper `wasm` (`lib/wasm.oak`) exposes these as
 `compile`, `call`, `call0`, `free`, `exports`, `instantiate`, `freeInstance`,
 `memRead`, `memWrite` and a one-shot `run`. Compiled
 module handles live in the same engine-owned registry pattern as network
-connections (see `docs/archive/runtime-ownership.md`).
+connections (see `docs/runtime-ownership.md`).
 
 Example (42-byte binary module, no external assembler):
 
