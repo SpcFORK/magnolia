@@ -52,23 +52,28 @@ func loadSelfSnapshot() {
 			return
 		}
 		size := info.Size()
-		if size < 32 {
+		// trailer tail = 24-byte size field + 10-byte magic ('mgsnap' + 4
+		// escape bytes) = 34 bytes. len("mgsnap\x01\x00\x00\x00") is 10, not 8 —
+		// an 8-byte window made bytes.Equal always false and silently
+		// disabled the entire snapshot mechanism.
+		const tailLen = int64(len(snapshotMagic)) + 24 // 34
+		if size < tailLen+24 {
 			return
 		}
-		var tail [32]byte
-		if _, err := f.ReadAt(tail[:], size-32); err != nil {
+		tail := make([]byte, tailLen)
+		if _, err := f.ReadAt(tail, size-tailLen); err != nil {
 			return
 		}
 		if !bytes.Equal(tail[24:], []byte(snapshotMagic)) {
 			return
 		}
 		vfsLen, err := strconv.ParseInt(string(bytes.TrimLeft(tail[:24], " ")), 10, 64)
-		if err != nil || vfsLen < 1 || vfsLen > maxPackedVFSBytes || vfsLen > size-64 {
+		if err != nil || vfsLen < 1 || vfsLen > maxPackedVFSBytes || vfsLen > size-tailLen-24 {
 			fmt.Printf("selfsnapshot: invalid trailer length, ignoring\n")
 			return
 		}
 		data := make([]byte, int(vfsLen))
-		if _, err := f.ReadAt(data, size-32-vfsLen); err != nil {
+		if _, err := f.ReadAt(data, size-tailLen-vfsLen); err != nil {
 			return
 		}
 		files, err := decodePackedVFSFiles(data)
