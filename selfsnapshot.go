@@ -37,11 +37,19 @@ var (
 // binary then behaves exactly like a plain build.
 func loadSelfSnapshot() {
 	snapshotOnce.Do(func() {
-		snapshotLoaded = true
 		exePath, err := os.Executable()
 		if err != nil {
 			return
 		}
+		loadSelfSnapshotFrom(exePath)
+	})
+}
+
+// loadSelfSnapshotFrom parses the trailer at path; exported as a seam so
+// tests can exercise the exact loader against a real binary.
+func loadSelfSnapshotFrom(exePath string) {
+	{
+		snapshotLoaded = true
 		f, err := os.Open(exePath)
 		if err != nil {
 			return
@@ -82,7 +90,25 @@ func loadSelfSnapshot() {
 			return
 		}
 		snapshotFiles = files
-	})
+	}
+}
+
+// snapshotHasLib reports whether the running binary's snapshot carries the
+// lib (compat aliases resolved, same shapes as snapshotLibSource).
+func snapshotHasLib(name string) bool {
+	if target, ok := stdlibAliases[name]; ok {
+		name = target
+	}
+	loadSelfSnapshot()
+	if snapshotFiles == nil {
+		return false
+	}
+	for _, key := range []string{"lib/" + name + ".oak", name + ".oak"} {
+		if data, ok := snapshotFiles[key]; ok && len(data) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // snapshotCmdSource returns updated CLI command source for name, if the

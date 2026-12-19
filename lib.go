@@ -289,7 +289,11 @@ var stdlibAutoLoadOrder = []string{
 }
 
 func isStdLib(name string) bool {
-	return stdlibExists(name)
+	// snapshot libs count as stdlib for import dispatch: a selfupdated
+	// binary may carry libs that never existed in this build's go:embed
+	// set (new modules, renamed modules) — without this check the import
+	// resolver errors with 'Could not open' before LoadLib ever runs.
+	return stdlibExists(name) || snapshotHasLib(name)
 }
 
 func (c *Context) LoadLib(name string) (Value, *runtimeError) {
