@@ -804,6 +804,10 @@ func (c *Context) oakType(args []Value) (Value, *runtimeError) {
 		return AtomValue("function"), nil
 	case PointerValue:
 		return AtomValue("pointer"), nil
+	case BufValue:
+		// buf(n) values reached the panic below: type(buf(4)) killed the
+		// whole process instead of reporting :buf
+		return AtomValue("buf"), nil
 	}
 
 	panic("Unreachable: unknown runtime value")
@@ -2152,6 +2156,14 @@ func identTokens(s []byte) *ListValue {
 			j := i + 1
 			for j < len(s) && isIdentByte(s[j]) {
 				j++
+			}
+			// property names (`x.addr`, `a?.b`) are never references to
+			// top-level declarations; counting them kept unrelated runtime
+			// functions alive whenever a field shared their name. `...spread`
+			// is a real reference, so a `..`-preceded token still counts.
+			if i > 0 && s[i-1] == '.' && !(i > 1 && s[i-2] == '.') {
+				i = j
+				continue
 			}
 			tok := string(s[i:j])
 			if _, dup := seen[tok]; !dup {

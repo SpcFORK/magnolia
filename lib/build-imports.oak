@@ -12,6 +12,7 @@ default := std.default
 string := std.string
 type := std.type
 slice := std.slice
+endsWith? := import('str').endsWith?
 
 buildIncludes := import('build-includes')
 SupportedExts := buildIncludes.SupportedExts
@@ -133,33 +134,68 @@ fn cachedParse(path, text, moduleNodes, log, abort, syntax, format) if cached :=
 }
 
 fn addImportsFromSource(path, file, moduleNodes, importAssignmentNode, web?, runtimeLibQ, runtimeLib, resolve, dir, addImportsFromFile, cachedParseFn) {
-	fn staticImportName(node) if {
-		type(node) != :object -> ?
-		node.type != :assignment -> ?
-		node.local? != true -> ?
-		type(node.right) != :object -> ?
-		node.right.type != :fnCall -> ?
-		type(node.right.function) != :object -> ?
-		node.right.function.type != :identifier -> ?
-		node.right.function.val != 'import' -> ?
-		len(node.right.args) != 1 -> ?
-		type(node.right.args.(0)) != :object -> ?
-		node.right.args.(0).type != :string -> ?
-		_ -> node.right.args.(0).val
+	// importCall? matches a static import('literal') call ANYWHERE in the
+	// module, not only top-level `x := import(..)`: lazy imports inside
+	// function bodies (wasm.compileWat -> wat, Virtual -> fs/path, build ->
+	// codegen-*) were never collected, so on bundled targets they threw
+	// "Could not import Oak module" the first time the function ran.
+	fn importCall?(node) if {
+		node.type != :fnCall -> false
+		type(node.function) != :object -> false
+		node.function.type != :identifier -> false
+		node.function.val != 'import' -> false
+		len(node.args) != 1 -> false
+		type(node.args.(0)) != :object -> false
+		_ -> node.args.(0).type = :string
+	}
+	fn collectImportCalls(node, acc) if type(node) {
+		:list -> {
+			node |> each(fn(n) collectImportCalls(n, acc))
+			acc
+		}
+		:object -> {
+			if importCall?(node) -> acc << node
+			node |> keys() |> each(fn(k) if k != 'tok' -> collectImportCalls(node.(k), acc))
+			acc
+		}
+		_ -> acc
 	}
 
-	cachedParseFn(path, file) |> with each() fn(node) if importName := staticImportName(node) {
-		? -> ?
-		_ -> {
-			isRtLib := runtimeLibQ(importName)
-			if isRtLib {
-				true -> if moduleNodes.(importName) = ? -> addImportsFromSource(importName, runtimeLib(importName), moduleNodes, importAssignmentNode, web?, runtimeLibQ, runtimeLib, resolve, dir, addImportsFromFile, cachedParseFn)
-				_ -> {
-					basePath := resolve(importName, dir(path))
-					// Check if already imported under any extension
-					alreadyImported := SupportedExts |> reduce(false, fn(found, ext) found | moduleNodes.(basePath + ext) != ?)
-					if !alreadyImported -> addImportsFromFile(basePath)
+	// stdlib modules may import siblings with an explicit extension
+	// (lib/wasm.oak: import('wat.oak')); the engine accepts that, but the
+	// bundle registers stdlib modules by bare name, so the import node is
+	// canonicalized in place (the parse is cached, so compilation sees it).
+	// Only inside stdlib modules: a user's local ./json.oak must never be
+	// redirected to the stdlib.
+	fn canonicalImport(call) {
+		importName := call.args.(0).val
+		if runtimeLibQ(path) & !runtimeLibQ(importName) {
+			true -> {
+				stem := SupportedExts |> reduce(?, fn(found, ext) if found = ? & endsWith?(importName, ext) {
+					true -> slice(importName, 0, len(importName) - len(ext))
+					_ -> found
+				})
+				if stem != ? & runtimeLibQ(stem) {
+					true -> {
+						call.args.(0).val <- stem
+						stem
+					}
+					_ -> importName
 				}
+			}
+			_ -> importName
+		}
+	}
+
+	cachedParseFn(path, file) |> collectImportCalls([]) |> with each() fn(call) {
+		importName := canonicalImport(call)
+		if runtimeLibQ(importName) {
+			true -> if moduleNodes.(importName) = ? -> addImportsFromSource(importName, runtimeLib(importName), moduleNodes, importAssignmentNode, web?, runtimeLibQ, runtimeLib, resolve, dir, addImportsFromFile, cachedParseFn)
+			_ -> {
+				basePath := resolve(importName, dir(path))
+				// Check if already imported under any extension
+				alreadyImported := SupportedExts |> reduce(false, fn(found, ext) found | moduleNodes.(basePath + ext) != ?)
+				if !alreadyImported -> addImportsFromFile(basePath)
 			}
 		}
 	}

@@ -506,3 +506,20 @@ func TestRuntimeInventoryBuiltins(t *testing.T) {
 		t.Fatalf("expected 1 module, got %s", state)
 	}
 }
+
+func TestIdentTokensSkipsPropertyNames(t *testing.T) {
+	got := identTokens([]byte("a.addr; b?.len; f(...rest); x0 = 0x1f; c.d.e"))
+	want := []string{"a", "b", "f", "rest", "x0", "c"}
+	if len(*got) != len(want) {
+		t.Fatalf("identTokens = %v, want %v", got, want)
+	}
+	for i, w := range want {
+		if s := (*got)[i].(*StringValue); string(*s) != w {
+			t.Fatalf("identTokens[%d] = %s, want %s (all: %v)", i, *s, w, got)
+		}
+	}
+}
+
+func TestTypeOfBuf(t *testing.T) {
+	expectProgramToReturn(t, "type(buf(4))", AtomValue("buf"))
+}
