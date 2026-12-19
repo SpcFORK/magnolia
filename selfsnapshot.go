@@ -98,6 +98,13 @@ func snapshotCmdSource(name string) ([]byte, bool) {
 // carries it. Keys are tried in the shapes a lib import can take:
 // 'lib/<name>.oak' (canonical) and '<name>.oak'.
 func snapshotLibSource(name string) ([]byte, bool) {
+	// resolve compat aliases exactly like stdlibSource does — otherwise an
+	// alias import (e.g. 'gui') would serve the go:embed copy while the
+	// canonical name ('GUI') served the updated snapshot, and the two would
+	// silently diverge in a selfupdated binary.
+	if target, ok := stdlibAliases[name]; ok {
+		name = target
+	}
 	loadSelfSnapshot()
 	if snapshotFiles == nil {
 		return nil, false
