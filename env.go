@@ -194,6 +194,7 @@ func (c *Context) LoadBuiltins() {
 	c.LoadFunc("___runtime_realpath", c.rtRealpath)
 	c.LoadFunc("___runtime_selfexe", c.rtSelfExe)
 	c.LoadFunc("___runtime_move", c.rtMove)
+	c.LoadFunc("___runtime_chmod", c.rtChmod)
 	c.LoadFunc("___runtime_sockets", c.rtSockets)
 	c.LoadFunc("___runtime_close_all", c.rtCloseAll)
 	c.LoadFunc("___runtime_chans", c.rtChans)
@@ -3888,6 +3889,24 @@ func (c *Context) rtMove(args []Value) (Value, *runtimeError) {
 		return nil, &runtimeError{reason: "___runtime_move expects two strings"}
 	}
 	if err := os.Rename(string(*src), string(*dst)); err != nil {
+		return BoolValue(false), nil
+	}
+	return BoolValue(true), nil
+}
+
+// rtChmod sets the file mode so self-update can keep the target executable:
+// fs.writeFile creates 0644, and the atomic rename would otherwise replace
+// the running binary with a non-executable image.
+func (c *Context) rtChmod(args []Value) (Value, *runtimeError) {
+	if err := c.requireArgLen("___runtime_chmod", args, 2); err != nil {
+		return nil, err
+	}
+	path, ok := args[0].(*StringValue)
+	mode, ok2 := args[1].(IntValue)
+	if !ok || !ok2 {
+		return nil, &runtimeError{reason: "___runtime_chmod expects a string and an int"}
+	}
+	if err := os.Chmod(string(*path), os.FileMode(uint32(mode))); err != nil {
 		return BoolValue(false), nil
 	}
 	return BoolValue(true), nil
