@@ -39,3 +39,18 @@ matching the engine's own parse→eval path where they overlap.
   `EvalBytecode` skips stages 1–5 entirely (the frozen-module cache).
 - **Parse-once cache**: memoizes stage 1+2 across consumers (hints, gate,
   imports) keyed by path+hash.
+- **Quote/quasiquote (P1, shipped)**: `syntax.quote(src)` + `syntax.quasi(tmpl,
+  bindings)` in syntax-macros — template ASTs with `unquote(name)` holes
+  substituted as literal nodes (comptime.litOf); unbound holes stay inert.
+  P2 = grammar-level reader syntax.
+- **?-propagation (shipped)**: `errors.andThen`/`errors.mapErr` — Rust `expr?`
+  early-return semantics over the typed-error value protocol (short-circuit
+  chains with `|>`, re-kind on bubble). No Rust backend exists; this is the
+  language-level equivalent.
+- **Tasks-as-data (shipped via the wasm/runtime line)**: engine-owned
+  registries (`___runtime_chans/files/sockets`, `runtime.proc/channels/files/
+  sockets` facades, drop/close ops) — spawned units are inspectable records.
+- **fn param kinds (`^`/`&`)**: P2 — needs parseParamList grammar + assignment
+  semantics in Mir pass 1 (mutability) and Fold; not yet attached.
+- **Go tier-2**: see docs/perf-tier2-go-host.md (tokenizer/lock traffic/host
+  primitives; ___runtime_* surface now spans files/chans/sockets/jit/wasm).
