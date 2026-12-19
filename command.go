@@ -179,7 +179,13 @@ func runPackFile() bool {
 		}
 	}
 
-	if _, err := ctx.Eval(bytes.NewReader(bundleBytes)); err != nil {
+	// workers spawned by a packed bundle re-run the bundle itself
+	ctx.eng.entryFile = os.Args[0]
+	ctx.eng.entrySource = bundleBytes
+	ctx.eng.entryDone = make(chan struct{})
+	_, err = ctx.Eval(bytes.NewReader(bundleBytes))
+	ctx.eng.markEntryDone()
+	if err != nil {
 		fmt.Println(err)
 		os.Exit(1)
 	}
@@ -289,17 +295,24 @@ func runFileWithMode(filePath string, bytecodeMode bool) {
 
 	ctx := NewContext(filepath.Dir(absFilePath))
 	ctx.currentFile = absFilePath
+	ctx.eng.entryFile = absFilePath
+	ctx.eng.entryDone = make(chan struct{})
 	defer ctx.Wait()
 	ctx.LoadBuiltins()
+	defer ctx.eng.markEntryDone()
 
 	if bytecodeMode {
-		if _, err = ctx.EvalBytecode(file); err != nil {
+		_, err = ctx.EvalBytecode(file)
+		ctx.eng.markEntryDone()
+		if err != nil {
 			DisplayError(backfillErrorFile(err, absFilePath), DefaultErrorConfig())
 			os.Exit(1)
 		}
 	} else {
 		printRunHints(absFilePath)
-		if _, err = ctx.Eval(file); err != nil {
+		_, err = ctx.Eval(file)
+		ctx.eng.markEntryDone()
+		if err != nil {
 			DisplayError(backfillErrorFile(err, absFilePath), DefaultErrorConfig())
 			os.Exit(1)
 		}

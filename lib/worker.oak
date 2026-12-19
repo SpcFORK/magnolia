@@ -1,0 +1,465 @@
+// libworker -- one program, every runtime context.
+//
+// A Magnolia bundle is a single file that runs unchanged on the browser main
+// thread, in dedicated / shared / service workers, in audio / paint /
+// animation worklets, under Node (main thread and worker_threads) and on the
+// native interpreter. libworker tells the program which context it is in and
+// shims every host's worker model into one Magnolia API: the main program
+// spawns workers on its own file, exchanges messages with them, and
+// dispatches named tasks to them. Workers are slaves of the main program --
+// they serve its requests and live until it terminates them.
+//
+//   worker := import('worker')
+//
+//   // registered in every context; executed wherever it is dispatched
+//   worker.task(:fib, fn(n) fib(n))
+//
+//   if worker.main?() {
+//       true -> {
+//           pool := worker.pool({size: 4})
+//           pool.map(:fib, [25, 26, 27, 28], fn(results) {
+//               println(results)
+//               pool.close()
+//           })
+//       }
+//   }
+//
+// Values crossing a context boundary are copied (atoms, _, bufs, nested
+// lists and objects all survive); functions and channels cannot be sent.
+
+{
+	default: default
+	each: each
+	map: map
+	filter: filter
+	range: range
+	contains?: contains?
+	reduce: reduce
+} := import('std')
+
+// ---------------------------------------------------------------------------
+// Where am I?
+// ---------------------------------------------------------------------------
+
+_info := ___runtime_context()
+
+// info returns the full context description:
+//   {context, host, main, worker, worklet, spawn, sharedMemory, cores,
+//    entry, name}
+// context is one of :browser :worker :sharedWorker :serviceWorker
+// :audioWorklet :paintWorklet :animationWorklet :node :nodeWorker
+// :deno :native :nativeWorker :unknown; host is :browser :node :bun :deno
+// or :native.
+fn info() _info
+
+// context returns this context's kind (see info).
+fn context() _info.context
+
+// host returns the host platform (:browser, :node, :bun, :deno, :native).
+fn host() _info.host
+
+// main? is true in a top-level program: a page, a Node process, a native run.
+fn main?() _info.main
+
+// worker? is true inside any spawned context (workers and worklets).
+fn worker?() _info.worker
+
+// worklet? is true inside an audio, paint or animation worklet.
+fn worklet?() _info.worklet
+
+// canSpawn? reports whether this context can start workers.
+fn canSpawn?() _info.spawn
+
+// cores returns the number of hardware threads available.
+fn cores() _info.cores
+
+// name returns the name this worker was spawned with ('' on main).
+fn name() _info.name
+
+// in? reports whether the current context is one of the given kinds:
+//   worker.in?(:worker, :nodeWorker, :nativeWorker)
+fn in?(kinds...) kinds |> contains?(_info.context)
+
+// data returns the data the parent passed at spawn time (? on main).
+fn data() ___worker_data()
+
+// list returns the workers this context has spawned:
+//   [{id, kind, name, file, alive}]
+fn list() ___worker_list().workers
+
+// ---------------------------------------------------------------------------
+// Cooperative scheduling
+// ---------------------------------------------------------------------------
+
+// yield runs f as a fresh macrotask, after pending events get a turn -- the
+// way to break long work into chunks without starving message delivery.
+fn yield(f) ___worker_yield(f, false)
+
+// microtask runs f once the current callback returns, before any event.
+fn microtask(f) ___worker_yield(f, true)
+
+// ---------------------------------------------------------------------------
+// Tasks: named units of work, registered in every context
+// ---------------------------------------------------------------------------
+
+// Wire envelope (internal):
+//   {mg: :msg, data}                       plain message
+//   {mg: :task, id, name, payload}         task request
+//   {mg: :done, id, value}                 task result
+
+_tasks := {}
+
+// task registers a synchronous task: f(payload) -> result. Register tasks
+// at the top level so every context running this file knows them.
+fn task(taskName, f) {
+	_tasks.(string(taskName)) := {f: f, async: false}
+	_serve()
+}
+
+// taskAsync registers an asynchronous task: f(payload, done), where the task
+// calls done(result) when finished (e.g. after a fetch or a timer).
+fn taskAsync(taskName, f) {
+	_tasks.(string(taskName)) := {f: f, async: true}
+	_serve()
+}
+
+// tasks returns the names of every registered task.
+fn tasks() keys(_tasks)
+
+fn _unknownTask(taskName) {
+	type: :error
+	error: 'unknown worker task ' + string(taskName)
+	kind: :key
+}
+
+// _invoke runs a registered task here and passes its result to cb.
+fn _invoke(taskName, payload, cb) if t := _tasks.(string(taskName)) {
+	? -> cb(_unknownTask(taskName))
+	_ -> if t.async {
+		true -> t.f(payload, cb)
+		_ -> cb(t.f(payload))
+	}
+}
+
+// run executes a task in this context, asynchronously (used when no worker
+// can be spawned, e.g. inside a worklet, so programs degrade gracefully).
+fn run(taskName, payload, cb) yield(fn() _invoke(taskName, payload, fn(result) if cb {
+	? -> ?
+	_ -> cb(result)
+}))
+
+// ---------------------------------------------------------------------------
+// Worker side: serving the parent
+// ---------------------------------------------------------------------------
+
+_self := {
+	serving: false
+	onMessage: []
+	onConnect: []
+}
+
+fn _serving?() if _info.worker {
+	true -> if _info.context {
+		:audioWorklet -> false
+		:paintWorklet -> false
+		:animationWorklet -> false
+		_ -> true
+	}
+	_ -> false
+}
+
+fn _serve() if _serving?() & !_self.serving {
+	true -> {
+		_self.serving := true
+		___worker_self_listen(_onParent)
+	}
+}
+
+fn _envelope?(m) if type(m) {
+	:object -> m.mg != ?
+	_ -> false
+}
+
+fn _onParent(evt) if evt.type {
+	:message -> {
+		m := evt.data
+		port := evt.port
+		reply := fn(x) ___worker_self_post({mg: :msg, data: x}, port)
+		if _envelope?(m) {
+			true -> if m.mg {
+				:task -> _invoke(m.name, m.payload, fn(result) {
+					___worker_self_post({mg: :done, id: m.id, value: result}, port)
+				})
+				:msg -> _self.onMessage |> each(fn(h) h(m.data, reply))
+			}
+			// raw postMessage traffic from host JS
+			_ -> _self.onMessage |> each(fn(h) h(m, reply))
+		}
+	}
+	:connect -> _self.onConnect |> each(fn(h) h(evt.port))
+}
+
+// onMessage registers a handler for messages from the parent (or, in a
+// SharedWorker, from any connected page): f(msg, reply), where reply(x)
+// answers the sender.
+fn onMessage(f) {
+	_self.onMessage << f
+	_serve()
+}
+
+// onConnect registers f(port) for new SharedWorker connections.
+fn onConnect(f) {
+	_self.onConnect << f
+	_serve()
+}
+
+// send posts msg to the parent. In a SharedWorker it goes to every
+// connected page, or only to `port` when given.
+fn send(msg, port) ___worker_self_post({mg: :msg, data: msg}, port)
+
+// close stops serving: this worker exits once its pending work drains.
+fn close() ___worker_close()
+
+// ---------------------------------------------------------------------------
+// Main side: spawning and driving workers
+// ---------------------------------------------------------------------------
+
+fn _errorResult(message) {
+	type: :error
+	error: message
+	kind: :io
+}
+
+// _handle wraps a raw worker handle with messaging, events and task RPC.
+fn _handle(raw, kind) {
+	state := {
+		alive: true
+		nextID: 1
+		pending: {}
+		order: []
+		onMessage: []
+		onError: []
+		onExit: []
+		onReady: []
+	}
+
+	fn settle(id, value) if cb := state.pending.(string(id)) {
+		? -> ?
+		_ -> {
+			state.pending.(string(id)) := _
+			state.order := state.order |> filter(fn(x) x != id)
+			cb(value)
+		}
+	}
+
+	// a crashed task cannot name itself; fail the oldest one in flight
+	fn failOldest(err) if len(state.order) > 0 {
+		true -> settle(state.order.0, err)
+	}
+
+	fn failAll(err) state.order |> each(fn(id) settle(id, err))
+
+	___worker_listen(raw, fn(evt) if evt.type {
+		:message -> {
+			m := evt.data
+			if _envelope?(m) {
+				true -> if m.mg {
+					:done -> settle(m.id, m.value)
+					:msg -> state.onMessage |> each(fn(h) h(m.data))
+				}
+				_ -> state.onMessage |> each(fn(h) h(m))
+			}
+		}
+		:error -> {
+			failOldest(evt)
+			state.onError |> each(fn(h) h(evt))
+		}
+		:ready -> state.onReady |> each(fn(h) h(evt))
+		:exit -> {
+			state.alive := false
+			failAll(_errorResult('worker exited before finishing the task'))
+			state.onExit |> each(fn(h) h(evt.code))
+		}
+	})
+
+	{
+		kind: kind
+		id: raw.id
+		raw: raw
+		alive?: fn() state.alive
+		busy: fn() len(state.order)
+		// send posts msg to the worker
+		send: fn(msg) ___worker_send(raw, {mg: :msg, data: msg})
+		onMessage: fn(f) state.onMessage << f
+		onError: fn(f) state.onError << f
+		onExit: fn(f) state.onExit << f
+		onReady: fn(f) state.onReady << f
+		// run dispatches a registered task: cb(result)
+		run: fn(taskName, payload, cb) if state.alive {
+			true -> {
+				id := state.nextID
+				state.nextID := id + 1
+				state.pending.(string(id)) := default(cb, fn(_) ?)
+				state.order << id
+				___worker_send(raw, {mg: :task, id: id, name: taskName, payload: payload})
+				id
+			}
+			_ -> if cb {
+				? -> ?
+				_ -> cb(_errorResult('worker is not running'))
+			}
+		}
+		// terminate stops the worker; tasks in flight fail
+		terminate: fn() {
+			___worker_terminate(raw)
+			state.alive := false
+			failAll(_errorResult('worker terminated'))
+		}
+	}
+}
+
+// spawn starts a dedicated worker running this same program (or opts.file):
+//   w := worker.spawn({name: 'resizer', data: {quality: 80}})
+//   w.onMessage(fn(msg) println(msg))
+//   w.send({image: bytes})
+//   w.run(:resize, img, fn(result) ...)
+// opts: {file, name, data, module} -- module loads an ES-module bundle in
+// browsers. Returns a handle, or an error object when this context cannot
+// spawn workers.
+fn spawn(opts) {
+	raw := ___worker_spawn(default(opts, {}))
+	if raw.type {
+		:error -> raw
+		_ -> _handle(raw, :dedicated)
+	}
+}
+
+// spawnShared connects to a SharedWorker running this program (browsers):
+// every page that calls it with the same name shares one worker instance.
+fn spawnShared(opts) {
+	o := default(opts, {})
+	o.shared := true
+	raw := ___worker_spawn(o)
+	if raw.type {
+		:error -> raw
+		_ -> _handle(raw, :shared)
+	}
+}
+
+// serviceWorker registers this program as the page's ServiceWorker and
+// returns a handle; onReady fires once it is active. opts: {file, scope,
+// module}. Messages and tasks work exactly as with spawn.
+fn serviceWorker(opts) {
+	raw := ___worker_register_service(default(opts, {}))
+	if raw.type {
+		:error -> raw
+		_ -> _handle(raw, :service)
+	}
+}
+
+// pool spawns `size` workers on this program and balances tasks across
+// them (least busy first). opts: {size, file, name, data}. size defaults to
+// cores - 1 (at least 1). Where workers cannot be spawned the pool runs
+// tasks in the current context, so the same program still works.
+fn pool(opts) {
+	o := default(opts, {})
+	size := if o.size {
+		? -> if _info.cores > 2 {
+			true -> _info.cores - 1
+			_ -> 1
+		}
+		_ -> o.size
+	}
+	base := default(o.name, 'worker')
+	workers := if _info.spawn {
+		true -> range(size) |> map(fn(i) spawn({
+			file: o.file
+			name: base + '-' + string(i)
+			data: o.data
+		})) |> filter(fn(w) w.type != :error)
+		_ -> []
+	}
+
+	fn pick {
+		live := workers |> filter(fn(w) w.alive?())
+		if len(live) {
+			0 -> ?
+			_ -> live |> reduce(live.0, fn(best, w) if w.busy() < best.busy() {
+				true -> w
+				_ -> best
+			})
+		}
+	}
+
+	fn runTask(taskName, payload, cb) if w := pick() {
+		? -> run(taskName, payload, cb)
+		_ -> w.run(taskName, payload, cb)
+	}
+
+	{
+		workers: workers
+		size: fn() len(workers |> filter(fn(w) w.alive?()))
+		busy: fn() workers |> reduce(0, fn(acc, w) acc + w.busy())
+		run: runTask
+		// map runs taskName over every payload; cb(results) in input order
+		map: fn(taskName, payloads, cb) if len(payloads) {
+			0 -> cb([])
+			_ -> {
+				results := payloads |> map(fn(_) ?)
+				state := {left: len(payloads)}
+				payloads |> each(fn(p, i) runTask(taskName, p, fn(r) {
+					results.(i) := r
+					state.left := state.left - 1
+					if state.left {
+						0 -> cb(results)
+					}
+				}))
+			}
+		}
+		// broadcast sends msg to every worker
+		broadcast: fn(msg) workers |> each(fn(w) w.send(msg))
+		onMessage: fn(f) workers |> each(fn(w) w.onMessage(f))
+		close: fn() workers |> each(fn(w) w.terminate())
+	}
+}
+
+// ---------------------------------------------------------------------------
+// ServiceWorker side
+// ---------------------------------------------------------------------------
+
+// on handles a global event in a ServiceWorker (or any worker scope):
+// :install :activate :fetch :push :sync :notificationclick ... f(evt)
+// receives {type, event, url?, method?, mode?, destination?, tag?, data?}
+// and may return:
+//   fetch:    ? (let the network handle it), a string, {status, headers,
+//             body}, {cache: name, strategy: :cacheFirst | :networkFirst},
+//             or a host Response / Promise
+//   install / activate:  {precache: name, urls: [...]}, {keep: [names]},
+//             {skipWaiting: true}, {claim: true} (combinable)
+fn on(eventName, f) ___worker_on(eventName, f)
+
+// ---------------------------------------------------------------------------
+// Worklets
+// ---------------------------------------------------------------------------
+
+// addWorklet loads this program into a worklet (main side):
+//   worker.addWorklet(:audio, audioContext, fn(r) ...)
+//   worker.addWorklet(:paint, ?, fn(r) ...)
+//   worker.addWorklet(:animation, ?, fn(r) ...)
+fn addWorklet(kind, target, cb, file) ___worker_add_worklet(kind, target, cb, file)
+
+// registerProcessor defines an AudioWorkletProcessor (audio worklet side):
+//   def: {process: fn(inputs, outputs, params, info) bool,
+//         parameters: [{name, defaultValue, minValue, maxValue}],
+//         init: fn(processorOptions) state, message: fn(msg, info)}
+// info carries {sampleRate, time, frame, state, post}.
+fn registerProcessor(procName, def) ___worker_register_worklet(:audio, procName, def)
+
+// registerPaint defines a CSS paint worklet painter:
+//   def: {paint: fn(ctx, size, props, args), inputProperties: [...],
+//         inputArguments: [...], contextOptions: {alpha: true}}
+fn registerPaint(paintName, def) ___worker_register_worklet(:paint, paintName, def)
+
+// registerAnimator defines an animation worklet animator:
+//   def: {animate: fn(currentTime, effect, state), init: fn(options) state}
+fn registerAnimator(animName, def) ___worker_register_worklet(:animation, animName, def)

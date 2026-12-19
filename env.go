@@ -148,6 +148,8 @@ func (c *Context) LoadBuiltins() {
 	c.LoadFunc("___s_replace", c.oakSNativeReplace)
 	c.LoadFunc("___s_join", c.oakSNativeJoin)
 	c.LoadFunc("___s_idents", c.oakSNativeIdents)
+	// worker contexts (worker.go)
+	c.loadWorkerBuiltins()
 	c.LoadFunc("rm", c.callbackify(c.oakRm))
 	c.LoadFunc("mkdir", c.callbackify(c.oakMkdir))
 	c.LoadFunc("stat", c.callbackify(c.oakStat))

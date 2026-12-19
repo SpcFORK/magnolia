@@ -3,19 +3,22 @@ package main
 import (
 	"math"
 	"strconv"
+	"sync/atomic"
 )
 
 // optimizeAST applies constant folding to a list of parsed AST nodes.
 // This is called between parsing and evaluation to simplify expressions
 // that can be computed at compile time.
 // foldIdenticalCount reports how many duplicate zero-arg functions the last
-// foldIdentical pass collapsed (selfopt + tests).
-var foldIdenticalCount int
+// foldIdentical pass collapsed (selfopt + tests). Atomic: worker engines
+// parse concurrently.
+var foldIdenticalCount atomic.Int64
 
 // foldIdentical dedups top-level zero-arg functions with identical bodies
 // (L2/L3 fold): later duplicates become aliases of the first declaration.
 func foldIdentical(nodes []astNode) []astNode {
-	foldIdenticalCount = 0
+	folded := int64(0)
+	defer func() { foldIdenticalCount.Store(folded) }()
 	canonical := map[string]string{}
 	out := make([]astNode, 0, len(nodes))
 	for _, n := range nodes {
@@ -23,7 +26,7 @@ func foldIdentical(nodes []astNode) []astNode {
 			if fn, ok2 := a.right.(fnNode); ok2 && len(fn.args) == 0 && fn.restArg == "" && fn.name != "" {
 				key := fn.body.String()
 				if canon, seen := canonical[key]; seen && canon != fn.name {
-					foldIdenticalCount++
+					folded++
 					out = append(out, assignmentNode{
 						isLocal: true,
 						left:    identifierNode{payload: fn.name, tok: a.tok},

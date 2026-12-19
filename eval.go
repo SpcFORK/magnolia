@@ -969,6 +969,25 @@ type engine struct {
 	// process with an uncatchable fatal stack-overflow dump. maxEvalDepth
 	// turns that kill into a typed runtime error well before the limit.
 	evalDepth atomic.Int64
+
+	// --- worker contexts (worker.go) ---
+	// entryFile / entrySource identify the program this engine runs, so
+	// ___worker_spawn() with no file starts a worker on the same program.
+	entryFile   string
+	entrySource []byte
+	// self links a worker engine to its parent; nil for a top-level engine.
+	self *workerLink
+	// entryDone is closed once the entry program's top-level evaluation
+	// returns. Worker events wait for it: top-level code does not run under
+	// asyncEvalLock, so delivering earlier would race it (and JS hosts only
+	// dispatch events after the synchronous script finishes, too). nil when
+	// no entry program is being tracked (REPL, embedding).
+	entryDone     chan struct{}
+	entryDoneOnce sync.Once
+	// workers spawned by this engine, keyed by handle id.
+	workerLock   sync.Mutex
+	workers      map[int64]*workerLink
+	nextWorkerID int64
 }
 
 type Context struct {
