@@ -224,31 +224,59 @@ fn _walk(node, env) if node {
 	}
 }
 
-// _walkIf folds if-expressions: a literal condition keeps only the live
-// branch; otherwise branches are walked in copied envs.
-fn _walkIf(node, env) if cond := _walk(node.cond, env) {
-	_ -> if cond.type = :bool {
-		true -> {
-			branches := node.branches
-			if cond.val {
-				true -> _walk(branches.(0).body, env)
-				_ -> if len(branches) > 1 {
-					true -> _walk(branches.(1).body, env)
-					_ -> { type: :null, tok: node.tok, val: ? }
+// _litKind classifies a node as a foldable literal for if-arm matching.
+// int/float are kept distinct and null is excluded so that only exact,
+// same-kind comparisons are folded (cross-numeric equality stays runtime).
+fn _litKind(n) if n.type {
+	:bool, :string, :atom, :int -> n.type
+	_ -> ?
+}
+
+// _walkIf folds if-expressions. Oak tests arms IN ORDER against the
+// condition (`_` matches anything), so a literal condition is folded by
+// scanning: equal literal target -> take that body; unequal literal target
+// -> drop the arm; `_` -> take; anything non-literal (e.g. the guards of a
+// conditionless `if { x = 1 -> .. }`) stops the scan and the remaining arms
+// are kept as a residual if. (The previous fold assumed [true-arm, else]
+// and collapsed every conditionless if to its first arm.)
+fn _walkIf(node, env) {
+	cond := _walk(node.cond, env)
+	ck := _litKind(cond)
+	branchEnv := _envBind(env, '__oak_branch_sentinel__', 0)
+	residual := fn(brs) if len(brs) {
+		0 -> { type: :null, tok: node.tok, val: ? }
+		_ -> {
+			type: :ifExpr
+			tok: node.tok
+			cond: cond
+			branches: brs |> map(fn(br) {
+				type: :ifBranch
+				tok: br.tok
+				target: _walk(br.target, env)
+				body: _walk(br.body, branchEnv)
+			})
+		}
+	}
+	if ck {
+		? -> residual(node.branches)
+		_ -> {
+			fn scan(i) if i {
+				len(node.branches) -> { type: :null, tok: node.tok, val: ? }
+				_ -> {
+					br := node.branches.(i)
+					t := if br.target.type {
+						:empty -> br.target
+						_ -> _walk(br.target, env)
+					}
+					if {
+						t.type = :empty -> _walk(br.body, env)
+						_litKind(t) = ? -> residual(node.branches |> slice(i))
+						_litKind(t) = ck & t.val = cond.val -> _walk(br.body, env)
+						_ -> scan(i + 1)
+					}
 				}
 			}
-		}
-		_ -> {
-			branchEnv := _envBind(env, '__oak_branch_sentinel__', 0)
-			branches := node.branches |> map(fn(br) {
-				{
-					type: :ifBranch,
-					tok: br.tok,
-					target: _walk(br.target, env),
-					body: _walk(br.body, branchEnv)
-				}
-			})
-			{ type: :ifExpr, tok: node.tok, cond: cond, branches: branches }
+			scan(0)
 		}
 	}
 }

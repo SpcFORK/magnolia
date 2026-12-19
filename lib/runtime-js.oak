@@ -92,7 +92,10 @@ function __oak_eq(a, b) {
 	// calls for type coercion or recursive descent)
 	if (typeof a === \'boolean\' || typeof a === \'number\' ||
 		typeof a === \'symbol\' || typeof a === \'function\') {
-		return a === b;
+		return a === b || (b instanceof __Oak_Pointer && a === b.addr);
+	}
+	if (a instanceof __Oak_Pointer) {
+		return (typeof b === \'number\' || b instanceof __Oak_Pointer) && a.addr === +b;
 	}
 
 	// string equality check
@@ -310,9 +313,18 @@ function __oak_trampoline(fn, ...args) {
 // reflection and types
 const __Is_Oak_Node = typeof process === \'object\';
 const __Oak_Int_RE = /^[+-]?\\d+$/;
-const __Oak_PointerValues = new Set();
+// Pointers are boxed (native has a distinct PointerValue). They used to be
+// plain numbers tracked in a global Set, so once ptr(5) existed every int 5
+// in the program reported type() = :pointer. valueOf() keeps arithmetic and
+// ordering working; equality with ints compares addresses like native Eq.
+class __Oak_Pointer {
+	constructor(addr) { this.addr = addr; }
+	valueOf() { return this.addr; }
+	toString() { return "ptr(0x" + this.addr.toString(16) + ")"; }
+}
 function int(x) {
 	x = __as_oak_string(x);
+	if (x instanceof __Oak_Pointer) return x.addr;
 	if (typeof x === \'number\') {
 		// Native Oak int converts floats with floor, including negative halves.
 		return Math.floor(x);
@@ -358,6 +370,8 @@ function string(x) {
 		return x.toString();
 	} else if (__is_oak_string(x)) {
 		return x;
+	} else if (x instanceof __Oak_Pointer) {
+		return x.toString();
 	} else if (typeof x === \'boolean\') {
 		return x.toString();
 	} else if (typeof x === \'function\') {
@@ -387,7 +401,7 @@ function type(x) {
 	x = __as_oak_string(x);
 	if (x == null) {
 		return Symbol.for(\'null\');
-	} else if (typeof x === \'number\' && __Oak_PointerValues.has(x)) {
+	} else if (x instanceof __Oak_Pointer) {
 		return Symbol.for(\'pointer\');
 	} else if (typeof x === \'number\') {
 		// Many discrete APIs check for :int, so we consider all integer
@@ -447,8 +461,8 @@ function name(x) {
 		const n = x.name;
 		return Symbol.for(n ?? \'\');
 	}
-	if (typeof x === \'number\' && __Oak_PointerValues.has(x)) {
-		const nameVal = __Oak_NameRefs.get(x);
+	if (x instanceof __Oak_Pointer) {
+		const nameVal = __Oak_NameRefs.get(x.addr);
 		if (nameVal != null) return Symbol.for(nameVal);
 	}
 	if (typeof x === \'object\' && x !== null && typeof x.constructor === \'function\') {
@@ -554,8 +568,7 @@ function __oak_alloc_region(bytes) {
 	const size = Math.max(1, bytes.length);
 	__Oak_NextPtr += size + 16;
 	__Oak_MemoryRegions.set(base, bytes.slice());
-	__Oak_PointerValues.add(base);
-	return base;
+	return new __Oak_Pointer(base);
 }
 function __oak_find_region(addr) {
 	for (const [base, bytes] of __Oak_MemoryRegions.entries()) {
@@ -587,22 +600,21 @@ function bits(x) {
 function pointer(x) {
 	x = __as_oak_string(x);
 	if (typeof x === \'number\') {
-		if (__Oak_PointerValues.has(x)) return x;
 		if (x < 0) throw new Error(\'pointer() expects non-negative integer\');
-		__Oak_PointerValues.add(x);
-		return x;
+		return new __Oak_Pointer(x);
 	}
+	if (x instanceof __Oak_Pointer) return x;
 	if (__is_oak_string(x)) {
-		if (x.length === 0) return 0;
+		if (x.length === 0) return new __Oak_Pointer(0);
 		return __oak_alloc_region(__oak_bytes_from_string(x));
 	}
 	if (typeof x === \'symbol\' && x !== __Oak_Empty) {
 		const atomName = Symbol.keyFor(x);
-		if (!atomName) return 0;
+		if (!atomName) return new __Oak_Pointer(0);
 		if (__Oak_NamePtrs.has(atomName)) return __Oak_NamePtrs.get(atomName);
 		const bytes = __oak_bytes_from_string(__as_oak_string(atomName));
 		const ptr = __oak_alloc_region(bytes);
-		__Oak_NameRefs.set(ptr, atomName);
+		__Oak_NameRefs.set(ptr.addr, atomName);
 		__Oak_NamePtrs.set(atomName, ptr);
 		return ptr;
 	}
@@ -611,7 +623,7 @@ function pointer(x) {
 function addr(x) {
 	x = __as_oak_string(x);
 	if (!__is_oak_string(x)) throw new Error(\'addr() expects a byte string\');
-	if (x.length === 0) return 0;
+	if (x.length === 0) return new __Oak_Pointer(0);
 	return __oak_alloc_region(__oak_bytes_from_string(x));
 }
 function memread(p, n) {
@@ -655,7 +667,7 @@ function memwrite(p, data) {
 		if (bytes.length === 0) {
 			if (__Oak_NamePtrs.has(atomName)) {
 				const oldPtr = __Oak_NamePtrs.get(atomName);
-				__Oak_NameRefs.delete(oldPtr);
+				__Oak_NameRefs.delete(oldPtr.addr);
 				__Oak_NamePtrs.delete(atomName);
 			}
 			return 0;
@@ -663,9 +675,9 @@ function memwrite(p, data) {
 		const ptr = __oak_alloc_region(bytes);
 		if (__Oak_NamePtrs.has(atomName)) {
 			const oldPtr = __Oak_NamePtrs.get(atomName);
-			__Oak_NameRefs.delete(oldPtr);
+			__Oak_NameRefs.delete(oldPtr.addr);
 		}
-		__Oak_NameRefs.set(ptr, atomName);
+		__Oak_NameRefs.set(ptr.addr, atomName);
 		__Oak_NamePtrs.set(atomName, ptr);
 		return bytes.length;
 	}
@@ -790,6 +802,55 @@ function __oak_to_string_value(x) {
 	if (__is_oak_string(x)) return x.valueOf();
 	if (x == null) return "";
 	return String(x);
+}
+// Oak strings are byte strings (one char per byte, like native Go strings).
+// __oak_utf8_decode: Oak UTF-8 byte string -> host (UTF-16) text.
+// __oak_from_host_text: host text -> Oak UTF-8 byte string.
+// Dependency-free (no TextEncoder/TextDecoder: absent in some worklet
+// scopes). Malformed input decodes to U+FFFD like Go; lone surrogates encode
+// as U+FFFD. Both were referenced (args/env/exec/utf16/input) but never
+// defined, so every such call threw ReferenceError.
+function __oak_utf8_decode(raw) {
+	let out = "";
+	const n = raw.length;
+	for (let i = 0; i < n;) {
+		const b = raw.charCodeAt(i) & 0xff;
+		let cp = 0xfffd, len = 1, need = 0, min = 0;
+		if (b < 0x80) { cp = b; }
+		else if (b >= 0xc2 && b < 0xe0) { cp = b & 0x1f; need = 1; min = 0x80; }
+		else if (b >= 0xe0 && b < 0xf0) { cp = b & 0x0f; need = 2; min = 0x800; }
+		else if (b >= 0xf0 && b < 0xf5) { cp = b & 0x07; need = 3; min = 0x10000; }
+		if (need) {
+			let ok = i + need < n;
+			for (let k = 1; ok && k <= need; k++) {
+				const c = raw.charCodeAt(i + k) & 0xff;
+				if ((c & 0xc0) !== 0x80) ok = false;
+				else cp = (cp << 6) | (c & 0x3f);
+			}
+			if (ok && cp >= min && cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff)) len = need + 1;
+			else cp = 0xfffd;
+		}
+		out += String.fromCodePoint(cp);
+		i += len;
+	}
+	return out;
+}
+function __oak_from_host_text(s) {
+	s = String(s ?? "");
+	let out = "";
+	for (let i = 0; i < s.length; i++) {
+		let cp = s.charCodeAt(i);
+		if (cp < 0x80) { out += String.fromCharCode(cp); continue; }
+		if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < s.length) {
+			const lo = s.charCodeAt(i + 1);
+			if (lo >= 0xdc00 && lo <= 0xdfff) { cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00); i++; }
+		}
+		if (cp >= 0xd800 && cp <= 0xdfff) cp = 0xfffd;
+		if (cp < 0x800) out += String.fromCharCode(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+		else if (cp < 0x10000) out += String.fromCharCode(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+		else out += String.fromCharCode(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+	}
+	return out;
 }
 // Interpret Oak UTF-8 bytes when passing a textual value to host APIs.
 function __oak_to_host_text(x) {
