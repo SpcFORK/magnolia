@@ -88,8 +88,8 @@ func TestEqualityMatchesDeepEqual(t *testing.T) {
     var typedNil *int
     values := []OakValue{nil, typedNil, 0, 1, -1, int64(0), int64(1),
         false, true, "", "0", "x", float64(0), math.NaN(),
-        OakList(nil), OakList{}, OakList{1, "x"},
-        OakObject(nil), OakObject{}, OakObject{"a": OakList{1}},
+        OakList(nil), __mgL(), __mgL(1, "x"),
+        OakObject(nil), OakObject{}, OakObject{"a": __mgL(1)},
         OakFn(func(...OakValue) OakValue { return nil })}
     for _, a := range values {
         for _, b := range values {
@@ -108,7 +108,13 @@ func TestEqualityMatchesDeepEqual(t *testing.T) {
             // a nil-backed and an empty list (or object) are both the Oak
             // value [] ({}): Oak equality is by content, not Go representation
             if x, ok := a.(OakList); ok {
-                if y, ok := b.(OakList); ok && len(x) == 0 && len(y) == 0 {
+                if y, ok := b.(OakList); ok && len(x.S()) == 0 && len(y.S()) == 0 {
+                    want = true
+                }
+            }
+            // functions compare by reference: the single fn equals itself
+            if _, ok := a.(OakFn); ok {
+                if _, ok := b.(OakFn); ok {
                     want = true
                 }
             }

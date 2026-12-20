@@ -148,20 +148,20 @@ func TestNativeRows(t *testing.T) {
     if __mg_records_0_len() != 1 { t.Fatal("length") }
     for _, k := range []OakValue{0, 0.9, -1, 1, "0", int64(0), nil} {
         // Compare to the old runtime conversion rules, including float keys.
-        old := OakList{OakObject{"a": 1, "b": 2}}
+        old := __mgL(OakObject{"a": 1, "b": 2})
         if got, want := __mg_records_0_get(k, 0), __oak_acc(__oak_acc(old, k), "a"); !__oak_eq(got, want) {
             t.Fatalf("index %T(%v): got %v, want %v", k, k, got, want)
         }
     }
     boxed := __mg_records_0_box().(OakList)
-    __oak_set(boxed[0], "a", 7)
+    __oak_set(boxed.V[0], "a", 7)
     if __mg_records_0_get(0, 0) != 7 { t.Fatal("escaped record mutation lost") }
-    boxed[0] = OakObject{"a": 8, "b": 9}
+    boxed.V[0] = OakObject{"a": 8, "b": 9}
     __mg_records_0_set(0, 1, 10)
-    if __mg_records_0_get(0, 0) != 8 || __oak_acc(boxed[0], "b") != 10 { t.Fatal("row alias lost") }
+    if __mg_records_0_get(0, 0) != 8 || __oak_acc(boxed.V[0], "b") != 10 { t.Fatal("row alias lost") }
     __mg_records_0_empty()
     __mg_records_0_push([2]OakValue{11,12})
-    if __oak_acc(boxed[0], "a") != 8 || __mg_records_0_get(0, 0) != 11 { t.Fatal("reset changed escaped list") }
+    if __oak_acc(boxed.V[0], "a") != 8 || __mg_records_0_get(0, 0) != 11 { t.Fatal("reset changed escaped list") }
 }
 `
 
@@ -177,10 +177,10 @@ func TestExportedStorageAliases(t *testing.T) {
     saved := exports["rows"].(OakList)
     read := exports["read"].(OakFn)
     exports["change"].(OakFn)()
-    if __oak_acc(saved[0], "a") != 7 { t.Fatal("exported list not live") }
-    saved[0] = OakObject{"a": 10, "b": 11}
+    if __oak_acc(saved.V[0], "a") != 7 { t.Fatal("exported list not live") }
+    saved.V[0] = OakObject{"a": 10, "b": 11}
     if read() != 10 { t.Fatal("exported row replacement not visible") }
     exports["reset"].(OakFn)()
-    if read() != 8 || __oak_acc(saved[0], "a") != 10 { t.Fatal("reset corrupted export alias") }
+    if read() != 8 || __oak_acc(saved.V[0], "a") != 10 { t.Fatal("reset corrupted export alias") }
 }
 `
