@@ -124,7 +124,15 @@ function __oak_eq(a, b) {
 	// calls for type coercion or recursive descent)
 	if (typeof a === \'boolean\' || typeof a === \'number\' ||
 		typeof a === \'symbol\' || typeof a === \'function\') {
-		return a === b;
+		return a === b || (b instanceof __Oak_Pointer &amp;&amp; a === b._addr);
+	}
+	if (a instanceof __Oak_Pointer) {
+		return (typeof b === \'number\' || b instanceof __Oak_Pointer) &amp;&amp; a._addr === +b;
+	}
+	if (a instanceof __Oak_Buf || b instanceof __Oak_Buf) {
+		if (!(a instanceof __Oak_Buf &amp;&amp; b instanceof __Oak_Buf) || a.data.length !== b.data.length) return false;
+		for (let i = 0; i &lt; a.data.length; i++) if (a.data[i] !== b.data[i]) return false;
+		return true;
 	}
 
 	// string equality check
@@ -342,9 +350,18 @@ function __oak_trampoline(fn, ...args) {
 // reflection and types
 const __Is_Oak_Node = typeof process === \'object\';
 const __Oak_Int_RE = /^[+-]?\\d+$/;
-const __Oak_PointerValues = new Set();
+// Pointers are boxed (native has a distinct PointerValue). They used to be
+// plain numbers tracked in a global Set, so once ptr(5) existed every int 5
+// in the program reported type() = :pointer. valueOf() keeps arithmetic and
+// ordering working; equality with ints compares addresses like native Eq.
+class __Oak_Pointer {
+	constructor(a) { this._addr = a; }
+	valueOf() { return this._addr; }
+	toString() { return \'ptr(0x\' + this._addr.toString(16) + \')\'; }
+}
 function int(x) {
 	x = __as_oak_string(x);
+	if (x instanceof __Oak_Pointer) return x._addr;
 	if (typeof x === \'number\') {
 		// Native Oak int converts floats with floor, including negative halves.
 		return Math.floor(x);
@@ -390,6 +407,8 @@ function string(x) {
 		return x.toString();
 	} else if (__is_oak_string(x)) {
 		return x;
+	} else if (x instanceof __Oak_Pointer || x instanceof __Oak_Buf) {
+		return x.toString();
 	} else if (typeof x === \'boolean\') {
 		return x.toString();
 	} else if (typeof x === \'function\') {
@@ -419,8 +438,10 @@ function type(x) {
 	x = __as_oak_string(x);
 	if (x == null) {
 		return Symbol.for(\'null\');
-	} else if (typeof x === \'number\' &amp;&amp; __Oak_PointerValues.has(x)) {
+	} else if (x instanceof __Oak_Pointer) {
 		return Symbol.for(\'pointer\');
+	} else if (x instanceof __Oak_Buf) {
+		return Symbol.for(\'buf\');
 	} else if (typeof x === \'number\') {
 		// Many discrete APIs check for :int, so we consider all integer
 		// numbers :int and fall back to :float. This is not an airtight
@@ -479,8 +500,8 @@ function name(x) {
 		const n = x.name;
 		return Symbol.for(n ?? \'\');
 	}
-	if (typeof x === \'number\' &amp;&amp; __Oak_PointerValues.has(x)) {
-		const nameVal = __Oak_NameRefs.get(x);
+	if (x instanceof __Oak_Pointer) {
+		const nameVal = __Oak_NameRefs.get(x._addr);
 		if (nameVal != null) return Symbol.for(nameVal);
 	}
 	if (typeof x === \'object\' &amp;&amp; x !== null &amp;&amp; typeof x.constructor === \'function\') {
@@ -586,8 +607,7 @@ function __oak_alloc_region(bytes) {
 	const size = Math.max(1, bytes.length);
 	__Oak_NextPtr += size + 16;
 	__Oak_MemoryRegions.set(base, bytes.slice());
-	__Oak_PointerValues.add(base);
-	return base;
+	return new __Oak_Pointer(base);
 }
 function __oak_find_region(addr) {
 	for (const [base, bytes] of __Oak_MemoryRegions.entries()) {
@@ -619,22 +639,21 @@ function bits(x) {
 function pointer(x) {
 	x = __as_oak_string(x);
 	if (typeof x === \'number\') {
-		if (__Oak_PointerValues.has(x)) return x;
 		if (x &lt; 0) throw new Error(\'pointer() expects non-negative integer\');
-		__Oak_PointerValues.add(x);
-		return x;
+		return new __Oak_Pointer(x);
 	}
+	if (x instanceof __Oak_Pointer) return x;
 	if (__is_oak_string(x)) {
-		if (x.length === 0) return 0;
+		if (x.length === 0) return new __Oak_Pointer(0);
 		return __oak_alloc_region(__oak_bytes_from_string(x));
 	}
 	if (typeof x === \'symbol\' &amp;&amp; x !== __Oak_Empty) {
 		const atomName = Symbol.keyFor(x);
-		if (!atomName) return 0;
+		if (!atomName) return new __Oak_Pointer(0);
 		if (__Oak_NamePtrs.has(atomName)) return __Oak_NamePtrs.get(atomName);
 		const bytes = __oak_bytes_from_string(__as_oak_string(atomName));
 		const ptr = __oak_alloc_region(bytes);
-		__Oak_NameRefs.set(ptr, atomName);
+		__Oak_NameRefs.set(ptr._addr, atomName);
 		__Oak_NamePtrs.set(atomName, ptr);
 		return ptr;
 	}
@@ -643,7 +662,7 @@ function pointer(x) {
 function addr(x) {
 	x = __as_oak_string(x);
 	if (!__is_oak_string(x)) throw new Error(\'addr() expects a byte string\');
-	if (x.length === 0) return 0;
+	if (x.length === 0) return new __Oak_Pointer(0);
 	return __oak_alloc_region(__oak_bytes_from_string(x));
 }
 function memread(p, n) {
@@ -669,13 +688,13 @@ function __oak_memwrite_bytes(val) {
 		return __oak_bytes_from_string(__as_oak_string(atomStr));
 	}
 	if (Array.isArray(val)) {
-		const buf = [];
+		const hostBuf = [];
 		for (const el of val) {
 			const n = int(el);
 			if (n == null || n &lt; 0 || n &gt; 255) throw new Error(\'memwrite list payload expects byte values 0-255\');
-			buf.push(n);
+			hostBuf.push(n);
 		}
-		return buf;
+		return hostBuf;
 	}
 	throw new Error(\'memwrite payload must be byte string, atom, or byte list\');
 }
@@ -687,7 +706,7 @@ function memwrite(p, data) {
 		if (bytes.length === 0) {
 			if (__Oak_NamePtrs.has(atomName)) {
 				const oldPtr = __Oak_NamePtrs.get(atomName);
-				__Oak_NameRefs.delete(oldPtr);
+				__Oak_NameRefs.delete(oldPtr._addr);
 				__Oak_NamePtrs.delete(atomName);
 			}
 			return 0;
@@ -695,9 +714,9 @@ function memwrite(p, data) {
 		const ptr = __oak_alloc_region(bytes);
 		if (__Oak_NamePtrs.has(atomName)) {
 			const oldPtr = __Oak_NamePtrs.get(atomName);
-			__Oak_NameRefs.delete(oldPtr);
+			__Oak_NameRefs.delete(oldPtr._addr);
 		}
-		__Oak_NameRefs.set(ptr, atomName);
+		__Oak_NameRefs.set(ptr._addr, atomName);
 		__Oak_NamePtrs.set(atomName, ptr);
 		return bytes.length;
 	}
@@ -723,15 +742,22 @@ function go(fn, ...args) {
 	return null;
 }
 
+// live-channel registry for ___runtime_chans (weakly held: inventory must
+// not keep dropped channels alive)
+let __Oak_Chan_NextID = 1;
+const __Oak_Chan_Registry = new Map();
 function make_chan(size) {
 	const cap = int(size) ?? 0;
-	return {
+	const ch = {
 		type: Symbol.for("channel"),
 		__oak_chan: true,
 		cap: cap &lt; 0 ? 0 : cap,
 		queue: [],
 		receivers: [],
 	};
+	const id = __Oak_Chan_NextID++;
+	__Oak_Chan_Registry.set(id, typeof WeakRef === "function" ? new WeakRef(ch) : ch);
+	return ch;
 }
 
 function chan_send(ch, value, cb) {
@@ -795,6 +821,8 @@ let __Oak_Path;
 let __Oak_ChildProc;
 let __Oak_VirtualFDNext = 100000;
 const __Oak_VirtualFDs = new Map();
+// host (Node) descriptors opened via open(), for ___runtime_files
+const __Oak_Real_FDs = new Map();
 
 function __oak_require_fs() {
 	if (!__Is_Oak_Node) return null;
@@ -822,6 +850,55 @@ function __oak_to_string_value(x) {
 	if (__is_oak_string(x)) return x.valueOf();
 	if (x == null) return "";
 	return String(x);
+}
+// Oak strings are byte strings (one char per byte, like native Go strings).
+// __oak_utf8_decode: Oak UTF-8 byte string -&gt; host (UTF-16) text.
+// __oak_from_host_text: host text -&gt; Oak UTF-8 byte string.
+// Dependency-free (no TextEncoder/TextDecoder: absent in some worklet
+// scopes). Malformed input decodes to U+FFFD like Go; lone surrogates encode
+// as U+FFFD. Both were referenced (args/env/exec/utf16/input) but never
+// defined, so every such call threw ReferenceError.
+function __oak_utf8_decode(raw) {
+	let out = "";
+	const n = raw.length;
+	for (let i = 0; i &lt; n;) {
+		const b = raw.charCodeAt(i) &amp; 0xff;
+		let cp = 0xfffd, len = 1, need = 0, min = 0;
+		if (b &lt; 0x80) { cp = b; }
+		else if (b &gt;= 0xc2 &amp;&amp; b &lt; 0xe0) { cp = b &amp; 0x1f; need = 1; min = 0x80; }
+		else if (b &gt;= 0xe0 &amp;&amp; b &lt; 0xf0) { cp = b &amp; 0x0f; need = 2; min = 0x800; }
+		else if (b &gt;= 0xf0 &amp;&amp; b &lt; 0xf5) { cp = b &amp; 0x07; need = 3; min = 0x10000; }
+		if (need) {
+			let ok = i + need &lt; n;
+			for (let k = 1; ok &amp;&amp; k &lt;= need; k++) {
+				const c = raw.charCodeAt(i + k) &amp; 0xff;
+				if ((c &amp; 0xc0) !== 0x80) ok = false;
+				else cp = (cp &lt;&lt; 6) | (c &amp; 0x3f);
+			}
+			if (ok &amp;&amp; cp &gt;= min &amp;&amp; cp &lt;= 0x10ffff &amp;&amp; !(cp &gt;= 0xd800 &amp;&amp; cp &lt;= 0xdfff)) len = need + 1;
+			else cp = 0xfffd;
+		}
+		out += String.fromCodePoint(cp);
+		i += len;
+	}
+	return out;
+}
+function __oak_from_host_text(s) {
+	s = String(s ?? "");
+	let out = "";
+	for (let i = 0; i &lt; s.length; i++) {
+		let cp = s.charCodeAt(i);
+		if (cp &lt; 0x80) { out += String.fromCharCode(cp); continue; }
+		if (cp &gt;= 0xd800 &amp;&amp; cp &lt;= 0xdbff &amp;&amp; i + 1 &lt; s.length) {
+			const lo = s.charCodeAt(i + 1);
+			if (lo &gt;= 0xdc00 &amp;&amp; lo &lt;= 0xdfff) { cp = 0x10000 + ((cp - 0xd800) &lt;&lt; 10) + (lo - 0xdc00); i++; }
+		}
+		if (cp &gt;= 0xd800 &amp;&amp; cp &lt;= 0xdfff) cp = 0xfffd;
+		if (cp &lt; 0x800) out += String.fromCharCode(0xc0 | (cp &gt;&gt; 6), 0x80 | (cp &amp; 0x3f));
+		else if (cp &lt; 0x10000) out += String.fromCharCode(0xe0 | (cp &gt;&gt; 12), 0x80 | ((cp &gt;&gt; 6) &amp; 0x3f), 0x80 | (cp &amp; 0x3f));
+		else out += String.fromCharCode(0xf0 | (cp &gt;&gt; 18), 0x80 | ((cp &gt;&gt; 12) &amp; 0x3f), 0x80 | ((cp &gt;&gt; 6) &amp; 0x3f), 0x80 | (cp &amp; 0x3f));
+	}
+	return out;
 }
 // Interpret Oak UTF-8 bytes when passing a textual value to host APIs.
 function __oak_to_host_text(x) {
@@ -1111,10 +1188,10 @@ function input() {
 	if (__Is_Oak_Node) {
 		try {
 			const fs = __oak_require_fs();
-			const buf = Buffer.alloc(4096);
-			const count = fs.readSync(0, buf, 0, buf.length, null);
+			const hostBuf = Buffer.alloc(4096);
+			const count = fs.readSync(0, hostBuf, 0, hostBuf.length, null);
 			if (count &lt;= 0) return __oak_io_error("eof");
-			return __oak_to_event_data(buf.subarray(0, count).toString("latin1").replace(/[\\r\\n]+$/, ""));
+			return __oak_to_event_data(hostBuf.subarray(0, count).toString("latin1").replace(/[\\r\\n]+$/, ""));
 		} catch (e) {
 			return __oak_io_error("input() failed: " + e);
 		}
@@ -1260,6 +1337,7 @@ function open() {
 			const fs = __oak_require_fs();
 			const map = { readonly: "r", readwrite: "w+", append: "a+", truncate: "w+" };
 			const fd = fs.openSync(Buffer.from(path, "latin1"), map[flag] || "w+");
+			__Oak_Real_FDs.set(fd, __oak_to_string_value(path));
 			return { type: Symbol.for("file"), fd: int(fd) ?? fd };
 		} catch (e) {
 			return __oak_io_error("open() failed: " + e);
@@ -1280,6 +1358,7 @@ function close() {
 	}
 	if (__Is_Oak_Node) {
 		try {
+			__Oak_Real_FDs.delete(fd);
 			__oak_require_fs().closeSync(fd);
 			return { type: Symbol.for("end") };
 		} catch (e) {
@@ -1299,9 +1378,9 @@ function read() {
 	if (__Is_Oak_Node) {
 		try {
 			const fs = __oak_require_fs();
-			const buf = Buffer.alloc(length);
-			const count = fs.readSync(fd, buf, 0, length, offset);
-			return __oak_to_event_data(buf.subarray(0, count).toString("latin1"));
+			const hostBuf = Buffer.alloc(length);
+			const count = fs.readSync(fd, hostBuf, 0, length, offset);
+			return __oak_to_event_data(hostBuf.subarray(0, count).toString("latin1"));
 		} catch (e) {
 			return __oak_io_error("read() failed: " + e);
 		}
@@ -1327,11 +1406,11 @@ function write() {
 	if (__Is_Oak_Node) {
 		try {
 			const fs = __oak_require_fs();
-			const buf = Buffer.from(data, "latin1");
+			const hostBuf = Buffer.from(data, "latin1");
 			if (offset &lt; 0) {
-				fs.writeSync(fd, buf, 0, buf.length, null);
+				fs.writeSync(fd, hostBuf, 0, hostBuf.length, null);
 			} else {
-				fs.writeSync(fd, buf, 0, buf.length, offset);
+				fs.writeSync(fd, hostBuf, 0, hostBuf.length, offset);
 			}
 			return { type: Symbol.for("end") };
 		} catch (e) {
@@ -1483,8 +1562,8 @@ function req(data, cb) {
 			};
 			if (body != null) opts.body = Uint8Array.from(body, c =&gt; c.charCodeAt(0) &amp; 0xff);
 			const p = fetch(requestUrl, opts)
-				.then(r =&gt; r.arrayBuffer().then(buf =&gt; {
-					const bodyText = Array.from(new Uint8Array(buf)).map(b =&gt; String.fromCharCode(b)).join(\'\');
+				.then(r =&gt; r.arrayBuffer().then(hostBuf =&gt; {
+					const bodyText = Array.from(new Uint8Array(hostBuf)).map(b =&gt; String.fromCharCode(b)).join(\'\');
 					const hdrsOut = {};
 					r.headers.forEach((v, k) =&gt; { hdrsOut[k] = v; });
 					return __oak_make_resp(r.status, hdrsOut, bodyText);
@@ -1603,8 +1682,8 @@ function req(data, cb) {
 		const p = fetch(url, opts)
 			.then(r =&gt; r.type === \'opaqueredirect\'
 				? __oak_io_error(\'req() redirect response is opaque in browser\')
-				: r.arrayBuffer().then(buf =&gt; {
-				const bodyText = Array.from(new Uint8Array(buf)).map(b =&gt; String.fromCharCode(b)).join(\'\');
+				: r.arrayBuffer().then(hostBuf =&gt; {
+				const bodyText = Array.from(new Uint8Array(hostBuf)).map(b =&gt; String.fromCharCode(b)).join(\'\');
 				const hdrsOut = {};
 				r.headers.forEach((v, k) =&gt; { hdrsOut[k] = v; });
 				return __oak_make_resp(r.status, hdrsOut, bodyText);
@@ -1766,11 +1845,11 @@ function socket_recv(socket, size, cb) {
 		cb(result);
 		return null;
 	}
-	const buf = Buffer.alloc(count);
+	const hostBuf = Buffer.alloc(count);
 	entry.conn.once(\'data\', chunk =&gt; {
 		const readLen = Math.min(chunk.length, count);
-		chunk.copy(buf, 0, 0, readLen);
-		const result = { type: Symbol.for(\'data\'), data: __as_oak_string(buf.toString(\'latin1\', 0, readLen)) };
+		chunk.copy(hostBuf, 0, 0, readLen);
+		const result = { type: Symbol.for(\'data\'), data: __as_oak_string(hostBuf.toString(\'latin1\', 0, readLen)) };
 		cb(result);
 	});
 	entry.conn.once(\'end\', () =&gt; {
@@ -1813,16 +1892,16 @@ function socket_recv_exact(socket, size, cb) {
 		}
 		return null;
 	}
-	const buf = Buffer.alloc(count);
+	const hostBuf = Buffer.alloc(count);
 	let received = 0;
 	const onData = chunk =&gt; {
 		const remaining = count - received;
 		const take = Math.min(chunk.length, remaining);
-		chunk.copy(buf, received, 0, take);
+		chunk.copy(hostBuf, received, 0, take);
 		received += take;
 		if (received &gt;= count) {
 			entry.conn.removeListener(\'data\', onData);
-			const result = { type: Symbol.for(\'data\'), data: __as_oak_string(buf.toString(\'latin1\')) };
+			const result = { type: Symbol.for(\'data\'), data: __as_oak_string(hostBuf.toString(\'latin1\')) };
 			cb(result);
 		}
 	};
@@ -2428,6 +2507,516 @@ function ___runtime_sys_info() {
 		cpus: cpuCount,
 	};
 }
+// ─── builtin parity (audit vs env.go LoadBuiltins) ──────────────────────────
+// Every builtin the native engine registers now resolves on the JS runtime.
+// Before this block, calling any of them threw ReferenceError. Semantics
+// follow env.go / wasm_host.go / runtime_jit.go; where the host cannot do the
+// thing (raw machine code), the native error-object shape is returned.
+function __oak_classify(reason) {
+	const r = String(reason).toLowerCase();
+	const has = (...xs) =&gt; xs.some(x =&gt; r.indexOf(x) &gt;= 0);
+	if (has("unexpected token", "parse error", "unexpected end of input", "expected comma", "expected leftbrace", "expected _")) return "parse";
+	if (has("could not open", "no such file", "permission denied", "failed to write", "is a directory", "failed to rename", "connection")) return "io";
+	if (has("out of bounds", "out of range", "index")) return "index";
+	if (has("division", "modulo", "nan")) return "math";
+	if (has("budget exceeded", "recursion", "mailbox overflow", "maximum be", "timeout")) return "domain";
+	if (has("not a function", "cannot be called", "expects", "incompatible", "cannot +", "unsupported", "type", "expected string", "expected int", "expected list", "expected object")) return "type";
+	if (has("key", "no such")) return "key";
+	return "";
+}
+function __oak_err_obj(message) {
+	return { type: Symbol.for("error"), error: __as_oak_string(String(message)), kind: Symbol.for(__oak_classify(message)) };
+}
+function __oak_bytes_of(x) {
+	x = __as_oak_string(x);
+	if (__is_oak_string(x)) {
+		const raw = x.valueOf();
+		const out = new Uint8Array(raw.length);
+		for (let i = 0; i &lt; raw.length; i++) out[i] = raw.charCodeAt(i) &amp; 0xff;
+		return out;
+	}
+	if (Array.isArray(x)) return Uint8Array.from(x, v =&gt; (int(v) ?? 0) &amp; 0xff);
+	return null;
+}
+function __oak_bytes_to_string(bytes) {
+	let out = "";
+	for (let i = 0; i &lt; bytes.length; i += 8192) {
+		out += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+	}
+	return __as_oak_string(out);
+}
+
+// buf: managed byte buffer (native BufValue). type() = :buf, string() = buf(n).
+class __Oak_Buf {
+	constructor(n) { this.data = new Uint8Array(n); }
+	toString() { return \'buf(\' + this.data.length + \')\'; }
+}
+function buf(n) {
+	n = int(n);
+	if (n == null || n &lt; 0) throw new Error("buf size must be a non-negative int, got " + string(arguments[0]));
+	return new __Oak_Buf(n);
+}
+function __oak_buf_check(b, i, fnName) {
+	if (!(b instanceof __Oak_Buf)) throw new Error(fnName + " argument 1 must be a buf");
+	if (typeof i !== "number" || !Number.isInteger(i)) throw new Error(fnName + " index must be an int");
+	if (i &lt; 0 || i &gt;= b.data.length) throw new Error(fnName + " index " + i + " out of range (len " + b.data.length + ")");
+}
+function bufget(b, i) {
+	__oak_buf_check(b, i, "bufget");
+	return b.data[i];
+}
+function bufset(b, i, v) {
+	__oak_buf_check(b, i, "bufset");
+	if (typeof v !== "number" || !Number.isInteger(v)) throw new Error("bufset value must be an int");
+	b.data[i] = ((v % 256) + 256) % 256;
+	return b;
+}
+function buflen(b) {
+	if (!(b instanceof __Oak_Buf)) throw new Error("buflen argument must be a buf");
+	return b.data.length;
+}
+
+// execution-mode hints: the JS backend has one execution model, so both
+// run the function directly (native picks the bytecode VM / tree-walker).
+function bytecode(args, fn) {
+	if (typeof fn !== "function") throw new Error("bytecode() requires 2 arguments: argument list and function");
+	return __oak_resolve_trampoline(fn, ...(Array.isArray(args) ? args : []));
+}
+function interpreter(args, fn) {
+	if (typeof fn !== "function") throw new Error("interpreter() requires 2 arguments: argument list and function");
+	return __oak_resolve_trampoline(fn, ...(Array.isArray(args) ? args : []));
+}
+
+// go_future(fn, ch): run fn concurrently, deliver {type: :success, value}
+// or {type: :error, error, kind} to the channel.
+function go_future(fn, ch) {
+	if (typeof fn !== "function") throw new Error("go_future argument 1 must be a function");
+	if (ch == null || ch.__oak_chan !== true) throw new Error("First argument to go_future must be a channel, got " + string(ch));
+	setTimeout(() =&gt; {
+		let msg;
+		try {
+			msg = { type: Symbol.for("success"), value: __oak_resolve_trampoline(fn) };
+		} catch (e) {
+			msg = __oak_err_obj(e &amp;&amp; e.message ? e.message : e);
+		}
+		chan_send(ch, msg);
+	}, 0);
+	return null;
+}
+
+// ___c10_hoist is a C-target-only AST optimization (closure hoisting); the
+// identity transform is a correct (unoptimized) lowering on this host.
+function ___c10_hoist(ast) { return ast; }
+
+// depOrder(paths): dependency-first ordering of .oak files (env.go oakDepOrder).
+function depOrder(paths) {
+	const list = (Array.isArray(paths) ? paths : []).map(p =&gt; __oak_to_string_value(p));
+	const fs = __oak_require_fs();
+	const base = p =&gt; p.slice(p.lastIndexOf("/") + 1).replace(/[.]oak$/, "");
+	const stems = new Map();
+	for (const p of list) if (p.indexOf("cmd/") &lt; 0) stems.set(base(p), p);
+	for (const p of list) if (p.indexOf("cmd/") &gt;= 0 &amp;&amp; !stems.has(base(p))) stems.set(base(p), p);
+	const deps = new Map(), depcount = new Map();
+	for (const p of list) {
+		let src = null;
+		try {
+			const vfs = __oak_get_vfs();
+			src = fs ? fs.readFileSync(p, "latin1") : (vfs &amp;&amp; vfs.readFile ? __oak_to_string_value(vfs.readFile(p) ?? "") : null);
+		} catch (_) {}
+		const ds = [];
+		if (src != null) {
+			let at = 0;
+			while ((at = src.indexOf("import(", at)) &gt;= 0) {
+				at += 7;
+				const q = src.charCodeAt(at);
+				if (q !== 39 &amp;&amp; q !== 34) continue;
+				const end = src.indexOf(String.fromCharCode(q), at + 1);
+				if (end &lt; 0) break;
+				const target = stems.get(src.slice(at + 1, end));
+				if (target != null &amp;&amp; target !== p) {
+					ds.push(target);
+					depcount.set(target, (depcount.get(target) || 0) + 1);
+				}
+			}
+		}
+		deps.set(p, ds);
+	}
+	const done = new Set(), order = [];
+	while (order.length &lt; list.length) {
+		let chosen = null, chosenCount = -1, ready = false;
+		for (const p of list) {
+			if (done.has(p) || (deps.get(p) || []).some(d =&gt; !done.has(d))) continue;
+			ready = true;
+			if ((depcount.get(p) || 0) &gt; chosenCount) { chosen = p; chosenCount = depcount.get(p) || 0; }
+		}
+		if (!ready) {
+			for (const p of list) {
+				if (done.has(p)) continue;
+				if ((depcount.get(p) || 0) &gt; chosenCount) { chosen = p; chosenCount = depcount.get(p) || 0; }
+			}
+		}
+		if (chosen == null) break;
+		done.add(chosen);
+		order.push(chosen);
+	}
+	return order.map(p =&gt; __as_oak_string(p));
+}
+
+// JIT: executable machine code cannot be mapped from JavaScript. Return the
+// native jitErr shape so lib/jit callers branch instead of crashing.
+function __oak_jit_err(message) {
+	return { type: Symbol.for("error"), error: __as_oak_string(message), kind: Symbol.for(__oak_classify(message)), errno: 0, r1: 0, r2: 0 };
+}
+function ___runtime_jit_compile() { return __oak_jit_err("jit unsupported: the JavaScript runtime cannot map executable memory"); }
+function ___runtime_jit_call() { return __oak_jit_err("jit unsupported: the JavaScript runtime cannot call native code"); }
+function ___runtime_jit_call_many() { return __oak_jit_err("jit unsupported: the JavaScript runtime cannot call native code"); }
+function ___runtime_jit_free() { return __oak_jit_err("jit unsupported: the JavaScript runtime cannot map executable memory"); }
+
+// host paths (Node only; "" / false elsewhere, matching native refusals)
+function ___runtime_realpath(p) {
+	p = __as_oak_string(p);
+	if (!__is_oak_string(p) || !__Is_Oak_Node) return __as_oak_string("");
+	const abs = __oak_require_path().resolve(p.valueOf());
+	try { return __as_oak_string(__oak_require_fs().realpathSync(abs)); } catch (_) { return __as_oak_string(abs); }
+}
+function ___runtime_selfexe() {
+	return __as_oak_string(__Is_Oak_Node &amp;&amp; process.execPath ? process.execPath : "");
+}
+function ___runtime_move(src, dst) {
+	src = __as_oak_string(src); dst = __as_oak_string(dst);
+	if (!__is_oak_string(src) || !__is_oak_string(dst)) throw new Error("___runtime_move expects two strings");
+	if (!__Is_Oak_Node) return false;
+	try { __oak_require_fs().renameSync(src.valueOf(), dst.valueOf()); return true; } catch (_) { return false; }
+}
+function ___runtime_chmod(path, mode) {
+	path = __as_oak_string(path);
+	if (!__is_oak_string(path) || typeof mode !== "number") throw new Error("___runtime_chmod expects a string and an int");
+	if (!__Is_Oak_Node) return false;
+	try { __oak_require_fs().chmodSync(path.valueOf(), mode); return true; } catch (_) { return false; }
+}
+
+// inventory / lifecycle over the runtime registries
+function ___runtime_sockets() {
+	const ids = m =&gt; Array.from(m.keys()).map(Number).sort((a, b) =&gt; a - b);
+	return {
+		sockets: ids(__Oak_Socket_Map).map(id =&gt; {
+			const e = __Oak_Socket_Map.get(id) || {};
+			return { id, tls: !!e.tls, server: !!e.server };
+		}),
+		websockets: ids(__Oak_WS_Map).map(id =&gt; ({ id })),
+	};
+}
+function ___runtime_close_all() {
+	let sockets = 0, websockets = 0;
+	for (const id of Array.from(__Oak_Socket_Map.keys())) {
+		if (!__Oak_Socket_Map.has(id)) { sockets++; continue; }
+		try { socket_close(__oak_socket_obj(id)); } catch (_) {}
+		__Oak_Socket_Map.delete(id);
+		sockets++;
+	}
+	for (const [id, e] of Array.from(__Oak_WS_Map.entries())) {
+		try { if (e &amp;&amp; e.socket &amp;&amp; typeof e.socket.close === "function") e.socket.close(1000, ""); } catch (_) {}
+		__Oak_WS_Map.delete(id);
+		websockets++;
+	}
+	return { sockets, websockets };
+}
+function __oak_chan_live() {
+	const out = [];
+	for (const [id, ref] of __Oak_Chan_Registry) {
+		const ch = typeof WeakRef === "function" ? ref.deref() : ref;
+		if (ch == null) __Oak_Chan_Registry.delete(id);
+		else out.push([id, ch]);
+	}
+	return out.sort((a, b) =&gt; a[0] - b[0]);
+}
+function ___runtime_chans() {
+	return { channels: __oak_chan_live().map(([id, ch]) =&gt; ({ id, cap: ch.cap, queued: ch.queue.length })) };
+}
+function ___runtime_drop_chans() {
+	const n = __oak_chan_live().length;
+	__Oak_Chan_Registry.clear();
+	return n;
+}
+function ___runtime_files() {
+	const files = [];
+	for (const [fd, name] of __Oak_Real_FDs) files.push({ fd, name: __as_oak_string(name) });
+	for (const [fd, f] of __Oak_VirtualFDs) files.push({ fd, name: __as_oak_string(__oak_to_string_value(f.path)) });
+	return { files: files.sort((a, b) =&gt; a.fd - b.fd) };
+}
+function ___runtime_close_files() {
+	let closed = 0;
+	for (const fd of Array.from(__Oak_Real_FDs.keys()).concat(Array.from(__Oak_VirtualFDs.keys()))) {
+		try { close(fd); } catch (_) {}
+		__Oak_Real_FDs.delete(fd);
+		__Oak_VirtualFDs.delete(fd);
+		closed++;
+	}
+	return closed;
+}
+
+// ─── wasm: engine-owned handles backed by the host WebAssembly API ──────────
+// Handles mirror wasm_host.go: {type: :wasm, id} / {type: :wasm-instance, id}.
+// The JS API hides function signatures, so a minimal binary reader recovers
+// the type/import/function/global/export sections for arity checks, int vs
+// float marshalling and exports detail. Value types use the binary codes
+// (i32 0x7f, i64 0x7e, f32 0x7d, f64 0x7c) exactly like the native enum.
+let __Oak_Wasm_NextMod = 1;
+let __Oak_Wasm_NextInst = 1;
+const __Oak_Wasm_Mods = new Map();
+const __Oak_Wasm_Insts = new Map();
+function __oak_wasm_parse(bytes) {
+	let p = 8;
+	const u = () =&gt; { let r = 0, s = 0, b; do { b = bytes[p++]; r += (b &amp; 0x7f) * Math.pow(2, s); s += 7; } while (b &amp; 0x80); return r; };
+	const skipLeb = () =&gt; { while (bytes[p++] &amp; 0x80); };
+	const name = () =&gt; { const n = u(); const s = __oak_utf8_decode(String.fromCharCode.apply(null, bytes.subarray(p, p + n))); p += n; return s; };
+	const limits = () =&gt; { const f = bytes[p++]; u(); if (f &amp; 1) u(); };
+	const initExpr = () =&gt; {
+		for (;;) {
+			const op = bytes[p++];
+			if (op === 0x0b) return;
+			if (op === 0x41 || op === 0x42 || op === 0x23 || op === 0xd2) skipLeb();
+			else if (op === 0x43) p += 4;
+			else if (op === 0x44) p += 8;
+			else if (op === 0xd0) p += 1;
+		}
+	};
+	const types = [], imports = [], funcs = [], globals = [], exports = [];
+	while (p &lt; bytes.length) {
+		const id = bytes[p++], size = u(), end = p + size;
+		if (id === 1) {
+			for (let n = u(); n &gt; 0; n--) {
+				p++;
+				const params = []; for (let k = u(); k &gt; 0; k--) params.push(bytes[p++]);
+				const results = []; for (let k = u(); k &gt; 0; k--) results.push(bytes[p++]);
+				types.push({ params, results });
+			}
+		} else if (id === 2) {
+			for (let n = u(); n &gt; 0; n--) {
+				const module = name(), field = name(), kind = bytes[p++];
+				const imp = { module, name: field, kind };
+				if (kind === 0) { imp.type = u(); funcs.push(imp.type); }
+				else if (kind === 1) { p++; limits(); }
+				else if (kind === 2) limits();
+				else if (kind === 3) { imp.globalType = bytes[p++]; imp.globalMut = bytes[p++] === 1; globals.push(imp); }
+				imports.push(imp);
+			}
+		} else if (id === 3) {
+			for (let n = u(); n &gt; 0; n--) funcs.push(u());
+		} else if (id === 6) {
+			for (let n = u(); n &gt; 0; n--) { const g = { globalType: bytes[p++], globalMut: bytes[p++] === 1 }; initExpr(); globals.push(g); }
+		} else if (id === 7) {
+			for (let n = u(); n &gt; 0; n--) { const nm = name(); exports.push({ name: nm, kind: bytes[p++], index: u() }); }
+		}
+		p = end;
+	}
+	const sig = e =&gt; types[funcs[e.index]] || { params: [], results: [] };
+	return { types, imports, funcs, globals, exports, sig };
+}
+function __oak_wasm_handle(h, fnName, wantInst) {
+	if (h == null || typeof h !== "object" || (h.type !== Symbol.for("wasm") &amp;&amp; h.type !== Symbol.for("wasm-instance"))) {
+		throw new Error("First argument to " + fnName + " must be a wasm module or instance, got " + string(h));
+	}
+	const isInst = h.type === Symbol.for("wasm-instance");
+	const entry = (isInst ? __Oak_Wasm_Insts : __Oak_Wasm_Mods).get(int(h.id));
+	if (!entry) throw new Error("Wasm " + (isInst ? "instance " : "module ") + string(h) + " is not available");
+	if (wantInst === true &amp;&amp; !isInst) return [entry, null];
+	return [entry, isInst ? entry : null];
+}
+function __oak_wasm_to_host(v, t) {
+	if (t === 0x7e) return BigInt(Math.trunc(Number(v)));
+	if (t === 0x7f) return Number(v) | 0;
+	return Number(v);
+}
+function __oak_wasm_from_host(v, t) {
+	if (typeof v === "bigint") return Number(v);
+	if (t === 0x7f) return v | 0;
+	return v;
+}
+function ___wasm_compile(data) {
+	data = __as_oak_string(data);
+	if (!__is_oak_string(data)) throw new Error("First argument to ___wasm_compile must be a string of wasm bytes, got " + string(data));
+	if (typeof WebAssembly !== "object") return __oak_err_obj("wasm unsupported: no WebAssembly in this JavaScript host");
+	const bytes = __oak_bytes_of(data);
+	let module;
+	try { module = new WebAssembly.Module(bytes); }
+	catch (e) { return __oak_err_obj(e &amp;&amp; e.message ? e.message : e); }
+	const id = __Oak_Wasm_NextMod++;
+	__Oak_Wasm_Mods.set(id, { module, meta: __oak_wasm_parse(bytes) });
+	return { type: Symbol.for("wasm"), id };
+}
+function ___wasm_instantiate(h, hosts) {
+	const [mod] = __oak_wasm_handle(h, "___wasm_instantiate", true);
+	const m = mod.meta;
+	const imports = {};
+	const declared = m.imports;
+	if (declared.length === 0) {
+		if (hosts != null &amp;&amp; (typeof hosts !== "object" || Object.keys(hosts).length !== 0)) {
+			return __oak_err_obj("wasm module declares no imports; the imports argument must be omitted or an empty object");
+		}
+	} else {
+		if (hosts == null || typeof hosts !== "object") {
+			return __oak_err_obj("wasm module declares " + declared.length + " imports; the imports argument must be an object keyed by " + declared[0].module + "." + declared[0].name);
+		}
+		for (const imp of declared) {
+			const key = imp.module + "." + imp.name;
+			if (imp.kind !== 0) return __oak_err_obj("wasm import " + key + " is not a function import; only host functions are supported");
+			const fn = hosts[key];
+			if (fn === undefined) return __oak_err_obj("wasm import " + key + " has no host function in the imports object");
+			if (typeof fn !== "function") return __oak_err_obj("wasm import " + key + " must map to a function, got " + string(fn));
+			const t = m.types[imp.type] || { params: [], results: [] };
+			(imports[imp.module] || (imports[imp.module] = {}))[imp.name] = (...args) =&gt; {
+				const r = __oak_resolve_trampoline(fn, ...args.map((a, i) =&gt; __oak_wasm_from_host(a, t.params[i])));
+				if (t.results.length === 0) return undefined;
+				if (typeof r !== "number") throw new Error("host function must return a number, got " + string(r));
+				return __oak_wasm_to_host(r, t.results[0]);
+			};
+		}
+	}
+	let instance;
+	try { instance = new WebAssembly.Instance(mod.module, imports); }
+	catch (e) { return __oak_err_obj(e &amp;&amp; e.message ? e.message : e); }
+	const id = __Oak_Wasm_NextInst++;
+	__Oak_Wasm_Insts.set(id, { instance, module: mod.module, meta: m, mod });
+	return { type: Symbol.for("wasm-instance"), id };
+}
+function ___wasm_call(h, nameArg, ...rest) {
+	const [entry, inst] = __oak_wasm_handle(h, "___wasm_call");
+	const name = __as_oak_string(nameArg);
+	if (!__is_oak_string(name)) throw new Error("Second argument to ___wasm_call must be an export name string, got " + string(nameArg));
+	// native takes (handle, name, [args]); lib/runtime.oak spreads args
+	const args = rest.length === 1 &amp;&amp; Array.isArray(rest[0]) ? rest[0] : rest;
+	const m = entry.meta;
+	const exp = m.exports.find(e =&gt; e.kind === 0 &amp;&amp; e.name === name.valueOf());
+	if (!exp) return __oak_err_obj("wasm export " + name.valueOf() + " not found");
+	const t = m.sig(exp);
+	if (args.length !== t.params.length) return __oak_err_obj("Export " + name.valueOf() + " expects " + t.params.length + " arguments, got " + args.length);
+	for (let n = 0; n &lt; args.length; n++) {
+		if (typeof args[n] !== "number") return __oak_err_obj("Wasm argument " + n + " must be a number, got " + string(args[n]));
+		if ((t.params[n] === 0x7f || t.params[n] === 0x7e) &amp;&amp; !Number.isInteger(args[n])) return __oak_err_obj("Wasm argument " + n + " must be an integer, got " + string(args[n]));
+	}
+	let instance = inst ? inst.instance : null;
+	try {
+		if (!instance) instance = new WebAssembly.Instance(entry.module, {});
+		const r = instance.exports[name.valueOf()](...args.map((a, i) =&gt; __oak_wasm_to_host(a, t.params[i])));
+		if (t.results.length === 0) return [];
+		if (t.results.length === 1) return [__oak_wasm_from_host(r, t.results[0])];
+		return Array.from(r, (v, i) =&gt; __oak_wasm_from_host(v, t.results[i]));
+	} catch (e) {
+		return __oak_err_obj(e &amp;&amp; e.message ? e.message : e);
+	}
+}
+function ___wasm_free(h) {
+	if (h == null || h.type !== Symbol.for("wasm")) throw new Error("First argument to ___wasm_free must be a wasm module, got " + string(h));
+	if (!__Oak_Wasm_Mods.has(int(h.id))) throw new Error("Wasm module " + string(h) + " is not available");
+	__Oak_Wasm_Mods.delete(int(h.id));
+	return null;
+}
+function ___wasm_free_instance(h) {
+	const [, inst] = __oak_wasm_handle(h, "___wasm_free_instance");
+	if (!inst) return __oak_err_obj("___wasm_free_instance requires an instance handle, not a module handle");
+	__Oak_Wasm_Insts.delete(int(h.id));
+	return null;
+}
+function ___wasm_exports(h) {
+	const [entry] = __oak_wasm_handle(h, "___wasm_exports");
+	return entry.meta.exports.filter(e =&gt; e.kind === 0).map(e =&gt; e.name).sort().map(n =&gt; __as_oak_string(n));
+}
+function ___wasm_exports_detail(h) {
+	const [entry] = __oak_wasm_handle(h, "___wasm_exports_detail");
+	const m = entry.meta;
+	return m.exports.slice().sort((a, b) =&gt; (a.name &lt; b.name ? -1 : a.name &gt; b.name ? 1 : 0)).map(e =&gt; {
+		const t = e.kind === 0 ? m.sig(e) : { params: [], results: [] };
+		const o = { name: __as_oak_string(e.name), kind: e.kind, index: e.index, params: t.params.slice(), results: t.results.slice() };
+		if (e.kind === 3) { const g = m.globals[e.index] || {}; o.globalType = g.globalType; o.globalMut = !!g.globalMut; }
+		return o;
+	});
+}
+function ___wasm_state() {
+	return { modules: __Oak_Wasm_Mods.size, instances: __Oak_Wasm_Insts.size };
+}
+function __oak_wasm_memory(inst) {
+	for (const v of Object.values(inst.instance.exports)) if (v instanceof WebAssembly.Memory) return v;
+	return null;
+}
+function ___wasm_mem_read(h, addr, n) {
+	const [, inst] = __oak_wasm_handle(h, "___wasm_mem_read");
+	if (!inst) return __oak_err_obj("wasm memory access requires an instance handle");
+	if (!Number.isInteger(addr) || !Number.isInteger(n) || addr &lt; 0 || n &lt; 0) return __oak_err_obj("wasm memory address and length must be non-negative integers");
+	const mem = __oak_wasm_memory(inst);
+	if (!mem) return __oak_err_obj("wasm instance exports no memory");
+	const view = new Uint8Array(mem.buffer);
+	if (addr + n &gt; view.length) return __oak_err_obj("wasm memory read out of bounds");
+	return __oak_bytes_to_string(view.subarray(addr, addr + n));
+}
+function ___wasm_mem_write(h, addr, data) {
+	const [, inst] = __oak_wasm_handle(h, "___wasm_mem_write");
+	if (!inst) return __oak_err_obj("wasm memory access requires an instance handle");
+	const bytes = __oak_bytes_of(data);
+	if (!Number.isInteger(addr) || addr &lt; 0 || bytes == null) return __oak_err_obj("wasm memory address must be a non-negative integer and data a byte string");
+	const mem = __oak_wasm_memory(inst);
+	if (!mem) return __oak_err_obj("wasm instance exports no memory");
+	const view = new Uint8Array(mem.buffer);
+	if (addr + bytes.length &gt; view.length) return __oak_err_obj("wasm memory write out of bounds");
+	view.set(bytes, addr);
+	return null;
+}
+function __oak_wasm_global(inst, name) {
+	name = __as_oak_string(name);
+	if (!__is_oak_string(name)) return [null, __oak_err_obj("wasm global name must be a string")];
+	const g = inst.instance.exports[name.valueOf()];
+	if (!(g instanceof WebAssembly.Global)) return [null, __oak_err_obj("wasm global " + name.valueOf() + " is not exported")];
+	const e = inst.meta.exports.find(x =&gt; x.kind === 3 &amp;&amp; x.name === name.valueOf());
+	const meta = e ? inst.meta.globals[e.index] || {} : {};
+	return [{ g, type: meta.globalType, mut: !!meta.globalMut, name: name.valueOf() }, null];
+}
+function ___wasm_global_read(h, name) {
+	const [, inst] = __oak_wasm_handle(h, "___wasm_global_read");
+	if (!inst) return __oak_err_obj("wasm global access requires an instance handle");
+	const [gl, err] = __oak_wasm_global(inst, name);
+	if (err) return err;
+	return __oak_wasm_from_host(gl.g.value, gl.type);
+}
+function ___wasm_global_write(h, name, value) {
+	const [, inst] = __oak_wasm_handle(h, "___wasm_global_write");
+	if (!inst) return __oak_err_obj("wasm global access requires an instance handle");
+	const [gl, err] = __oak_wasm_global(inst, name);
+	if (err) return err;
+	if (typeof value !== "number") return __oak_err_obj("Global " + gl.name + " expects a number");
+	if ((gl.type === 0x7f || gl.type === 0x7e) &amp;&amp; !Number.isInteger(value)) return __oak_err_obj("Global " + gl.name + " is an integer global; pass an integer");
+	try { gl.g.value = __oak_wasm_to_host(value, gl.type); }
+	catch (e) { return __oak_err_obj(e &amp;&amp; e.message ? e.message : e); }
+	return null;
+}
+function __oak_wasm_table(inst) {
+	for (const v of Object.values(inst.instance.exports)) if (v instanceof WebAssembly.Table) return v;
+	return null;
+}
+function ___wasm_table_read(h, idx) {
+	const [, inst] = __oak_wasm_handle(h, "___wasm_table_read");
+	if (!inst) return __oak_err_obj("wasm table access requires an instance handle");
+	if (!Number.isInteger(idx) || idx &lt; 0) return __oak_err_obj("wasm table index must be a non-negative integer");
+	const t = __oak_wasm_table(inst);
+	if (!t) return __oak_err_obj("wasm instance exports no table");
+	if (idx &gt;= t.length) return __oak_err_obj("wasm table index out of range");
+	const f = t.get(idx);
+	// exported wasm functions are named by their function index
+	return f == null ? null : int(f.name) ?? null;
+}
+function ___wasm_table_write(h, idx, fidx) {
+	const [, inst] = __oak_wasm_handle(h, "___wasm_table_write");
+	if (!inst) return __oak_err_obj("wasm table access requires an instance handle");
+	if (!Number.isInteger(idx) || !Number.isInteger(fidx) || idx &lt; 0 || fidx &lt; 0) return __oak_err_obj("wasm table indices must be non-negative integers");
+	const t = __oak_wasm_table(inst);
+	if (!t) return __oak_err_obj("wasm instance exports no table");
+	if (idx &gt;= t.length) return __oak_err_obj("wasm table index out of range");
+	let ref = null;
+	for (const v of Object.values(inst.instance.exports)) if (typeof v === "function" &amp;&amp; v.name === String(fidx)) ref = v;
+	for (let i = 0; ref == null &amp;&amp; i &lt; t.length; i++) { const f = t.get(i); if (f &amp;&amp; f.name === String(fidx)) ref = f; }
+	if (ref == null) return __oak_err_obj("wasm function " + fidx + " is not reachable from the JavaScript host (export it or place it in the table)");
+	try { t.set(idx, ref); } catch (e) { return __oak_err_obj(e &amp;&amp; e.message ? e.message : e); }
+	return null;
+}
 // Virtual filesystem — in-memory file tree for browser/web environments.
 // Node.js uses the real OS filesystem; browsers get a persistent virtual
 // tree seeded with standard directories so file-based stdlibs work.
@@ -2636,10 +3225,14 @@ function ___s_join(xs, sep) {
 function ___s_idents(s) {
 	const seen = new Set();
 	const out = [];
-	for (const m of __oak_s(s).matchAll(/[A-Za-z0-9_$]+/g)) {
+	const src = __oak_s(s);
+	for (const m of src.matchAll(/[A-Za-z0-9_$]+/g)) {
 		const tok = m[0];
 		const c = tok.charCodeAt(0);
 		if (c &gt;= 48 &amp;&amp; c &lt;= 57) continue;
+		// property names are not references (mirrors env.go identTokens)
+		const at = m.index;
+		if (at &gt; 0 &amp;&amp; src.charCodeAt(at - 1) === 46 &amp;&amp; !(at &gt; 1 &amp;&amp; src.charCodeAt(at - 2) === 46)) continue;
 		if (!seen.has(tok)) { seen.add(tok); out.push(__Oak_String(tok)); }
 	}
 	return out;
@@ -2664,6 +3257,837 @@ function __oak_js_try(fn) {
 			error: e,
 		}
 	}
+}
+
+// ---- runtime contexts and workers (native: worker.go) ----
+// One bundle runs everywhere: browser main thread, dedicated/shared/service
+// workers, audio/paint/animation worklets, Node (main + worker_threads).
+// ___runtime_context() says where we are; ___worker_* spawn workers on the
+// same bundle and move Oak values between contexts with a wire codec that
+// survives structured clone (atoms are Symbols, which do not clone).
+
+// __Oak_Self: where this bundle was loaded from. document.currentScript is
+// only valid while the script evaluates synchronously, so it is captured at
+// load. Inline scripts keep their source so workers can start from a Blob.
+const __Oak_Self = __oak_self_capture();
+function __oak_self_capture() {
+	const out = { url: "", source: null, blob: "" };
+	try {
+		const g = globalThis;
+		if (typeof document === "object" &amp;&amp; document &amp;&amp; document.currentScript) {
+			const s = document.currentScript;
+			out.url = s.src || "";
+			if (!out.url) out.source = s.textContent;
+		} else if (typeof __filename === "string") {
+			out.url = __filename;
+		} else if (typeof process === "object" &amp;&amp; process &amp;&amp; process.argv &amp;&amp; process.argv[1] &amp;&amp; !g.WorkerGlobalScope) {
+			out.url = process.argv[1];
+		} else if (g.location &amp;&amp; typeof g.location.href === "string") {
+			out.url = g.location.href;
+		}
+	} catch (e) {}
+	return out;
+}
+function __oak_self_url() {
+	if (__Oak_Self.url) return __Oak_Self.url;
+	if (__Oak_Self.source != null &amp;&amp; typeof Blob === "function" &amp;&amp; typeof URL === "function") {
+		if (!__Oak_Self.blob) __Oak_Self.blob = URL.createObjectURL(new Blob([__Oak_Self.source], { type: "text/javascript" }));
+		return __Oak_Self.blob;
+	}
+	return "";
+}
+function __oak_node_module(name) {
+	if (typeof process === "object" &amp;&amp; process &amp;&amp; typeof process.getBuiltinModule === "function") return process.getBuiltinModule(name);
+	return require(name);
+}
+
+let __Oak_Context;
+function __oak_context() {
+	if (__Oak_Context) return __Oak_Context;
+	const g = globalThis;
+	const is = (name) =&gt; typeof g[name] === "function" &amp;&amp; g instanceof g[name];
+	let context = "unknown";
+	let host = "unknown";
+	let spawn = false;
+	if (is("AudioWorkletGlobalScope") || (typeof g.registerProcessor === "function" &amp;&amp; typeof g.sampleRate === "number")) {
+		context = "audioWorklet";
+	} else if (is("PaintWorkletGlobalScope") || typeof g.registerPaint === "function") {
+		context = "paintWorklet";
+	} else if (is("AnimationWorkletGlobalScope") || typeof g.registerAnimator === "function") {
+		context = "animationWorklet";
+	} else if (is("ServiceWorkerGlobalScope")) {
+		context = "serviceWorker";
+	} else if (is("SharedWorkerGlobalScope")) {
+		context = "sharedWorker";
+	} else if (is("DedicatedWorkerGlobalScope") || is("WorkerGlobalScope")) {
+		context = "worker";
+	} else if (typeof process === "object" &amp;&amp; process &amp;&amp; process.versions &amp;&amp; process.versions.node &amp;&amp; typeof g.document === "undefined") {
+		host = process.versions.bun ? "bun" : "node";
+		let wt = null;
+		try { wt = __oak_node_module("worker_threads"); } catch (e) {}
+		context = wt &amp;&amp; !wt.isMainThread ? "nodeWorker" : "node";
+		spawn = !!wt;
+	} else if (typeof g.window === "object" &amp;&amp; typeof g.document === "object") {
+		context = "browser";
+	} else if (typeof g.Deno === "object") {
+		context = "deno";
+		host = "deno";
+	}
+	if (host === "unknown" &amp;&amp; context !== "unknown") host = typeof g.Deno === "object" ? "deno" : "browser";
+	if (host === "browser" || host === "deno") spawn = typeof g.Worker === "function";
+	const worklet = context.endsWith("Worklet");
+	const main = context === "browser" || context === "node" || context === "deno";
+	let cores = 1;
+	try {
+		if (typeof navigator === "object" &amp;&amp; navigator &amp;&amp; navigator.hardwareConcurrency) cores = navigator.hardwareConcurrency;
+		else if (host === "node" || host === "bun") {
+			const os = __oak_node_module("os");
+			cores = os.availableParallelism ? os.availableParallelism() : os.cpus().length;
+		}
+	} catch (e) {}
+	__Oak_Context = {
+		context, host, main, worklet, spawn, cores,
+		worker: !main &amp;&amp; context !== "unknown",
+		sharedMemory: typeof SharedArrayBuffer === "function" &amp;&amp; g.crossOriginIsolated !== false,
+	};
+	return __Oak_Context;
+}
+function ___runtime_context() {
+	const c = __oak_context();
+	return {
+		context: Symbol.for(c.context),
+		host: Symbol.for(c.host),
+		main: c.main,
+		worker: c.worker,
+		worklet: c.worklet,
+		spawn: c.spawn,
+		sharedMemory: c.sharedMemory,
+		cores: c.cores,
+		entry: __oak_from_host_text(__oak_self_url()),
+		name: __oak_from_host_text(__Oak_Worker_Armed.name || ""),
+	};
+}
+
+// wire codec: Oak value &lt;-&gt; structured-clone-safe value. Atoms, _ and bufs
+// travel as single-key tagged objects; Oak strings as host strings (their
+// byte representation, identical on both ends); host objects (ArrayBuffer,
+// ImageBitmap, OffscreenCanvas, MessagePort, ...) pass through untouched.
+const __Oak_Wire_Tag = String.fromCharCode(1) + "mg";
+function __oak_wire_enc(v, depth, xfer) {
+	depth = depth || 0;
+	if (depth &gt; 10000) throw new Error("worker message is nested more than 10000 levels deep (cyclic value?)");
+	if (v == null) return null;
+	switch (typeof v) {
+		case "number":
+		case "boolean":
+		case "string":
+			return v;
+		case "symbol":
+			return { [__Oak_Wire_Tag]: v === __Oak_Empty ? ["e"] : ["a", Symbol.keyFor(v) || v.description || ""] };
+		case "function":
+			throw new Error("cannot send a function to another context");
+	}
+	if (__is_oak_string(v)) return v.valueOf();
+	if (Array.isArray(v)) return v.map((x) =&gt; __oak_wire_enc(x, depth + 1, xfer));
+	if (v instanceof __Oak_Buf) {
+		// shared bufs keep their SharedArrayBuffer: structured clone shares it
+		if (v.shared) return { [__Oak_Wire_Tag]: ["B", v.data] };
+		// transfer moves the bytes (zero-copy); the sender keeps an empty buf
+		if (xfer) {
+			const moved = v.data;
+			v.data = new Uint8Array(0);
+			if (moved.byteOffset === 0 &amp;&amp; moved.byteLength === moved.buffer.byteLength) {
+				xfer.push(moved.buffer);
+				return { [__Oak_Wire_Tag]: ["b", moved] };
+			}
+			return { [__Oak_Wire_Tag]: ["b", moved.slice()] };
+		}
+		return { [__Oak_Wire_Tag]: ["b", v.data.slice()] };
+	}
+	if (v instanceof __Oak_Pointer) return v._addr;
+	if (v.__oak_chan === true) throw new Error("cannot send a channel to another context");
+	const proto = Object.getPrototypeOf(v);
+	if (proto !== Object.prototype &amp;&amp; proto !== null) return v;
+	const o = {};
+	for (const k of Object.keys(v)) o[k] = __oak_wire_enc(v[k], depth + 1, xfer);
+	return o;
+}
+function __oak_wire_dec(v) {
+	if (v == null) return null;
+	if (typeof v === "string") return __Oak_String(v);
+	if (typeof v !== "object") return v;
+	if (Array.isArray(v)) return v.map(__oak_wire_dec);
+	const proto = Object.getPrototypeOf(v);
+	if (proto !== Object.prototype &amp;&amp; proto !== null) return v;
+	const t = v[__Oak_Wire_Tag];
+	if (Array.isArray(t)) {
+		if (t[0] === "a") return Symbol.for(t[1]);
+		if (t[0] === "e") return __Oak_Empty;
+		if (t[0] === "b") {
+			const b = new __Oak_Buf(0);
+			b.data = t[1] instanceof Uint8Array ? t[1] : Uint8Array.from(t[1]);
+			return b;
+		}
+		if (t[0] === "B") {
+			const b = new __Oak_Buf(0);
+			b.data = t[1] instanceof Uint8Array ? t[1] : Uint8Array.from(t[1]);
+			b.shared = typeof SharedArrayBuffer === "function" &amp;&amp; b.data.buffer instanceof SharedArrayBuffer;
+			return b;
+		}
+	}
+	const o = {};
+	for (const k of Object.keys(v)) o[k] = __oak_wire_dec(v[k]);
+	return o;
+}
+// spawn data travels in the browser Worker `name` (the only thing a worker
+// can read synchronously at startup), so it must be JSON
+function __oak_wire_json(v) {
+	return JSON.stringify(v, (k, x) =&gt; (x instanceof Uint8Array ? Array.from(x) : x));
+}
+function __oak_call_async(fn, arg) {
+	try {
+		__oak_resolve_trampoline(fn, arg);
+	} catch (e) {
+		if (typeof console === "object") console.error(e);
+	}
+}
+function __oak_later(fn) {
+	Promise.resolve().then(fn);
+}
+
+// main side: workers this context spawned
+let __Oak_Worker_NextID = 1;
+const __Oak_Workers = new Map();
+function __oak_worker_emit(w, evt) {
+	if (w.listener) __oak_call_async(w.listener, evt);
+	else w.queue.push(evt);
+}
+function __oak_worker_message(w, m) {
+	const t = m != null &amp;&amp; typeof m === "object" ? m[__Oak_Wire_Tag] : undefined;
+	if (Array.isArray(t) &amp;&amp; __oak_lock_message(t, w)) return;
+	if (Array.isArray(t) &amp;&amp; t[0] === "err") {
+		const err = __oak_err_obj(t[1]);
+		if (t[2]) err.kind = Symbol.for(t[2]);
+		return __oak_worker_emit(w, err);
+	}
+	let data;
+	try {
+		data = __oak_wire_dec(m);
+	} catch (e) {
+		return __oak_worker_error(w, e &amp;&amp; e.message ? e.message : e);
+	}
+	__oak_worker_emit(w, { type: Symbol.for("message"), data, port: 0 });
+}
+function __oak_worker_error(w, message) {
+	__oak_worker_emit(w, __oak_err_obj(message));
+}
+function __oak_worker_exit(w, code) {
+	if (!w.alive) return;
+	w.alive = false;
+	// locks held on behalf of a dead worker must not stay held
+	if (w.locks) {
+		for (const release of w.locks.values()) release();
+		w.locks.clear();
+	}
+	// a parent-terminated worker exits cleanly on every host (Node would
+	// report 1, browsers report nothing)
+	__oak_worker_emit(w, { type: Symbol.for("exit"), code: w.terminated ? 0 : code | 0, terminated: !!w.terminated });
+}
+function __oak_worker_resolve(file) {
+	const ctx = __oak_context();
+	if (ctx.host === "node" || ctx.host === "bun") {
+		const path = __oak_node_module("path");
+		if (!file) return __oak_self_url();
+		const base = __Oak_Self.url ? path.dirname(__Oak_Self.url) : process.cwd();
+		return path.resolve(base, file);
+	}
+	if (!file) return __oak_self_url();
+	const base = __Oak_Self.url || (globalThis.location ? globalThis.location.href : undefined);
+	return new URL(file, base).href;
+}
+function ___worker_spawn(opts) {
+	opts = opts || {};
+	const ctx = __oak_context();
+	if (!ctx.spawn &amp;&amp; !(opts.shared &amp;&amp; typeof SharedWorker === "function")) {
+		return __oak_err_obj("cannot spawn workers in the " + ctx.context + " context");
+	}
+	const file = opts.file == null ? "" : __oak_utf8_decode(__oak_to_string_value(opts.file));
+	const name = opts.name == null ? "" : __oak_utf8_decode(__oak_to_string_value(opts.name));
+	let data;
+	try {
+		data = __oak_wire_enc(opts.data);
+	} catch (e) {
+		return __oak_err_obj(e.message);
+	}
+	const url = __oak_worker_resolve(file);
+	if (!url) return __oak_err_obj("cannot spawn a worker: this bundle has no URL (pass {file: ...})");
+	const w = { id: __Oak_Worker_NextID++, kind: opts.shared ? "shared" : "dedicated", name, file: url, alive: true, listener: null, queue: [], post: null, kill: null, locks: new Map() };
+	try {
+		if (ctx.host === "node" || ctx.host === "bun") {
+			const wt = __oak_node_module("worker_threads");
+			const t = new wt.Worker(url, { workerData: { __oak_worker: 1, name, data }, argv: process.argv.slice(2) });
+			t.on("message", (m) =&gt; __oak_worker_message(w, m));
+			t.on("messageerror", (e) =&gt; __oak_worker_error(w, String(e)));
+			t.on("error", (e) =&gt; __oak_worker_error(w, e &amp;&amp; e.message ? e.message : e));
+			t.on("exit", (code) =&gt; __oak_worker_exit(w, code));
+			w.post = (m, xfer) =&gt; t.postMessage(m, xfer || []);
+			w.kill = () =&gt; t.terminate();
+		} else {
+			const label = __oak_wire_json({ n: name, d: data });
+			const type = opts.module ? "module" : "classic";
+			if (opts.shared) {
+				const s = new SharedWorker(url, { name: label, type });
+				const port = s.port;
+				port.onmessage = (e) =&gt; __oak_worker_message(w, e.data);
+				port.onmessageerror = () =&gt; __oak_worker_error(w, "message could not be deserialized");
+				s.onerror = (e) =&gt; __oak_worker_error(w, e &amp;&amp; e.message ? e.message : "shared worker error");
+				port.start();
+				w.post = (m, xfer) =&gt; port.postMessage(m, xfer || []);
+				w.kill = () =&gt; { port.close(); __oak_worker_exit(w, 0); };
+			} else {
+				const t = new Worker(url, { name: label, type });
+				t.onmessage = (e) =&gt; __oak_worker_message(w, e.data);
+				t.onmessageerror = () =&gt; __oak_worker_error(w, "message could not be deserialized");
+				t.onerror = (e) =&gt; {
+					if (e &amp;&amp; e.preventDefault) e.preventDefault();
+					__oak_worker_error(w, e &amp;&amp; e.message ? e.message : "worker error");
+				};
+				w.post = (m, xfer) =&gt; t.postMessage(m, xfer || []);
+				w.kill = () =&gt; { t.terminate(); __oak_worker_exit(w, 0); };
+			}
+		}
+	} catch (e) {
+		return __oak_err_obj(e &amp;&amp; e.message ? e.message : e);
+	}
+	__Oak_Workers.set(w.id, w);
+	return { type: Symbol.for("worker"), id: w.id };
+}
+function __oak_worker_handle(h, fnName) {
+	const w = h &amp;&amp; h.type === Symbol.for("worker") ? __Oak_Workers.get(h.id) : undefined;
+	if (!w) throw new Error(fnName + " expects a worker handle, got " + string(h));
+	return w;
+}
+function ___worker_send(h, msg, transfer) {
+	const w = __oak_worker_handle(h, "___worker_send");
+	if (!w.alive) return false;
+	const xfer = transfer === true ? [] : null;
+	let m;
+	try {
+		m = __oak_wire_enc(msg, 0, xfer);
+	} catch (e) {
+		return __oak_err_obj(e.message);
+	}
+	w.post(m, xfer);
+	return true;
+}
+function ___worker_listen(h, cb) {
+	const w = __oak_worker_handle(h, "___worker_listen");
+	if (typeof cb !== "function") throw new Error("___worker_listen callback must be a function, got " + string(cb));
+	if (w.listener) return __oak_err_obj("worker already has a listener");
+	w.listener = cb;
+	const queued = w.queue.splice(0);
+	if (queued.length) __oak_later(() =&gt; queued.forEach((evt) =&gt; __oak_call_async(cb, evt)));
+	return null;
+}
+function ___worker_terminate(h) {
+	const w = __oak_worker_handle(h, "___worker_terminate");
+	if (!w.alive || w.terminated) return false;
+	w.terminated = true;
+	w.kill();
+	return true;
+}
+function ___worker_list() {
+	const out = [];
+	for (const w of __Oak_Workers.values()) {
+		if (!w.alive &amp;&amp; w.queue.length === 0 &amp;&amp; w.listener) {
+			__Oak_Workers.delete(w.id);
+			continue;
+		}
+		out.push({ id: w.id, kind: Symbol.for(w.kind), name: __oak_from_host_text(w.name), file: __oak_from_host_text(w.file), alive: w.alive });
+	}
+	return { workers: out };
+}
+
+// worker side: this context as seen from inside a worker. Browser workers
+// get a buffering listener at load so messages that arrive before the
+// program calls ___worker_self_listen are queued, not dropped.
+let __Oak_Worker_Self;
+function __oak_worker_self() {
+	if (__Oak_Worker_Self) return __Oak_Worker_Self;
+	const self = { name: "", data: null, listener: null, queue: [], ports: new Map(), nextPort: 1, post: null, close: null, attach: null };
+	__Oak_Worker_Self = self;
+	const g = globalThis;
+	const ctx = __oak_context().context;
+	const deliver = (data, port) =&gt; {
+		const t = data != null &amp;&amp; typeof data === "object" ? data[__Oak_Wire_Tag] : undefined;
+		if (Array.isArray(t) &amp;&amp; __oak_lock_message(t, null)) return;
+		let evt;
+		try {
+			evt = { type: Symbol.for("message"), data: __oak_wire_dec(data), port };
+		} catch (e) {
+			evt = __oak_err_obj(e &amp;&amp; e.message ? e.message : e);
+		}
+		evt.__oak_port = port;
+		if (self.listener) __oak_worker_self_call(self, evt);
+		else self.queue.push(evt);
+	};
+	const event = (evt) =&gt; {
+		if (self.listener) __oak_worker_self_call(self, evt);
+		else self.queue.push(evt);
+	};
+	const label = () =&gt; {
+		// the scope name carries the spawn label; bundles are block-scoped, so
+		// a top-level function called name cannot shadow it
+		const raw = typeof g.name === "string" ? g.name : "";
+		try {
+			const l = JSON.parse(raw || "null");
+			if (l &amp;&amp; typeof l === "object") {
+				self.name = l.n || "";
+				self.data = l.d;
+				return;
+			}
+		} catch (e) {}
+		self.name = raw || "";
+	};
+	try {
+		if (ctx === "nodeWorker") {
+			const wt = __oak_node_module("worker_threads");
+			const wd = wt.workerData;
+			if (wd &amp;&amp; wd.__oak_worker) {
+				self.name = wd.name || "";
+				self.data = wd.data;
+			}
+			// MessagePort queues until a listener is attached; attaching only
+			// on demand lets a worker that never listens exit on its own
+			self.attach = () =&gt; wt.parentPort.on("message", (m) =&gt; deliver(m, 0));
+			self.post = (m, port, xfer) =&gt; wt.parentPort.postMessage(m, xfer || []);
+			self.close = () =&gt; wt.parentPort.close();
+		} else if (ctx === "worker") {
+			label();
+			g.addEventListener("message", (e) =&gt; deliver(e.data, 0));
+			self.post = (m, port, xfer) =&gt; g.postMessage(m, xfer || []);
+			self.close = () =&gt; g.close();
+		} else if (ctx === "sharedWorker") {
+			label();
+			g.addEventListener("connect", (e) =&gt; {
+				const port = e.ports[0];
+				const id = self.nextPort++;
+				self.ports.set(id, port);
+				port.onmessage = (ev) =&gt; deliver(ev.data, id);
+				port.start();
+				event({ type: Symbol.for("connect"), port: id });
+			});
+			self.post = (m, port, xfer) =&gt; {
+				if (port) {
+					const p = self.ports.get(port);
+					if (p) p.postMessage(m, xfer || []);
+				} else {
+					for (const p of self.ports.values()) p.postMessage(m);
+				}
+			};
+			self.close = () =&gt; g.close();
+		} else if (ctx === "serviceWorker") {
+			g.addEventListener("message", (e) =&gt; {
+				const id = self.nextPort++;
+				if (e.source) self.ports.set(id, e.source);
+				deliver(e.data, id);
+			});
+			self.post = (m, port) =&gt; {
+				const p = port ? self.ports.get(port) : null;
+				if (p) {
+					p.postMessage(m);
+					self.ports.delete(port);
+				} else if (g.clients) {
+					g.clients.matchAll({ includeUncontrolled: true }).then((cs) =&gt; cs.forEach((c) =&gt; c.postMessage(m)));
+				}
+			};
+			self.close = () =&gt; {};
+		} else if (ctx === "audioWorklet") {
+			// processors talk through their own MessagePorts (see
+			// ___worker_register_worklet); the scope itself has no channel
+		}
+	} catch (e) {}
+	return self;
+}
+// a runtime error while handling a message is reported to the parent as an
+// error event (as native workers do) instead of dying inside the worker
+function __oak_worker_self_call(self, evt) {
+	const port = evt.__oak_port;
+	delete evt.__oak_port;
+	try {
+		__oak_resolve_trampoline(self.listener, evt);
+	} catch (e) {
+		const message = e &amp;&amp; e.message ? e.message : String(e);
+		// host exceptions classify by class when their text does not
+		let kind = __oak_classify(message);
+		if (!kind &amp;&amp; e instanceof TypeError) kind = "type";
+		if (!kind &amp;&amp; e instanceof RangeError) kind = "domain";
+		try {
+			self.post({ [__Oak_Wire_Tag]: ["err", message, kind] }, port);
+		} catch (e2) {}
+		if (typeof console === "object") console.error(e);
+	}
+}
+// eagerly arm the worker-side inbox in worker contexts (kept only when the
+// program uses workers, like everything else the tree shake can drop)
+const __Oak_Worker_Armed = __oak_worker_self();
+function ___worker_self_post(msg, port, transfer) {
+	const self = __Oak_Worker_Armed;
+	if (!self.post) throw new Error("___worker_self_post: not running in a worker context");
+	const xfer = transfer === true ? [] : null;
+	let m;
+	try {
+		m = __oak_wire_enc(msg, 0, xfer);
+	} catch (e) {
+		return __oak_err_obj(e.message);
+	}
+	self.post(m, port, xfer);
+	return true;
+}
+function ___worker_self_listen(cb) {
+	const self = __Oak_Worker_Armed;
+	if (!self.post) throw new Error("___worker_self_listen: not running in a worker context");
+	if (typeof cb !== "function") throw new Error("___worker_self_listen callback must be a function, got " + string(cb));
+	if (self.listener) return __oak_err_obj("worker already has a message listener");
+	self.listener = cb;
+	if (self.attach &amp;&amp; !self.attached) {
+		self.attached = true;
+		self.attach();
+	}
+	const queued = self.queue.splice(0);
+	if (queued.length) __oak_later(() =&gt; queued.forEach((evt) =&gt; __oak_worker_self_call(self, evt)));
+	return null;
+}
+function ___worker_data() {
+	const self = __Oak_Worker_Armed;
+	return self.data == null ? null : __oak_wire_dec(self.data);
+}
+function ___worker_close() {
+	const self = __Oak_Worker_Armed;
+	if (!self.close) return false;
+	self.close();
+	return true;
+}
+function ___worker_yield(cb, micro) {
+	if (typeof cb !== "function") throw new Error("___worker_yield expects a function");
+	const run = () =&gt; __oak_call_async(cb);
+	if (micro) Promise.resolve().then(run);
+	else if (typeof setImmediate === "function") setImmediate(run);
+	else if (typeof MessageChannel === "function") {
+		const ch = new MessageChannel();
+		ch.port1.onmessage = () =&gt; { ch.port1.close(); run(); };
+		ch.port2.postMessage(0);
+	} else if (typeof setTimeout === "function") setTimeout(run, 0);
+	else Promise.resolve().then(run);
+	return null;
+}
+
+// shared memory: a buf over a SharedArrayBuffer is shared, not copied, when
+// sent to another context (needs cross-origin isolation in browsers)
+function ___buf_shared(n) {
+	n = int(n);
+	if (n == null || n &lt; 0) throw new Error("shared buf size must be a non-negative int, got " + string(arguments[0]));
+	if (!__oak_context().sharedMemory) return __oak_err_obj("shared memory is not available in the " + __oak_context().context + " context (browsers need cross-origin isolation: COOP + COEP headers)");
+	const b = new __Oak_Buf(0);
+	b.data = new Uint8Array(new SharedArrayBuffer(n));
+	b.shared = true;
+	return b;
+}
+// ___atomic(op, buf, lane, a, b): Atomics on 32-bit lane `lane` (env: worker.go)
+function ___atomic(op, b, lane, a, c) {
+	if (!(b instanceof __Oak_Buf)) throw new Error("___atomic expects a buf, got " + string(b));
+	const lanes = b.data.byteLength &gt;&gt; 2;
+	if (typeof lane !== "number" || !Number.isInteger(lane) || lane &lt; 0 || lane &gt;= lanes) throw new Error("___atomic lane " + string(lane) + " out of range (" + lanes + " lanes)");
+	if (b.data.byteOffset % 4 !== 0) throw new Error("___atomic needs a 4-byte aligned buf (use worker.sharedBuf)");
+	const view = b.__i32 &amp;&amp; b.__i32.buffer === b.data.buffer ? b.__i32 : (b.__i32 = new Int32Array(b.data.buffer, b.data.byteOffset, lanes));
+	const name = typeof op === "symbol" ? Symbol.keyFor(op) : String(op);
+	switch (name) {
+		case "load": return Atomics.load(view, lane);
+		case "store": return Atomics.store(view, lane, a | 0);
+		case "add": return Atomics.add(view, lane, a | 0);
+		case "sub": return Atomics.sub(view, lane, a | 0);
+		case "and": return Atomics.and(view, lane, a | 0);
+		case "or": return Atomics.or(view, lane, a | 0);
+		case "xor": return Atomics.xor(view, lane, a | 0);
+		case "exchange": return Atomics.exchange(view, lane, a | 0);
+		case "cas": return Atomics.compareExchange(view, lane, a | 0, c | 0);
+	}
+	throw new Error("___atomic: unknown op " + name);
+}
+// named locks: navigator.locks (a page and its workers share them) where
+// available. Elsewhere (Node, insecure contexts) a worker forwards lock
+// requests to its parent, so the top context arbitrates for every thread,
+// like the process-wide lock table of native workers.
+const __Oak_Locks = new Map();
+let __Oak_Lock_NextID = 1;
+const __Oak_Lock_Pending = new Map();
+function __oak_lock_local(n, grant) {
+	const release = () =&gt; {
+		const q = __Oak_Locks.get(n);
+		if (q &amp;&amp; q.length) __oak_later(q.shift());
+		else __Oak_Locks.delete(n);
+	};
+	const give = () =&gt; grant(release);
+	if (__Oak_Locks.has(n)) __Oak_Locks.get(n).push(give);
+	else {
+		__Oak_Locks.set(n, []);
+		__oak_later(give);
+	}
+}
+// grant(release) runs once lock n is held by this context
+function __oak_lock_acquire(n, grant) {
+	const locks = typeof navigator === "object" &amp;&amp; navigator ? navigator.locks : null;
+	if (locks &amp;&amp; typeof locks.request === "function") {
+		locks.request(n, () =&gt; new Promise((resolve) =&gt; grant(resolve)));
+		return;
+	}
+	const self = __Oak_Worker_Armed;
+	if (self.post &amp;&amp; __oak_context().context !== "serviceWorker") {
+		const id = __Oak_Lock_NextID++;
+		__Oak_Lock_Pending.set(id, grant);
+		if (self.attach &amp;&amp; !self.attached) {
+			self.attached = true;
+			self.attach();
+		}
+		self.post({ [__Oak_Wire_Tag]: ["lk", id, n] });
+		return;
+	}
+	__oak_lock_local(n, grant);
+}
+// lock protocol messages between a worker and its parent
+function __oak_lock_message(t, w) {
+	if (t[0] === "lk" &amp;&amp; w) {
+		// a child asks for a lock: acquire it here (or further up) for it
+		__oak_lock_acquire(t[2], (release) =&gt; {
+			if (!w.alive) return release();
+			w.locks.set(t[1], release);
+			w.post({ [__Oak_Wire_Tag]: ["lg", t[1]] });
+		});
+		return true;
+	}
+	if (t[0] === "lr" &amp;&amp; w) {
+		const release = w.locks.get(t[1]);
+		w.locks.delete(t[1]);
+		if (release) release();
+		return true;
+	}
+	if (t[0] === "lg") {
+		const grant = __Oak_Lock_Pending.get(t[1]);
+		__Oak_Lock_Pending.delete(t[1]);
+		if (grant) grant(() =&gt; __Oak_Worker_Armed.post({ [__Oak_Wire_Tag]: ["lr", t[1]] }));
+		return true;
+	}
+	return false;
+}
+function ___worker_lock(name, cb) {
+	if (typeof cb !== "function") throw new Error("___worker_lock callback must be a function, got " + string(cb));
+	const n = typeof name === "symbol" ? Symbol.keyFor(name) : __oak_utf8_decode(__oak_to_string_value(name));
+	__oak_lock_acquire(n, (release) =&gt; {
+		let done = false;
+		const rel = () =&gt; {
+			if (done) return false;
+			done = true;
+			release();
+			return true;
+		};
+		try {
+			__oak_resolve_trampoline(cb, rel);
+		} catch (e) {
+			rel();
+			if (typeof console === "object") console.error(e);
+		}
+	});
+	return null;
+}
+
+// ServiceWorker: register this bundle (main side); handle lifecycle and fetch
+// events declaratively (worker side).
+function ___worker_register_service(opts) {
+	opts = opts || {};
+	if (typeof navigator !== "object" || !navigator || !navigator.serviceWorker) return __oak_err_obj("service workers are not available in the " + __oak_context().context + " context");
+	const file = opts.file == null ? "" : __oak_utf8_decode(__oak_to_string_value(opts.file));
+	const url = __oak_worker_resolve(file);
+	if (!url || url.startsWith("blob:")) return __oak_err_obj("cannot register a service worker: this bundle needs a same-origin URL (pass {file: ...})");
+	const w = { id: __Oak_Worker_NextID++, kind: "service", name: "", file: url, alive: true, listener: null, queue: [], post: null, kill: null };
+	const pending = [];
+	let target = null;
+	w.post = (m) =&gt; (target ? target.postMessage(m) : pending.push(m));
+	const sw = navigator.serviceWorker;
+	sw.addEventListener("message", (e) =&gt; __oak_worker_message(w, e.data));
+	const reg = {};
+	if (opts.scope != null) reg.scope = __oak_utf8_decode(__oak_to_string_value(opts.scope));
+	if (opts.module) reg.type = "module";
+	sw.register(url, reg).then((r) =&gt; {
+		w.kill = () =&gt; r.unregister().then(() =&gt; __oak_worker_exit(w, 0));
+		return sw.ready;
+	}).then((r) =&gt; {
+		target = r.active;
+		pending.splice(0).forEach((m) =&gt; target.postMessage(m));
+		__oak_worker_emit(w, { type: Symbol.for("ready"), scope: __oak_from_host_text(r.scope) });
+	}).catch((e) =&gt; __oak_worker_error(w, e &amp;&amp; e.message ? e.message : e));
+	w.kill = () =&gt; __oak_worker_exit(w, 0);
+	__Oak_Workers.set(w.id, w);
+	return { type: Symbol.for("worker"), id: w.id };
+}
+function __oak_to_response(r) {
+	if (r == null) return null;
+	if (typeof Response === "function" &amp;&amp; r instanceof Response) return r;
+	if (typeof r.then === "function") return r;
+	if (__is_oak_string(r) || typeof r === "string") return new Response(__oak_bytes_of(r), { headers: { "content-type": "text/plain; charset=utf-8" } });
+	const init = { status: r.status == null ? 200 : r.status, headers: {} };
+	if (r.headers) for (const k of Object.keys(r.headers)) init.headers[k] = __oak_utf8_decode(__oak_to_string_value(r.headers[k]));
+	return new Response(r.body == null ? null : __oak_bytes_of(r.body), init);
+}
+function __oak_sw_strategy(e, spec) {
+	const name = __oak_utf8_decode(__oak_to_string_value(spec.cache));
+	const strategy = typeof spec.strategy === "symbol" ? Symbol.keyFor(spec.strategy) : "cacheFirst";
+	const req = e.request;
+	const fromNet = () =&gt; fetch(req).then((res) =&gt; {
+		if (res &amp;&amp; res.ok &amp;&amp; req.method === "GET") {
+			const copy = res.clone();
+			caches.open(name).then((c) =&gt; c.put(req, copy));
+		}
+		return res;
+	});
+	if (strategy === "networkFirst") return fromNet().catch(() =&gt; caches.match(req).then((hit) =&gt; hit || Response.error()));
+	return caches.match(req).then((hit) =&gt; hit || fromNet());
+}
+function ___worker_on(name, cb) {
+	const g = globalThis;
+	if (typeof g.addEventListener !== "function") return __oak_err_obj("events are not available in the " + __oak_context().context + " context");
+	if (typeof cb !== "function") throw new Error("___worker_on callback must be a function, got " + string(cb));
+	const evName = typeof name === "symbol" ? Symbol.keyFor(name) : __oak_utf8_decode(__oak_to_string_value(name));
+	g.addEventListener(evName, (e) =&gt; {
+		const req = e.request;
+		const evt = { type: Symbol.for(evName), event: e };
+		if (req) {
+			evt.url = __oak_from_host_text(req.url);
+			evt.method = __oak_from_host_text(req.method);
+			evt.mode = __oak_from_host_text(req.mode || "");
+			evt.destination = __oak_from_host_text(req.destination || "");
+		}
+		if (evName === "sync" || evName === "periodicsync") evt.tag = __oak_from_host_text(e.tag || "");
+		if (evName === "push") evt.data = e.data ? __oak_from_host_text(e.data.text()) : null;
+		let r;
+		try {
+			r = __oak_resolve_trampoline(cb, evt);
+		} catch (err) {
+			if (typeof console === "object") console.error(err);
+			return;
+		}
+		if (r == null) return;
+		if (evName === "fetch") {
+			if (r.cache != null &amp;&amp; !(typeof Response === "function" &amp;&amp; r instanceof Response)) e.respondWith(__oak_sw_strategy(e, r));
+			else e.respondWith(__oak_to_response(r));
+			return;
+		}
+		if (!e.waitUntil) return;
+		if (typeof r.then === "function") return e.waitUntil(r);
+		const work = [];
+		if (r.precache != null) {
+			const cname = __oak_utf8_decode(__oak_to_string_value(r.precache));
+			const urls = (r.urls || []).map((u) =&gt; __oak_utf8_decode(__oak_to_string_value(u)));
+			work.push(caches.open(cname).then((c) =&gt; c.addAll(urls)));
+		}
+		if (r.keep != null) {
+			const keep = new Set(r.keep.map((u) =&gt; __oak_utf8_decode(__oak_to_string_value(u))));
+			work.push(caches.keys().then((ks) =&gt; Promise.all(ks.filter((k) =&gt; !keep.has(k)).map((k) =&gt; caches.delete(k)))));
+		}
+		if (r.skipWaiting === true &amp;&amp; g.skipWaiting) work.push(g.skipWaiting());
+		if (r.claim === true &amp;&amp; g.clients) work.push(g.clients.claim());
+		if (work.length) e.waitUntil(Promise.all(work));
+	});
+	return null;
+}
+
+// worklets: load this bundle into an audio/paint/animation worklet (main
+// side) and register processors/painters/animators (worklet side)
+function ___worker_add_worklet(kind, target, cb, file) {
+	const k = typeof kind === "symbol" ? Symbol.keyFor(kind) : __oak_to_string_value(kind);
+	const url = __oak_worker_resolve(file == null ? "" : __oak_utf8_decode(__oak_to_string_value(file)));
+	const done = (evt) =&gt; (typeof cb === "function" ? __oak_call_async(cb, evt) : null);
+	let wl = null;
+	try {
+		if (k === "audio") wl = target &amp;&amp; target.audioWorklet;
+		else if (k === "paint") wl = typeof CSS === "function" || typeof CSS === "object" ? CSS.paintWorklet : null;
+		else if (k === "animation") wl = typeof CSS === "function" || typeof CSS === "object" ? CSS.animationWorklet : null;
+	} catch (e) {}
+	if (!wl || typeof wl.addModule !== "function") {
+		done(__oak_err_obj(k + " worklets are not available in the " + __oak_context().context + " context"));
+		return null;
+	}
+	if (!url) {
+		done(__oak_err_obj("cannot load a worklet: this bundle has no URL (pass a file)"));
+		return null;
+	}
+	wl.addModule(url).then(() =&gt; done({ type: Symbol.for("ok"), kind: Symbol.for(k) }), (e) =&gt; done(__oak_err_obj(e &amp;&amp; e.message ? e.message : e)));
+	return null;
+}
+function __oak_host_value(v) {
+	// Oak value -&gt; plain host value for host APIs (descriptors, options)
+	if (v == null) return v;
+	if (__is_oak_string(v)) return __oak_utf8_decode(v.valueOf());
+	if (typeof v === "symbol") return Symbol.keyFor(v) || v.description;
+	if (Array.isArray(v)) return v.map(__oak_host_value);
+	if (typeof v === "object" &amp;&amp; Object.getPrototypeOf(v) === Object.prototype) {
+		const o = {};
+		for (const k of Object.keys(v)) o[k] = __oak_host_value(v[k]);
+		return o;
+	}
+	return v;
+}
+function ___worker_register_worklet(kind, name, def) {
+	const g = globalThis;
+	const k = typeof kind === "symbol" ? Symbol.keyFor(kind) : __oak_to_string_value(kind);
+	const n = __oak_utf8_decode(__oak_to_string_value(name));
+	def = def || {};
+	const call = (fn, ...args) =&gt; __oak_resolve_trampoline(fn, ...args);
+	try {
+		if (k === "audio") {
+			if (typeof g.registerProcessor !== "function") return __oak_err_obj("registerProcessor is not available in the " + __oak_context().context + " context");
+			const params = __oak_host_value(def.parameters || []);
+			g.registerProcessor(n, class extends g.AudioWorkletProcessor {
+				static get parameterDescriptors() { return params; }
+				constructor(options) {
+					super(options);
+					this.state = def.init ? call(def.init, __oak_wire_dec(options &amp;&amp; options.processorOptions ? options.processorOptions : null)) : {};
+					const port = this.port;
+					this.info = { sampleRate: g.sampleRate, time: 0, frame: 0, state: this.state, post: (m) =&gt; port.postMessage(__oak_wire_enc(m)) };
+					if (def.message) port.onmessage = (e) =&gt; call(def.message, __oak_wire_dec(e.data), this.info);
+				}
+				process(inputs, outputs, parameters) {
+					this.info.time = g.currentTime;
+					this.info.frame = g.currentFrame;
+					return call(def.process, inputs, outputs, parameters, this.info) !== false;
+				}
+			});
+		} else if (k === "paint") {
+			if (typeof g.registerPaint !== "function") return __oak_err_obj("registerPaint is not available in the " + __oak_context().context + " context");
+			const props = __oak_host_value(def.inputProperties || []);
+			const argsSpec = __oak_host_value(def.inputArguments || []);
+			const ctxOpts = __oak_host_value(def.contextOptions || { alpha: true });
+			g.registerPaint(n, class {
+				static get inputProperties() { return props; }
+				static get inputArguments() { return argsSpec; }
+				static get contextOptions() { return ctxOpts; }
+				paint(ctx, size, properties, args) {
+					call(def.paint, ctx, { width: size.width, height: size.height }, properties, args);
+				}
+			});
+		} else if (k === "animation") {
+			if (typeof g.registerAnimator !== "function") return __oak_err_obj("registerAnimator is not available in the " + __oak_context().context + " context");
+			g.registerAnimator(n, class {
+				constructor(options, state) { this.st = state || (def.init ? call(def.init, __oak_wire_dec(options || null)) : {}); }
+				animate(currentTime, effect) { call(def.animate, currentTime, effect, this.st); }
+				state() { return this.st; }
+			});
+		} else {
+			return __oak_err_obj("unknown worklet kind " + k);
+		}
+	} catch (e) {
+		return __oak_err_obj(e &amp;&amp; e.message ? e.message : e);
+	}
+	return null;
 }
 
 // builtin aliases for the __std_builtin_&lt;name&gt; := &lt;name&gt; capture idiom
