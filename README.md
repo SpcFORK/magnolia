@@ -232,6 +232,8 @@ n // 30
 
 **Arithmetic:** `+`, `-`, `*`, `/`, `%`, `**` (exponentiation)
 
+> `%` binds tighter than `*` and `/` (inherited from Oak): `i * i % 7` is `i * (i % 7)`. `&` and `|` short-circuit when the left side is a boolean. Full table: [docs/spec.md](docs/spec.md#operator-precedence).
+
 **Bitwise:** `&` (AND), `|` (OR), `^` (XOR), `~` (NOT), `<<` (left shift), `>>` (right shift)
 
 **Push** (`<<` in list/string context) — mutates and returns:

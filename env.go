@@ -150,6 +150,7 @@ func (c *Context) LoadBuiltins() {
 	c.LoadFunc("___s_slice", c.oakSNativeSlice)
 	c.LoadFunc("___s_replace", c.oakSNativeReplace)
 	c.LoadFunc("___s_join", c.oakSNativeJoin)
+	c.LoadFunc("___sort_by", c.oakSortBy)
 	c.LoadFunc("___s_idents", c.oakSNativeIdents)
 	// worker contexts (worker.go)
 	c.loadWorkerBuiltins()
@@ -901,7 +902,7 @@ func makeIntListUpTo(max int) Value {
 }
 
 func (c *Context) oakKeys(args []Value) (Value, *runtimeError) {
-	if err := c.requireArgLen("print", args, 1); err != nil {
+	if err := c.requireArgLen("keys", args, 1); err != nil {
 		return nil, err
 	}
 
@@ -2389,6 +2390,76 @@ func (c *Context) oakSNativeReplace(args []Value) (Value, *runtimeError) {
 		return MakeString(s), nil
 	}
 	return MakeString(strings.ReplaceAll(s, old, nw)), nil
+}
+
+// oakSortBy is the native fast path behind lib/sort.oak sort!:
+// ___sort_by(xs, keys) stably reorders xs (and keys) in place by keys when
+// every key is an int, every key a finite float, or every key a string, and
+// returns xs. Any other key mix returns ? so the Oak quicksort handles it
+// with the language's own < semantics.
+func (c *Context) oakSortBy(args []Value) (Value, *runtimeError) {
+	if len(args) < 2 {
+		return null, nil
+	}
+	xs, ok1 := args[0].(*ListValue)
+	keys, ok2 := args[1].(*ListValue)
+	if !ok1 || !ok2 || len(*xs) != len(*keys) {
+		return null, nil
+	}
+	n := len(*keys)
+	if n < 2 {
+		return xs, nil
+	}
+	perm := make([]int, n)
+	for i := range perm {
+		perm[i] = i
+	}
+	ks := *keys
+	switch ks[0].(type) {
+	case IntValue:
+		v := make([]int64, n)
+		for i, k := range ks {
+			iv, ok := k.(IntValue)
+			if !ok {
+				return null, nil
+			}
+			v[i] = int64(iv)
+		}
+		sort.SliceStable(perm, func(a, b int) bool { return v[perm[a]] < v[perm[b]] })
+	case FloatValue:
+		v := make([]float64, n)
+		for i, k := range ks {
+			fv, ok := k.(FloatValue)
+			if !ok || math.IsNaN(float64(fv)) {
+				return null, nil
+			}
+			v[i] = float64(fv)
+		}
+		sort.SliceStable(perm, func(a, b int) bool { return v[perm[a]] < v[perm[b]] })
+	case *StringValue:
+		v := make([]string, n)
+		for i, k := range ks {
+			sv, ok := k.(*StringValue)
+			if !ok {
+				return null, nil
+			}
+			v[i] = sv.stringContent()
+		}
+		sort.SliceStable(perm, func(a, b int) bool { return v[perm[a]] < v[perm[b]] })
+	default:
+		return null, nil
+	}
+	sortedXs := make([]Value, n)
+	sortedKs := make([]Value, n)
+	for i, j := range perm {
+		sortedXs[i] = (*xs)[j]
+		sortedKs[i] = ks[j]
+	}
+	copy(*xs, sortedXs)
+	if keys != xs {
+		copy(*keys, sortedKs)
+	}
+	return xs, nil
 }
 
 func (c *Context) oakSNativeJoin(args []Value) (Value, *runtimeError) {

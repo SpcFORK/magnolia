@@ -9,13 +9,30 @@ append := std.append
 merge := std.merge
 keys := std.keys
 
+// readsOutside? reports whether `n` reads identifier `x` outside any nested
+// fn literal or class body (those run later, after `x` is bound locally)
+fn readsOutside?(n, x) if type(n) {
+	:list -> n |> std.some(fn(c) readsOutside?(c, x))
+	:object -> if n.type {
+		:identifier -> n.val = x
+		:function, :class -> false
+		_ -> n |> keys() |> std.some(fn(k) if k {
+			'tok', 'decls' -> false
+			_ -> readsOutside?(n.(k), x)
+		})
+	}
+	_ -> false
+}
+
 fn analyzeNode(node, web?) {
 	fn analyzeSubexpr(node, ctx, tail?) if node.type {
 		:block -> {
 			blCtx := clone(ctx)
 
 			blCtx.decls := {}
+			blCtx.parentArgs := ctx.args
 			blCtx.args := {}
+			blCtx.renames := clone(ctx.renames)
 			// only the LAST expr of a block in tail position is itself in tail
 			// position. Marking every block's last expr as tail trampolined
 			// non-tail self-calls (`if n > 0 -> g(n - 1)` mid-body): the
@@ -34,7 +51,14 @@ fn analyzeNode(node, web?) {
 
 			fnCtx.decls := {}
 			fnCtx.args := {}
-			node.args |> with each() fn(arg) fnCtx.args.(arg) := true
+			fnCtx.parentArgs := {}
+			fnCtx.fnDepth := ctx.fnDepth + 1
+			fnCtx.renames := clone(ctx.renames)
+			node.args |> with each() fn(arg) {
+				fnCtx.args.(arg) := true
+				fnCtx.renames.(arg) := _
+			}
+			if node.restArg != ? & node.restArg != '' -> fnCtx.renames.(node.restArg) := _
 			node.body := analyzeSubexpr(node.body, fnCtx, true)
 
 			node.decls := fnCtx.decls |> keys() |> with filter() fn(decl) fnCtx.args.(decl) = ?
@@ -138,30 +162,50 @@ fn analyzeNode(node, web?) {
 			}
 		}
 		:unary -> node.right := analyzeSubexpr(node.right, ctx, false)
-		:binary, :propertyAccess -> {
+		:binary -> {
 			node.left := analyzeSubexpr(node.left, ctx, false)
 			node.right := analyzeSubexpr(node.right, ctx, false)
 			node
 		}
-		:assignment -> {
+		// `o.name`: the member name is a key, never a variable reference
+		:propertyAccess -> {
 			node.left := analyzeSubexpr(node.left, ctx, false)
-			node.right := analyzeSubexpr(node.right, ctx, false)
-
-			if node.local? -> if node.left.type {
-				:identifier -> ctx.decls.(node.left.val) := true
-				:list -> node.left.elems |> with each() fn(el) if el.type {
-					:identifier -> ctx.decls.(el.val) := true
-				}
-				:object -> node.left.entries |> with each() fn(entry) if entry.val.type {
-					:identifier -> ctx.decls.(entry.val.val) := true
-				}
-			}
-
+			if node.right.type != :identifier -> node.right := analyzeSubexpr(node.right, ctx, false)
 			node
+		}
+		// a renamed local: later reads/writes use its fresh name
+		:identifier -> if ctx.renames.(node.val) {
+			? -> node
+			_ -> merge({}, node, { val: ctx.renames.(node.val) })
+		}
+		// `x := f(x)` as the FIRST declaration of x in a fn-local scope reads
+		// the OUTER x on the engine (the local does not exist until bound),
+		// but JS hoists every scope decl, so the RHS would read undefined.
+		// Rename this local (and its later uses in scope) to a fresh name so
+		// the RHS keeps reading the outer binding. Module scope is exempt:
+		// its decls are the module's exports.
+		:assignment -> if node.local? & node.left.type = :identifier & ctx.fnDepth > 0 {
+			true -> {
+				x := node.left.val
+				node.right := analyzeSubexpr(node.right, ctx, false)
+				fresh? := ctx.decls.(x) = ? & ctx.renames.(x) = ? & ctx.args.(x) = ? & ctx.parentArgs.(x) = ? & readsOutside?(node.right, x)
+				if fresh? -> {
+					ctx.counter.n := ctx.counter.n + 1
+					ctx.renames.(x) := x + '__oak_sh' + string(ctx.counter.n)
+				}
+				node.left := analyzeSubexpr(node.left, ctx, false)
+				ctx.decls.(node.left.val) := true
+				node
+			}
+			_ -> analyzeAssignment(node, ctx)
 		}
 		:list -> node.elems := node.elems |> with map() fn(el) analyzeSubexpr(el, ctx, false)
+		// `{name: v}`: an identifier key is a key, never a variable reference
 		:object -> node.entries := node.entries |> with map() fn(entry) {
-			key: analyzeSubexpr(entry.key, ctx, false)
+			key: if entry.key.type {
+				:identifier -> entry.key
+				_ -> analyzeSubexpr(entry.key, ctx, false)
+			}
 			val: analyzeSubexpr(entry.val, ctx, false)
 		}
 		:class -> {
@@ -169,7 +213,13 @@ fn analyzeNode(node, web?) {
 			clsCtx := clone(ctx)
 			clsCtx.decls := {}
 			clsCtx.args := {}
-			node.args |> with each() fn(arg) clsCtx.args.(arg) := true
+			clsCtx.parentArgs := {}
+			clsCtx.fnDepth := ctx.fnDepth + 1
+			clsCtx.renames := clone(ctx.renames)
+			node.args |> with each() fn(arg) {
+				clsCtx.args.(arg) := true
+				clsCtx.renames.(arg) := _
+			}
 			node.body := analyzeSubexpr(node.body, clsCtx, true)
 			node.decls := clsCtx.decls |> keys() |> with filter() fn(decl) clsCtx.args.(decl) = ?
 
@@ -187,7 +237,27 @@ fn analyzeNode(node, web?) {
 		}
 		_ -> node
 	}
+	fn analyzeAssignment(node, ctx) {
+		node.left := analyzeSubexpr(node.left, ctx, false)
+		node.right := analyzeSubexpr(node.right, ctx, false)
+
+		if node.local? -> if node.left.type {
+			:identifier -> ctx.decls.(node.left.val) := true
+			:list -> node.left.elems |> with each() fn(el) if el.type {
+				:identifier -> ctx.decls.(el.val) := true
+			}
+			:object -> node.left.entries |> with each() fn(entry) if entry.val.type {
+				:identifier -> ctx.decls.(entry.val.val) := true
+			}
+		}
+
+		node
+	}
 	analyzeSubexpr(node, {
+		fnDepth: 0
+		renames: {}
+		parentArgs: {}
+		counter: { n: 0 }
 		decls: {
 			import: true, int: true, float: true, atom: true, string: true
 			codepoint: true, char: true, type: true, len: true, keys: true

@@ -9,14 +9,14 @@
 // silently drops deep Oak recursion (plan §19.23 walk-stall notes).
 //
 // Eligibility for a named fn F declared inside fn G's body:
-//   1. F's body contains no nested fn/class nodes (any depth).
-//   2. F's body references no identifier bound in G (params or locals) —
-//      such refs are closure captures that would break after re-parenting.
-//   3. F's name is fresh: not a module-scope name, not bound or written in
-//      an enclosing scope, not a host builtin, unique among hoisted fns.
-//   4. Every F-body reference that is not own/enclosing/module/builtin
-//      resolves to another nested fn that is itself hoisted (fixpoint), so
-//      sibling calls keep resolving after the move.
+//  1. F's body contains no nested fn/class nodes (any depth).
+//  2. F's body references no identifier bound in G (params or locals) —
+//     such refs are closure captures that would break after re-parenting.
+//  3. F's name is fresh: not a module-scope name, not bound or written in
+//     an enclosing scope, not a host builtin, unique among hoisted fns.
+//  4. Every F-body reference that is not own/enclosing/module/builtin
+//     resolves to another nested fn that is itself hoisted (fixpoint), so
+//     sibling calls keep resolving after the move.
 //
 // Self-recursion (F calling F) is preserved: refs to F's own name resolve
 // to the module registration after the hoist. Module-global references
@@ -161,6 +161,9 @@ func c10HoistModule(prog ObjectValue) int {
 		}
 		if c10FreeHit(h.body, h.own, h.enc, h.name) {
 			continue // captures an enclosing-fn binding
+		}
+		if c10LocalShadowsEnc(h) {
+			continue // `x := x + 1` reads the enclosing x before binding its own
 		}
 		if h.name == "_" || writes[h.name] {
 			continue // name reassigned somewhere: cannot re-parent safely
@@ -420,6 +423,27 @@ func c10HasInnerFn(v Value) bool {
 	}
 	for _, ch := range c10Children(o) {
 		if c10HasInnerFn(ch) {
+			return true
+		}
+	}
+	return false
+}
+
+// c10LocalShadowsEnc reports whether a := local of the candidate (not a
+// param) re-binds a name of an enclosing fn. Oak resolves such a name to
+// the ENCLOSING binding until the local := runs (`x := x + 10`), so the
+// body depends on the enclosing scope even though every reference looks
+// local. Conservative: any such shadow keeps the fn a closure.
+func c10LocalShadowsEnc(h c10Cand) bool {
+	params := map[string]bool{}
+	if al, ok := h.fnode["args"].(*ListValue); ok {
+		for _, a := range *al {
+			params[c10Str(a)] = true
+		}
+	}
+	params[c10Str(h.fnode["restArg"])] = true
+	for n := range h.own {
+		if h.enc[n] && !params[n] {
 			return true
 		}
 	}

@@ -55,21 +55,23 @@ GoReserved := [
 	'append', 'cap', 'close', 'complex', 'copy', 'delete', 'imag'
 	'len', 'make', 'new', 'panic', 'print', 'println', 'real', 'recover'
 	'error', 'string', 'bool', 'int', 'float64', 'byte', 'rune'
-	'any', 'comparable', 'rand'
+	'any', 'comparable', 'rand', 'min', 'max', 'clear'
+	// package-level names Go reserves for itself
+	'init', 'main'
 	// package names imported by the runtime preamble
 	'bufio', 'crand', 'fmt', 'io', 'math', 'sort', 'http', 'os', 'osexec'
 	'fpath', 'reflect', 'strconv', 'strings', 'time', 'runtime', 'sync'
 	'satomic', 'unsafe'
 ]
 
+GoReservedSet := GoReserved |> reduce({}, fn(acc, kw) acc.(kw) := true)
+
 fn goIdent(name) {
 	clean := name |> clone()
 	clean <- clean |> replace('?', '_qm') |> replace('!', '_bang')
 	// import is special-cased to __oak_module_import before GoReserved check
 	if clean = 'import' -> clean <- '__oak_module_import'
-	GoReserved |> each(fn(kw) if clean = kw {
-		true -> clean <- '__oak_go_' + clean
-	})
+	if GoReservedSet.(clean) = true -> clean <- '__oak_go_' + clean
 	clean
 }
 
@@ -298,9 +300,33 @@ func __oak_push(listVal OakValue, val OakValue) OakValue {
 		return listVal
 	}
 	if s, ok := listVal.(string); ok {
-		return s + __as_oak_string(val)
+		return __oak_str_append(s, __as_oak_string(val))
 	}
 	return listVal
+}
+
+// __oak_str_append is the amortized builder behind string <<: the most
+// recent result keeps spare capacity, so appending to exactly that string
+// (same data pointer AND length) extends it in place instead of copying the
+// whole buffer every time (s + t made a 300k-append loop O(n^2)). Bytes are
+// only ever written past the length of the last result, which no live string
+// covers, so Go string immutability holds for every existing value.
+var __oak_sb_mu sync.Mutex
+var __oak_sb_buf []byte
+
+func __oak_str_append(s, t string) string {
+	__oak_sb_mu.Lock()
+	defer __oak_sb_mu.Unlock()
+	n := len(s)
+	if n > 0 && len(__oak_sb_buf) == n && cap(__oak_sb_buf)-n >= len(t) && unsafe.StringData(s) == unsafe.SliceData(__oak_sb_buf) {
+		__oak_sb_buf = append(__oak_sb_buf, t...)
+		return unsafe.String(unsafe.SliceData(__oak_sb_buf), len(__oak_sb_buf))
+	}
+	nb := make([]byte, n, (n+len(t))*2+16)
+	copy(nb, s)
+	nb = append(nb, t...)
+	__oak_sb_buf = nb
+	return unsafe.String(unsafe.SliceData(nb), len(nb))
 }
 
 func __oak_acc(obj OakValue, key OakValue) OakValue {
@@ -1947,6 +1973,53 @@ var ___s_split OakValue = OakFn(func(args ...OakValue) OakValue {
 		out[i] = p
 	}
 	return __mgLW(out)
+})
+
+// ___sort_by: native fast path for lib/sort.oak sort! (engine oakSortBy)
+var ___sort_by OakValue = OakFn(func(args ...OakValue) OakValue {
+	xl, ok1 := __oak_arg(args, 0).(OakList)
+	kl, ok2 := __oak_arg(args, 1).(OakList)
+	if !ok1 || !ok2 || len(xl.S()) != len(kl.S()) {
+		return nil
+	}
+	xs, ks := xl.S(), kl.S()
+	n := len(ks)
+	if n < 2 {
+		return xl
+	}
+	for _, k := range ks {
+		switch k.(type) {
+		case int:
+			if _, same := ks[0].(int); !same {
+				return nil
+			}
+		case float64:
+			if _, same := ks[0].(float64); !same || k.(float64) != k.(float64) {
+				return nil
+			}
+		case string:
+			if _, same := ks[0].(string); !same {
+				return nil
+			}
+		default:
+			return nil
+		}
+	}
+	perm := make([]int, n)
+	for i := range perm {
+		perm[i] = i
+	}
+	sort.SliceStable(perm, func(a, b int) bool { return __oak_lt(ks[perm[a]], ks[perm[b]]) })
+	sx := make([]OakValue, n)
+	sk := make([]OakValue, n)
+	for i, j := range perm {
+		sx[i], sk[i] = xs[j], ks[j]
+	}
+	copy(xs, sx)
+	if kl != xl {
+		copy(ks, sk)
+	}
+	return xl
 })
 
 var ___s_join OakValue = OakFn(func(args ...OakValue) OakValue {
@@ -5190,6 +5263,14 @@ fn renderGoBundle(bundleNode) {
 	// renderHoistedBlockExprs renders a list of block expressions with
 	// variable hoisting: emits var declarations at top, then renders exprs
 	// with local? cleared (so := becomes =).
+	// goScopes: names bound by the enclosing hoisted blocks / fn params.
+	// Oak resolves a name to the OUTER binding until the inner `:=` runs
+	// (`f := wrap(f)` in a nested block reads the outer f), but a hoisted Go
+	// `var f OakValue` would shadow it with nil from the top of the block.
+	// A shadowing local therefore starts out as the outer value; Go scopes a
+	// var only after its spec, so `var f OakValue = f` reads the outer f.
+	goScopes := [{}]
+	fn goInScope?(name) len(goScopes |> filter(fn(sc) sc.(name) = true)) > 0
 	fn renderHoistedBlockExprs(exprs, skip) {
 		result := if len(exprs) = 0 {
 			true -> 'return OakValue(nil)'
@@ -5197,8 +5278,15 @@ fn renderGoBundle(bundleNode) {
 		}
 		locals := collectBlockLocals(exprs, skip)
 		locals |> each(fn(name) {
-			result <- result + goLocalDecl(name)
+			result <- result + if goInScope?(name) {
+				true -> 'var ' + goIdent(name) + ' OakValue = ' + goIdent(name) + '; _ = ' + goIdent(name) + '; '
+				_ -> goLocalDecl(name)
+			}
 		})
+		frame := {}
+		skip |> each(fn(nm) frame.(nm) := true)
+		locals |> each(fn(nm) frame.(nm) := true)
+		goScopes << frame
 		lastIdx := len(exprs) - 1
 		exprs |> each(fn(expr, i) {
 			wasLocal := expr.local?
@@ -5209,6 +5297,7 @@ fn renderGoBundle(bundleNode) {
 			}
 			if wasLocal != ? -> expr.local? <- wasLocal
 		})
+		goScopes <- goScopes |> slice(0, len(goScopes) - 1)
 		result
 	}
 
@@ -5405,7 +5494,7 @@ fn renderGoBundle(bundleNode) {
 		}
 		_ -> ?
 	}
-	fn g15RangeHead(rn) if rn.function.type = :propertyAccess & rn.function.left.type = :identifier & g15IsStd(rn.function.left.val, 0) & rn.function.right.type = :identifier & rn.function.right.val = 'range' & len(rn.args) = 3 & rn.args.(0).type = :int & rn.args.(1).type = :int & rn.args.(2).type = :int & rn.args.(2).val > 0 {
+	fn g15RangeHead(rn) if rn.type = :fnCall & rn.function.type = :propertyAccess & rn.function.left.type = :identifier & g15IsStd(rn.function.left.val, 0) & rn.function.right.type = :identifier & rn.function.right.val = 'range' & len(rn.args) = 3 & rn.args.(0).type = :int & rn.args.(1).type = :int & rn.args.(2).type = :int & rn.args.(2).val > 0 {
 		true -> 'for g15i := ' + string(rn.args.(0).val) + '; g15i < ' + string(rn.args.(1).val) + '; g15i += ' + string(rn.args.(2).val) + ' {\n\tg15x := int64(g15i)\n'
 		_ -> ?
 	}

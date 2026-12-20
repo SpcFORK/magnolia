@@ -100,7 +100,8 @@ static mg_obj_t* mg_obj_new(void) {
     return o;
 }
 /* O(1) object keys: FNV-1a hash + open addressing (slot = entry idx + 1).
-   Keys are never deleted (null-assign updates in place), so no tombstones. */
+   o.k := _ deletes by swap-remove + backward-shift (see mg_obj_set), so
+   the linear-probe table never needs tombstones. */
 static uint64_t mg_key_hash(const char* s) {
     uint64_t h = 1469598103934665603ULL;
     while (*s) { h ^= (unsigned char)*s++; h *= 1099511628211ULL; }
@@ -154,12 +155,32 @@ static void mg_obj_set(mg_obj_t* o, const char* k, mg_val_t v) {
     }
     int64_t i = mg_obj_idx(o, k);
     if (v.tag == MG_EMPTY) {
-        /* delete: shift the tail down (keeps insertion order, so inline
-           caches revalidate by key compare) and rebuild any hash index */
+        /* delete in O(1): swap the last entry into slot i. Object order is
+           not semantic (printing sorts keys; inline caches revalidate by
+           key compare). The hash index drops the slot of i with backward-shift
+           deletion and retargets the slot of the moved entry - no rehash, so a
+           delete-heavy loop stays linear instead of O(n) per delete. */
         if (i < 0) return;
-        for (int64_t q = i + 1; q < o->len; q++) { o->keys[q - 1] = o->keys[q]; o->vals[q - 1] = o->vals[q]; }
+        int64_t last = o->len - 1;
+        if (o->hidx) {
+            int64_t m = o->hmask;
+            int64_t j = (int64_t)(mg_key_hash(o->keys[i]) & (uint64_t)m);
+            while (o->hidx[j] != (uint64_t)(i + 1)) j = (j + 1) & m;
+            o->hidx[j] = 0;
+            for (int64_t k = (j + 1) & m; o->hidx[k]; k = (k + 1) & m) {
+                int64_t home = (int64_t)(mg_key_hash(o->keys[o->hidx[k] - 1]) & (uint64_t)m);
+                int move = (j <= k) ? (home <= j || home > k) : (home <= j && home > k);
+                if (move) { o->hidx[j] = o->hidx[k]; o->hidx[k] = 0; j = k; }
+            }
+            if (i != last) {
+                int64_t t = (int64_t)(mg_key_hash(o->keys[last]) & (uint64_t)m);
+                while (o->hidx[t] != (uint64_t)(last + 1)) t = (t + 1) & m;
+                o->hidx[t] = (uint64_t)(i + 1);
+            }
+        }
+        o->keys[i] = o->keys[last]; o->vals[i] = o->vals[last];
         o->len--;
-        if (o->hidx) { if (o->len <= 8) { free(o->hidx); o->hidx = 0; o->hmask = 0; } else mg_obj_rehash(o); }
+        if (o->hidx && o->len <= 8) { free(o->hidx); o->hidx = 0; o->hmask = 0; }
         return;
     }
     if (i >= 0) { o->vals[i] = v; return; }
@@ -915,13 +936,31 @@ static mg_val_t mg_boxed_map(mg_val_t xs, mg_val_t f) {
     }
     return mg_mklist(out);
 }
+/* std _asPredicate parity: an atom, string or int predicate reads that
+   property of the element instead of being called */
+static mg_val_t mg_pred_apply(mg_val_t f, mg_val_t x, mg_val_t i) {
+    if (f.tag == MG_CLOSURE) { mg_val_t a[2] = { x, i }; return mg_call(f, a, 2); }
+    if (f.tag == MG_ATOM) return mg_at(x, mg_string_of(f));
+    if (f.tag == MG_STR || f.tag == MG_INT) return mg_at(x, f);
+    { mg_val_t a[2] = { x, i }; return mg_callguard(f, a, 2); }
+}
 static mg_val_t mg_boxed_filter(mg_val_t xs, mg_val_t f) {
     if (xs.tag == MG_STR) return mg_fuse_restr(1, mg_boxed_filter(mg_str_chars(xs), f));
+    /* objects filter by entry: predicate gets (value, key), result is a new
+       object holding only the entries whose predicate returned true */
+    if (xs.tag == MG_OBJ) {
+        mg_obj_t* src = xs.u.o; mg_obj_t* o = mg_obj_new();
+        for (int64_t i = 0; i < src->len; i++) {
+            const char* k = src->keys[i];
+            mg_val_t r = mg_pred_apply(f, src->vals[i], mg_mkstr(strdup(k), (int64_t)strlen(k)));
+            if (r.tag == MG_BOOL && r.u.b) mg_obj_set(o, k, src->vals[i]);
+        }
+        return mg_mkobj(o);
+    }
     if (xs.tag != MG_LIST) return mg_mklist(mg_list_new(1));
     mg_list_t* out = mg_list_new(8);
     for (int64_t i = 0; i < xs.u.l->len; i++) {
-        mg_val_t a[2] = { xs.u.l->data[i], mg_mkint(i) };
-        mg_val_t keep = mg_call(f, a, 2);
+        mg_val_t keep = mg_pred_apply(f, xs.u.l->data[i], mg_mkint(i));
         if (mg_truthy(keep)) mg_list_push(out, xs.u.l->data[i]);
     }
     return mg_mklist(out);
@@ -950,9 +989,35 @@ static mg_val_t mg_list_from(int64_t n, mg_val_t* a) {
     for (int64_t i = 0; i < n; i++) mg_list_push(l, a[i]);
     return mg_mklist(l);
 }
+/* amortized string builder for <<: the most recent << result keeps spare
+   capacity, so `buf << x` on exactly that value (same buffer AND length)
+   appends in place instead of copying the whole string every time (that
+   was O(n^2) time and memory). Older aliases keep their own length and so
+   still read the same bytes; the runtime never relies on NUL past n. */
+static char* mg_sb_last_p = 0;
+static int64_t mg_sb_last_n = -1;
+static int64_t mg_sb_last_cap = 0;
+static mg_val_t mg_str_append(mg_val_t a, mg_val_t b) {
+    int64_t need = a.u.s.n + b.u.s.n;
+    if (a.u.s.p == mg_sb_last_p && a.u.s.n == mg_sb_last_n && need + 1 <= mg_sb_last_cap) {
+        memcpy(a.u.s.p + a.u.s.n, b.u.s.p, (size_t)b.u.s.n);
+        a.u.s.p[need] = 0;
+        mg_sb_last_n = need;
+        a.u.s.n = need;
+        return a;
+    }
+    int64_t cap = need + 1 < 64 ? 64 : (need + 1) * 2;
+    char* p = (char*)malloc((size_t)cap);
+    memcpy(p, a.u.s.p, (size_t)a.u.s.n);
+    memcpy(p + a.u.s.n, b.u.s.p, (size_t)b.u.s.n);
+    p[need] = 0;
+    mg_sb_last_p = p; mg_sb_last_n = need; mg_sb_last_cap = cap;
+    return mg_mkstr(p, need);
+}
 static mg_val_t mg_push(mg_val_t l, mg_val_t v) {
     if (l.tag == MG_LIST) { mg_list_push(l.u.l, v); return l; }
-    if (l.tag == MG_STR) return mg_add(l, v); /* Oak << on strings = concat */
+    /* Oak << on strings = concat */
+    if (l.tag == MG_STR) return v.tag == MG_STR ? mg_str_append(l, v) : mg_add(l, v);
     return l;
 }
 static mg_val_t mg_append(mg_val_t l, mg_val_t v) {
@@ -1437,6 +1502,34 @@ MG_BI(pointer) {
 
 /* cs classes (lowered by cDesugarClasses in the compiler) */
 MG_BI(__mg_class_new) { (void)e; mg_obj_t* o = mg_obj_new(); mg_obj_set(o, "__mg_call", MG_A(0)); return mg_mkobj(o); }
+/* class identity for csof: a class is its ctor closure (bare form) or a
+   {__mg_call} object; the ctor closure is registered with its name */
+typedef struct { void* k; char* name; } mg_cls_ent_t;
+static mg_cls_ent_t* mg_cls_tab = 0; static int mg_cls_n = 0, mg_cls_cap = 0;
+static void* mg_class_key(mg_val_t v) {
+    if (v.tag == MG_OBJ) { int64_t ci = mg_obj_idx(v.u.o, "__mg_call"); if (ci < 0) return 0; v = v.u.o->vals[ci]; }
+    return v.tag == MG_CLOSURE ? (void*)v.u.c : 0;
+}
+static const char* mg_class_name(mg_val_t v) {
+    void* k = mg_class_key(v); if (!k) return 0;
+    for (int i = mg_cls_n - 1; i >= 0; i--) if (mg_cls_tab[i].k == k) return mg_cls_tab[i].name;
+    return 0;
+}
+MG_BI(__mg_class_tag) { (void)e; mg_val_t c = MG_A(0); void* k = mg_class_key(c);
+    if (k && !mg_class_name(c)) {
+        if (mg_cls_n == mg_cls_cap) { mg_cls_cap = mg_cls_cap ? mg_cls_cap * 2 : 16; mg_cls_tab = (mg_cls_ent_t*)realloc(mg_cls_tab, sizeof(mg_cls_ent_t) * mg_cls_cap); }
+        mg_cls_tab[mg_cls_n].k = k; mg_cls_tab[mg_cls_n].name = strdup(mg_cstr(MG_A(1))); mg_cls_n++;
+    }
+    return c; }
+MG_BI(csof) { (void)e;
+    if (n < 1) return mg_mkbool(0);
+    const char* ln = mg_class_name(a[0]);
+    if (n == 1) return mg_mkbool(ln != 0);
+    const char* rn = mg_class_name(a[1]);
+    if (ln && rn) return mg_mkbool(mg_class_key(a[0]) == mg_class_key(a[1]));
+    if (ln && a[1].tag == MG_ATOM) return mg_mkbool(strcmp(ln, mg_atom_names[a[1].u.a]) == 0);
+    if (rn && a[0].tag == MG_ATOM) return mg_mkbool(strcmp(rn, mg_atom_names[a[0].u.a]) == 0);
+    return mg_mkbool(0); }
 static void mg_class_merge(mg_obj_t* dst, mg_val_t src) {
     if (src.tag != MG_OBJ) return;
     for (int64_t i = 0; i < src.u.o->len; i++) mg_obj_set(dst, src.u.o->keys[i], src.u.o->vals[i]);
@@ -1463,6 +1556,54 @@ MG_BI(__mg_class_build) {
     return mg_mkobj(inst);
 }
 
+/* ___sort_by(xs, keys): env.go oakSortBy parity. Stable in-place reorder
+   of xs (and keys) by keys when every key is an int, every key a non-NaN
+   float, or every key a string; any other mix returns null so lib/sort.oak
+   falls back to its own quicksort. Bottom-up merge sort on a permutation. */
+static int mg_sortby_kind;
+static mg_val_t* mg_sortby_ks;
+static int mg_sortby_le(int64_t x, int64_t y) {
+    mg_val_t a = mg_sortby_ks[x], b = mg_sortby_ks[y];
+    if (mg_sortby_kind == MG_INT) return !(b.u.i < a.u.i);
+    if (mg_sortby_kind == MG_FLOAT) return !(b.u.d < a.u.d);
+    return mg_str_cmp(b, a) >= 0;
+}
+MG_BI(___sort_by) { (void)e;
+    if (n < 2 || a[0].tag != MG_LIST || a[1].tag != MG_LIST) return mg_mknull();
+    mg_list_t* xl = a[0].u.l; mg_list_t* kl = a[1].u.l;
+    int64_t len = kl->len;
+    if (xl->len != len) return mg_mknull();
+    if (len < 2) return a[0];
+    int kind = kl->data[0].tag;
+    if (kind != MG_INT && kind != MG_FLOAT && kind != MG_STR) return mg_mknull();
+    for (int64_t i = 0; i < len; i++) {
+        mg_val_t k = kl->data[i];
+        if (k.tag != kind) return mg_mknull();
+        if (kind == MG_FLOAT && k.u.d != k.u.d) return mg_mknull();
+    }
+    int64_t* p = (int64_t*)malloc(sizeof(int64_t) * (size_t)len);
+    int64_t* q = (int64_t*)malloc(sizeof(int64_t) * (size_t)len);
+    for (int64_t i = 0; i < len; i++) p[i] = i;
+    mg_sortby_kind = kind; mg_sortby_ks = kl->data;
+    for (int64_t w = 1; w < len; w *= 2) {
+        for (int64_t lo = 0; lo < len; lo += 2 * w) {
+            int64_t mid = lo + w < len ? lo + w : len;
+            int64_t hi = lo + 2 * w < len ? lo + 2 * w : len;
+            int64_t i = lo, j = mid, o = lo;
+            while (i < mid && j < hi) q[o++] = mg_sortby_le(p[i], p[j]) ? p[i++] : p[j++];
+            while (i < mid) q[o++] = p[i++];
+            while (j < hi) q[o++] = p[j++];
+        }
+        int64_t* t = p; p = q; q = t;
+    }
+    mg_val_t* sx = (mg_val_t*)malloc(sizeof(mg_val_t) * (size_t)len);
+    mg_val_t* sk = (mg_val_t*)malloc(sizeof(mg_val_t) * (size_t)len);
+    for (int64_t i = 0; i < len; i++) { sx[i] = xl->data[p[i]]; sk[i] = kl->data[p[i]]; }
+    for (int64_t i = 0; i < len; i++) xl->data[i] = sx[i];
+    if (kl != xl) { for (int64_t i = 0; i < len; i++) kl->data[i] = sk[i]; }
+    free(p); free(q); free(sx); free(sk);
+    return a[0];
+}
 static void mg_builtins_register(mg_obj_t* o) {
 #define MG_REG(nm) { static mg_closure_t c_##nm = { mg_bi_##nm, 0 }; mg_obj_set(o, #nm, mg_mkclo(&c_##nm)); }
     MG_REG(atom) MG_REG(name) MG_REG(codepoint) MG_REG(char) MG_REG(bits)
@@ -1472,8 +1613,8 @@ static void mg_builtins_register(mg_obj_t* o) {
     MG_REG(open) MG_REG(close) MG_REG(read) MG_REG(write) MG_REG(exec)
     MG_REG(chan_try_recv) MG_REG(chan_try_send) MG_REG(int) MG_REG(float)
     MG_REG(print) MG_REG(string) MG_REG(type)
-    MG_REG(__mg_class_new) MG_REG(__mg_class_build) MG_REG(___runtime_sys_info)
-    MG_REG(sysproc) MG_REG(syscall) MG_REG(pointer)
+    MG_REG(__mg_class_new) MG_REG(__mg_class_tag) MG_REG(csof) MG_REG(__mg_class_build) MG_REG(___runtime_sys_info)
+    MG_REG(sysproc) MG_REG(syscall) MG_REG(pointer) MG_REG(___sort_by)
 #undef MG_REG
 }
 
@@ -1585,7 +1726,7 @@ RuntimeLibs := [
 // engine builtins the C runtime implements natively (mg_bi_<name>);
 // keep in sync with mg_builtins_register in CRuntime
 CNativeBuiltins := {}
-['atom', 'name', 'codepoint', 'char', 'bits', 'pow', 'log', 'sin', 'cos', 'tan', 'asin', 'acos', 'atan', 'rand', 'srand', 'time', 'nanotime', 'wait', 'exit', 'args', 'env', 'input', 'stat', 'ls', 'mkdir', 'rm', 'open', 'close', 'read', 'write', 'exec', 'chan_try_recv', 'chan_try_send', 'int', 'float', 'print', 'string', 'type', '__mg_class_new', '__mg_class_build', '___runtime_sys_info', 'sysproc', 'syscall', 'pointer'] |> std.each(fn(nm) CNativeBuiltins.(nm) := true)
+['atom', 'name', 'codepoint', 'char', 'bits', 'pow', 'log', 'sin', 'cos', 'tan', 'asin', 'acos', 'atan', 'rand', 'srand', 'time', 'nanotime', 'wait', 'exit', 'args', 'env', 'input', 'stat', 'ls', 'mkdir', 'rm', 'open', 'close', 'read', 'write', 'exec', 'chan_try_recv', 'chan_try_send', 'int', 'float', 'print', 'string', 'type', '__mg_class_new', '__mg_class_tag', 'csof', '__mg_class_build', '___runtime_sys_info', 'sysproc', 'syscall', 'pointer', '___sort_by'] |> std.each(fn(nm) CNativeBuiltins.(nm) := true)
 
 // ---- cs classes ----
 // C has no callable objects, so :class nodes lower to plain Oak AST before
@@ -1622,8 +1763,9 @@ fn cClassNode(n) {
 	}
 	ctor := { type: :function, tok: tok, name: '', args: n.args, restArg: if n.restArg { ? -> '', _ -> n.restArg }, body: ctorBody }
 	statics := if n.staticExprs { ? -> [], _ -> n.staticExprs }
+	tagged := { type: :fnCall, tok: tok, function: cId(tok, '__mg_class_tag'), args: [ctor, { type: :string, tok: tok, val: n.name }] }
 	if len(statics) {
-		0 -> { type: :assignment, tok: tok, local?: true, left: cId(tok, n.name), right: ctor }
+		0 -> { type: :assignment, tok: tok, local?: true, left: cId(tok, n.name), right: tagged }
 		_ -> {
 			snames := statics |> std.reduce([], fn(acc, ex) if ex.type {
 				:assignment -> if ex.local? = true & ex.left.type = :identifier {
@@ -1636,7 +1778,7 @@ fn cClassNode(n) {
 				}
 				_ -> acc
 			})
-			mk := { type: :assignment, tok: tok, local?: true, left: cId(tok, n.name), right: { type: :fnCall, tok: tok, function: cId(tok, '__mg_class_new'), args: [ctor] } }
+			mk := { type: :assignment, tok: tok, local?: true, left: cId(tok, n.name), right: { type: :fnCall, tok: tok, function: cId(tok, '__mg_class_new'), args: [tagged] } }
 			copies := snames |> std.map(fn(sn) { type: :assignment, tok: tok, local?: true, left: { type: :propertyAccess, tok: tok, left: cId(tok, n.name), right: cId(tok, sn) }, right: cId(tok, sn) })
 			body := { type: :block, tok: tok, exprs: [mk] |> std.append(statics) |> std.append(copies) |> std.append([cId(tok, n.name)]) }
 			iife := { type: :fnCall, tok: tok, function: { type: :function, tok: tok, name: '', args: [], restArg: '', body: body }, args: [] }
@@ -2406,9 +2548,55 @@ fn renderCBundle(bundleNode) {
 			true -> ''
 			_ -> node.restArg
 		}
-		cv := emitCaptureClosure(node.args, lrs, node.body, node.name, env, out)
-		out.(len(out)) <- '__mg_v_' + cIdent(node.name) + ' = ' + cv + ';'
-		'mg_mknull()'
+		// a named fn in VALUE position (`o.f := fn name() ...`, an arg, a
+		// list elem) has no collectLocals slot: bind the name to a fresh C
+		// temp (or its module global) so the self-capture resolves, and
+		// evaluate to the fn value like every other backend
+		target := if env.(node.name) {
+			? -> if st.globals.(node.name) {
+				? -> {
+					tmp := '__mgnf' + string(allocWrapCid())
+					out.(len(out)) <- 'mg_val_t ' + tmp + ' = mg_mknull();'
+					env.(node.name) := tmp
+					tmp
+				}
+				_ -> '__mg_g_' + cIdent(node.name)
+			}
+			_ -> '__mg_v_' + cIdent(node.name)
+		}
+		// a module global needs no self capture: the body reads the global
+		selfNm := if env.(node.name) {
+			? -> ''
+			_ -> node.name
+		}
+		cv := emitCaptureClosure(node.args, lrs, node.body, selfNm, env, out)
+		out.(len(out)) <- target + ' = ' + cv + ';'
+		target
+	}
+	// emitAssignRhs: `f := fn(n) ... f(n - 1) ...` must self-recur like a
+	// named local decl. An anonymous literal would capture f BY VALUE before
+	// the store (null => "? is not a function"), so a local, non-cell,
+	// self-referencing literal is emitted as a named local decl instead,
+	// which patches the self slot after the closure exists.
+	fn emitAssignRhs(node, env, out) {
+		r := node.right
+		nm := if node.left.type {
+			:identifier -> node.left.val
+			_ -> ''
+		}
+		selfRec := node.local? = true & nm != '' & r.type = :function &
+			env.(nm) != ? & env.('@cell|' + nm) = ? & env.(nm) = '__mg_v_' + cIdent(nm)
+		if selfRec & r.name = '' & r.restArg != nm & !std.some(r.args, fn(a) a = nm) & cInnerCaptures(r.body, nm) {
+			true -> emitLocalDecl({
+				type: :function
+				tok: r.tok
+				name: nm
+				args: r.args
+				restArg: r.restArg
+				body: r.body
+			}, env, out)
+			_ -> cStmt(r, env, out)
+		}
 	}
 	// emitTrampoline: wraps a capture-free boxed body in a (env,a,n)
 	// trampoline that binds a[i] to the __mg_v_ param names. Pure concat.
@@ -2805,6 +2993,46 @@ fn renderCBundle(bundleNode) {
 
 	// emitChain compiles ONE fused C loop for the whole chain and returns
 	// the C expression yielding the chain result.
+	// emitChainObj: a lone fused `filter` whose subject may be an OBJECT at
+	// runtime (std.filter filters objects by entry, predicate (v, k)). The
+	// fused loop only walks lists/strings, so evaluate the subject once and
+	// branch on its tag: objects take the boxed std filter, everything else
+	// keeps the fused fast path unchanged.
+	fn emitChainObj(chain, env, out) {
+		head := chain.0
+		subj := head.subject
+		static? := if subj.type {
+			:list -> true
+			:string -> true
+			:fnCall -> calleeName(subj) = 'range'
+			_ -> false
+		}
+		if len(chain) = 1 & head.op = 'filter' & !static? {
+			false -> emitChain(chain, env, out)
+			_ -> {
+				subjT := hoist('mg_val_t')
+				out.(len(out)) <- subjT + ' = ' + cStmt(subj, env, out) + ';'
+				resT := hoist('mg_val_t')
+				objOut := []
+				clo := emitFnLiteral(head.cb, env, objOut)
+				syn := '__mgchs' + string(allocWrapCid())
+				env2 := std.clone(env)
+				env2.(syn) := subjT
+				h2 := std.clone(head)
+				h2.subject := { type: :identifier, val: syn, tok: subj.tok }
+				fusedOut := []
+				fres := emitChain([h2], env2, fusedOut)
+				out.(len(out)) <- 'if (' + subjT + '.tag == MG_OBJ) {'
+				objOut |> std.each(fn(l) out.(len(out)) <- l)
+				out.(len(out)) <- resT + ' = mg_boxed_filter(' + subjT + ', ' + clo + ');'
+				out.(len(out)) <- '} else {'
+				fusedOut |> std.each(fn(l) out.(len(out)) <- l)
+				out.(len(out)) <- resT + ' = ' + fres + ';'
+				out.(len(out)) <- '}'
+				resT
+			}
+		}
+	}
 	fn emitChain(chain, env, out) {
 		head := chain.0
 		// pre-pass: reduce accumulators are loop-carried — hoist their
@@ -3846,8 +4074,17 @@ fn renderCBundle(bundleNode) {
 				:greater -> 'mg_cmp_gt(' + l + ', ' + r + ')'
 				:leq -> 'mg_cmp_le(' + l + ', ' + r + ')'
 				:geq -> 'mg_cmp_ge(' + l + ', ' + r + ')'
-				:and -> 'mg_band(' + l + ', ' + r + ')'
-				:or -> 'mg_bor(' + l + ', ' + r + ')'
+				// a bool left that decides the result skips the right
+				// operand entirely (`false & f()` never calls f) - parity
+				// with the tree-walker, bytecode, Go and JS
+				:and -> {
+					t := '__mgsc' + string(allocWrapCid())
+					'({ mg_val_t ' + t + ' = ' + l + '; (' + t + '.tag == MG_BOOL && !' + t + '.u.b) ? ' + t + ' : mg_band(' + t + ', ' + r + '); })'
+				}
+				:or -> {
+					t := '__mgsc' + string(allocWrapCid())
+					'({ mg_val_t ' + t + ' = ' + l + '; (' + t + '.tag == MG_BOOL && ' + t + '.u.b) ? ' + t + ' : mg_bor(' + t + ', ' + r + '); })'
+				}
 				:xor -> 'mg_bxor(' + l + ', ' + r + ')'
 				:rshift -> 'mg_shr(' + l + ', ' + r + ')'
 				_ -> 'mg_mknull() /* op ' + string(node.op) + ' */'
@@ -3945,7 +4182,7 @@ fn renderCBundle(bundleNode) {
 			// guarded MG_OBJ hash lookup on the literal key (no strdup),
 			// identical semantics via mg_at otherwise
 			vi := if node.right.type = :identifier {
-				true -> cInt(node, env.('@intvars'), env, out, true)
+				true -> cInt(node, std.default(env.('@intvars'), {}), env, out, true)
 				_ -> ''
 			}
 			if vi = '' {
@@ -4060,7 +4297,7 @@ fn renderCBundle(bundleNode) {
 				}
 				dres := if dch {
 					? -> emitMethodCall(node, env, out)
-					_ -> emitChain(dch, env, out)
+					_ -> emitChainObj(dch, env, out)
 				}
 				dres
 			}
@@ -4091,7 +4328,7 @@ fn renderCBundle(bundleNode) {
 								// capture-free wrapper, heap closure)
 								emitDynCall('mg_std_fn(' + cStringLit(name) + ')', node, env, out)
 							}
-							_ -> emitChain(ch, env, out)
+							_ -> emitChainObj(ch, env, out)
 						}
 					}
 					_ -> emitNamedCall(node, env, out)
@@ -4196,7 +4433,7 @@ fn renderCBundle(bundleNode) {
 					}
 				}
 				_ -> {
-			rhs := cStmt(node.right, env, out)
+			rhs := emitAssignRhs(node, env, out)
 			if node.left.type {
 				:identifier -> {
 					// env wins over st.globals: a local of the boxed fn whose
@@ -5002,7 +5239,7 @@ fn renderCBundle(bundleNode) {
 		// closure-shared bindings: own params/locals written by nested fns
 		cw0 := cwScan(body, false, {})
 		cellNames := keys(cw0) |> std.filter(fn(nm) locs.(nm) != ? | giInList(params, nm, 0) | nm = restName)
-		cellNames |> std.each(fn(nm) ivx2.(nm) := ?)
+		cellNames |> std.each(fn(nm) ivx2.(nm) := _)
 		env.('@intvars') <- ivx2
 		// wave C2: cInt call rendering context — the lexical module scope
 		// for callee resolution, the fixpoint tables, and THIS fn's env so
@@ -5041,9 +5278,10 @@ fn renderCBundle(bundleNode) {
 			rdp(0)
 			fn rdl(i) if i < len(names) {
 				true -> {
-					if ivx2.(names.(i)) {
-						? -> ?
-						_ -> out.(len(out)) <- 'int64_t __mgi_' + cIdent(names.(i)) + ' = 0;'
+					// a block-local that re-binds a param (`f := wrap(f)`) shares
+					// the param slot: its shadow is already declared above
+					if ivx2.(names.(i)) != ? & !std.some(params, fn(p) p = names.(i)) {
+						true -> out.(len(out)) <- 'int64_t __mgi_' + cIdent(names.(i)) + ' = 0;'
 					}
 					rdl(i + 1)
 				}
@@ -7242,8 +7480,14 @@ fn renderCBundle(bundleNode) {
 		}
 		_ -> ?
 	}
+	// c12Mark: g is used in a way the typed-array lowering cannot prove safe
+	// (escapes, is rebound, or is shadowed), so keep it boxed
+	fn c12Mark(node, g, bad) c9Set(bad, true)
 	fn c12Use(node, g, bad) if node {
 		? -> ?
+		_ -> c12UseT(node, g, bad)
+	}
+	fn c12UseT(node, g, bad) if node.type {
 		:function -> if node.name = g {
 			true -> c12Mark(node, g, bad)
 			_ -> {
@@ -7293,7 +7537,10 @@ fn renderCBundle(bundleNode) {
 		:propertyAccess -> if node.left.type = :identifier {
 			true -> if node.left.val = g {
 				true -> c12Use(node.right, g, bad)
-				_ -> c12Mark(node, g, bad)
+				_ -> if node.right.type {
+					:identifier -> ?
+					_ -> c12Use(node.right, g, bad)
+				}
 			}
 			_ -> {
 				c12Use(node.left, g, bad)
@@ -8170,7 +8417,7 @@ fn renderCBundle(bundleNode) {
 			k4 := ks.(i)
 				if st.modOf.(k4) != ? {
 					true -> if st.specDrop.(st.modOf.(k4)) = true {
-						true -> st.fns.(k4) <- ?
+						true -> st.fns.(k4) <- _
 						_ -> ?
 					}
 					_ -> ?

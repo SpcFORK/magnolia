@@ -194,6 +194,7 @@ const (
 	opCallSelfElide    opcode = 85 // u8 arity, u8 idMask, u16 decSlot(0xffff=none), i32 decImm; NON-tail: elided args copied from caller locals in-op
 	opMakeObjKeys      opcode = 86 // u16 count, count*u16 string-constant indices; values only on stack
 	opCaptureObjKey    opcode = 87 // replace computed key with immutable string snapshot before its value
+	opShortCircuit     opcode = 88 // u8 decider(0|1), i32 target; peek TOS: bool == decider → jump (TOS kept as result)
 )
 
 var opcodeNames = [...]string{
@@ -240,7 +241,7 @@ var opcodeNames = [...]string{
 	"TAIL_CALL_SELF_STEP",
 	"CALL_SELF_ELIDE",
 	"MAKE_OBJECT_KEYS",
-	"CAPTURE_OBJECT_KEY",
+	"CAPTURE_OBJECT_KEY", "SHORT_CIRCUIT",
 }
 
 // ---------------------------------------------------------------------------
@@ -960,6 +961,29 @@ func (co *compiler) compileNodeTail(node astNode, isTail bool) {
 		co.tailReturn(isTail)
 
 	case binaryNode:
+		// `a & b` / `a | b` short-circuit when the left operand is a bool
+		// that already decides the result (tree-walker, Go and JS parity):
+		// `false & f()` must not call f. Non-bool lefts fall through to the
+		// bitwise op with both operands evaluated.
+		if n.op == and || n.op == or {
+			co.compileNode(n.left)
+			co.emitOp(opShortCircuit)
+			if n.op == or {
+				co.emit(1)
+			} else {
+				co.emit(0)
+			}
+			site := co.offset()
+			co.emitI32(0)
+			co.compileNode(n.right)
+			if n.op == and {
+				co.emitOp(opBAnd)
+			} else {
+				co.emitOp(opBOr)
+			}
+			co.patchI32(site, co.offset())
+			return
+		}
 		// NOTE: the former `n.op == pipeArrow` branch was dead code and has
 		// been removed (M1 TODO-05, §7.6). The parser desugars `x |> f(a, b)`
 		// into fnCallNode{fn: f, args: [x, a, b]} at parse time (parse.go),
@@ -2478,6 +2502,10 @@ func disassemble(chunk *bytecodeChunk) string {
 			tgt := int32(uint32(bc[i+7]) | uint32(bc[i+8])<<8 | uint32(bc[i+9])<<16 | uint32(bc[i+10])<<24)
 			fmt.Fprintf(&sb, " @%d <%d else->%d", s, imm, tgt)
 			advance = 11
+		case opShortCircuit:
+			tgt := int32(uint32(bc[i+2]) | uint32(bc[i+3])<<8 | uint32(bc[i+4])<<16 | uint32(bc[i+5])<<24)
+			fmt.Fprintf(&sb, " on-%v ->%d", bc[i+1] != 0, tgt)
+			advance = 6
 		case opEqTrueJump:
 			exp := bc[i+1]
 			tgt := int32(uint32(bc[i+2]) | uint32(bc[i+3])<<8 | uint32(bc[i+4])<<16 | uint32(bc[i+5])<<24)
@@ -3490,6 +3518,13 @@ func (vm *VM) run() (Value, *runtimeError) {
 			} else {
 				// No match (incl. non-bool cond): jump to the else stream —
 				// wildcard body, or an emitted null for the 1-arm shape.
+				vm.pc = target
+			}
+
+		case opShortCircuit:
+			decider := vm.fetchU8() != 0
+			target := vm.fetchI32()
+			if bt, ok := vm.peek().(BoolValue); ok && bool(bt) == decider {
 				vm.pc = target
 			}
 
