@@ -130,6 +130,9 @@ func (c *Context) LoadBuiltins() {
 	c.LoadFunc("chan_send", c.oakChanSend)
 	c.LoadFunc("chan_recv", c.oakChanRecv)
 	c.LoadFunc("chan_try_recv", c.oakChanTryRecv)
+	c.LoadFunc("chan_try_send", c.oakChanTrySend)
+	c.LoadFunc("___class_make", c.oakClassMake)
+	c.LoadFunc("___class_build", c.oakClassBuild)
 
 	// i/o interfaces
 	c.LoadFunc("input", c.callbackify(c.oakInput))
@@ -1877,6 +1880,121 @@ func (c *Context) oakChanTryRecv(args []Value) (Value, *runtimeError) {
 			"ok": oakFalse,
 		}, nil
 	}
+}
+
+// chan_try_send(ch, value) delivers value only if that would not block,
+// returning {ok: true} on delivery and {ok: false} when the channel is full.
+func (c *Context) oakChanTrySend(args []Value) (Value, *runtimeError) {
+	if err := c.requireArgLen("chan_try_send", args, 2); err != nil {
+		return nil, err
+	}
+
+	ch, err := c.getGoChan(args[0], "chan_try_send")
+	if err != nil {
+		return nil, err
+	}
+
+	select {
+	case ch <- args[1]:
+		return ObjectValue{"ok": oakTrue}, nil
+	default:
+		return ObjectValue{"ok": oakFalse}, nil
+	}
+}
+
+// ___class_make(name, ctor, statics) backs the bytecode engine's class
+// lowering: it returns a real ClassValue (so static access, equality and
+// type() match the tree-walker) whose constructor forwards to the compiled
+// ctor fn. statics, when not ?, is called with the class and returns the
+// static members (the engine's staticScope snapshot).
+func (c *Context) oakClassMake(args []Value) (Value, *runtimeError) {
+	if err := c.requireArgLen("___class_make", args, 3); err != nil {
+		return nil, err
+	}
+	name, ok := args[0].(*StringValue)
+	if !ok {
+		return nil, &runtimeError{reason: "___class_make name must be a string"}
+	}
+	tok := &token{}
+	sc := newScope(nil)
+	sc.put("__mg_ctor", args[1])
+	class := ClassValue{
+		defn: &classNode{
+			name:    string(*name),
+			restArg: "__mg_args",
+			body: fnCallNode{
+				fn:      identifierNode{payload: "__mg_ctor", tok: tok},
+				restArg: identifierNode{payload: "__mg_args", tok: tok},
+				tok:     tok,
+			},
+			tok: tok,
+		},
+		scope:  sc,
+		static: ObjectValue{},
+	}
+	if _, isNull := args[2].(NullValue); !isNull {
+		members, err := c.evalFnCall(args[2], false, []Value{class})
+		if err != nil {
+			return nil, err
+		}
+		if obj, ok := members.(ObjectValue); ok {
+			for k, v := range obj {
+				if k != string(*name) {
+					class.static[k] = v
+				}
+			}
+		}
+	}
+	return class, nil
+}
+
+// ___class_build(parents, args, rest, body) constructs an inheriting
+// instance like constructClassValue: parents (objects, or classes/fns
+// called with the constructor's arguments) merge in order, then the
+// body thunk's own object.
+func (c *Context) oakClassBuild(args []Value) (Value, *runtimeError) {
+	if err := c.requireArgLen("___class_build", args, 4); err != nil {
+		return nil, err
+	}
+	parents, _ := args[0].(*ListValue)
+	var cargs []Value
+	if l, ok := args[1].(*ListValue); ok {
+		cargs = append(cargs, *l...)
+	}
+	if l, ok := args[2].(*ListValue); ok {
+		cargs = append(cargs, *l...)
+	}
+	instance := ObjectValue{}
+	if parents != nil {
+		for _, parent := range *parents {
+			if obj, ok := parent.(ObjectValue); ok {
+				mergeObjectValue(instance, obj)
+				continue
+			}
+			inst, err := c.evalFnCall(parent, false, append([]Value(nil), cargs...))
+			if err != nil {
+				return nil, err
+			}
+			obj, ok := inst.(ObjectValue)
+			if !ok {
+				return nil, &runtimeError{reason: fmt.Sprintf("Parent class %s must construct an object, got %s", parent, inst)}
+			}
+			mergeObjectValue(instance, obj)
+		}
+	}
+	own, err := c.evalFnCall(args[3], false, nil)
+	if err != nil {
+		return nil, err
+	}
+	if own == nil || own.Eq(null) {
+		return instance, nil
+	}
+	obj, ok := own.(ObjectValue)
+	if !ok {
+		return nil, &runtimeError{reason: fmt.Sprintf("Inherited class body must construct an object, got %s", own)}
+	}
+	mergeObjectValue(instance, obj)
+	return instance, nil
 }
 
 var inputReaderInit sync.Once

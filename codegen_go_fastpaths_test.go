@@ -93,7 +93,19 @@ func TestEqualityMatchesDeepEqual(t *testing.T) {
         OakFn(func(...OakValue) OakValue { return nil })}
     for _, a := range values {
         for _, b := range values {
-            if got, want := __oak_eq(a, b), reflect.DeepEqual(a, b); got != want {
+            want := reflect.DeepEqual(a, b)
+            // Oak numbers compare by value across int/float (native 0 = 0.0)
+            if x, ok := a.(int); ok {
+                if y, ok := b.(float64); ok {
+                    want = float64(x) == y
+                }
+            }
+            if x, ok := a.(float64); ok {
+                if y, ok := b.(int); ok {
+                    want = x == float64(y)
+                }
+            }
+            if got := __oak_eq(a, b); got != want {
                 t.Fatalf("eq(%#v, %#v) = %v, want %v", a, b, got, want)
             }
         }

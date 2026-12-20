@@ -52,7 +52,7 @@ var c10Builtins = map[string]bool{
 	"___runtime_jit_call_many": true, "___runtime_jit_free": true,
 	"pointer": true, "memread": true, "memwrite": true, "go": true,
 	"lock_thread": true, "unlock_thread": true, "make_chan": true,
-	"chan_send": true, "chan_recv": true, "chan_try_recv": true,
+	"chan_send": true, "chan_recv": true, "chan_try_recv": true, "chan_try_send": true,
 	"input": true, "print": true, "ls": true, "rm": true, "mkdir": true,
 	"stat": true, "open": true, "close": true, "read": true,
 	"write": true, "listen": true, "req": true, "socket_connect": true,

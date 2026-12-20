@@ -1439,10 +1439,7 @@ fn BlockingQueue(capacity) {
 		take: fn() chan_recv(ch).data
 
 		// offer adds an item without blocking, returns false if full
-		offer: fn(value) if chan_try_send(ch, value).ok {
-			true -> true
-			_ -> false
-		}
+		offer: fn(value) chan_try_send(ch, value).ok
 
 		// poll removes and returns an item without blocking, ? if empty
 		poll: fn() {
@@ -1510,23 +1507,26 @@ fn ForkJoinPool(numWorkers) {
 	// Spawn worker goroutines
 	range(numWorkers) |> each(fn(_) go(fn() {
 		fn workerLoop {
+			// ? only when the runtime cannot block (single-threaded JS with
+			// an empty queue): the worker retires and joiners run tasks inline
 			task := chan_recv(taskCh).data
-			if task.type {
-				:task -> {
-					result := task.taskFn()
-					if task.replyCh != ? {
-						true -> {
-						chan_send(task.replyCh, {
-							type: :success
-							value: result
-						})
+			if task {
+				? -> ?
+				_ -> if task.type {
+					:task -> {
+						// a joiner may have stolen the task already
+						if chan_try_recv(task.claim).ok {
+							true -> chan_send(task.replyCh, {
+								type: :success
+								value: task.taskFn()
+							})
 						}
+						workerLoop()
 					}
-					workerLoop()
-				}
-				:close -> {
-					chan_send(doneCh, true)
-					?
+					:close -> {
+						chan_send(doneCh, true)
+						?
+					}
 				}
 			}
 		}
@@ -1539,19 +1539,30 @@ fn ForkJoinPool(numWorkers) {
 		// object that can be joined
 		submit: fn(taskFn) {
 			replyCh := make_chan(1)
+			// one-token claim channel: whoever takes the token (a worker, or a
+			// joiner stealing the work) runs the task exactly once
+			claim := make_chan(1)
+			chan_send(claim, true)
 			chan_send(taskCh, {
 				type: :task
 				taskFn: taskFn
 				replyCh: replyCh
+				claim: claim
 			})
 			// a block yielding the object (cs here would return the class itself)
 			{
 				{
-					join: fn() {
-						result := chan_recv(replyCh).data
-						if result.type {
-							:success -> result.value
-							_ -> ?
+					join: fn() if chan_try_recv(claim).ok {
+						true -> taskFn()
+						_ -> {
+							result := chan_recv(replyCh).data
+							if result {
+								? -> ?
+								_ -> if result.type {
+									:success -> result.value
+									_ -> ?
+								}
+							}
 						}
 					}
 				}

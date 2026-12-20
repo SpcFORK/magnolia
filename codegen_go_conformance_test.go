@@ -64,6 +64,18 @@ func TestGoCodegenConformance(t *testing.T) {
 		{"bitwise-not", `fn f(x) ~x; print(string(f(5)))`, "-6"},
 		{"deep-equality", `xs := [1, 2]; print(string(xs == [1, 2]))`, "true"},
 		{"numeric-member-chain", `o := [{a: 7}]; print(string(o.0.a))`, "7"},
+		// atoms, runtime builtins and libs, classes, expression-position
+		// binding, and container-valued property assignment
+		{"atom-repr", `print(string([1, 'a', {k: :v}, 2.5, ?, true]))`, "[1, 'a', {k: :v}, 2.5, ?, true]"},
+		{"type-atoms", `print(string([type(:a), type(1), type(?)]))`, "[:atom, :int, :null]"},
+		{"class-inherit", `cs P(x) { {x: x, get: fn() x} }; cs Q(x) { (P) -> {y: 2} }; q := Q(5); print(string(q.get() + q.y))`, "7"},
+		{"class-static", `cs C(n) { zero := 10; fn make() C(zero); () -> {n: n} }; print(string(C.zero) + ':' + string(C.make().n))`, "10:10"},
+		{"nested-assign", `fn f(x) if ? != y := x + 1 { true -> y }; a := b := 3; print(string(f(1)) + ':' + string(a + b))`, "2:6"},
+		{"branch-local", `fn f() { if true { true -> z := 5 }; z }; print(string(f()))`, "5"},
+		{"runtime-lib", `s := import('str'); print(s.upper('ab'))`, "AB"},
+		{"prop-assign-value", `o := {}; print(string(o.a := 5))`, "{a: 5}"},
+		{"list-grow", `l := [1]; l.(1) := 2; print(string(l))`, "[1, 2]"},
+		{"int-floor", `print(string([int(-0.5), int('7'), int('x')]))`, "[-1, 7, ?]"},
 	}
 	// One generated bundle exercises 32 reproducible reentrant-write cases,
 	// with explicit expected results rather than engine agreement alone.

@@ -54,6 +54,10 @@ GoReserved := [
 	'len', 'make', 'new', 'panic', 'print', 'println', 'real', 'recover'
 	'error', 'string', 'bool', 'int', 'float64', 'byte', 'rune'
 	'any', 'comparable', 'rand'
+	// package names imported by the runtime preamble
+	'bufio', 'crand', 'fmt', 'io', 'math', 'sort', 'http', 'os', 'osexec'
+	'fpath', 'reflect', 'strconv', 'strings', 'time', 'runtime', 'sync'
+	'satomic', 'unsafe'
 ]
 
 fn goIdent(name) {
@@ -87,6 +91,8 @@ GoRuntimePreamble := '// oak build --go
 package main
 
 import (
+	"bufio"
+	crand "crypto/rand"
 	"fmt"
 	"io"
 	"math"
@@ -94,12 +100,16 @@ import (
 	"math/rand"
 	"net/http"
 	"os"
+	osexec "os/exec"
+	fpath "path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
 	"time"
 	"runtime"
 	"sync"
+	satomic "sync/atomic"
+	"unsafe"
 )
 
 // Ensure imports are used
@@ -113,12 +123,28 @@ var _ = strconv.Itoa
 var _ = strings.Contains
 var _ = time.Now
 var _ = rand.Intn
+var _ = sort.Strings
+var _ = bufio.NewReader
+var _ = crand.Read
+var _ = osexec.Command
+var _ = fpath.Abs
+var _ = satomic.LoadInt32
+var _ unsafe.Pointer
 
 // Oak value type aliases
 type OakValue = interface{}
 type OakFn = func(...OakValue) OakValue
 type OakList = []OakValue
 type OakObject = map[string]OakValue
+
+// atoms are a distinct type so they print, compare and type() like native
+type OakAtom string
+
+// OakBuf is a mutable byte buffer (buf()); Shared marks worker.sharedBuf
+type OakBuf struct {
+	Data   []byte
+	Shared bool
+}
 
 // Module registry
 var __Oak_Modules = map[string]OakValue{}
@@ -151,6 +177,26 @@ func __oak_eq(a, b OakValue) bool {
 		if y, ok := b.(string); ok {
 			return x == y
 		}
+	case OakAtom:
+		if y, ok := b.(OakAtom); ok {
+			return x == y
+		}
+		return false
+	case float64:
+		switch y := b.(type) {
+		case float64:
+			return x == y
+		case int:
+			return x == float64(y)
+		}
+		return false
+	case *OakBuf:
+		return a == b
+	}
+	if x, ok := a.(int); ok {
+		if y, ok := b.(float64); ok {
+			return float64(x) == y
+		}
 	}
 	return reflect.DeepEqual(a, b)
 }
@@ -176,6 +222,11 @@ func __oak_acc(obj OakValue, key OakValue) OakValue {
 			return o[mgIntStr(kk)]
 		}
 		return o[__as_oak_string(key)]
+	case OakFn:
+		if info := __oak_class_of(o); info != nil {
+			return info.static[__as_oak_string(key)]
+		}
+		return nil
 	case OakList:
 		switch k := key.(type) {
 		case int:
@@ -206,10 +257,15 @@ func __oak_acc(obj OakValue, key OakValue) OakValue {
 	return nil
 }
 
+// property assignment evaluates to the container, like the engine
 func __oak_set(obj OakValue, key string, val OakValue) OakValue {
 	if o, ok := obj.(OakObject); ok {
 		o[key] = val
-		return val
+		return obj
+	}
+	if info := __oak_class_of(obj); info != nil {
+		info.static[key] = val
+		return obj
 	}
 	return nil
 }
@@ -223,13 +279,15 @@ func __as_oak_string(v OakValue) string {
 		return s
 	case int:
 		return strconv.Itoa(s)
+	case OakAtom:
+		return string(s)
 	case float64:
-		return strconv.FormatFloat(s, 102, -1, 64)
+		return strconv.FormatFloat(s, 103, -1, 64)
 	case bool:
 		if s { return "true" }
 		return "false"
 	default:
-		return fmt.Sprint(v)
+		return __oak_repr(v, 0)
 	}
 }
 
@@ -346,8 +404,8 @@ var __oak_go_len OakValue = OakFn(func(__oak_args ...OakValue) OakValue {
 
 // Oak builtin: string()
 var __oak_go_string OakValue = OakFn(func(__oak_args ...OakValue) OakValue {
-	if len(__oak_args) < 1 {
-		return ""
+	if len(__oak_args) < 1 || __oak_args[0] == nil {
+		return "?"
 	}
 	return __as_oak_string(__oak_args[0])
 })
@@ -355,51 +413,48 @@ var __oak_go_string OakValue = OakFn(func(__oak_args ...OakValue) OakValue {
 // Oak builtin: type()
 var __oak_go_type OakValue = OakFn(func(__oak_args ...OakValue) OakValue {
 	if len(__oak_args) < 1 || __oak_args[0] == nil {
-		return "null"
+		return OakAtom("null")
 	}
 	switch __oak_args[0].(type) {
+	case OakAtom:
+		return OakAtom("atom")
+	case *OakBuf:
+		return OakAtom("buf")
 	case string:
-		return "string"
+		return OakAtom("string")
 	case int:
-		return "int"
+		return OakAtom("int")
 	case float64:
-		return "float"
+		return OakAtom("float")
 	case bool:
-		return "bool"
+		return OakAtom("bool")
 	case OakList:
-		return "list"
+		return OakAtom("list")
 	case OakObject:
-		return "object"
+		return OakAtom("object")
 	case OakFn:
-		return "function"
+		return OakAtom("function")
 	default:
-		return "unknown"
+		return OakAtom("unknown")
 	}
 })
 
 // Oak builtin: int()
 var __oak_go_int OakValue = OakFn(func(__oak_args ...OakValue) OakValue {
 	if len(__oak_args) < 1 {
-		return int(0)
+		return nil
 	}
 	switch v := __oak_args[0].(type) {
 	case int:
 		return v
 	case float64:
-		return int(v)
+		return int(math.Floor(v))
 	case string:
-		i, err := strconv.Atoi(v)
-		if err != nil {
-			f, ferr := strconv.ParseFloat(v, 64)
-			if ferr != nil { return nil }
-			return int(f)
-		}
-		return i
-	case bool:
-		if v { return int(1) }
-		return int(0)
+		i, err := strconv.ParseInt(v, 10, 64)
+		if err != nil { return nil }
+		return int(i)
 	default:
-		return int(0)
+		return nil
 	}
 })
 
@@ -458,14 +513,24 @@ var keys OakValue = OakFn(func(__oak_args ...OakValue) OakValue {
 	if len(__oak_args) < 1 || __oak_args[0] == nil {
 		return OakList{}
 	}
-	if obj, ok := __oak_args[0].(OakObject); ok {
-		result := OakList{}
-		for k := range obj {
+	n := 0
+	switch v := __oak_args[0].(type) {
+	case OakObject:
+		result := make(OakList, 0, len(v))
+		for k := range v {
 			result = append(result, k)
 		}
 		return result
+	case string:
+		n = len(v)
+	case OakList:
+		n = len(v)
 	}
-	return OakList{}
+	result := make(OakList, n)
+	for i := range result {
+		result[i] = i
+	}
+	return result
 })
 
 // Oak builtin: values()
@@ -517,7 +582,7 @@ var __oak_go_rand OakValue = OakFn(func(__oak_args ...OakValue) OakValue {
 
 // Oak builtin: nanotime()
 var nanotime OakValue = OakFn(func(__oak_args ...OakValue) OakValue {
-	return float64(time.Now().UnixNano())
+	return int(time.Now().UnixNano())
 })
 
 // Oak builtin: req() — synchronous HTTP
@@ -539,7 +604,7 @@ var req OakValue = OakFn(func(__oak_args ...OakValue) OakValue {
 	}
 	httpReq, err := http.NewRequest(method, url, bodyReader)
 	if err != nil {
-		return OakObject{"type": "error", "error": err.Error()}
+		return OakObject{"type": OakAtom("error"), "error": err.Error()}
 	}
 	if headers, ok := data["headers"].(OakObject); ok {
 		for k, v := range headers {
@@ -548,7 +613,7 @@ var req OakValue = OakFn(func(__oak_args ...OakValue) OakValue {
 	}
 	resp, err := http.DefaultClient.Do(httpReq)
 	if err != nil {
-		return OakObject{"type": "error", "error": err.Error()}
+		return OakObject{"type": OakAtom("error"), "error": err.Error()}
 	}
 	defer resp.Body.Close()
 	respBody, _ := io.ReadAll(resp.Body)
@@ -559,7 +624,7 @@ var req OakValue = OakFn(func(__oak_args ...OakValue) OakValue {
 		}
 	}
 	return OakObject{
-		"type": "resp",
+		"type": OakAtom("resp"),
 		"resp": OakObject{
 			"status":  int(resp.StatusCode),
 			"headers": respHeaders,
@@ -796,7 +861,7 @@ GoStdNatives := [
 	'var __oak_go_error OakValue = OakFn(func(__oak_args ...OakValue) OakValue {'
 	'\tmsg := ""'
 	'\tif len(__oak_args) > 0 { msg = __as_oak_string(__oak_args[0]) }'
-	'\treturn OakObject{"type": "error", "message": msg}'
+	'\treturn OakObject{"type": OakAtom("error"), "message": msg}'
 	'})'
 	'var __oak_go_println OakValue = OakFn(func(__oak_args ...OakValue) OakValue {'
 	'\tparts := make([]string, len(__oak_args))'
@@ -823,37 +888,55 @@ GoStdNatives := [
 	'\tif len(__oak_args) < 2 { return nil }'
 	'\td := time.Duration(__oak_to_float(__oak_args[0]) * float64(time.Second))'
 	'\tif f, ok := __oak_args[1].(OakFn); ok {'
-	'\t\ttime.AfterFunc(d, func() { f() })'
+	'\t\t__oak_pending.Add(1)'
+	'\t\ttime.AfterFunc(d, func() { defer __oak_pending.Done(); f() })'
 	'\t} else {'
 	'\t\ttime.Sleep(d)'
 	'\t}'
 	'\treturn nil'
 	'})'
+	'// __oak_same reports whether a binding still holds the container a'
+	'// dynamic-key write captured (identity for lists/objects): the write'
+	'// may only rebind the variable when evaluating the key left it alone'
+	'func __oak_same(a, b OakValue) bool {'
+	'\tswitch x := a.(type) {'
+	'\tcase OakList:'
+	'\t\ty, ok := b.(OakList)'
+	'\t\treturn ok && len(x) == len(y) && cap(x) == cap(y) && (len(x) == 0 || &x[0] == &y[0])'
+	'\tcase OakObject:'
+	'\t\ty, ok := b.(OakObject)'
+	'\t\treturn ok && reflect.ValueOf(x).Pointer() == reflect.ValueOf(y).Pointer()'
+	'\tcase string:'
+	'\t\ty, ok := b.(string)'
+	'\t\treturn ok && x == y'
+	'\t}'
+	'\treturn __oak_eq(a, b)'
+	'}'
 	'func __oak_setv(obj OakValue, key OakValue, val OakValue) OakValue {'
+	'\tif _, ok := obj.(OakFn); ok { return __oak_set(obj, __as_oak_string(key), val) }'
 	'\tswitch o := obj.(type) {'
 	'\tcase OakObject:'
 	'\t\tswitch kk := key.(type) {'
 	'\t\tcase int:'
 	'\t\t\to[mgIntStr(kk)] = val'
-	'\t\t\treturn val'
+	'\t\t\treturn obj'
 	'\t\t}'
 	'\t\to[__as_oak_string(key)] = val'
-	'\t\treturn val'
+	'\t\treturn obj'
 	'\tcase OakList:'
-	'\t\tif i, ok := key.(int); ok {'
-	'\t\t\tif i >= 0 && i < len(o) { o[i] = val; return val }'
-	'\t\t}'
-	'\t\tif f, ok := key.(float64); ok {'
-	'\t\t\ti := int(f)'
-	'\t\t\tif i >= 0 && i < len(o) { o[i] = val; return val }'
-	'\t\t}'
+	'\t\ti, ok := key.(int)'
+	'\t\tif f, fok := key.(float64); fok { i, ok = int(f), true }'
+	'\t\tif ok && i >= 0 && i < len(o) { o[i] = val; return obj }'
+	'\t\t// index == len appends (callers rebind: slices cannot grow in place)'
+	'\t\tif ok && i == len(o) { return append(o, val) }'
 	'\tcase string:'
-	'\t\tif i, ok := key.(int); ok {'
-	'\t\t\tif i >= 0 && i < len(o) {'
-	'\t\t\t\tb := []byte(o)'
-	'\t\t\t\tb[i] = __as_oak_string(val)[0]'
-	'\t\t\t\treturn string(b)'
-	'\t\t\t}'
+	'\t\t// writes the string bytes at i, growing the string as needed'
+	'\t\tif i, ok := key.(int); ok && i >= 0 && i <= len(o) {'
+	'\t\t\tvs := __as_oak_string(val)'
+	'\t\t\tb := []byte(o)'
+	'\t\t\tif i+len(vs) > len(b) { b = append(b, make([]byte, i+len(vs)-len(b))...) }'
+	'\t\t\tcopy(b[i:], vs)'
+	'\t\t\treturn string(b)'
 	'\t\t}'
 	'}'
 	'\treturn nil'
@@ -892,23 +975,23 @@ GoStdNatives := [
 	'\t__oak_chan_next++'
 	'\t__oak_chan_reg[id] = make(chan OakValue, cap0)'
 	'\t__oak_chan_mu.Unlock()'
-	'\treturn OakObject{"type": "channel", "id": id, "cap": cap0}'
+	'\treturn OakObject{"type": OakAtom("channel"), "id": id, "cap": cap0}'
 	'})'
 	'var chan_send OakValue = OakFn(func(__oak_args ...OakValue) OakValue {'
 	'\tif len(__oak_args) < 2 { return nil }'
 	'\tif ch, ok := __oak_chan_get(__oak_args[0]); ok { ch <- __oak_args[1] }'
-	'\treturn OakObject{"type": "sent"}'
+	'\treturn OakObject{"type": OakAtom("sent")}'
 	'})'
 	'var chan_recv OakValue = OakFn(func(__oak_args ...OakValue) OakValue {'
 	'\tif len(__oak_args) < 1 { return nil }'
 	'\tif ch, ok := __oak_chan_get(__oak_args[0]); ok {'
 	'\t\tv := <-ch'
-	'\t\treturn OakObject{"type": "data", "data": v}'
+	'\t\treturn OakObject{"type": OakAtom("data"), "data": v}'
 	'\t}'
 	'\treturn nil'
 	'})'
 	'var __oak_go_go OakValue = OakFn(func(__oak_args ...OakValue) OakValue {'
-	'\tif len(__oak_args) > 0 { if f, ok := __oak_args[0].(OakFn); ok { go f() } }'
+	'\tif len(__oak_args) > 0 { if f, ok := __oak_args[0].(OakFn); ok { __oak_pending.Add(1); go func() { defer __oak_pending.Done(); f() }() } }'
 	'\treturn nil'
 	'})'
 	'var pow OakValue = OakFn(func(__oak_args ...OakValue) OakValue {'
@@ -938,16 +1021,35 @@ GoStdNatives := [
 	'})'
 	'var ___runtime_sockets OakValue = OakFn(func(__oak_args ...OakValue) OakValue { return OakObject{"sockets": OakList{}, "websockets": OakList{}} })'
 	'var ___runtime_close_all OakValue = OakFn(func(__oak_args ...OakValue) OakValue { return OakObject{"sockets": 0, "websockets": 0} })'
-	'var ___runtime_chans OakValue = OakFn(func(__oak_args ...OakValue) OakValue { return OakObject{"channels": OakList{}} })'
-	'var ___runtime_drop_chans OakValue = OakFn(func(__oak_args ...OakValue) OakValue { return 0 })'
+	'// ___runtime_chans lists live channels (id order) with capacity and queue depth'
+	'var ___runtime_chans OakValue = OakFn(func(__oak_args ...OakValue) OakValue {'
+	'\t__oak_chan_mu.Lock()'
+	'\tdefer __oak_chan_mu.Unlock()'
+	'\tids := make([]int, 0, len(__oak_chan_reg))'
+	'\tfor id := range __oak_chan_reg { ids = append(ids, id) }'
+	'\tsort.Ints(ids)'
+	'\tchans := OakList{}'
+	'\tfor _, id := range ids {'
+	'\t\tch := __oak_chan_reg[id]'
+	'\t\tchans = append(chans, OakObject{"id": id, "cap": cap(ch), "queued": len(ch)})'
+	'\t}'
+	'\treturn OakObject{"channels": chans}'
+	'})'
+	'var ___runtime_drop_chans OakValue = OakFn(func(__oak_args ...OakValue) OakValue {'
+	'\t__oak_chan_mu.Lock()'
+	'\tdefer __oak_chan_mu.Unlock()'
+	'\tdropped := len(__oak_chan_reg)'
+	'\t__oak_chan_reg = map[int]chan OakValue{}'
+	'\treturn dropped'
+	'})'
 	'var ___runtime_files OakValue = OakFn(func(__oak_args ...OakValue) OakValue { return OakObject{"files": OakList{}} })'
 	'var ___runtime_close_files OakValue = OakFn(func(__oak_args ...OakValue) OakValue { return 0 })'
-	'var ___wasm_compile OakValue = OakFn(func(__oak_args ...OakValue) OakValue { return OakObject{"type": "error", "error": "native wasm host unavailable in --go bundles"} })'
+	'var ___wasm_compile OakValue = OakFn(func(__oak_args ...OakValue) OakValue { return OakObject{"type": OakAtom("error"), "error": "native wasm host unavailable in --go bundles"} })'
 	'var ___wasm_state OakValue = OakFn(func(__oak_args ...OakValue) OakValue { return OakObject{"modules": 0} })'
 	'var ___wasm_free OakValue = OakFn(func(__oak_args ...OakValue) OakValue { return nil })'
 	'var ___wasm_exports OakValue = OakFn(func(__oak_args ...OakValue) OakValue { return OakList{} })'
-	'var ___wasm_call OakValue = OakFn(func(__oak_args ...OakValue) OakValue { return OakObject{"type": "error", "error": "native wasm host unavailable in --go bundles"} })'
-	'var ___wasm_instantiate OakValue = OakFn(func(__oak_args ...OakValue) OakValue { return OakObject{"type": "error", "error": "native wasm host unavailable in --go bundles"} })'
+	'var ___wasm_call OakValue = OakFn(func(__oak_args ...OakValue) OakValue { return OakObject{"type": OakAtom("error"), "error": "native wasm host unavailable in --go bundles"} })'
+	'var ___wasm_instantiate OakValue = OakFn(func(__oak_args ...OakValue) OakValue { return OakObject{"type": OakAtom("error"), "error": "native wasm host unavailable in --go bundles"} })'
 	'var ___wasm_free_instance OakValue = OakFn(func(__oak_args ...OakValue) OakValue { return nil })'
 	'var ___wasm_mem_read OakValue = OakFn(func(__oak_args ...OakValue) OakValue { return nil })'
 	'var ___wasm_mem_write OakValue = OakFn(func(__oak_args ...OakValue) OakValue { return nil })'
@@ -960,7 +1062,7 @@ GoStdNatives := [
 	// jit bridge stubs: build-time lowering removes the specialize sites in
 	// lowered bundles; if a dynamic site survives, specialize degrades to a
 	// proper error object instead of a missing symbol
-	'var ___runtime_jit_compile OakValue = OakFn(func(__oak_args ...OakValue) OakValue { return OakObject{"type": "error", "error": "jit bridge unavailable in --go bundles"} })'
+	'var ___runtime_jit_compile OakValue = OakFn(func(__oak_args ...OakValue) OakValue { return OakObject{"type": OakAtom("error"), "error": "jit bridge unavailable in --go bundles"} })'
 	'var ___runtime_jit_call OakValue = OakFn(func(__oak_args ...OakValue) OakValue { return nil })'
 	'var ___runtime_jit_call_many OakValue = OakFn(func(__oak_args ...OakValue) OakValue { return nil })'
 	'var ___runtime_jit_free OakValue = OakFn(func(__oak_args ...OakValue) OakValue { return nil })'
@@ -1055,39 +1157,921 @@ GoStdNatives := [
 	'\t}'
 	'\treturn nil'
 	'}'
-	'// __oak_std_module is the native stand-in for runtime-library modules;'
-	'// runtime libs are never transpiled into the bundle.'
-	'var __oak_std_module = OakObject{'
-	'\t"range": __oak_go_range, "map": __oak_go_map, "each": __oak_go_each,'
-	'\t"filter": filter, "reduce": __oak_go_reduce, "append": __oak_go_append,'
-	'\t"slice": slice, "clone": __oak_go_clone, "default": __oak_go_default,'
-	'\t"keys": keys, "values": values, "contains?": __oak_go_contains,'
-	'\t"indexOf": __oak_go_indexOf, "join": __oak_go_join,'
-	'\t"first": __oak_go_first, "last": __oak_go_last, "take": __oak_go_take,'
-	'\t"reverse": __oak_go_reverse, "identity": __oak_go_identity,'
-	'\t"error": __oak_go_error, "println": __oak_go_println,'
-	'\t"print": __oak_go_print, "sin": __oak_go_sin, "cos": __oak_go_cos,'
-	'\t"pow": __oak_go_pow, "time": __oak_go_time, "wait": __oak_go_wait,'
-	'\t"int": __oak_go_int, "float": __oak_go_float64, "string": __oak_go_string,'
-	'\t"type": __oak_go_type, "len": __oak_go_len, "char": char,'
-	'\t"codepoint": codepoint, "rand": __oak_go_rand,'
-	'}'
 ]
 
-GoRuntimePreambleFull := GoRuntimePreamble + (GoStdNatives |> join('\n')) + '\n'
-// RuntimeLibs lists standard-library modules provided natively by the Go
-// runtime preamble (__oak_std_module); their Oak sources are never bundled.
-GoRuntimeLibs := [
-	'std', 'str', 'math', 'math-base', 'math-geo', 'math-stats', 'sort'
-	'random', 'fs', 'fmt', 'json', 'msgpack', 'datetime', 'path'
-	'compression', 'dataprot', 'http', 'socket', 'test', 'debug', 'cli'
-	'md', 'mermaid', 'crypto', 'bitwise', 'bytes', 'sample', 'hex'
-	'ieee754', 'int64', 'unicode-units', 'image'
-]
+// GoHostNatives: the remaining engine builtins (env.go parity), so every
+// native builtin name resolves in a --go bundle.
+GoHostNatives := '// --- host builtins (parity with the native interpreter env.go) ---
 
-fn isGoRuntimeLib(name) if GoRuntimeLibs |> indexOf(name) {
-	-1 -> false
-	_ -> true
+// __oak_pending tracks callbacks, timers and goroutines that are still
+// running; main waits for them before exiting, like the native engine.
+var __oak_pending sync.WaitGroup
+
+func __oak_atom(s string) OakValue { return OakAtom(s) }
+
+func __oak_err(msg string, kind string) OakValue {
+	o := OakObject{"type": OakAtom("error"), "error": msg}
+	if kind != "" {
+		o["kind"] = OakAtom(kind)
+	}
+	return o
+}
+
+// __oak_unavailable is the result of builtins whose host facility a --go
+// bundle does not carry (workers, wasm host, sockets, raw memory).
+func __oak_unavailable(name string) OakValue {
+	return __oak_err(name+" is unavailable in --go bundles", "unsupported")
+}
+
+func __oak_arg(args []OakValue, i int) OakValue {
+	if i < len(args) {
+		return args[i]
+	}
+	return nil
+}
+
+func __oak_int_arg(args []OakValue, i int) (int, bool) {
+	switch v := __oak_arg(args, i).(type) {
+	case int:
+		return v, true
+	case float64:
+		return int(v), true
+	}
+	return 0, false
+}
+
+func __oak_str_arg(args []OakValue, i int) (string, bool) {
+	s, ok := __oak_arg(args, i).(string)
+	return s, ok
+}
+
+// __oak_cbify mirrors the engine callbackify: with a trailing function
+// argument the call runs asynchronously and passes its result to it.
+func __oak_cbify(f func(args []OakValue) OakValue) OakValue {
+	return OakFn(func(args ...OakValue) OakValue {
+		if n := len(args); n > 0 {
+			if cb, ok := args[n-1].(OakFn); ok {
+				rest := append([]OakValue(nil), args[:n-1]...)
+				__oak_pending.Add(1)
+				go func() {
+					defer __oak_pending.Done()
+					cb(f(rest))
+				}()
+				return nil
+			}
+		}
+		return f(args)
+	})
+}
+
+func __oak_fmt_float(f float64) string { return strconv.FormatFloat(f, 103, -1, 64) }
+
+// __oak_repr renders a value the way the native String() methods do:
+// nested strings quoted verbatim, atoms as :name, null as ?, object keys
+// sorted.
+func __oak_repr(v OakValue, depth int) string {
+	if depth > 64 {
+		return "..."
+	}
+	switch x := v.(type) {
+	case nil:
+		return "?"
+	case string:
+		return "\'" + x + "\'"
+	case OakAtom:
+		return ":" + string(x)
+	case int:
+		return strconv.Itoa(x)
+	case float64:
+		return __oak_fmt_float(x)
+	case bool:
+		if x {
+			return "true"
+		}
+		return "false"
+	case OakList:
+		parts := make([]string, len(x))
+		for i, e := range x {
+			parts[i] = __oak_repr(e, depth+1)
+		}
+		return "[" + strings.Join(parts, ", ") + "]"
+	case OakObject:
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		parts := make([]string, len(keys))
+		for i, k := range keys {
+			parts[i] = k + ": " + __oak_repr(x[k], depth+1)
+		}
+		return "{" + strings.Join(parts, ", ") + "}"
+	case OakFn:
+		return "fn { ... }"
+	case *OakBuf:
+		return "buf(" + strconv.Itoa(len(x.Data)) + ")"
+	}
+	return fmt.Sprint(v)
+}
+
+var float OakValue = __oak_go_float64
+var sin OakValue = __oak_go_sin
+var cos OakValue = __oak_go_cos
+
+func __oak_math1(f func(float64) float64) OakValue {
+	return OakFn(func(args ...OakValue) OakValue {
+		return f(__oak_to_float(__oak_arg(args, 0)))
+	})
+}
+
+var tan OakValue = __oak_math1(math.Tan)
+var asin OakValue = __oak_math1(math.Asin)
+var acos OakValue = __oak_math1(math.Acos)
+var atan OakValue = __oak_math1(math.Atan)
+
+// log(base, x) is the base-`base` logarithm of x
+var log OakValue = OakFn(func(args ...OakValue) OakValue {
+	return math.Log(__oak_to_float(__oak_arg(args, 1))) / math.Log(__oak_to_float(__oak_arg(args, 0)))
+})
+
+var atom OakValue = OakFn(func(args ...OakValue) OakValue {
+	switch v := __oak_arg(args, 0).(type) {
+	case OakAtom:
+		return v
+	case string:
+		return OakAtom(v)
+	default:
+		return OakAtom(__oak_repr(v, 0))
+	}
+})
+
+var name OakValue = OakFn(func(args ...OakValue) OakValue {
+	switch v := __oak_arg(args, 0).(type) {
+	case OakAtom:
+		return v
+	case string:
+		return OakAtom(v)
+	}
+	return nil
+})
+
+// srand(n) returns n cryptographically random bytes
+var srand OakValue = OakFn(func(args ...OakValue) OakValue {
+	n, _ := __oak_int_arg(args, 0)
+	if n < 0 {
+		n = 0
+	}
+	b := make([]byte, n)
+	if _, err := crand.Read(b); err != nil {
+		return nil
+	}
+	return string(b)
+})
+
+var env OakValue = OakFn(func(args ...OakValue) OakValue {
+	o := OakObject{}
+	for _, kv := range os.Environ() {
+		if i := strings.IndexByte(kv, 61); i >= 0 {
+			o[kv[:i]] = kv[i+1:]
+		}
+	}
+	return o
+})
+
+var exit OakValue = OakFn(func(args ...OakValue) OakValue {
+	code, _ := __oak_int_arg(args, 0)
+	os.Exit(code)
+	return nil
+})
+
+// utf16(s) encodes s as little-endian UTF-16 with a terminating NUL word
+var utf16 OakValue = OakFn(func(args ...OakValue) OakValue {
+	s, _ := __oak_str_arg(args, 0)
+	out := make([]byte, 0, len(s)*2+2)
+	for _, r := range s {
+		if r >= 65536 {
+			r -= 65536
+			hi, lo := 55296+(r>>10), 56320+(r&1023)
+			out = append(out, byte(hi), byte(hi>>8), byte(lo), byte(lo>>8))
+		} else {
+			out = append(out, byte(r), byte(r>>8))
+		}
+	}
+	return string(append(out, 0, 0))
+})
+
+func __oak_buf_arg(args []OakValue, fn string) *OakBuf {
+	b, ok := __oak_arg(args, 0).(*OakBuf)
+	if !ok {
+		panic(fn + " argument 1 must be a buf")
+	}
+	return b
+}
+
+var buf OakValue = OakFn(func(args ...OakValue) OakValue {
+	n, ok := __oak_int_arg(args, 0)
+	if !ok || n < 0 {
+		panic("buf size must be a non-negative int")
+	}
+	return &OakBuf{Data: make([]byte, n)}
+})
+
+var buflen OakValue = OakFn(func(args ...OakValue) OakValue {
+	return len(__oak_buf_arg(args, "buflen").Data)
+})
+
+var bufget OakValue = OakFn(func(args ...OakValue) OakValue {
+	b := __oak_buf_arg(args, "bufget")
+	i, _ := __oak_int_arg(args, 1)
+	if i < 0 || i >= len(b.Data) {
+		panic(fmt.Sprintf("bufget index %d out of range (len %d)", i, len(b.Data)))
+	}
+	return int(b.Data[i])
+})
+
+var bufset OakValue = OakFn(func(args ...OakValue) OakValue {
+	b := __oak_buf_arg(args, "bufset")
+	i, _ := __oak_int_arg(args, 1)
+	v, _ := __oak_int_arg(args, 2)
+	if i < 0 || i >= len(b.Data) {
+		panic(fmt.Sprintf("bufset index %d out of range (len %d)", i, len(b.Data)))
+	}
+	b.Data[i] = byte(v % 256)
+	return b
+})
+
+var ___buf_shared OakValue = OakFn(func(args ...OakValue) OakValue {
+	n, ok := __oak_int_arg(args, 0)
+	if !ok || n < 0 {
+		panic("shared buf size must be a non-negative int")
+	}
+	words := make([]uint32, (n+3)/4)
+	data := make([]byte, n)
+	if n > 0 {
+		data = unsafe.Slice((*byte)(unsafe.Pointer(&words[0])), n)
+	}
+	return &OakBuf{Data: data, Shared: true}
+})
+
+// ___atomic(op, buf, lane, a, b): sequentially consistent ops on 32-bit lane
+var ___atomic OakValue = OakFn(func(args ...OakValue) OakValue {
+	op, _ := __oak_arg(args, 0).(OakAtom)
+	b := __oak_buf_arg(args[1:], "___atomic")
+	lane, _ := __oak_int_arg(args, 2)
+	if lane < 0 || lane*4+4 > len(b.Data) {
+		panic(fmt.Sprintf("___atomic lane %d out of range (%d lanes)", lane, len(b.Data)/4))
+	}
+	addr := unsafe.Pointer(&b.Data[lane*4])
+	if uintptr(addr)%4 != 0 {
+		panic("___atomic needs a 4-byte aligned buf (use worker.sharedBuf)")
+	}
+	p := (*int32)(addr)
+	a, _ := __oak_int_arg(args, 3)
+	rmw := func(f func(o int32) int32) OakValue {
+		for {
+			o := satomic.LoadInt32(p)
+			if satomic.CompareAndSwapInt32(p, o, f(o)) {
+				return int(o)
+			}
+		}
+	}
+	switch op {
+	case "load":
+		return int(satomic.LoadInt32(p))
+	case "store":
+		satomic.StoreInt32(p, int32(a))
+		return int(int32(a))
+	case "add":
+		return rmw(func(o int32) int32 { return o + int32(a) })
+	case "sub":
+		return rmw(func(o int32) int32 { return o - int32(a) })
+	case "and":
+		return rmw(func(o int32) int32 { return o & int32(a) })
+	case "or":
+		return rmw(func(o int32) int32 { return o | int32(a) })
+	case "xor":
+		return rmw(func(o int32) int32 { return o ^ int32(a) })
+	case "exchange":
+		return rmw(func(o int32) int32 { return int32(a) })
+	case "cas":
+		v, _ := __oak_int_arg(args, 4)
+		for {
+			o := satomic.LoadInt32(p)
+			if o != int32(a) {
+				return int(o)
+			}
+			if satomic.CompareAndSwapInt32(p, o, int32(v)) {
+				return int(o)
+			}
+		}
+	}
+	panic("___atomic: unknown op " + string(op))
+})
+
+var chan_try_recv OakValue = OakFn(func(args ...OakValue) OakValue {
+	ch, ok := __oak_chan_get(__oak_arg(args, 0))
+	if !ok {
+		panic("chan_try_recv expects a channel")
+	}
+	select {
+	case v := <-ch:
+		return OakObject{"ok": true, "data": v}
+	default:
+		return OakObject{"ok": false}
+	}
+})
+
+var chan_try_send OakValue = OakFn(func(args ...OakValue) OakValue {
+	ch, ok := __oak_chan_get(__oak_arg(args, 0))
+	if !ok {
+		panic("chan_try_send expects a channel")
+	}
+	select {
+	case ch <- __oak_arg(args, 1):
+		return OakObject{"ok": true}
+	default:
+		return OakObject{"ok": false}
+	}
+})
+
+var go_future OakValue = OakFn(func(args ...OakValue) OakValue {
+	f, ok := __oak_arg(args, 0).(OakFn)
+	if !ok {
+		panic("go_future argument 1 must be a function")
+	}
+	ch, ok := __oak_chan_get(__oak_arg(args, 1))
+	if !ok {
+		panic("go_future expects a channel")
+	}
+	__oak_pending.Add(1)
+	go func() {
+		defer __oak_pending.Done()
+		ch <- OakObject{"type": OakAtom("success"), "value": f()}
+	}()
+	return nil
+})
+
+var lock_thread OakValue = OakFn(func(args ...OakValue) OakValue {
+	runtime.LockOSThread()
+	return nil
+})
+
+var unlock_thread OakValue = OakFn(func(args ...OakValue) OakValue {
+	runtime.UnlockOSThread()
+	return nil
+})
+
+// --- files ---
+
+var __oak_fd_mu sync.Mutex
+var __oak_fds = map[int]*os.File{}
+
+var open OakValue = __oak_cbify(func(args []OakValue) OakValue {
+	path, ok := __oak_str_arg(args, 0)
+	if !ok {
+		panic("open expects a path string")
+	}
+	mode := "readwrite"
+	if a, ok := __oak_arg(args, 1).(OakAtom); ok {
+		mode = string(a)
+	}
+	perm := 420
+	if p, ok := __oak_int_arg(args, 2); ok {
+		perm = p
+	}
+	var flags int
+	switch mode {
+	case "readonly":
+		flags = os.O_RDONLY
+	case "readwrite":
+		flags = os.O_RDWR | os.O_CREATE
+	case "append":
+		flags = os.O_RDWR | os.O_CREATE | os.O_APPEND
+	case "truncate":
+		flags = os.O_RDWR | os.O_CREATE | os.O_TRUNC
+	default:
+		panic("Invalid flag for open(): " + mode)
+	}
+	f, err := os.OpenFile(path, flags, os.FileMode(perm))
+	if err != nil {
+		return __oak_err("Could not open file: "+err.Error(), "io")
+	}
+	fd := int(f.Fd())
+	__oak_fd_mu.Lock()
+	__oak_fds[fd] = f
+	__oak_fd_mu.Unlock()
+	return OakObject{"type": OakAtom("file"), "fd": fd}
+})
+
+func __oak_fd_file(args []OakValue) (*os.File, int) {
+	fd, _ := __oak_int_arg(args, 0)
+	__oak_fd_mu.Lock()
+	defer __oak_fd_mu.Unlock()
+	return __oak_fds[fd], fd
+}
+
+var read OakValue = __oak_cbify(func(args []OakValue) OakValue {
+	f, fd := __oak_fd_file(args)
+	if f == nil {
+		return __oak_err(fmt.Sprintf("Unknown fd %d", fd), "")
+	}
+	off, _ := __oak_int_arg(args, 1)
+	n, _ := __oak_int_arg(args, 2)
+	if _, err := f.Seek(int64(off), 0); err != nil {
+		return __oak_err("Error reading file during seek: "+err.Error(), "")
+	}
+	data := make([]byte, n)
+	k, err := f.Read(data)
+	if err != nil && err != io.EOF {
+		return __oak_err("Error reading file: "+err.Error(), "")
+	}
+	return OakObject{"type": OakAtom("data"), "data": string(data[:k])}
+})
+
+var write OakValue = __oak_cbify(func(args []OakValue) OakValue {
+	f, fd := __oak_fd_file(args)
+	if f == nil {
+		return __oak_err(fmt.Sprintf("Unknown fd %d", fd), "")
+	}
+	off, _ := __oak_int_arg(args, 1)
+	data, _ := __oak_str_arg(args, 2)
+	if off == -1 {
+		if _, err := f.Seek(0, 2); err != nil {
+			return __oak_err("Error writing file during seek: "+err.Error(), "")
+		}
+	} else if _, err := f.Seek(int64(off), 0); err != nil {
+		return __oak_err("Error writing file during seek: "+err.Error(), "")
+	}
+	if _, err := f.Write([]byte(data)); err != nil {
+		return __oak_err("Error writing file: "+err.Error(), "")
+	}
+	return OakObject{"type": OakAtom("end")}
+})
+
+var __oak_go_close OakValue = __oak_cbify(func(args []OakValue) OakValue {
+	f, fd := __oak_fd_file(args)
+	if f == nil {
+		return __oak_err(fmt.Sprintf("Unknown fd %d", fd), "")
+	}
+	__oak_fd_mu.Lock()
+	delete(__oak_fds, fd)
+	__oak_fd_mu.Unlock()
+	if err := f.Close(); err != nil {
+		return __oak_err("Could not close file: "+err.Error(), "io")
+	}
+	return OakObject{"type": OakAtom("end")}
+})
+
+func __oak_file_info(fi os.FileInfo) OakObject {
+	return OakObject{"name": fi.Name(), "len": int(fi.Size()), "dir": fi.IsDir(), "mod": int(fi.ModTime().Unix())}
+}
+
+var stat OakValue = __oak_cbify(func(args []OakValue) OakValue {
+	path, _ := __oak_str_arg(args, 0)
+	fi, err := os.Stat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return OakObject{"type": OakAtom("data"), "data": nil}
+		}
+		return __oak_err("Could not stat file "+path+": "+err.Error(), "io")
+	}
+	return OakObject{"type": OakAtom("data"), "data": __oak_file_info(fi)}
+})
+
+var ls OakValue = __oak_cbify(func(args []OakValue) OakValue {
+	path, _ := __oak_str_arg(args, 0)
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		return __oak_err("Could not list directory "+path+": "+err.Error(), "io")
+	}
+	out := OakList{}
+	for _, e := range entries {
+		if fi, err := e.Info(); err == nil {
+			out = append(out, __oak_file_info(fi))
+		}
+	}
+	return OakObject{"type": OakAtom("data"), "data": out}
+})
+
+var mkdir OakValue = __oak_cbify(func(args []OakValue) OakValue {
+	path, _ := __oak_str_arg(args, 0)
+	if err := os.MkdirAll(path, 493); err != nil {
+		return __oak_err("Could not make a new directory "+path+": "+err.Error(), "io")
+	}
+	return OakObject{"type": OakAtom("end")}
+})
+
+var rm OakValue = __oak_cbify(func(args []OakValue) OakValue {
+	path, _ := __oak_str_arg(args, 0)
+	if err := os.RemoveAll(path); err != nil {
+		return __oak_err("Could not remove "+path+": "+err.Error(), "io")
+	}
+	return OakObject{"type": OakAtom("end")}
+})
+
+var exec OakValue = __oak_cbify(func(args []OakValue) OakValue {
+	path, _ := __oak_str_arg(args, 0)
+	list, _ := __oak_arg(args, 1).(OakList)
+	stdin, _ := __oak_str_arg(args, 2)
+	argv := make([]string, len(list))
+	for i, a := range list {
+		argv[i] = __as_oak_string(a)
+	}
+	cmd := osexec.Command(path, argv...)
+	var stdout, stderr strings.Builder
+	cmd.Stdin = strings.NewReader(stdin)
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		return __oak_err("Could not start command in exec(): "+err.Error(), "")
+	}
+	status := 0
+	if err := cmd.Wait(); err != nil {
+		if ee, ok := err.(*osexec.ExitError); ok {
+			status = ee.ExitCode()
+		}
+	}
+	return OakObject{"type": OakAtom("end"), "status": status, "stdout": stdout.String(), "stderr": stderr.String()}
+})
+
+var __oak_stdin = bufio.NewReader(os.Stdin)
+
+var input OakValue = __oak_cbify(func(args []OakValue) OakValue {
+	s, err := __oak_stdin.ReadString(10)
+	if err == io.EOF {
+		return OakObject{"type": OakAtom("error"), "error": "EOF", "kind": OakAtom("io"), "data": s}
+	} else if err != nil {
+		return __oak_err("Could not read input: "+err.Error(), "io")
+	}
+	return OakObject{"type": OakAtom("data"), "data": strings.TrimSuffix(s, string(byte(10)))}
+})
+
+// --- string primitives (byte semantics, like the engine ___s_* natives) ---
+
+var ___s_contains OakValue = OakFn(func(args ...OakValue) OakValue {
+	s, _ := __oak_str_arg(args, 0)
+	t, _ := __oak_str_arg(args, 1)
+	return strings.Contains(s, t)
+})
+
+var ___s_indexof OakValue = OakFn(func(args ...OakValue) OakValue {
+	s, _ := __oak_str_arg(args, 0)
+	t, _ := __oak_str_arg(args, 1)
+	return strings.Index(s, t)
+})
+
+var ___s_replace OakValue = OakFn(func(args ...OakValue) OakValue {
+	s, _ := __oak_str_arg(args, 0)
+	old, _ := __oak_str_arg(args, 1)
+	nw, _ := __oak_str_arg(args, 2)
+	if old == "" {
+		return s
+	}
+	return strings.ReplaceAll(s, old, nw)
+})
+
+var ___s_split OakValue = OakFn(func(args ...OakValue) OakValue {
+	s, _ := __oak_str_arg(args, 0)
+	sep, _ := __oak_str_arg(args, 1)
+	var parts []string
+	if sep == "" {
+		for _, r := range s {
+			parts = append(parts, string(r))
+		}
+	} else {
+		parts = strings.Split(s, sep)
+	}
+	out := make(OakList, len(parts))
+	for i, p := range parts {
+		out[i] = p
+	}
+	return out
+})
+
+var ___s_join OakValue = OakFn(func(args ...OakValue) OakValue {
+	list, _ := __oak_arg(args, 0).(OakList)
+	sep, _ := __oak_str_arg(args, 1)
+	parts := make([]string, len(list))
+	for i, p := range list {
+		parts[i] = __as_oak_string(p)
+	}
+	return strings.Join(parts, sep)
+})
+
+var ___s_slice OakValue = OakFn(func(args ...OakValue) OakValue {
+	s, _ := __oak_str_arg(args, 0)
+	lo, ok := __oak_int_arg(args, 1)
+	if !ok {
+		lo = 0
+	}
+	hi, ok := __oak_int_arg(args, 2)
+	if !ok {
+		hi = len(s)
+	}
+	if lo < 0 {
+		lo = 0
+	}
+	if hi > len(s) {
+		hi = len(s)
+	}
+	if lo >= hi {
+		return ""
+	}
+	return s[lo:hi]
+})
+
+// ___s_idents lists the distinct identifier tokens of JS source s,
+// skipping property names and numeric literals (mirrors identTokens)
+var ___s_idents OakValue = OakFn(func(args ...OakValue) OakValue {
+	s, _ := __oak_str_arg(args, 0)
+	start := func(c byte) bool {
+		return c == 95 || c == 36 || (c >= 97 && c <= 122) || (c >= 65 && c <= 90)
+	}
+	part := func(c byte) bool { return start(c) || (c >= 48 && c <= 57) }
+	seen := map[string]bool{}
+	out := OakList{}
+	for i := 0; i < len(s); {
+		c := s[i]
+		if start(c) || (c >= 48 && c <= 57) {
+			j := i + 1
+			for j < len(s) && part(s[j]) {
+				j++
+			}
+			prop := i > 0 && s[i-1] == 46 && !(i > 1 && s[i-2] == 46)
+			if start(c) && !prop && !seen[s[i:j]] {
+				seen[s[i:j]] = true
+				out = append(out, s[i:j])
+			}
+			i = j
+			continue
+		}
+		i++
+	}
+	return out
+})
+
+// --- runtime introspection ---
+
+var ___runtime_go_version OakValue = OakFn(func(args ...OakValue) OakValue { return runtime.Version() })
+var ___runtime_gc OakValue = OakFn(func(args ...OakValue) OakValue { runtime.GC(); return nil })
+
+var ___runtime_mem OakValue = OakFn(func(args ...OakValue) OakValue {
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	return OakObject{"allocs": int(m.Mallocs), "frees": int(m.Frees), "live": int(m.Mallocs - m.Frees), "heap": int(m.HeapAlloc), "virt": int(m.HeapSys), "gcs": int(m.NumGC)}
+})
+
+var ___runtime_proc OakValue = OakFn(func(args ...OakValue) OakValue {
+	var exe OakValue
+	if p, err := os.Executable(); err == nil {
+		exe = p
+	}
+	return OakObject{"pid": os.Getpid(), "exe": exe}
+})
+
+var ___runtime_selfexe OakValue = OakFn(func(args ...OakValue) OakValue {
+	p, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	return p
+})
+
+var ___runtime_realpath OakValue = OakFn(func(args ...OakValue) OakValue {
+	p, _ := __oak_str_arg(args, 0)
+	abs, err := fpath.Abs(p)
+	if err != nil {
+		return ""
+	}
+	if rp, err := fpath.EvalSymlinks(abs); err == nil {
+		return rp
+	}
+	return abs
+})
+
+var ___runtime_chmod OakValue = OakFn(func(args ...OakValue) OakValue {
+	p, _ := __oak_str_arg(args, 0)
+	mode, _ := __oak_int_arg(args, 1)
+	return os.Chmod(p, os.FileMode(uint32(mode))) == nil
+})
+
+var ___runtime_move OakValue = OakFn(func(args ...OakValue) OakValue {
+	src, _ := __oak_str_arg(args, 0)
+	dst, _ := __oak_str_arg(args, 1)
+	return os.Rename(src, dst) == nil
+})
+
+// the standard library is compiled into the bundle, not shipped as source
+var ___runtime_lib OakValue = OakFn(func(args ...OakValue) OakValue { return nil })
+var ___runtime_lib_qm OakValue = OakFn(func(args ...OakValue) OakValue { return false })
+var ___stdlibs OakValue = OakFn(func(args ...OakValue) OakValue { return OakObject{} })
+var ___packed_vfs OakValue = OakFn(func(args ...OakValue) OakValue { return nil })
+var ___c10_hoist OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_arg(args, 0) })
+
+var ___runtime_context OakValue = OakFn(func(args ...OakValue) OakValue {
+	entry := ""
+	if len(os.Args) > 0 {
+		entry = os.Args[0]
+	}
+	return OakObject{
+		"context": OakAtom("go"), "host": OakAtom("go"), "main": true, "worker": false,
+		"worklet": false, "spawn": false, "sharedMemory": true, "cores": runtime.NumCPU(),
+		"entry": entry, "name": "",
+	}
+})
+
+// --- workers: a --go bundle is a single main context ---
+
+var ___worker_spawn OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("worker spawn") })
+var ___worker_send OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("worker send") })
+var ___worker_listen OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("worker listen") })
+var ___worker_terminate OakValue = OakFn(func(args ...OakValue) OakValue { return nil })
+var ___worker_list OakValue = OakFn(func(args ...OakValue) OakValue { return OakList{} })
+var ___worker_data OakValue = OakFn(func(args ...OakValue) OakValue { return nil })
+var ___worker_close OakValue = OakFn(func(args ...OakValue) OakValue { return nil })
+var ___worker_self_post OakValue = OakFn(func(args ...OakValue) OakValue {
+	panic("___worker_self_post: not running in a worker context")
+})
+var ___worker_self_listen OakValue = OakFn(func(args ...OakValue) OakValue { return nil })
+
+var ___worker_yield OakValue = OakFn(func(args ...OakValue) OakValue {
+	if cb, ok := __oak_arg(args, 0).(OakFn); ok {
+		__oak_pending.Add(1)
+		go func() {
+			defer __oak_pending.Done()
+			cb()
+		}()
+	}
+	return nil
+})
+
+// named locks: FIFO per name, held until release() is called
+var __oak_locks_mu sync.Mutex
+var __oak_locks = map[string][]chan struct{}{}
+
+var ___worker_lock OakValue = OakFn(func(args ...OakValue) OakValue {
+	lockName := __as_oak_string(__oak_arg(args, 0))
+	f, ok := __oak_arg(args, 1).(OakFn)
+	if !ok {
+		panic("___worker_lock callback must be a function")
+	}
+	turn := make(chan struct{}, 1)
+	__oak_locks_mu.Lock()
+	q := append(__oak_locks[lockName], turn)
+	__oak_locks[lockName] = q
+	if len(q) == 1 {
+		turn <- struct{}{}
+	}
+	__oak_locks_mu.Unlock()
+	__oak_pending.Add(1)
+	go func() {
+		defer __oak_pending.Done()
+		<-turn
+		var once sync.Once
+		release := OakFn(func(a ...OakValue) OakValue {
+			done := false
+			once.Do(func() {
+				done = true
+				__oak_locks_mu.Lock()
+				rest := __oak_locks[lockName][1:]
+				if len(rest) == 0 {
+					delete(__oak_locks, lockName)
+				} else {
+					__oak_locks[lockName] = rest
+					rest[0] <- struct{}{}
+				}
+				__oak_locks_mu.Unlock()
+			})
+			return done
+		})
+		f(release)
+	}()
+	return nil
+})
+
+// --- host facilities a --go bundle does not carry ---
+
+var ___wasm_exports_detail OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("wasm") })
+var ___wasm_global_read OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("wasm") })
+var ___wasm_global_write OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("wasm") })
+var ___wasm_table_read OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("wasm") })
+var ___wasm_table_write OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("wasm") })
+var listen OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("listen") })
+var socket_connect OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("sockets") })
+var socket_listen OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("sockets") })
+var socket_send OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("sockets") })
+var socket_recv OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("sockets") })
+var socket_recv_exact OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("sockets") })
+var socket_recv_line OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("sockets") })
+var socket_close OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("sockets") })
+var socket_starttls OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("sockets") })
+var ws_dial OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("websockets") })
+var ws_listen OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("websockets") })
+var ws_send OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("websockets") })
+var ws_recv OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("websockets") })
+var ws_close OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("websockets") })
+var memread OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("memread") })
+var memwrite OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("memwrite") })
+var addr OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("addr") })
+var csof OakValue = OakFn(func(args ...OakValue) OakValue { return false })
+var win_msg_loop OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("win_msg_loop") })
+var bytecode OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("bytecode") })
+var interpreter OakValue = OakFn(func(args ...OakValue) OakValue { return OakAtom("go") })
+var depOrder OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("depOrder") })
+
+// --- classes: a class is its constructor OakFn (so ordinary calls
+// construct instances); its name and static members live in a registry
+// keyed by the closure, mirroring the engine ClassValue ---
+
+type __oak_class_info struct {
+	name   string
+	static OakObject
+}
+
+var __oak_class_mu sync.RWMutex
+var __oak_classes = map[unsafe.Pointer]*__oak_class_info{}
+
+// a func value is a pointer to its closure record, unique per evaluation
+func __oak_fn_key(f OakFn) unsafe.Pointer { return *(*unsafe.Pointer)(unsafe.Pointer(&f)) }
+
+func __oak_class_of(v OakValue) *__oak_class_info {
+	f, ok := v.(OakFn)
+	if !ok || f == nil {
+		return nil
+	}
+	__oak_class_mu.RLock()
+	defer __oak_class_mu.RUnlock()
+	return __oak_classes[__oak_fn_key(f)]
+}
+
+func __oak_class_new(name string, ctor OakFn) (OakValue, OakObject) {
+	info := &__oak_class_info{name: name, static: OakObject{}}
+	__oak_class_mu.Lock()
+	__oak_classes[__oak_fn_key(ctor)] = info
+	__oak_class_mu.Unlock()
+	return ctor, info.static
+}
+
+// __oak_class_build(parents, ctorArgs, body) constructs an inheriting
+// instance: each parent (an object, or a class called with the same
+// arguments) is merged in order, then the class body thunk\'s own object.
+var __oak_class_build OakValue = OakFn(func(args ...OakValue) OakValue {
+	parents, _ := __oak_arg(args, 0).(OakList)
+	cargs, _ := __oak_arg(args, 1).(OakList)
+	inst := OakObject{}
+	for _, p := range parents {
+		if f, ok := p.(OakFn); ok {
+			p = f(cargs...)
+		}
+		o, ok := p.(OakObject)
+		if !ok {
+			panic("Parent class must construct an object, got " + __oak_repr(p, 0))
+		}
+		for k, v := range o {
+			inst[k] = v
+		}
+	}
+	body, _ := __oak_arg(args, 2).(OakFn)
+	own := body()
+	if own == nil {
+		return inst
+	}
+	o, ok := own.(OakObject)
+	if !ok {
+		panic("Inherited class body must construct an object, got " + __oak_repr(own, 0))
+	}
+	for k, v := range o {
+		inst[k] = v
+	}
+	return inst
+})
+
+var wait OakValue = __oak_go_wait
+'
+
+GoRuntimePreambleFull := GoRuntimePreamble + (GoStdNatives |> join('\n')) + '\n' + GoHostNatives
+
+// GoGlobalNames: package-level OakValue vars of the preamble (builtins).
+// Oak resolves a name to the builtin until a local of that name is bound
+// (std.oak: `__std_builtin_len := len` ... `len := __std_builtin_len`), but
+// Go hoisting would shadow the builtin with nil from the top of the scope.
+// Such hoisted locals start out holding the builtin instead.
+GoGlobalNames := {
+	names := {}
+	GoRuntimePreambleFull |> split('\nvar ') |> each(fn(chunk, i) if i > 0 -> {
+		parts := chunk |> split(' ')
+		if len(parts) > 1 & parts.1 = 'OakValue' -> names.(parts.0) <- true
+	})
+	names
+}
+
+// goLocalDecl declares a hoisted Oak local as a Go var
+fn goLocalDecl(name) {
+	id := goIdent(name)
+	if GoGlobalNames.(id) {
+		true -> 'var ' + id + ' OakValue = ' + id + '; _ = ' + id + '; '
+		_ -> 'var ' + id + ' OakValue; _ = ' + id + '; '
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -3551,7 +4535,7 @@ fn renderGoBundle(bundleNode) {
 			true -> {
 				e := exprs.(i)
 				if e.type = :fnCall & e.function.type = :identifier & e.function.val = '__oak_modularize' {
-					true -> if len(e.args) > 1 & e.args.(0).type = :string & !isGoRuntimeLib(e.args.(0).val) {
+					true -> if len(e.args) > 1 & e.args.(0).type = :string {
 						true -> if e.args.(1).type = :function & e.args.(1).body.type = :block & e.args.(1).body.exprs != ? {
 							true -> {
 								appendAll(mirNodes, e.args.(1).body.exprs, 0)
@@ -3853,48 +4837,62 @@ fn renderGoBundle(bundleNode) {
 	// since Oak hoists all locals but Go does not.
 	fn collectBlockLocals(exprs, skip) {
 		names := []
-		// `with f(x := e) fn {...}` desugars to `f(x := e, fn{...})`: the
-		// host binds an ARG-POSITION `x := e` as a local of the ENCLOSING
-		// block (the callback closes over it). Hoist those names here too,
-		// or the arg renders as Go `:=` inside an argument list (illegal).
-		fn argLocalName(n) if n.type = :assignment {
-			true -> if n.local? {
-				true -> if n.left.type = :identifier {
-					true -> names << n.left.val
-					_ -> ?
-				}
-				_ -> ?
+		// Oak binds a `:=` nested anywhere inside an expression (call args
+		// from the `with` desugar, if conditions, if-branch bodies, operands,
+		// `a := b := 3`) in the ENCLOSING scope; only fn bodies and {} blocks
+		// open a new one. Hoist those names here too, and flag identifier
+		// assignments in operand position (g21e) so they render as Go
+		// expressions, and hoisted locals (g21h) so they assign, not declare.
+		fn hoistNested(n) if n.local? = true & n.left.type = :identifier {
+			true -> {
+				names << n.left.val
+				n.g21h <- true
 			}
-			_ -> ?
 		}
-		fn scanPipeArgs(n2) if n2.op = :pipe {
-			true -> if n2.right.type = :fnCall {
-				true -> scanNodes(n2.right.args)
-				_ -> ?
-			}
-			_ -> ?
-		}
-		fn scanNodes(xs) if xs {
+		fn deepEach(xs, operand?) if xs {
 			? -> ?
-			_ -> {
-				fn s(i) if i < len(xs) {
-					true -> {
-						argLocalName(xs.(i))
-						scanCallArgs(xs.(i))
-						s(i + 1)
-					}
-					_ -> ?
-				}
-				s(0)
-			}
+			_ -> xs |> each(fn(x) deepScan(x, operand?))
 		}
-		fn scanCallArgs(n2) if n2.type = :fnCall {
-			true -> scanNodes(n2.args)
-			_ -> if n2.type = :binary {
-				true -> scanPipeArgs(n2)
-				_ -> ?
+		fn deepScan(n, operand?) if type(n) = :object {
+			true -> if n.type {
+				// a named fn binds its name in the enclosing scope (its body
+				// is its own scope); {} blocks open a new scope
+				:function -> if n.name != ? & n.name != '' -> names << n.name
+				:block -> ?
+				// a class binds its name in the enclosing scope wherever it sits
+				:class -> names << n.name
+				:assignment -> {
+					hoistNested(n)
+					if operand? & n.left.type = :identifier -> n.g21e <- true
+					if n.left.type = :propertyAccess -> {
+						deepScan(n.left.left, true)
+						deepScan(n.left.right, true)
+					}
+					deepScan(n.right, true)
+				}
+				:ifExpr -> {
+					deepScan(n.cond, true)
+					deepEach(n.branches, false)
+				}
+				:ifBranch -> {
+					deepScan(n.target, true)
+					deepScan(n.body, false)
+				}
+				:fnCall -> {
+					deepScan(n.function, true)
+					deepEach(n.args, true)
+				}
+				:list -> deepEach(n.elems, true)
+				:object -> n.entries |> each(fn(e) {
+					deepScan(e.key, true)
+					deepScan(e.val, true)
+				})
+				:unary -> deepScan(n.right, true)
+				:binary, :propertyAccess -> {
+					deepScan(n.left, true)
+					deepScan(n.right, true)
+				}
 			}
-			_ -> ?
 		}
 		exprs |> each(fn(expr) if {
 			expr.type = :assignment & (expr.local? = true) -> if expr.left.type {
@@ -3910,15 +4908,33 @@ fn renderGoBundle(bundleNode) {
 			}
 			expr.type = :function & expr.name != ? & expr.name != '' ->
 				names << expr.name
+			expr.type = :class -> names << expr.name
 			_ -> ?
 		})
-		exprs |> each(fn(expr) scanCallArgs(expr))
+		// top-level statements are not operands; their own := is handled
+		// above (and by renderHoistedBlockExprs), so only scan beneath them
+		exprs |> each(fn(expr) if expr.type {
+			:assignment -> {
+				if expr.left.type = :propertyAccess -> {
+					deepScan(expr.left.left, true)
+					deepScan(expr.left.right, true)
+				}
+				deepScan(expr.right, true)
+			}
+			_ -> deepScan(expr, false)
+		})
 		// names already bound by the enclosing function's parameters (or
 		// rest arg) are REBINDINGS, not new locals — Go rejects the
 		// duplicate `var`
 		kept := []
+		seenNames := {}
 		names |> each(fn(nm) if skip |> indexOf(nm) {
-			-1 -> kept << nm
+			-1 -> if seenNames.(nm) {
+				? -> {
+					seenNames.(nm) <- true
+					kept << nm
+				}
+			}
 			_ -> ?
 		})
 		kept
@@ -3934,7 +4950,7 @@ fn renderGoBundle(bundleNode) {
 		}
 		locals := collectBlockLocals(exprs, skip)
 		locals |> each(fn(name) {
-			result <- result + 'var ' + goIdent(name) + ' OakValue; _ = ' + goIdent(name) + '; '
+			result <- result + goLocalDecl(name)
 		})
 		lastIdx := len(exprs) - 1
 		exprs |> each(fn(expr, i) {
@@ -4219,7 +5235,7 @@ fn renderGoBundle(bundleNode) {
 
 			:identifier -> goIdent(node.val)
 
-			:atom -> '"' + node.val + '"'
+			:atom -> 'OakAtom("' + node.val + '")'
 
 			:list -> 'OakList{' + (node.elems |> map(renderNode) |> join(', ')) + '}'
 
@@ -4302,8 +5318,15 @@ fn renderGoBundle(bundleNode) {
 						}
 						_ -> '__oak_setv(' + base + ', ' + renderNode(node.left.right) + ', ' + value + ')'
 					}
-					if ordered? {
-						true -> 'func() OakValue { __oak_rhs := OakValue(' + rhs + '); __oak_target := OakValue(' + container + '); return ' + store + ' }()'
+					// dynamic-key writes may grow a list/string (index == len),
+					// which a Go slice cannot do in place: rebind the variable
+					rebind? := node.left.right.type != :identifier & node.left.left.type = :identifier & mgMM12.(node.left.left.val) = ?
+					if {
+						// the key expression may itself rebind the variable; keep that
+						// binding unless it still names the written container
+						rebind? & ordered? -> 'func() OakValue { __oak_rhs := OakValue(' + rhs + '); __oak_target := OakValue(' + container + '); __oak_res := ' + store + '; if __oak_same(' + container + ', __oak_target) { ' + container + ' = __oak_res }; return __oak_res }()'
+						rebind? -> 'func() OakValue { ' + container + ' = ' + store + '; return ' + container + ' }()'
+						ordered? -> 'func() OakValue { __oak_rhs := OakValue(' + rhs + '); __oak_target := OakValue(' + container + '); return ' + store + ' }()'
 						_ -> store
 					}
 				}
@@ -4316,7 +5339,7 @@ fn renderGoBundle(bundleNode) {
 								:identifier -> v.val
 								_ -> k.val
 							}
-							prefix <- prefix + 'var ' + goIdent(name) + ' OakValue; _ = ' + goIdent(name) + '; '
+							prefix <- prefix + goLocalDecl(name)
 						})
 					}
 					prefix + 'func() OakValue {' + {
@@ -4336,7 +5359,7 @@ fn renderGoBundle(bundleNode) {
 					prefix := ''
 					if node.local? {
 						true -> node.left.elems |> each(fn(elem, i) if elem.type {
-							:identifier -> prefix <- prefix + 'var ' + goIdent(elem.val) + ' OakValue; _ = ' + goIdent(elem.val) + '; '
+							:identifier -> prefix <- prefix + goLocalDecl(elem.val)
 							:empty -> ?
 						})
 					}
@@ -4349,10 +5372,21 @@ fn renderGoBundle(bundleNode) {
 						result
 					} + 'return __oak_assgn}()'
 				}
-				_ -> {
+				_ -> if node.g21e = true {
+					// operand position: assign the (hoisted) var, yield its value
+					true -> {
+						node.g21e <- false
+						wasLocal := node.local?
+						node.local? <- false
+						stmt := renderNode(node)
+						node.local? <- wasLocal
+						node.g21e <- true
+						'func() OakValue { ' + stmt + '; return ' + renderNode(node.left) + ' }()'
+					}
+					_ -> {
 					leftStr := renderNode(node.left)
 					rightStr := renderNode(node.right)
-					if node.local? {
+					if node.local? = true & node.g21h != true {
 						true -> leftStr + ' := ' + rightStr
 						_ -> if node.left.type = :identifier {
 							true -> if mgMM12.(node.left.val) {
@@ -4367,6 +5401,7 @@ fn renderGoBundle(bundleNode) {
 							_ -> leftStr + ' = ' + rightStr
 						}
 						_ -> leftStr + ' = ' + rightStr
+					}
 					}
 				}
 			}
@@ -4396,7 +5431,7 @@ fn renderGoBundle(bundleNode) {
 				fn hoistCondAssign() if node.cond.type = :assignment & node.cond.left.type = :identifier {
 					true -> {
 						cname := goIdent(node.cond.left.val)
-						if node.cond.local? {
+						if node.cond.local? = true & node.cond.g21h != true {
 							true -> result <- result + 'var ' + cname + ' OakValue; _ = ' + cname + '; '
 							_ -> ?
 						}
@@ -4459,6 +5494,39 @@ fn renderGoBundle(bundleNode) {
 				}
 			}
 
+			// cs Name(args) { statics, (parents) -> body }: the class value is
+			// its constructor fn, registered with its name and static members
+			// (__oak_class_new); inheriting bodies build via __oak_class_build.
+			:class -> {
+				name := goIdent(node.name)
+				ident := fn(v) { type: :identifier, tok: node.tok, val: v }
+				ctorBody := if len(node.parents) {
+					0 -> node.body
+					_ -> {
+						type: :fnCall
+						tok: node.tok
+						function: ident('__oak_class_build')
+						args: [
+							{ type: :list, tok: node.tok, elems: node.parents }
+							ident('__oak_args')
+							{ type: :function, tok: node.tok, name: '', args: [], restArg: '', body: node.body }
+						]
+					}
+				}
+				ctor := renderNode({ type: :function, tok: node.tok, name: '', args: node.args, restArg: node.restArg, body: ctorBody })
+				statics := node.staticExprs |> default([])
+				staticNames := collectBlockLocals(statics, [node.name])
+				staticCode := staticNames |> map(goLocalDecl) |> join('')
+				statics |> each(fn(expr) {
+					wasLocal := expr.local?
+					if expr.type = :assignment & (expr.local? = true) -> expr.local? <- false
+					staticCode <- staticCode + renderStatement(expr) + '; '
+					if wasLocal != ? -> expr.local? <- wasLocal
+				})
+				staticCode <- staticCode + (staticNames |> map(fn(nm) '__oak_static[' + goStr(nm) + '] = ' + goIdent(nm) + '; ') |> join(''))
+				name + ' = func() OakValue { __oak_cls, __oak_static := __oak_class_new(' + goStr(node.name) + ', ' + ctor + '); _ = __oak_static; ' + name + ' = __oak_cls; ' + staticCode + 'return __oak_cls }()'
+			}
+
 			:function -> {
 				args := node.args
 				fnExpr := 'OakFn(func(__oak_args ...OakValue) OakValue {' + {
@@ -4472,17 +5540,17 @@ fn renderGoBundle(bundleNode) {
 						_ -> 'var ' + goIdent(node.restArg) + ' OakValue = OakList{}; if len(__oak_args) > ' + string(len(args)) + ' { ' + goIdent(node.restArg) + ' = OakList(__oak_args[' + string(len(args)) + ':]) }; _ = ' + goIdent(node.restArg) + '; '
 					}
 
+					skip := []
+					args |> each(fn(a) skip << a)
+					if node.restArg {
+						?, '' -> ?
+						_ -> skip << node.restArg
+					}
+					// an expression body is a one-statement block: locals it
+					// binds (`fn f(x) if ? != y := g(x) {..}`) are hoisted too
 					bodyStr := if node.body.type = :block {
-						true -> {
-							skip := []
-							args |> each(fn(a) skip << a)
-							if node.restArg {
-								?, '' -> ?
-								_ -> skip << node.restArg
-							}
-							renderHoistedBlockExprs(node.body.exprs, skip)
-						}
-						_ -> renderReturnExpr(node.body)
+						true -> renderHoistedBlockExprs(node.body.exprs, skip)
+						_ -> renderHoistedBlockExprs([node.body], skip)
 					}
 					// typed fn: try the monomorphized companion first when
 					// every actual argument is an Oak int
@@ -4517,17 +5585,12 @@ fn renderGoBundle(bundleNode) {
 			}
 
 			:fnCall -> if g15Fuse(node, mgTypedNames) {
-				? -> if node.function.type = :identifier & node.function.val = '__oak_modularize' & len(node.args) > 1 & node.args.(0).type = :string & isGoRuntimeLib(node.args.(0).val) {
-					// runtime-library modules (std, str, ...) are provided natively
-					// by __oak_std_module and never transpiled into the bundle
-					true -> '__oak_modularize.(OakFn)(' + goStr(node.args.(0).val) + ', OakFn(func(__oak_args ...OakValue) OakValue { return __oak_std_module }))'
-					_ -> {
-						fnStr := renderNode(node.function)
-						argsStr := node.args |> map(renderArg) |> join(', ')
-						if node.restArg {
-							? -> fnStr + '.(' + 'OakFn' + ')(' + argsStr + ')'
-							_ -> 'func() OakValue { __oak_fn := ' + fnStr + '.(OakFn); __oak_args := []OakValue{' + argsStr + '}; __oak_rest := OakValue(' + renderNode(node.restArg) + '); __oak_args = append(__oak_args, __oak_rest.(OakList)...); return __oak_fn(__oak_args...) }()'
-						}
+				? -> {
+					fnStr := renderNode(node.function)
+					argsStr := node.args |> map(renderArg) |> join(', ')
+					if node.restArg {
+						? -> fnStr + '.(' + 'OakFn' + ')(' + argsStr + ')'
+						_ -> 'func() OakValue { __oak_fn := ' + fnStr + '.(OakFn); __oak_args := []OakValue{' + argsStr + '}; __oak_rest := OakValue(' + renderNode(node.restArg) + '); __oak_args = append(__oak_args, __oak_rest.(OakList)...); return __oak_fn(__oak_args...) }()'
 					}
 				}
 				_ -> g15Fuse(node, mgTypedNames)
@@ -4554,6 +5617,7 @@ fn renderGoBundle(bundleNode) {
 		// Named functions: declare + assign, then return the name
 		node.type = :function & node.name != ? & node.name != '' ->
 			renderNode(node) + '; return OakValue(' + goIdent(node.name) + ')'
+		node.type = :class -> renderNode(node) + '; return OakValue(' + goIdent(node.name) + ')'
 		// Object destructuring: emit var decls + assignments + return
 		node.type = :assignment & node.left.type = :object -> {
 			prefix := ''
@@ -4564,7 +5628,7 @@ fn renderGoBundle(bundleNode) {
 						:identifier -> v.val
 						_ -> k.val
 					}
-					prefix <- prefix + 'var ' + goIdent(name) + ' OakValue; _ = ' + goIdent(name) + '; '
+					prefix <- prefix + goLocalDecl(name)
 				})
 			}
 			body := '__oak_assgn := ' + renderNode(node.right) + '; '
@@ -4583,7 +5647,7 @@ fn renderGoBundle(bundleNode) {
 			prefix := ''
 			if node.local? {
 				true -> node.left.elems |> each(fn(elem, i) if elem.type {
-					:identifier -> prefix <- prefix + 'var ' + goIdent(elem.val) + ' OakValue; _ = ' + goIdent(elem.val) + '; '
+					:identifier -> prefix <- prefix + goLocalDecl(elem.val)
 					:empty -> ?
 				})
 			}
@@ -4605,6 +5669,7 @@ fn renderGoBundle(bundleNode) {
 
 	output <- output + 'func main() {\n'
 	output <- output + '\t_ = ' + renderNode(bundleNode) + '\n'
+	output <- output + '\t__oak_pending.Wait()\n'
 	output <- output + '}\n'
 	output
 }

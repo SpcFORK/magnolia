@@ -2025,15 +2025,83 @@ func (co *compiler) emitFunctionBody(n *fnNode) int {
 }
 
 // compileClass compiles a class node (desugars to fn).
+// compileClass lowers `cs Name(args) { statics, (parents) -> body }` to
+//
+//	Name := ___class_make('Name', fn(args) ctorBody, fn(Name) { statics; {members} })
+//
+// where ctorBody is the class body, or for inheriting classes
+// ___class_build([parents], [args], rest, fn() body). ___class_make returns
+// a real ClassValue, so static members, equality and type() behave as in
+// the tree-walker.
 func (co *compiler) compileClass(n classNode) {
-	fnNode := &fnNode{
-		name:    n.name,
-		args:    n.args,
-		restArg: n.restArg,
-		body:    n.body,
-		tok:     n.tok,
+	tok := n.tok
+	id := func(s string) astNode { return identifierNode{payload: s, tok: tok} }
+	body := n.body
+	if len(n.parents) > 0 {
+		argNodes := make([]astNode, len(n.args))
+		for i, a := range n.args {
+			if a == "" || a == "_" {
+				argNodes[i] = nullNode{tok: tok}
+			} else {
+				argNodes[i] = id(a)
+			}
+		}
+		var rest astNode = nullNode{tok: tok}
+		if n.restArg != "" {
+			rest = id(n.restArg)
+		}
+		body = fnCallNode{
+			fn: id("___class_build"),
+			args: []astNode{
+				listNode{elems: n.parents, tok: tok},
+				listNode{elems: argNodes, tok: tok},
+				rest,
+				&fnNode{body: n.body, tok: tok},
+			},
+			tok: tok,
+		}
 	}
-	co.compileFunction(fnNode)
+	var statics astNode = nullNode{tok: tok}
+	if len(n.staticExprs) > 0 {
+		var entries []objectEntry
+		seen := map[string]bool{}
+		member := func(name string) {
+			if name != "" && name != n.name && !seen[name] {
+				seen[name] = true
+				entries = append(entries, objectEntry{key: stringNode{payload: []byte(name), tok: tok}, val: id(name)})
+			}
+		}
+		for _, expr := range n.staticExprs {
+			switch e := expr.(type) {
+			case assignmentNode:
+				if left, ok := e.left.(identifierNode); ok && e.isLocal {
+					member(left.payload)
+				}
+			case fnNode:
+				member(e.name)
+			case *fnNode:
+				member(e.name)
+			case classNode:
+				member(e.name)
+			}
+		}
+		exprs := append(append([]astNode{}, n.staticExprs...), objectNode{entries: entries, tok: tok})
+		statics = &fnNode{args: []string{n.name}, body: blockNode{exprs: exprs, tok: tok, hasLocal: true}, tok: tok}
+	}
+	co.compileNode(assignmentNode{
+		isLocal: true,
+		left:    id(n.name),
+		right: fnCallNode{
+			fn: id("___class_make"),
+			args: []astNode{
+				stringNode{payload: []byte(n.name), tok: tok},
+				&fnNode{args: n.args, restArg: n.restArg, body: body, tok: tok},
+				statics,
+			},
+			tok: tok,
+		},
+		tok: tok,
+	})
 }
 
 // compileFnCall compiles a function call.
@@ -3581,12 +3649,15 @@ func (vm *VM) run() (Value, *runtimeError) {
 			keyStr := vm.chunk.constants[idx].str
 			val := vm.pop()
 			obj := vm.pop()
-			switch o := obj.(type) {
-			case ObjectValue:
-				mu := objLock(o)
-				o[keyStr] = val
-				mu.Unlock()
-			default:
+			if o, ok := obj.(ObjectValue); ok {
+				if _, empty := val.(EmptyValue); !empty {
+					mu := objLock(o)
+					o[keyStr] = val
+					mu.Unlock()
+				} else {
+					delete(o, keyStr)
+				}
+			} else {
 				sv := StringValue(keyStr)
 				vmSetProp(obj, &sv, val)
 			}
@@ -4246,7 +4317,8 @@ func (vm *VM) run() (Value, *runtimeError) {
 			key := vm.pop()
 			obj := vm.pop()
 			vmSetProp(obj, key, val)
-			vm.push(val)
+			// property assignment evaluates to the container (tree-walker)
+			vm.push(obj)
 
 		case opGetPropConst:
 			idx := vm.fetchU16()
@@ -4279,16 +4351,19 @@ func (vm *VM) run() (Value, *runtimeError) {
 			keyStr := vm.chunk.constants[idx].str
 			val := vm.pop()
 			obj := vm.pop()
-			switch o := obj.(type) {
-			case ObjectValue:
-				mu := objLock(o)
-				o[keyStr] = val
-				mu.Unlock()
-			default:
+			if o, ok := obj.(ObjectValue); ok {
+				if _, empty := val.(EmptyValue); !empty {
+					mu := objLock(o)
+					o[keyStr] = val
+					mu.Unlock()
+				} else {
+					delete(o, keyStr)
+				}
+			} else {
 				sv := StringValue(keyStr)
 				vmSetProp(obj, &sv, val)
 			}
-			vm.push(val)
+			vm.push(obj)
 
 		case opJump:
 			target := vm.fetchI32()
@@ -6016,42 +6091,66 @@ func vmGetProp(obj Value, key Value) (Value, string) {
 	return nil, fmt.Sprintf("Expected string, list, or object in left-hand side of property access, got %s", obj)
 }
 
+// vmSetProp mirrors the tree-walker's property assignment: index == len
+// appends to a list, string writes splice the assigned string's bytes at
+// the index (growing the string), `_` deletes an object key, and class
+// targets write their static members.
 func vmSetProp(obj Value, key Value, val Value) {
 	switch o := obj.(type) {
 	case *ListValue:
 		if idx, ok := key.(IntValue); ok {
 			i := int(idx)
+			mu := listLock(o)
 			if i >= 0 && i < len(*o) {
-				mu := listLock(o)
 				(*o)[i] = val
-				mu.Unlock()
+			} else if i == len(*o) {
+				*o = append(*o, val)
 			}
+			mu.Unlock()
 		}
 	case ObjectValue:
-		var keyStr string
-		switch k := key.(type) {
-		case *StringValue:
-			keyStr = string(*k)
-		case AtomValue:
-			keyStr = string(k)
-		default:
-			keyStr = key.String()
-		}
-		mu := objLock(o)
-		o[keyStr] = val
-		mu.Unlock()
+		vmSetObjKey(o, key, val)
+	case ClassValue:
+		vmSetObjKey(o.static, key, val)
 	case *StringValue:
-		if idx, ok := key.(IntValue); ok {
-			i := int(idx)
-			if i >= 0 && i < len(*o) {
-				if bv, ok := val.(IntValue); ok {
-					mu := strLock(o)
-					(*o)[i] = byte(bv)
-					mu.Unlock()
-				}
+		idx, ok := key.(IntValue)
+		sv, sok := val.(*StringValue)
+		if !ok || !sok {
+			return
+		}
+		i := int(idx)
+		if i < 0 || i > len(*o) {
+			return
+		}
+		mu := strLock(o)
+		for off, b := range *sv {
+			if i+off < len(*o) {
+				(*o)[i+off] = b
+			} else {
+				*o = append(*o, b)
 			}
 		}
+		mu.Unlock()
 	}
+}
+
+func vmSetObjKey(o ObjectValue, key Value, val Value) {
+	var keyStr string
+	switch k := key.(type) {
+	case *StringValue:
+		keyStr = string(*k)
+	case AtomValue:
+		keyStr = string(k)
+	default:
+		keyStr = key.String()
+	}
+	mu := objLock(o)
+	if _, empty := val.(EmptyValue); empty {
+		delete(o, keyStr)
+	} else {
+		o[keyStr] = val
+	}
+	mu.Unlock()
 }
 
 func vmSlice(collection, startVal, endVal Value) (Value, *runtimeError) {
