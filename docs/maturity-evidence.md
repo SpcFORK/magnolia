@@ -101,6 +101,21 @@ The behavioural test suite (`test/main.oak`) passes **3237/3237** on both the
 tree-walker and the bytecode VM. Six skips are documented: GUI tests need a
 display. The Go codegen `go test` group passes too.
 
+Compiled to JavaScript (`make test-js`: one 8.9 MB bundle under Node), the
+same suite passes **3225/3240**. Running it end to end for the first time
+found and fixed seven real JS backend bugs: a scope-rename bug that made
+`md` block quotes loop forever, 32-bit bitwise ops where Oak ints are 64-bit
+(`crc32` was wrong), mangled `?`/reserved-word object keys that disagreed
+between `o.k?`, `o.(k)` and `keys(o)`, plus `stat`, `wait` and `char` parity.
+The 15 that still fail all assert a native host, so they cannot pass
+under Node:
+
+- integers above 2^53 (3)
+- `context()` correctly reporting `:node` (3)
+- goroutines and channels (2)
+- worker spawning (3)
+- embedded lib sources, pointer slots, and OS/GUI backend detection (4)
+
 ## 3. Reliability: latent bugs found by tooling, not by users
 
 `tools/unbound.oak` is a new static checker. It finds unbound names and
@@ -167,6 +182,8 @@ The fair parts of the assessment:
 # behaviour suite, tree-walk and bytecode
 ./magnolia --no-hints test/main.oak
 ./magnolia --no-hints -b test/main.oak
+# the same suite compiled to JS (~14 min build; needs node)
+make test-js
 # cross-backend conformance (needs node, go, gcc for those columns)
 tools/conformance.sh
 go test -count=1 -run TestConformanceCorpus .
