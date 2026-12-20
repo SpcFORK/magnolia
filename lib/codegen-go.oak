@@ -147,6 +147,11 @@ type OakFn = func(...OakValue) OakValue
 // a pointer. S() is the nil-safe read view; writes go through .V.
 type OakListT struct{ V []OakValue }
 type OakList = *OakListT
+// __oakTailCall is the self-tail-call sentinel: a named fn whose body
+// tail-calls itself returns one instead of recursing, and its trampoline
+// loop rebinds the args (Oak loops ARE tail recursion; Go has no TCO, so
+// deep loops used to overflow the 1 GB goroutine stack).
+type __oakTailCall struct{ args []OakValue }
 
 func (l *OakListT) S() []OakValue {
 	if l == nil {
@@ -2366,6 +2371,55 @@ GoGlobalNames := {
 		if len(parts) > 1 & parts.1 = 'OakValue' -> names.(parts.0) <- true
 	})
 	names
+}
+
+// GoNoTCO (env MGO_NO_TCO) disables self-tail-call elimination, for A/B checks.
+GoNoTCO := env().('MGO_NO_TCO') != ?
+
+// goRebinds? reports whether node (any depth, nested fns included) binds
+// or redefines `name`: a := / <- to it, a fn named it, or a param of it.
+// Conservative guard for self-tail-call elimination: a rebound name may
+// not refer to the enclosing fn any more.
+fn goRebinds?(node, name) if type(node) {
+	:list -> len(node |> filter(fn(c) goRebinds?(c, name))) > 0
+	:object -> if node.type {
+		:assignment -> if node.left.type = :identifier & node.left.val = name {
+			true -> true
+			_ -> goRebinds?(node.left, name) | goRebinds?(node.right, name)
+		}
+		:function -> if node.name = name | node.restArg = name | len(node.args |> filter(fn(a) a = name)) > 0 {
+			true -> true
+			_ -> goRebinds?(node.body, name)
+		}
+		_ -> len(keys(node) |> filter(fn(k) if k {
+			'tok', 'type' -> false
+			_ -> goRebinds?(node.(k), name)
+		})) > 0
+	}
+	_ -> false
+}
+
+// goTailMark flags self-calls of `name` in TAIL position (fn body, last
+// expr of a block, if-branch bodies) with __goTail and returns how many it
+// flagged. It never descends into conditions, operands or nested fns, so
+// every flagged call sits in a Go `return` position of this fn.
+fn goTailMark(node, name) if type(node) = :object {
+	true -> if node.type {
+		:fnCall -> if node.function.type = :identifier & node.function.val = name & node.restArg = ? {
+			true -> {
+				node.__goTail := true
+				1
+			}
+			_ -> 0
+		}
+		:block -> if len(node.exprs) {
+			0 -> 0
+			_ -> goTailMark(node.exprs.(len(node.exprs) - 1), name)
+		}
+		:ifExpr -> node.branches |> reduce(0, fn(acc, br) acc + goTailMark(br.body, name))
+		_ -> 0
+	}
+	_ -> 0
 }
 
 // goLocalDecl declares a hoisted Oak local as a Go var
@@ -5897,6 +5951,14 @@ fn renderGoBundle(bundleNode) {
 				asStmt := fnStmt.0
 				fnStmt.0 := false
 				args := node.args
+				// self-tail-call elimination (named fns that never rebind their
+				// own name); marks must exist before the body renders
+				if node.name != ? & node.name != '' & node.__goTailN = ? & !GoNoTCO {
+					true -> node.__goTailN := if goRebinds?(node.body, node.name) | len(args |> filter(fn(a) a = node.name)) > 0 | node.restArg = node.name {
+						true -> 0
+						_ -> goTailMark(node.body, node.name)
+					}
+				}
 				fnExpr := 'OakFn(func(__oak_args ...OakValue) OakValue {' + {
 					argBindings := args |> map(fn(a, i) if a {
 						'', '_' -> ''
@@ -5943,7 +6005,12 @@ fn renderGoBundle(bundleNode) {
 							_ -> ?
 						}
 					}
-					argBindings + restBinding + bodyStr
+					// self-tail-recursive named fn: run the body in a trampoline
+					// loop; tail self-calls return an __oakTailCall sentinel
+					if node.__goTailN != ? & node.__goTailN > 0 {
+						true -> '__oak_self_body := func(__oak_args ...OakValue) OakValue { ' + argBindings + restBinding + bodyStr + ' }; for { __oak_r := __oak_self_body(__oak_args...); if __oak_tc, ok := __oak_r.(*__oakTailCall); ok { __oak_args = __oak_tc.args; continue }; return __oak_r }'
+						_ -> argBindings + restBinding + bodyStr
+					}
 				} + '})'
 				// Named functions: assignment to the hoisted var; in value
 				// position the assignment is wrapped so it yields the fn
@@ -5960,9 +6027,12 @@ fn renderGoBundle(bundleNode) {
 				? -> {
 					fnStr := renderNode(node.function)
 					argsStr := node.args |> map(renderArg) |> join(', ')
-					if node.restArg {
+					if node.__goTail = true {
+						true -> 'OakValue(&__oakTailCall{args: []OakValue{' + argsStr + '}})'
+						_ -> if node.restArg {
 						? -> fnStr + '.(' + 'OakFn' + ')(' + argsStr + ')'
 						_ -> 'func() OakValue { __oak_fn := ' + fnStr + '.(OakFn); __oak_args := []OakValue{' + argsStr + '}; __oak_rest := OakValue(' + renderNode(node.restArg) + '); __oak_args = append(__oak_args, __oak_rest.(OakList).S()...); return __oak_fn(__oak_args...) }()'
+					}
 					}
 				}
 				_ -> g15Fuse(node, mgTypedNames)
