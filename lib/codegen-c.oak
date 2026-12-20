@@ -32,8 +32,17 @@ CRuntime := '#include <stdio.h>
 #include <string.h>
 #include <stdint.h>
 #include <math.h>
+#include <time.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <dirent.h>
+#include <unistd.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <dlfcn.h>
+extern char** environ;
 
-enum { MG_INT = 0, MG_FLOAT, MG_BOOL, MG_ATOM, MG_STR, MG_LIST, MG_OBJ, MG_NULLV, MG_CLOSURE, MG_CHAN, MG_SOA, MG_BUF };
+enum { MG_INT = 0, MG_FLOAT, MG_BOOL, MG_ATOM, MG_STR, MG_LIST, MG_OBJ, MG_NULLV, MG_CLOSURE, MG_CHAN, MG_SOA, MG_BUF, MG_EMPTY };
 
 typedef struct mg_val mg_val_t;
 typedef struct mg_list mg_list_t;
@@ -56,6 +65,9 @@ static mg_val_t mg_mkfloat(double v) { mg_val_t r; r.tag = MG_FLOAT; r.u.d = v; 
 static mg_val_t mg_mkbool(int v) { mg_val_t r; r.tag = MG_BOOL; r.u.b = v; return r; }
 static mg_val_t mg_mkatom(uint32_t v) { mg_val_t r; r.tag = MG_ATOM; r.u.a = v; return r; }
 static mg_val_t mg_mknull(void) { mg_val_t r; r.tag = MG_NULLV; r.u.i = 0; return r; }
+/* the runtime _ value: equal to everything; storing it into an object key
+   deletes the key (engine parity: o.k := _) */
+static mg_val_t mg_mkempty(void) { mg_val_t r; r.tag = MG_EMPTY; r.u.i = 0; return r; }
 static mg_val_t mg_mkstr(char* p, int64_t n) { mg_val_t r; r.tag = MG_STR; r.u.s.p = p; r.u.s.n = n; return r; }
 static mg_val_t mg_mkstrc(const char* s) { return mg_mkstr(strdup(s), (int64_t)strlen(s)); }
 
@@ -141,6 +153,15 @@ static void mg_obj_set(mg_obj_t* o, const char* k, mg_val_t v) {
         o->keys = nk; o->vals = nv; o->packed = 0;
     }
     int64_t i = mg_obj_idx(o, k);
+    if (v.tag == MG_EMPTY) {
+        /* delete: shift the tail down (keeps insertion order, so inline
+           caches revalidate by key compare) and rebuild any hash index */
+        if (i < 0) return;
+        for (int64_t q = i + 1; q < o->len; q++) { o->keys[q - 1] = o->keys[q]; o->vals[q - 1] = o->vals[q]; }
+        o->len--;
+        if (o->hidx) { if (o->len <= 8) { free(o->hidx); o->hidx = 0; o->hmask = 0; } else mg_obj_rehash(o); }
+        return;
+    }
     if (i >= 0) { o->vals[i] = v; return; }
     if (o->len == o->cap) {
         o->cap *= 2;
@@ -209,6 +230,9 @@ static mg_val_t mg_rest_of(mg_val_t* a, int n, int k) {
     for (int i = k; i < n; i++) mg_list_push(l, a[i]);
     return mg_mklist(l);
 }
+/* MG_ARG: fixed-arity entry read of param i — under-applied calls get ?
+   for the missing params (engine semantics), never stale stack slots */
+#define MG_ARG(i) ((i) < n ? a[i] : mg_mknull())
 static int mg_adapt(mg_val_t* out, mg_val_t* a, int n, int k) {
     for (int i = 0; i < k; i++) out[i] = i < n ? a[i] : mg_mknull();
     out[k] = mg_rest_of(a, n, k);
@@ -223,6 +247,9 @@ static int mg_spread_from(mg_val_t** outp, mg_val_t* pre, int npre, mg_val_t lst
     return (int)(npre + ln);
 }
 
+static int mg_fmt_float(char* out, size_t cap, double d);
+static void mg_builtins_register(mg_obj_t* o);
+static void mg_fail(const char* msg);
 static char** mg_atom_names = 0;
 static int mg_atom_count = 0;
 static int mg_atom_id_of(const char* name) {
@@ -232,14 +259,29 @@ static int mg_atom_id_of(const char* name) {
     return -1;
 }
 
+/* object keys print sorted, like the engine (String() sorts) */
+static const char** mg_sort_keys_base;
+static int mg_key_idx_cmp(const void* a, const void* b) {
+    return strcmp(mg_sort_keys_base[*(const int64_t*)a], mg_sort_keys_base[*(const int64_t*)b]);
+}
+static int64_t* mg_obj_sorted_idx(mg_obj_t* o) {
+    int64_t* ix = (int64_t*)malloc((size_t)(o->len > 0 ? o->len : 1) * sizeof(int64_t));
+    for (int64_t i = 0; i < o->len; i++) ix[i] = i;
+    mg_sort_keys_base = (const char**)o->keys;
+    qsort(ix, (size_t)o->len, sizeof(int64_t), mg_key_idx_cmp);
+    return ix;
+}
+typedef struct { char* p; size_t n, cap; } mg_strbuf_t;
+static void mg_misc_repr_sb(mg_strbuf_t* b, mg_val_t v);
 static void mg_print(mg_val_t v) {
     switch (v.tag) {
     case MG_INT: printf("%lld", (long long)v.u.i); break;
-    case MG_FLOAT: printf("%g", v.u.d); break;
+    case MG_FLOAT: { char t[48]; mg_fmt_float(t, 48, v.u.d); fputs(t, stdout); break; }
     case MG_BOOL: printf(v.u.b ? "true" : "false"); break;
     case MG_ATOM: printf(":%s", mg_atom_names[v.u.a]); break;
     case MG_STR: fwrite(v.u.s.p, 1, (size_t)v.u.s.n, stdout); break;
     case MG_NULLV: printf("?"); break;
+    case MG_EMPTY: printf("_"); break;
     case MG_LIST: {
         printf("[");
         for (int64_t i = 0; i < v.u.l->len; i++) { if (i) printf(", "); mg_print(v.u.l->data[i]); }
@@ -248,12 +290,14 @@ static void mg_print(mg_val_t v) {
     }
     case MG_OBJ: {
         printf("{");
-        for (int64_t i = 0; i < v.u.o->len; i++) { if (i) printf(", "); printf("%s: ", v.u.o->keys[i]); mg_print(v.u.o->vals[i]); }
+        int64_t* ix = mg_obj_sorted_idx(v.u.o);
+        for (int64_t i = 0; i < v.u.o->len; i++) { if (i) printf(", "); printf("%s: ", v.u.o->keys[ix[i]]); mg_print(v.u.o->vals[ix[i]]); }
+        free(ix);
         printf("}");
         break;
     }
-    case MG_SOA: printf("<soa>");
-    default: printf("<closure>");
+    case MG_SOA: printf("<soa>"); break;
+    default: { mg_strbuf_t b; b.p = 0; b.n = 0; b.cap = 0; mg_misc_repr_sb(&b, v); if (b.p) { fwrite(b.p, 1, (size_t)b.n, stdout); free(b.p); } }
     }
 }
 
@@ -269,24 +313,41 @@ static int64_t mg_len(mg_val_t v) {
 // and atoms colon-prefixed — interpreter parity (TODO-23);
 // top-level string(:a) is the bare name, string([..])/string({..}) the
 // bracketed repr.
-typedef struct { char* p; size_t n, cap; } mg_strbuf_t;
 static void mg_sb_putc(mg_strbuf_t* b, char c) {
     if (b->n + 1 >= b->cap) { b->cap = b->cap ? b->cap * 2 : 64; b->p = (char*)realloc(b->p, b->cap); }
     b->p[b->n++] = c; b->p[b->n] = 0;
 }
 static void mg_sb_puts(mg_strbuf_t* b, const char* s) { for (; *s; s++) mg_sb_putc(b, *s); }
 static void mg_sb_putn(mg_strbuf_t* b, const char* s, int64_t l) { for (int64_t i = 0; i < l; i++) mg_sb_putc(b, s[i]); }
+static mg_val_t mg_std_object(void);
+/* engine repr of non-data values: buf(N); builtins print as
+   fn NAME { <native fn> } (found by entry-point identity in the std
+   object); compiled closures carry no source text in C */
+static void mg_misc_repr_sb(mg_strbuf_t* b, mg_val_t v) {
+    char t[96];
+    if (v.tag == MG_BUF) { snprintf(t, sizeof t, "buf(%lld)", (long long)v.u.buf->len); mg_sb_puts(b, t); return; }
+    if (v.tag == MG_CLOSURE) {
+        mg_obj_t* so = mg_std_object().u.o;
+        for (int64_t i = 0; i < so->len; i++) {
+            mg_val_t f = so->vals[i];
+            if (f.tag == MG_CLOSURE && f.u.c->fp == v.u.c->fp && f.u.c->env == v.u.c->env) { mg_sb_puts(b, "fn "); mg_sb_puts(b, so->keys[i]); mg_sb_puts(b, " { <native fn> }"); return; }
+        }
+        mg_sb_puts(b, "fn { <compiled fn> }"); return;
+    }
+    mg_sb_puts(b, "<value>");
+}
 static void mg_repr_sb(mg_strbuf_t* b, mg_val_t v) {
     switch (v.tag) {
     case MG_INT: { char t[24]; snprintf(t, 24, "%lld", (long long)v.u.i); mg_sb_puts(b, t); break; }
-    case MG_FLOAT: { char t[40]; snprintf(t, 40, "%g", v.u.d); mg_sb_puts(b, t); break; }
+    case MG_FLOAT: { char t[48]; mg_fmt_float(t, 48, v.u.d); mg_sb_puts(b, t); break; }
     case MG_BOOL: mg_sb_puts(b, v.u.b ? "true" : "false"); break;
     case MG_ATOM: { int id = (int)v.u.a; if (mg_atom_names && id < mg_atom_count && mg_atom_names[id]) { mg_sb_putc(b, \':\'); mg_sb_puts(b, mg_atom_names[id]); } break; }
     case MG_STR: { mg_sb_putc(b, 39); mg_sb_putn(b, v.u.s.p, v.u.s.n); mg_sb_putc(b, 39); break; }
     case MG_NULLV: mg_sb_puts(b, "?"); break;
+    case MG_EMPTY: mg_sb_putc(b, 95); break;
     case MG_LIST: { mg_sb_putc(b, \'[\'); for (int64_t i = 0; i < v.u.l->len; i++) { if (i) mg_sb_puts(b, ", "); mg_repr_sb(b, v.u.l->data[i]); } mg_sb_putc(b, \']\'); break; }
-    case MG_OBJ: { mg_sb_putc(b, \'{\'); for (int64_t i = 0; i < v.u.o->len; i++) { if (i) mg_sb_puts(b, ", "); mg_sb_puts(b, v.u.o->keys[i]); mg_sb_puts(b, ": "); mg_repr_sb(b, v.u.o->vals[i]); } mg_sb_putc(b, \'}\'); break; }
-    default: mg_sb_puts(b, "<value>");
+    case MG_OBJ: { int64_t* ix = mg_obj_sorted_idx(v.u.o); mg_sb_putc(b, \'{\'); for (int64_t i = 0; i < v.u.o->len; i++) { if (i) mg_sb_puts(b, ", "); mg_sb_puts(b, v.u.o->keys[ix[i]]); mg_sb_puts(b, ": "); mg_repr_sb(b, v.u.o->vals[ix[i]]); } mg_sb_putc(b, \'}\'); free(ix); break; }
+    default: mg_misc_repr_sb(b, v);
     }
 }
 static mg_val_t mg_string_of(mg_val_t v) {
@@ -298,16 +359,17 @@ static mg_val_t mg_string_of(mg_val_t v) {
         const char* nm = (mg_atom_names && id < mg_atom_count && mg_atom_names[id]) ? mg_atom_names[id] : "";
         return mg_mkstrc(nm);
     }
-    if (v.tag == MG_LIST || v.tag == MG_OBJ) {
+    if (v.tag == MG_LIST || v.tag == MG_OBJ || v.tag == MG_BUF || v.tag == MG_CLOSURE) {
         mg_strbuf_t b; b.p = 0; b.n = 0; b.cap = 0;
         mg_repr_sb(&b, v);
         if (!b.p) b.p = (char*)malloc(1), b.p[0] = 0;
         return mg_mkstr(b.p, (int64_t)b.n);
     }
     if (v.tag == MG_INT) n = snprintf(buf, 80, "%lld", (long long)v.u.i);
-    else if (v.tag == MG_FLOAT) n = snprintf(buf, 80, "%g", v.u.d);
+    else if (v.tag == MG_FLOAT) n = mg_fmt_float(buf, 80, v.u.d);
     else if (v.tag == MG_BOOL) n = snprintf(buf, 80, "%s", v.u.b ? "true" : "false");
     else if (v.tag == MG_NULLV) n = snprintf(buf, 80, "?");
+    else if (v.tag == MG_EMPTY) n = snprintf(buf, 80, "_");
     else n = snprintf(buf, 80, "<value>");
     {
         char* p = (char*)malloc((size_t)n + 1);
@@ -328,6 +390,7 @@ static mg_val_t mg_strcat(mg_val_t a, mg_val_t b) {
 }
 
 static int mg_val_eq(mg_val_t a, mg_val_t b) {
+    if (a.tag == MG_EMPTY || b.tag == MG_EMPTY) return 1;
     if (a.tag != b.tag) return 0;
     switch (a.tag) {
     case MG_INT: return a.u.i == b.u.i;
@@ -391,22 +454,22 @@ static mg_val_t mg_clone(mg_val_t v) {
     }
     return v;
 }
-static mg_val_t mg_std_ad_map(void* e, mg_val_t* a, int n) { (void)e; (void)n; return mg_boxed_map(a[0], a[1]); }
-static mg_val_t mg_std_ad_filter(void* e, mg_val_t* a, int n) { (void)e; (void)n; return mg_boxed_filter(a[0], a[1]); }
-static mg_val_t mg_std_ad_each(void* e, mg_val_t* a, int n) { (void)e; (void)n; return mg_boxed_each(a[0], a[1]); }
-static mg_val_t mg_std_ad_reduce(void* e, mg_val_t* a, int n) { (void)e; (void)n; return mg_boxed_reduce(a[0], a[1], a[2]); }
-static mg_val_t mg_std_ad_default(void* e, mg_val_t* a, int n) { (void)e; (void)n; return mg_std_default(a[0], a[1]); }
-static mg_val_t mg_std_ad_every(void* e, mg_val_t* a, int n) { (void)e; (void)n; return mg_std_every(a[0], a[1]); }
-static mg_val_t mg_std_ad_append(void* e, mg_val_t* a, int n) { (void)e; (void)n; return mg_append(a[0], a[1]); }
-static mg_val_t mg_std_ad_keys(void* e, mg_val_t* a, int n) { (void)e; (void)n; return mg_keys(a[0]); }
-static mg_val_t mg_std_ad_slice(void* e, mg_val_t* a, int n) { (void)e; (void)n; return mg_slice(a[0], a[1].u.i, a[2].u.i); }
-static mg_val_t mg_std_ad_range(void* e, mg_val_t* a, int n) { (void)e; (void)n; return mg_range(a[0].u.i, a[1].u.i, a[2].u.i); }
-static mg_val_t mg_std_ad_clone(void* e, mg_val_t* a, int n) { (void)e; (void)n; return mg_clone(a[0]); }
-static mg_val_t mg_std_ad_len(void* e, mg_val_t* a, int n) { (void)e; (void)n; return mg_mkint(mg_len(a[0])); }
-static mg_val_t mg_std_ad_buf(void* e, mg_val_t* a, int n) { (void)e; (void)n; return mg_mkbuf(a[0].u.i); }
-static mg_val_t mg_std_ad_buflen(void* e, mg_val_t* a, int n) { (void)e; (void)n; return mg_mkint(((mg_buf_t*)a[0].u.buf)->len); }
-static mg_val_t mg_std_ad_bufget(void* e, mg_val_t* a, int n) { (void)e; (void)n; return mg_mkint((int64_t)mg_bufdata(a[0])[a[1].u.i]); }
-static mg_val_t mg_std_ad_bufset(void* e, mg_val_t* a, int n) { (void)e; (void)n; mg_bufdata(a[0])[a[1].u.i] = (unsigned char)(a[2].u.i & 255); return a[0]; }
+static mg_val_t mg_std_ad_map(void* e, mg_val_t* a, int n) { (void)e; (void)n; return mg_boxed_map(MG_ARG(0), MG_ARG(1)); }
+static mg_val_t mg_std_ad_filter(void* e, mg_val_t* a, int n) { (void)e; (void)n; return mg_boxed_filter(MG_ARG(0), MG_ARG(1)); }
+static mg_val_t mg_std_ad_each(void* e, mg_val_t* a, int n) { (void)e; (void)n; return mg_boxed_each(MG_ARG(0), MG_ARG(1)); }
+static mg_val_t mg_std_ad_reduce(void* e, mg_val_t* a, int n) { (void)e; (void)n; return mg_boxed_reduce(MG_ARG(0), MG_ARG(1), MG_ARG(2)); }
+static mg_val_t mg_std_ad_default(void* e, mg_val_t* a, int n) { (void)e; (void)n; return mg_std_default(MG_ARG(0), MG_ARG(1)); }
+static mg_val_t mg_std_ad_every(void* e, mg_val_t* a, int n) { (void)e; (void)n; return mg_std_every(MG_ARG(0), MG_ARG(1)); }
+static mg_val_t mg_std_ad_append(void* e, mg_val_t* a, int n) { (void)e; (void)n; return mg_append(MG_ARG(0), MG_ARG(1)); }
+static mg_val_t mg_std_ad_keys(void* e, mg_val_t* a, int n) { (void)e; (void)n; return mg_keys(MG_ARG(0)); }
+static mg_val_t mg_std_ad_slice(void* e, mg_val_t* a, int n) { (void)e; (void)n; return mg_slice(MG_ARG(0), MG_ARG(1).u.i, MG_ARG(2).u.i); }
+static mg_val_t mg_std_ad_range(void* e, mg_val_t* a, int n) { (void)e; if (n <= 1) return mg_range(0, MG_ARG(0).u.i, 1); return mg_range(a[0].u.i, a[1].u.i, n > 2 && a[2].tag == MG_INT ? a[2].u.i : 1); }
+static mg_val_t mg_std_ad_clone(void* e, mg_val_t* a, int n) { (void)e; (void)n; return mg_clone(MG_ARG(0)); }
+static mg_val_t mg_std_ad_len(void* e, mg_val_t* a, int n) { (void)e; (void)n; return mg_mkint(mg_len(MG_ARG(0))); }
+static mg_val_t mg_std_ad_buf(void* e, mg_val_t* a, int n) { (void)e; (void)n; return mg_mkbuf(MG_ARG(0).u.i); }
+static mg_val_t mg_std_ad_buflen(void* e, mg_val_t* a, int n) { (void)e; (void)n; return mg_mkint(((mg_buf_t*)MG_ARG(0).u.buf)->len); }
+static mg_val_t mg_std_ad_bufget(void* e, mg_val_t* a, int n) { (void)e; (void)n; return mg_mkint((int64_t)mg_bufdata(MG_ARG(0))[MG_ARG(1).u.i]); }
+static mg_val_t mg_std_ad_bufset(void* e, mg_val_t* a, int n) { (void)e; (void)n; mg_bufdata(MG_ARG(0))[MG_ARG(1).u.i] = (unsigned char)(MG_ARG(2).u.i & 255); return MG_ARG(0); }
 
 // ---- cooperative chan/go runtime (single-threaded, unbounded buffer) ----
 // go(f) queues the closure; chan_recv drains the task queue when the buffer
@@ -481,7 +544,7 @@ static mg_val_t mg_join(mg_val_t l, mg_val_t sep) {
     }
     return out;
 }
-static mg_val_t mg_std_ad_join(void* e, mg_val_t* a, int n) { (void)e; (void)n; return mg_join(a[0], a[1]); }
+static mg_val_t mg_std_ad_join(void* e, mg_val_t* a, int n) { (void)e; (void)n; return mg_join(MG_ARG(0), MG_ARG(1)); }
 static mg_val_t mg_std_object(void) {
     static mg_val_t s; static int init = 0;
     if (init) return s;
@@ -531,8 +594,19 @@ static mg_val_t mg_std_object(void) {
     mg_obj_set(o, "bufget", mg_mkclo(&cbg));
     mg_obj_set(o, "bufset", mg_mkclo(&cbs));
     mg_obj_set(o, "go", mg_mkclo(&cgo));
+    mg_builtins_register(o);
     s = mg_mkobj(o);
     return s;
+}
+/* destructured std/str aliases: the native subset object first (fast C
+   impls), then the compiled module export for names the subset lacks
+   (identity, ...). The module registry installs the hook when present. */
+static mg_val_t (*mg_module_run_hook)(const char* name) = 0;
+static mg_val_t mg_std_alias(const char* mod, const char* key) {
+    mg_val_t v = mg_obj_get(mg_std_object().u.o, key);
+    if (v.tag != MG_NULLV || !mg_module_run_hook) return v;
+    mg_val_t m = mg_module_run_hook(mod);
+    return m.tag == MG_OBJ ? mg_obj_get(m.u.o, key) : v;
 }
 
 static int mg_atom_cap = 0;
@@ -563,6 +637,9 @@ static const char* mg_type_of(mg_val_t v) {
     case MG_LIST: return "list";
     case MG_OBJ: return "object";
     case MG_NULLV: return "null";
+    case MG_EMPTY: return "empty";
+    case MG_BUF: return "buf";
+    case MG_CHAN: return "object";
     default: return "function";
     }
 }
@@ -598,8 +675,16 @@ static mg_val_t mg_mul(mg_val_t a, mg_val_t b) {
     }
     return mg_mkint(a.u.i * b.u.i);
 }
+// uncaught runtime error: report like the interpreter and exit 1
+static void mg_fail(const char* msg) { fflush(stdout); fprintf(stderr, \"Runtime error: %s\\n\", msg); exit(1); }
+// int / int stays an int only when exact (native semantics)
 static mg_val_t mg_div(mg_val_t a, mg_val_t b) {
-    if (a.tag == MG_INT && b.tag == MG_INT) return mg_mkint(a.u.i / b.u.i);
+    if (a.tag == MG_INT && b.tag == MG_INT) {
+        if (b.u.i == 0) mg_fail(\"division by zero\");
+        if (a.u.i % b.u.i == 0) return mg_mkint(a.u.i / b.u.i);
+        return mg_mkfloat((double)a.u.i / (double)b.u.i);
+    }
+    if ((b.tag == MG_FLOAT ? b.u.d : (double)b.u.i) == 0) mg_fail(\"division by zero\");
     double x = a.tag == MG_FLOAT ? a.u.d : (double)a.u.i;
     double y = b.tag == MG_FLOAT ? b.u.d : (double)b.u.i;
     return mg_mkfloat(x / y);
@@ -608,8 +693,10 @@ static mg_val_t mg_mod(mg_val_t a, mg_val_t b) {
     if (a.tag == MG_FLOAT || b.tag == MG_FLOAT) {
         double x = a.tag == MG_FLOAT ? a.u.d : (double)a.u.i;
         double y = b.tag == MG_FLOAT ? b.u.d : (double)b.u.i;
+        if (y == 0) mg_fail(\"division by zero\");
         return mg_mkfloat(fmod(x, y));
     }
+    if (b.u.i == 0) mg_fail(\"division by zero\");
     return mg_mkint(a.u.i % b.u.i);
 }
 static mg_val_t mg_pow(mg_val_t a, mg_val_t b) {
@@ -684,8 +771,14 @@ static mg_val_t mg_neg(mg_val_t a) {
     if (a.tag == MG_FLOAT) return mg_mkfloat(-a.u.d);
     return mg_mkint(-a.u.i);
 }
+/* lexicographic byte order; a proper prefix sorts first (ab < abc) */
+static int mg_str_cmp(mg_val_t a, mg_val_t b) {
+    int c = memcmp(a.u.s.p, b.u.s.p, (size_t)(a.u.s.n < b.u.s.n ? a.u.s.n : b.u.s.n));
+    if (c) return c;
+    return a.u.s.n < b.u.s.n ? -1 : (a.u.s.n > b.u.s.n ? 1 : 0);
+}
 static mg_val_t mg_cmp_lt(mg_val_t a, mg_val_t b) {
-    if (a.tag == MG_STR && b.tag == MG_STR) return mg_mkbool(memcmp(a.u.s.p, b.u.s.p, (size_t)(a.u.s.n < b.u.s.n ? a.u.s.n : b.u.s.n)) < 0);
+    if (a.tag == MG_STR && b.tag == MG_STR) return mg_mkbool(mg_str_cmp(a, b) < 0);
     if (a.tag == MG_FLOAT || b.tag == MG_FLOAT) {
         double x = a.tag == MG_FLOAT ? a.u.d : (double)a.u.i;
         double y = b.tag == MG_FLOAT ? b.u.d : (double)b.u.i;
@@ -694,7 +787,7 @@ static mg_val_t mg_cmp_lt(mg_val_t a, mg_val_t b) {
     return mg_mkbool(a.u.i < b.u.i);
 }
 static mg_val_t mg_cmp_gt(mg_val_t a, mg_val_t b) {
-    if (a.tag == MG_STR && b.tag == MG_STR) return mg_mkbool(memcmp(a.u.s.p, b.u.s.p, (size_t)(a.u.s.n < b.u.s.n ? a.u.s.n : b.u.s.n)) > 0);
+    if (a.tag == MG_STR && b.tag == MG_STR) return mg_mkbool(mg_str_cmp(a, b) > 0);
     if (a.tag == MG_FLOAT || b.tag == MG_FLOAT) {
         double x = a.tag == MG_FLOAT ? a.u.d : (double)a.u.i;
         double y = b.tag == MG_FLOAT ? b.u.d : (double)b.u.i;
@@ -712,6 +805,7 @@ static mg_val_t mg_not(mg_val_t a) { return mg_mkbool(!mg_truthy(a)); }
 
 // uniform access: list/string indexing and object property lookup share
 // the .() syntax in Oak, so one helper dispatches on the receiver tag
+static mg_val_t mg_cell_new(mg_val_t v) { mg_list_t* c = mg_list_new(1); mg_list_push(c, v); return mg_mklist(c); }
 static mg_val_t mg_at(mg_val_t l, mg_val_t k) {
     if (l.tag == MG_LIST) {
         int64_t i = k.tag == MG_INT ? k.u.i : -1;
@@ -740,26 +834,31 @@ static mg_val_t mg_at(mg_val_t l, mg_val_t k) {
     }
     return mg_mknull();
 }
+/* property assignment: evaluates to the container (engine parity);
+   l.(len(l)) := x appends, o.k := _ deletes */
 static mg_val_t mg_set_at(mg_val_t l, mg_val_t k, mg_val_t v) {
     if (l.tag == MG_LIST) {
-        int64_t i = k.tag == MG_INT ? k.u.i : -1;
+        int64_t i = k.tag == MG_INT ? k.u.i : (k.tag == MG_FLOAT ? (int64_t)k.u.d : -1);
         if (i >= 0 && i < l.u.l->len) l.u.l->data[i] = v;
-        return v;
+        else if (i == l.u.l->len) mg_list_push(l.u.l, v);
+        return l;
     }
     if (l.tag == MG_OBJ) {
-        char buf[256];
         if (k.tag == MG_INT) {
-            snprintf(buf, 256, "%lld", (long long)k.u.i);
+            char buf[24];
+            snprintf(buf, 24, "%lld", (long long)k.u.i);
+            mg_obj_set(l.u.o, buf, v);
         } else {
             mg_val_t ks = mg_string_of(k);
-            int64_t m = ks.u.s.n > 255 ? 255 : ks.u.s.n;
-            memcpy(buf, ks.u.s.p, (size_t)m);
-            buf[m] = 0;
+            char* kb = (char*)malloc((size_t)ks.u.s.n + 1);
+            memcpy(kb, ks.u.s.p, (size_t)ks.u.s.n);
+            kb[ks.u.s.n] = 0;
+            mg_obj_set(l.u.o, kb, v);
+            free(kb);
         }
-        mg_obj_set(l.u.o, buf, v);
-        return v;
+        return l;
     }
-    return v;
+    return l;
 }
 
 static mg_val_t mg_range(int64_t a, int64_t b, int64_t step) {
@@ -771,6 +870,10 @@ static mg_val_t mg_range(int64_t a, int64_t b, int64_t step) {
 static mg_val_t mg_call(mg_val_t f, mg_val_t* args, int n);
 static mg_val_t mg_callguard(mg_val_t f, mg_val_t* a, int n) {
     if (f.tag == MG_CLOSURE) return mg_call(f, a, n);
+    /* cs class with statics: an object whose __mg_call member constructs */
+    if (f.tag == MG_OBJ) { int64_t ci = mg_obj_idx(f.u.o, "__mg_call"); if (ci >= 0 && f.u.o->vals[ci].tag == MG_CLOSURE) return mg_call(f.u.o->vals[ci], a, n); }
+    /* engine parity: calling a non-function is a runtime error */
+    { mg_val_t s = mg_string_of(f); char m[160]; snprintf(m, sizeof m, "%.*s is not a function and cannot be called", (int)(s.u.s.n > 80 ? 80 : s.u.s.n), s.u.s.p); mg_fail(m); }
     return mg_mknull();
 }
 static mg_val_t mg_std_fn(const char* name) {
@@ -781,7 +884,28 @@ static mg_val_t mg_std_fn(const char* name) {
 static mg_val_t mg_call(mg_val_t f, mg_val_t* args, int n) {
     return f.u.c->fp(f.u.c->env, args, n);
 }
+/* fused-HOF string subjects: iterate 1-byte strings, re-join map/filter
+   output (engine: the result builds on a string base, so a non-string
+   element is the same << type error the engine raises) */
+static mg_val_t mg_str_chars(mg_val_t s) {
+    mg_list_t* l = mg_list_new(s.u.s.n > 0 ? s.u.s.n : 1);
+    for (int64_t i = 0; i < s.u.s.n; i++) { char* p = (char*)malloc(2); p[0] = s.u.s.p[i]; p[1] = 0; mg_list_push(l, mg_mkstr(p, 1)); }
+    return mg_mklist(l);
+}
+static mg_val_t mg_fuse_restr(int wasstr, mg_val_t r) {
+    if (!wasstr || r.tag != MG_LIST) return r;
+    mg_strbuf_t b; b.p = 0; b.n = 0; b.cap = 0;
+    for (int64_t i = 0; i < r.u.l->len; i++) {
+        mg_val_t e = r.u.l->data[i];
+        if (e.tag != MG_STR) mg_fail("Cannot << incompatible values");
+        mg_sb_putn(&b, e.u.s.p, e.u.s.n);
+    }
+    if (!b.p) { b.p = (char*)malloc(1); b.p[0] = 0; }
+    return mg_mkstr(b.p, (int64_t)b.n);
+}
 static mg_val_t mg_boxed_map(mg_val_t xs, mg_val_t f) {
+    if (xs.tag == MG_STR) return mg_fuse_restr(1, mg_boxed_map(mg_str_chars(xs), f));
+    if (xs.tag != MG_LIST) return mg_mklist(mg_list_new(1));
     mg_list_t* out = mg_list_new(mg_len(xs) > 0 ? mg_len(xs) : 1);
     for (int64_t i = 0; i < xs.u.l->len; i++) {
         mg_val_t a[2] = { xs.u.l->data[i], mg_mkint(i) };
@@ -790,6 +914,8 @@ static mg_val_t mg_boxed_map(mg_val_t xs, mg_val_t f) {
     return mg_mklist(out);
 }
 static mg_val_t mg_boxed_filter(mg_val_t xs, mg_val_t f) {
+    if (xs.tag == MG_STR) return mg_fuse_restr(1, mg_boxed_filter(mg_str_chars(xs), f));
+    if (xs.tag != MG_LIST) return mg_mklist(mg_list_new(1));
     mg_list_t* out = mg_list_new(8);
     for (int64_t i = 0; i < xs.u.l->len; i++) {
         mg_val_t a[2] = { xs.u.l->data[i], mg_mkint(i) };
@@ -799,6 +925,8 @@ static mg_val_t mg_boxed_filter(mg_val_t xs, mg_val_t f) {
     return mg_mklist(out);
 }
 static mg_val_t mg_boxed_each(mg_val_t xs, mg_val_t f) {
+    if (xs.tag == MG_STR) xs = mg_str_chars(xs);
+    if (xs.tag != MG_LIST) return mg_mknull();
     for (int64_t i = 0; i < xs.u.l->len; i++) {
         mg_val_t a[2] = { xs.u.l->data[i], mg_mkint(i) };
         mg_call(f, a, 2);
@@ -807,6 +935,8 @@ static mg_val_t mg_boxed_each(mg_val_t xs, mg_val_t f) {
 }
 static mg_val_t mg_boxed_reduce(mg_val_t xs, mg_val_t seed, mg_val_t f) {
     mg_val_t acc = seed;
+    if (xs.tag == MG_STR) xs = mg_str_chars(xs);
+    if (xs.tag != MG_LIST) return acc;
     for (int64_t i = 0; i < xs.u.l->len; i++) {
         mg_val_t a[3] = { acc, xs.u.l->data[i], mg_mkint(i) };
         acc = mg_call(f, a, 3);
@@ -847,19 +977,528 @@ static mg_val_t mg_keys(mg_val_t o) {
     }
     return mg_mklist(out);
 }
-static mg_val_t mg_boxed_int(mg_val_t v) {
-    if (v.tag == MG_INT) return v;
-    if (v.tag == MG_FLOAT) return mg_mkint((int64_t)v.u.d);
-    if (v.tag == MG_BOOL) return mg_mkint(v.u.b ? 1 : 0);
-    if (v.tag == MG_STR) return mg_mkint(strtoll(v.u.s.p, 0, 10));
-    return mg_mkint(0);
+/* ---- engine builtins (env.go parity) ----------------------------------
+   Closure-ABI natives registered in the builtins object: called directly
+   by builtinCall when the name is not shadowed, and resolved as values
+   through mg_std_fn. Shapes follow env.go exactly (event objects with a
+   :type atom, errObj {type: :error, error, kind}). */
+static int mg_argc_g = 0;
+static char** mg_argv_g = 0;
+static double mg_num(mg_val_t v) { return v.tag == MG_FLOAT ? v.u.d : (v.tag == MG_INT ? (double)v.u.i : 0.0); }
+static int mg_isnum(mg_val_t v) { return v.tag == MG_INT || v.tag == MG_FLOAT; }
+static mg_val_t mg_atomv(const char* s) { return mg_mkatom((uint32_t)mg_atom_intern(s)); }
+static char* mg_cstr(mg_val_t v) {
+    char* p = (char*)malloc((size_t)(v.tag == MG_STR ? v.u.s.n : 0) + 1);
+    int64_t n = 0;
+    if (v.tag == MG_STR) { memcpy(p, v.u.s.p, (size_t)v.u.s.n); n = v.u.s.n; }
+    p[n] = 0;
+    return p;
 }
-static mg_val_t mg_boxed_float(mg_val_t v) {
+static mg_val_t mg_mkstrn(const char* s, int64_t n) {
+    char* p = (char*)malloc((size_t)n + 1);
+    memcpy(p, s, (size_t)n); p[n] = 0;
+    return mg_mkstr(p, n);
+}
+static mg_val_t mg_evt(const char* type) {
+    mg_obj_t* o = mg_obj_new();
+    mg_obj_set(o, "type", mg_atomv(type));
+    return mg_mkobj(o);
+}
+static mg_val_t mg_evt_data(mg_val_t data) {
+    mg_val_t e = mg_evt("data");
+    mg_obj_set(e.u.o, "data", data);
+    return e;
+}
+static mg_val_t mg_err_obj(const char* what, const char* detail) {
+    char msg[1024];
+    snprintf(msg, sizeof msg, "%s: %s", what, detail);
+    char low[1024]; int i = 0;
+    for (; msg[i] && i < 1023; i++) low[i] = (char)((msg[i] >= 65 && msg[i] <= 90) ? msg[i] + 32 : msg[i]);
+    low[i] = 0;
+    const char* kind = "";
+    if (strstr(low, "could not open") || strstr(low, "no such file") || strstr(low, "permission denied") || strstr(low, "is a directory")) kind = "io";
+    mg_val_t e = mg_evt("error");
+    mg_obj_set(e.u.o, "error", mg_mkstrc(msg));
+    mg_obj_set(e.u.o, "kind", mg_atomv(kind));
+    return e;
+}
+#define MG_BI(name) static mg_val_t mg_bi_##name(void* e, mg_val_t* a, int n)
+#define MG_A(i) (n > (i) ? a[i] : mg_mknull())
+
+MG_BI(atom) { (void)e; mg_val_t v = MG_A(0);
+    if (v.tag == MG_ATOM) return v;
+    mg_val_t s = v.tag == MG_STR ? v : mg_string_of(v);
+    return mg_atomv(mg_cstr(s)); }
+MG_BI(name) { (void)e; mg_val_t v = MG_A(0);
+    if (v.tag == MG_ATOM) return v;
+    if (v.tag == MG_STR) return mg_atomv(mg_cstr(v));
+    return mg_mknull(); }
+MG_BI(codepoint) { (void)e; mg_val_t v = MG_A(0);
+    if (v.tag != MG_STR || v.u.s.n != 1) return mg_mknull();
+    return mg_mkint((unsigned char)v.u.s.p[0]); }
+MG_BI(char) { (void)e; mg_val_t v = MG_A(0);
+    if (v.tag != MG_INT) return mg_mknull();
+    int64_t c = v.u.i < 0 ? 0 : (v.u.i > 255 ? 255 : v.u.i);
+    char b = (char)c;
+    return mg_mkstrn(&b, 1); }
+MG_BI(bits) { (void)e; mg_val_t v = MG_A(0);
+    if (v.tag == MG_STR) {
+        mg_list_t* l = mg_list_new(v.u.s.n);
+        for (int64_t i = 0; i < v.u.s.n; i++) mg_list_push(l, mg_mkint((unsigned char)v.u.s.p[i]));
+        return mg_mklist(l);
+    }
+    if (v.tag == MG_LIST) {
+        char* p = (char*)malloc((size_t)v.u.l->len + 1);
+        for (int64_t i = 0; i < v.u.l->len; i++) {
+            mg_val_t x = v.u.l->data[i];
+            if (x.tag != MG_INT || x.u.i < 0 || x.u.i > 255) mg_fail("bits(list) expects byte values 0-255");
+            p[i] = (char)x.u.i;
+        }
+        p[v.u.l->len] = 0;
+        return mg_mkstr(p, v.u.l->len);
+    }
+    mg_fail("bits() expects a list of bytes or a byte string");
+    return mg_mknull(); }
+MG_BI(pow) { (void)e; mg_val_t x = MG_A(0), y = MG_A(1);
+    if (!mg_isnum(x) || !mg_isnum(y)) mg_fail("Mismatched types in call pow()");
+    double b = mg_num(x), p = mg_num(y);
+    if (b == 0 && p == 0) mg_fail("pow(0, 0) is not defined");
+    if (b < 0 && (double)(int64_t)p != p) mg_fail("pow() of negative number to fractional exponent is not defined");
+    return mg_mkfloat(pow(b, p)); }
+MG_BI(log) { (void)e; mg_val_t x = MG_A(0), y = MG_A(1);
+    if (!mg_isnum(x) || !mg_isnum(y)) mg_fail("Mismatched types in call log()");
+    return mg_mkfloat(log(mg_num(y)) / log(mg_num(x))); }
+#define MG_BI_MATH(nm) MG_BI(nm) { (void)e; mg_val_t x = MG_A(0); \\
+    if (!mg_isnum(x)) mg_fail("Mismatched types in call " #nm "()"); \\
+    return mg_mkfloat(nm(mg_num(x))); }
+MG_BI_MATH(sin) MG_BI_MATH(cos) MG_BI_MATH(tan) MG_BI_MATH(asin) MG_BI_MATH(acos) MG_BI_MATH(atan)
+static int mg_rand_seeded = 0;
+MG_BI(rand) { (void)e; (void)a; (void)n;
+    if (!mg_rand_seeded) { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); srand48((long)(ts.tv_nsec ^ ts.tv_sec ^ (long)getpid())); mg_rand_seeded = 1; }
+    return mg_mkfloat(drand48()); }
+MG_BI(srand) { (void)e; mg_val_t v = MG_A(0);
+    if (v.tag != MG_INT || v.u.i < 0) mg_fail("Mismatched types in call srand()");
+    char* p = (char*)malloc((size_t)v.u.i + 1);
+    FILE* f = fopen("/dev/urandom", "rb");
+    if (!f) return mg_mknull();
+    size_t got = fread(p, 1, (size_t)v.u.i, f);
+    fclose(f);
+    if ((int64_t)got != v.u.i) return mg_mknull();
+    p[v.u.i] = 0;
+    return mg_mkstr(p, v.u.i); }
+MG_BI(time) { (void)e; (void)a; (void)n;
+    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+    return mg_mkfloat((double)ts.tv_sec + (double)ts.tv_nsec / 1e9); }
+MG_BI(nanotime) { (void)e; (void)a; (void)n;
+    struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts);
+    return mg_mkint((int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec); }
+MG_BI(wait) { (void)e; mg_val_t v = MG_A(0);
+    if (!mg_isnum(v)) mg_fail("Mismatched types in call wait()");
+    double s = mg_num(v);
+    if (s > 0) { struct timespec ts; ts.tv_sec = (time_t)s; ts.tv_nsec = (long)((s - (double)ts.tv_sec) * 1e9); nanosleep(&ts, 0); }
+    return mg_mknull(); }
+MG_BI(exit) { (void)e; mg_val_t v = MG_A(0);
+    if (v.tag != MG_INT) mg_fail("Mismatched types in call exit()");
+    fflush(stdout); exit((int)v.u.i); return mg_mknull(); }
+MG_BI(args) { (void)e; (void)a; (void)n;
+    mg_list_t* l = mg_list_new(mg_argc_g);
+    for (int i = 0; i < mg_argc_g; i++) mg_list_push(l, mg_mkstrc(mg_argv_g[i]));
+    return mg_mklist(l); }
+MG_BI(env) { (void)e; (void)a; (void)n;
+    mg_obj_t* o = mg_obj_new();
+    for (char** p = environ; p && *p; p++) {
+        char* eq = strchr(*p, 61);
+        if (!eq) continue;
+        char* k = mg_cstr(mg_mkstrn(*p, (int64_t)(eq - *p)));
+        mg_obj_set(o, k, mg_mkstrc(eq + 1));
+        free(k);
+    }
+    return mg_mkobj(o); }
+MG_BI(input) { (void)e; (void)a; (void)n;
+    size_t cap = 128, len = 0; char* buf = (char*)malloc(cap); int c;
+    while ((c = fgetc(stdin)) != EOF && c != 10) { if (len + 1 >= cap) { cap *= 2; buf = (char*)realloc(buf, cap); } buf[len++] = (char)c; }
+    buf[len] = 0;
+    if (c == EOF) {
+        mg_val_t ev = mg_evt("error");
+        mg_obj_set(ev.u.o, "error", mg_mkstrc("EOF"));
+        mg_obj_set(ev.u.o, "kind", mg_atomv("io"));
+        mg_obj_set(ev.u.o, "data", mg_mkstr(buf, (int64_t)len));
+        return ev;
+    }
+    return mg_evt_data(mg_mkstr(buf, (int64_t)len)); }
+static mg_val_t mg_stat_obj(const char* path, struct stat* sb) {
+    const char* base = strrchr(path, 47);
+    base = base && base[1] ? base + 1 : path;
+    mg_obj_t* o = mg_obj_new();
+    mg_obj_set(o, "name", mg_mkstrc(base));
+    mg_obj_set(o, "len", mg_mkint((int64_t)sb->st_size));
+    mg_obj_set(o, "dir", mg_mkbool(S_ISDIR(sb->st_mode)));
+    mg_obj_set(o, "mod", mg_mkint((int64_t)sb->st_mtime));
+    return mg_mkobj(o);
+}
+MG_BI(stat) { (void)e; mg_val_t v = MG_A(0);
+    if (v.tag != MG_STR) mg_fail("Mismatched types in call stat()");
+    char* p = mg_cstr(v); struct stat sb;
+    if (stat(p, &sb) != 0) {
+        if (errno == ENOENT) return mg_evt_data(mg_mknull());
+        return mg_err_obj("Could not stat file", strerror(errno));
+    }
+    return mg_evt_data(mg_stat_obj(p, &sb)); }
+MG_BI(ls) { (void)e; mg_val_t v = MG_A(0);
+    if (v.tag != MG_STR) mg_fail("Mismatched types in call ls()");
+    char* p = mg_cstr(v);
+    DIR* d = opendir(p);
+    if (!d) return mg_err_obj("Could not list directory", strerror(errno));
+    mg_list_t* l = mg_list_new(16);
+    struct dirent* de;
+    while ((de = readdir(d))) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        size_t pl = strlen(p), nl = strlen(de->d_name);
+        char* full = (char*)malloc(pl + nl + 2);
+        memcpy(full, p, pl); full[pl] = 47; memcpy(full + pl + 1, de->d_name, nl + 1);
+        struct stat sb;
+        if (stat(full, &sb) == 0) mg_list_push(l, mg_stat_obj(de->d_name, &sb));
+        free(full);
+    }
+    closedir(d);
+    return mg_evt_data(mg_mklist(l)); }
+MG_BI(mkdir) { (void)e; mg_val_t v = MG_A(0);
+    if (v.tag != MG_STR) mg_fail("Mismatched types in call mkdir()");
+    char* p = mg_cstr(v);
+    for (char* q = p + 1; *q; q++) if (*q == 47) { *q = 0; mkdir(p, 0755); *q = 47; }
+    if (mkdir(p, 0755) != 0 && errno != EEXIST) return mg_err_obj("Could not make a new directory", strerror(errno));
+    return mg_evt("end"); }
+static int mg_rm_rf(const char* p) {
+    struct stat sb;
+    if (lstat(p, &sb) != 0) return errno == ENOENT ? 0 : -1;
+    if (S_ISDIR(sb.st_mode)) {
+        DIR* d = opendir(p);
+        if (d) {
+            struct dirent* de;
+            while ((de = readdir(d))) {
+                if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+                size_t pl = strlen(p), nl = strlen(de->d_name);
+                char* full = (char*)malloc(pl + nl + 2);
+                memcpy(full, p, pl); full[pl] = 47; memcpy(full + pl + 1, de->d_name, nl + 1);
+                mg_rm_rf(full);
+                free(full);
+            }
+            closedir(d);
+        }
+        return rmdir(p);
+    }
+    return unlink(p);
+}
+MG_BI(rm) { (void)e; mg_val_t v = MG_A(0);
+    if (v.tag != MG_STR) mg_fail("Mismatched types in call rm()");
+    if (mg_rm_rf(mg_cstr(v)) != 0) return mg_err_obj("Could not remove", strerror(errno));
+    return mg_evt("end"); }
+MG_BI(open) { (void)e;
+    mg_val_t pv = MG_A(0);
+    const char* flag = n > 1 && a[1].tag == MG_ATOM ? mg_atom_names[a[1].u.a] : "readwrite";
+    int perm = n > 2 && a[2].tag == MG_INT ? (int)a[2].u.i : 0644;
+    if (pv.tag != MG_STR) mg_fail("Mismatched types in call open()");
+    int fl;
+    if (strcmp(flag, "readonly") == 0) fl = O_RDONLY;
+    else if (strcmp(flag, "readwrite") == 0) fl = O_RDWR | O_CREAT;
+    else if (strcmp(flag, "append") == 0) fl = O_RDWR | O_CREAT | O_APPEND;
+    else if (strcmp(flag, "truncate") == 0) fl = O_RDWR | O_CREAT | O_TRUNC;
+    else { mg_fail("Invalid flag for open()"); fl = 0; }
+    int fd = open(mg_cstr(pv), fl, perm);
+    if (fd < 0) return mg_err_obj("Could not open file", strerror(errno));
+    mg_val_t ev = mg_evt("file");
+    mg_obj_set(ev.u.o, "fd", mg_mkint(fd));
+    return ev; }
+MG_BI(close) { (void)e; mg_val_t v = MG_A(0);
+    if (v.tag != MG_INT) mg_fail("Mismatched types in call close()");
+    if (close((int)v.u.i) != 0) return mg_err_obj("Could not close file", strerror(errno));
+    return mg_evt("end"); }
+MG_BI(read) { (void)e; mg_val_t fv = MG_A(0), ov = MG_A(1), lv = MG_A(2);
+    if (fv.tag != MG_INT || ov.tag != MG_INT || lv.tag != MG_INT) mg_fail("Mismatched types in call read()");
+    if (lseek((int)fv.u.i, (off_t)ov.u.i, SEEK_SET) < 0) return mg_err_obj("Error reading file during seek", strerror(errno));
+    int64_t want = lv.u.i > 0 ? lv.u.i : 0;
+    char* p = (char*)malloc((size_t)want + 1);
+    ssize_t got = read((int)fv.u.i, p, (size_t)want);
+    if (got < 0) return mg_err_obj("Error reading file", strerror(errno));
+    p[got] = 0;
+    return mg_evt_data(mg_mkstr(p, (int64_t)got)); }
+MG_BI(write) { (void)e; mg_val_t fv = MG_A(0), ov = MG_A(1), dv = MG_A(2);
+    if (fv.tag != MG_INT || ov.tag != MG_INT || dv.tag != MG_STR) mg_fail("Mismatched types in call write()");
+    off_t r = ov.u.i == -1 ? lseek((int)fv.u.i, 0, SEEK_END) : lseek((int)fv.u.i, (off_t)ov.u.i, SEEK_SET);
+    if (r < 0) return mg_err_obj("Error writing file during seek", strerror(errno));
+    if (write((int)fv.u.i, dv.u.s.p, (size_t)dv.u.s.n) < 0) return mg_err_obj("Error writing file", strerror(errno));
+    return mg_evt("end"); }
+static mg_val_t mg_read_fd_all(int fd) {
+    size_t cap = 4096, len = 0; char* b = (char*)malloc(cap); ssize_t r;
+    while ((r = read(fd, b + len, cap - len - 1)) > 0) { len += (size_t)r; if (cap - len < 2) { cap *= 2; b = (char*)realloc(b, cap); } }
+    b[len] = 0;
+    return mg_mkstr(b, (int64_t)len);
+}
+MG_BI(exec) { (void)e; mg_val_t pv = MG_A(0), av = MG_A(1), iv = MG_A(2);
+    if (pv.tag != MG_STR || av.tag != MG_LIST || iv.tag != MG_STR) mg_fail("Mismatched types in call exec()");
+    int64_t na = av.u.l->len;
+    char** argv = (char**)malloc((size_t)(na + 2) * sizeof(char*));
+    argv[0] = mg_cstr(pv);
+    for (int64_t i = 0; i < na; i++) {
+        if (av.u.l->data[i].tag != MG_STR) mg_fail("Mismatched types in call exec, arguments must be strings");
+        argv[i + 1] = mg_cstr(av.u.l->data[i]);
+    }
+    argv[na + 1] = 0;
+    int pin[2], pout[2], perr[2];
+    if (pipe(pin) || pipe(pout) || pipe(perr)) return mg_err_obj("Could not start command in exec()", strerror(errno));
+    fflush(stdout);
+    pid_t pid = fork();
+    if (pid < 0) return mg_err_obj("Could not start command in exec()", strerror(errno));
+    if (pid == 0) {
+        dup2(pin[0], 0); dup2(pout[1], 1); dup2(perr[1], 2);
+        close(pin[1]); close(pout[0]); close(perr[0]);
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+    close(pin[0]); close(pout[1]); close(perr[1]);
+    /* small stdin payloads fit the pipe buffer; larger ones would need a
+       writer thread, so write then close before draining the outputs */
+    if (iv.u.s.n > 0) { ssize_t w = write(pin[1], iv.u.s.p, (size_t)iv.u.s.n); (void)w; }
+    close(pin[1]);
+    mg_val_t so = mg_read_fd_all(pout[0]);
+    mg_val_t se = mg_read_fd_all(perr[0]);
+    close(pout[0]); close(perr[0]);
+    int status = 0;
+    waitpid(pid, &status, 0);
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 127 && so.u.s.n == 0) {
+        return mg_err_obj("Could not start command in exec()", "executable file not found");
+    }
+    mg_val_t ev = mg_evt("end");
+    mg_obj_set(ev.u.o, "status", mg_mkint(WIFEXITED(status) ? WEXITSTATUS(status) : -1));
+    mg_obj_set(ev.u.o, "stdout", so);
+    mg_obj_set(ev.u.o, "stderr", se);
+    return ev; }
+MG_BI(chan_try_recv) { (void)e; mg_val_t c = MG_A(0);
+    mg_obj_t* o = mg_obj_new();
+    if (c.tag == MG_CHAN && c.u.ch->buf->len > 0) {
+        mg_list_t* b = c.u.ch->buf;
+        mg_val_t v = b->data[0];
+        for (int64_t i = 1; i < b->len; i++) b->data[i - 1] = b->data[i];
+        b->len--;
+        mg_obj_set(o, "ok", mg_mkbool(1));
+        mg_obj_set(o, "data", v);
+    } else mg_obj_set(o, "ok", mg_mkbool(0));
+    return mg_mkobj(o); }
+MG_BI(chan_try_send) { (void)e;
+    mg_obj_t* o = mg_obj_new();
+    if (n > 1 && a[0].tag == MG_CHAN) { mg_list_push(a[0].u.ch->buf, a[1]); mg_obj_set(o, "ok", mg_mkbool(1)); }
+    else mg_obj_set(o, "ok", mg_mkbool(0));
+    return mg_mkobj(o); }
+MG_BI(int) { (void)e; mg_val_t v = MG_A(0);
+    if (v.tag == MG_INT) return v;
+    if (v.tag == MG_FLOAT) return mg_mkint((int64_t)floor(v.u.d));
+    if (v.tag == MG_STR) {
+        char* s = mg_cstr(v); char* end = 0;
+        if (!*s) return mg_mknull();
+        errno = 0;
+        long long r = strtoll(s, &end, 10);
+        if (*end || errno) return mg_mknull();
+        return mg_mkint((int64_t)r);
+    }
+    return mg_mknull(); }
+MG_BI(float) { (void)e; mg_val_t v = MG_A(0);
     if (v.tag == MG_FLOAT) return v;
     if (v.tag == MG_INT) return mg_mkfloat((double)v.u.i);
-    if (v.tag == MG_STR) return mg_mkfloat(strtod(v.u.s.p, 0));
-    return mg_mkfloat(0);
+    if (v.tag == MG_STR) {
+        char* s = mg_cstr(v); char* end = 0;
+        if (!*s) return mg_mknull();
+        double r = strtod(s, &end);
+        if (*end) return mg_mknull();
+        return mg_mkfloat(r);
+    }
+    return mg_mknull(); }
+MG_BI(print) { (void)e; mg_val_t v = MG_A(0);
+    if (v.tag == MG_STR) fwrite(v.u.s.p, 1, (size_t)v.u.s.n, stdout); else mg_print(v);
+    return mg_mknull(); }
+MG_BI(string) { (void)e; return mg_string_of(MG_A(0)); }
+MG_BI(type) { (void)e; return mg_type_atom(MG_A(0)); }
+
+/* engine rtSysInfo: {os, arch, cpus, cwd} with Go GOOS/GOARCH spellings */
+MG_BI(___runtime_sys_info) {
+    (void)e; (void)a; (void)n;
+    mg_obj_t* o = mg_obj_new();
+#if defined(__APPLE__)
+    const char* os = "darwin";
+#elif defined(_WIN32)
+    const char* os = "windows";
+#elif defined(__FreeBSD__)
+    const char* os = "freebsd";
+#else
+    const char* os = "linux";
+#endif
+#if defined(__x86_64__) || defined(_M_X64)
+    const char* arch = "amd64";
+#elif defined(__aarch64__) || defined(_M_ARM64)
+    const char* arch = "arm64";
+#elif defined(__i386__)
+    const char* arch = "386";
+#elif defined(__arm__)
+    const char* arch = "arm";
+#elif defined(__riscv)
+    const char* arch = "riscv64";
+#else
+    const char* arch = "unknown";
+#endif
+    long nc = sysconf(_SC_NPROCESSORS_ONLN);
+    char cwd[4096];
+    if (!getcwd(cwd, sizeof cwd)) cwd[0] = 0;
+    mg_obj_set(o, "os", mg_mkstrc(os));
+    mg_obj_set(o, "arch", mg_mkstrc(arch));
+    mg_obj_set(o, "cpus", mg_mkint(nc > 0 ? nc : 1));
+    mg_obj_set(o, "cwd", mg_mkstrc(cwd));
+    return mg_mkobj(o);
 }
+
+/* FFI, engine parity (sysproc_linux.go / syscalln_linux.go): sysproc is
+   dlopen+dlsym; syscall calls a resolved function pointer (NOT a kernel
+   syscall number on Unix) with up to 12 machine-word args */
+MG_BI(sysproc) {
+    (void)e;
+    mg_val_t lv = MG_A(0), nv = MG_A(1);
+    if (lv.tag != MG_STR || nv.tag != MG_STR) mg_fail("Mismatched types in call sysproc");
+    char lib[1024], nm[512];
+    snprintf(lib, sizeof lib, "%.*s", (int)lv.u.s.n, lv.u.s.p);
+    snprintf(nm, sizeof nm, "%.*s", (int)nv.u.s.n, nv.u.s.p);
+    char what[1700];
+    snprintf(what, sizeof what, "Could not resolve procedure %s!%s", lib, nm);
+    if (!lib[0] || !nm[0]) return mg_err_obj(what, "empty shared library or symbol");
+    void* h = dlopen(lib, RTLD_NOW | RTLD_LOCAL);
+    if (!h) { const char* d = dlerror(); char m[1400]; snprintf(m, sizeof m, "dlopen(%s): %s", lib, d ? d : "failed"); return mg_err_obj(what, m); }
+    dlerror();
+    void* sym = dlsym(h, nm);
+    if (!sym) { const char* d = dlerror(); char m[1400]; snprintf(m, sizeof m, "dlsym(%s, %s): %s", lib, nm, d ? d : "not found"); return mg_err_obj(what, m); }
+    mg_obj_t* o = mg_obj_new();
+    mg_obj_set(o, "type", mg_atomv("proc"));
+    mg_obj_set(o, "library", mg_mkstrc(lib));
+    mg_obj_set(o, "name", mg_mkstrc(nm));
+    mg_obj_set(o, "addr", mg_mkint((int64_t)(intptr_t)sym));
+    return mg_mkobj(o);
+}
+static mg_val_t mg_sys_res(const char* type, const char* err, int64_t eno, int64_t r1) {
+    mg_obj_t* o = mg_obj_new();
+    mg_obj_set(o, "type", mg_atomv(type));
+    if (err) { mg_obj_set(o, "error", mg_mkstrc(err)); mg_obj_set(o, "kind", mg_atomv("")); }
+    mg_obj_set(o, "errno", mg_mkint(eno));
+    mg_obj_set(o, "r1", mg_mkint(r1));
+    mg_obj_set(o, "r2", mg_mkint(0));
+    return mg_mkobj(o);
+}
+static uintptr_t mg_word_of(mg_val_t v, int* ok) {
+    *ok = 1;
+    switch (v.tag) {
+    case MG_INT: return (uintptr_t)v.u.i;
+    case MG_BOOL: return v.u.b ? 1 : 0;
+    case MG_NULLV: return 0;
+    case MG_STR: return v.u.s.n ? (uintptr_t)v.u.s.p : 0;
+    case MG_BUF: return (uintptr_t)v.u.buf->data;
+    default: *ok = 0; return 0;
+    }
+}
+MG_BI(syscall) {
+    (void)e;
+    if (n < 1) return mg_sys_res("error", "syscall requires at least 1 argument (procedure or address)", 0, 0);
+    mg_val_t t = a[0];
+    uintptr_t addr = 0;
+    if (t.tag == MG_INT) addr = (uintptr_t)t.u.i;
+    else if (t.tag == MG_OBJ) {
+        mg_val_t ty = mg_obj_get(t.u.o, "type");
+        if (ty.tag == MG_ATOM && ty.u.a == (uint32_t)mg_atom_intern("error")) return t;
+        mg_val_t ad = mg_obj_get(t.u.o, "addr");
+        if (ty.tag != MG_ATOM || ty.u.a != (uint32_t)mg_atom_intern("proc") || ad.tag != MG_INT) return mg_sys_res("error", "invalid syscall target", 0, 0);
+        addr = (uintptr_t)ad.u.i;
+    } else return mg_sys_res("error", "syscall target must be an integer or proc", 0, 0);
+    if (!addr) return mg_sys_res("error", "invalid argument", EINVAL, 0);
+    if (n - 1 > 12) return mg_sys_res("error", "argument list too long", E2BIG, 0);
+    uintptr_t w[12] = {0};
+    for (int i = 1; i < n; i++) { int ok; w[i - 1] = mg_word_of(a[i], &ok); if (!ok) return mg_sys_res("error", "syscall argument must be int, pointer, bool, string, or ?", 0, 0); }
+    typedef uintptr_t (*mg_ffi12)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
+    errno = 0;
+    /* integer-class args: extra trailing words are ignored by the SysV and
+       AAPCS64 callees (same contract as the cgo trampoline) */
+    uintptr_t r = ((mg_ffi12)addr)(w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11]);
+    int en = errno;
+    if (en) return mg_sys_res("error", strerror(en), en, (int64_t)r);
+    return mg_sys_res("success", 0, 0, (int64_t)r);
+}
+/* pointer(x): the machine address of x as an int (engine PointerValue) */
+MG_BI(pointer) {
+    (void)e;
+    mg_val_t v = MG_A(0);
+    int ok; uintptr_t w = mg_word_of(v, &ok);
+    return mg_mkint(ok ? (int64_t)w : 0);
+}
+
+/* cs classes (lowered by cDesugarClasses in the compiler) */
+MG_BI(__mg_class_new) { (void)e; mg_obj_t* o = mg_obj_new(); mg_obj_set(o, "__mg_call", MG_A(0)); return mg_mkobj(o); }
+static void mg_class_merge(mg_obj_t* dst, mg_val_t src) {
+    if (src.tag != MG_OBJ) return;
+    for (int64_t i = 0; i < src.u.o->len; i++) mg_obj_set(dst, src.u.o->keys[i], src.u.o->vals[i]);
+}
+/* engine constructClassValue: merge each parent (an object merges as-is, a
+   class/fn is constructed with the SAME args), then the own body object */
+MG_BI(__mg_class_build) {
+    (void)e;
+    mg_val_t ps = MG_A(0), args = MG_A(1), rest = MG_A(2), own = MG_A(3);
+    mg_obj_t* inst = mg_obj_new();
+    int64_t na = args.tag == MG_LIST ? args.u.l->len : 0;
+    int64_t nr = rest.tag == MG_LIST ? rest.u.l->len : 0;
+    mg_val_t* av = (mg_val_t*)malloc(sizeof(mg_val_t) * (size_t)(na + nr + 1));
+    for (int64_t i = 0; i < na; i++) av[i] = args.u.l->data[i];
+    for (int64_t j = 0; j < nr; j++) av[na + j] = rest.u.l->data[j];
+    if (ps.tag == MG_LIST) for (int64_t i = 0; i < ps.u.l->len; i++) {
+        mg_val_t p = ps.u.l->data[i];
+        if (p.tag == MG_OBJ && mg_obj_idx(p.u.o, "__mg_call") < 0) { mg_class_merge(inst, p); continue; }
+        mg_val_t pi = mg_callguard(p, av, (int)(na + nr));
+        if (pi.tag != MG_OBJ) mg_fail("Parent class must construct an object");
+        mg_class_merge(inst, pi);
+    }
+    mg_class_merge(inst, mg_callguard(own, av, 0));
+    return mg_mkobj(inst);
+}
+
+static void mg_builtins_register(mg_obj_t* o) {
+#define MG_REG(nm) { static mg_closure_t c_##nm = { mg_bi_##nm, 0 }; mg_obj_set(o, #nm, mg_mkclo(&c_##nm)); }
+    MG_REG(atom) MG_REG(name) MG_REG(codepoint) MG_REG(char) MG_REG(bits)
+    MG_REG(pow) MG_REG(log) MG_REG(sin) MG_REG(cos) MG_REG(tan) MG_REG(asin) MG_REG(acos) MG_REG(atan)
+    MG_REG(rand) MG_REG(srand) MG_REG(time) MG_REG(nanotime) MG_REG(wait) MG_REG(exit)
+    MG_REG(args) MG_REG(env) MG_REG(input) MG_REG(stat) MG_REG(ls) MG_REG(mkdir) MG_REG(rm)
+    MG_REG(open) MG_REG(close) MG_REG(read) MG_REG(write) MG_REG(exec)
+    MG_REG(chan_try_recv) MG_REG(chan_try_send) MG_REG(int) MG_REG(float)
+    MG_REG(print) MG_REG(string) MG_REG(type)
+    MG_REG(__mg_class_new) MG_REG(__mg_class_build) MG_REG(___runtime_sys_info)
+    MG_REG(sysproc) MG_REG(syscall) MG_REG(pointer)
+#undef MG_REG
+}
+
+/* float formatting: Go strconv.FormatFloat(f, 103, -1, 64) — the shortest
+   round-tripping digits; %e when exp < -4 || exp >= 6 (Go: eprec 6 when shortest) */
+static int mg_fmt_float(char* out, size_t cap, double d) {
+    if (isnan(d)) return snprintf(out, cap, "NaN");
+    if (isinf(d)) return snprintf(out, cap, d > 0 ? "+Inf" : "-Inf");
+    if (d == 0) return snprintf(out, cap, signbit(d) ? "-0" : "0");
+    char t[64]; int p = 1;
+    for (; p <= 17; p++) { snprintf(t, sizeof t, "%.*e", p - 1, d); if (strtod(t, 0) == d) break; }
+    if (p > 17) p = 17;
+    char* ep = strchr(t, 101);
+    int ex = ep ? atoi(ep + 1) : 0;
+    if (ex < -4 || ex >= 6) {
+        /* mantissa digits, then e+XX with at least two exponent digits */
+        int m = (int)(ep - t);
+        int k = snprintf(out, cap, "%.*se%c%02d", m, t, ex < 0 ? 45 : 43, ex < 0 ? -ex : ex);
+        return k;
+    }
+    int dec = p - 1 - ex;
+    if (dec < 0) dec = 0;
+    return snprintf(out, cap, "%.*f", dec, d);
+}
+
+static mg_val_t mg_boxed_int(mg_val_t v) { return mg_bi_int(0, &v, 1); }
+static mg_val_t mg_boxed_float(mg_val_t v) { return mg_bi_float(0, &v, 1); }
 static mg_val_t mg_obj_lit(int n, mg_val_t* kv) {
     mg_obj_t* o = mg_obj_new();
     for (int i = 0; i < n; i += 2) {
@@ -940,6 +1579,145 @@ RuntimeLibs := [
 	'ieee754', 'int64', 'unicode-units', 'image'
 ]
 
+// cArgc is a call's source argument count (builtinCall pads short calls)
+// engine builtins the C runtime implements natively (mg_bi_<name>);
+// keep in sync with mg_builtins_register in CRuntime
+CNativeBuiltins := {}
+['atom', 'name', 'codepoint', 'char', 'bits', 'pow', 'log', 'sin', 'cos', 'tan', 'asin', 'acos', 'atan', 'rand', 'srand', 'time', 'nanotime', 'wait', 'exit', 'args', 'env', 'input', 'stat', 'ls', 'mkdir', 'rm', 'open', 'close', 'read', 'write', 'exec', 'chan_try_recv', 'chan_try_send', 'int', 'float', 'print', 'string', 'type', '__mg_class_new', '__mg_class_build', '___runtime_sys_info', 'sysproc', 'syscall', 'pointer'] |> std.each(fn(nm) CNativeBuiltins.(nm) := true)
+
+// ---- cs classes ----
+// C has no callable objects, so :class nodes lower to plain Oak AST before
+// codegen (engine semantics, eval.go constructClassValue):
+//   no statics:  Name := fn(args) ctor
+//   statics:     Name := (fn() { Name := __mg_class_new(fn(args) ctor)
+//                  <static exprs>; Name.s := s ...; Name })()
+// where ctor is the body, or with parents
+//   __mg_class_build([parents], [args], rest | ?, fn() body)
+// The IIFE gives statics their own scope (they read each other and the
+// class by bare name, as in the engine's staticScope).
+fn cId(tok, v) { type: :identifier, tok: tok, val: v }
+fn cClassNode(n) {
+	tok := n.tok
+	nullN := { type: :null, tok: tok }
+	argIds := n.args |> std.map(fn(a) cId(tok, a))
+	restN := if n.restArg {
+		'', ? -> nullN
+		_ -> cId(tok, n.restArg)
+	}
+	ctorBody := if len(n.parents) {
+		0 -> n.body
+		_ -> {
+			type: :fnCall
+			tok: tok
+			function: cId(tok, '__mg_class_build')
+			args: [
+				{ type: :list, tok: tok, elems: n.parents }
+				{ type: :list, tok: tok, elems: argIds }
+				restN
+				{ type: :function, tok: tok, name: '', args: [], restArg: '', body: n.body }
+			]
+		}
+	}
+	ctor := { type: :function, tok: tok, name: '', args: n.args, restArg: if n.restArg { ? -> '', _ -> n.restArg }, body: ctorBody }
+	statics := if n.staticExprs { ? -> [], _ -> n.staticExprs }
+	if len(statics) {
+		0 -> { type: :assignment, tok: tok, local?: true, left: cId(tok, n.name), right: ctor }
+		_ -> {
+			snames := statics |> std.reduce([], fn(acc, ex) if ex.type {
+				:assignment -> if ex.local? = true & ex.left.type = :identifier {
+					true -> acc << ex.left.val
+					_ -> acc
+				}
+				:function -> if ex.name != '' {
+					true -> acc << ex.name
+					_ -> acc
+				}
+				_ -> acc
+			})
+			mk := { type: :assignment, tok: tok, local?: true, left: cId(tok, n.name), right: { type: :fnCall, tok: tok, function: cId(tok, '__mg_class_new'), args: [ctor] } }
+			copies := snames |> std.map(fn(sn) { type: :assignment, tok: tok, local?: true, left: { type: :propertyAccess, tok: tok, left: cId(tok, n.name), right: cId(tok, sn) }, right: cId(tok, sn) })
+			body := { type: :block, tok: tok, exprs: [mk] |> std.append(statics) |> std.append(copies) |> std.append([cId(tok, n.name)]) }
+			iife := { type: :fnCall, tok: tok, function: { type: :function, tok: tok, name: '', args: [], restArg: '', body: body }, args: [] }
+			{ type: :assignment, tok: tok, local?: true, left: cId(tok, n.name), right: iife }
+		}
+	}
+}
+// cDesugarClasses rewrites every :class node in place (walks all AST
+// fields except tok); nested classes in bodies/statics are lowered too
+fn cDesugarClasses(n) if type(n) {
+	:list -> {
+		fn dl(i) if i < len(n) {
+			true -> {
+				n.(i) := cDesugarClasses(n.(i))
+				dl(i + 1)
+			}
+		}
+		dl(0)
+		n
+	}
+	:object -> if n.type {
+		:class -> cDesugarClasses(cClassNode(n))
+		// `x << v` appends IN PLACE in Oak; C strings are value structs, so
+		// write the result back to the chain's root variable:
+		// x << a << b  ->  x <- (x << a << b). Lists are unaffected (push
+		// returns the same list). Lowered before capture analysis so a
+		// closure appending to an outer buffer gets a captured-write cell.
+		:binary -> if cPushRoot(n) {
+			? -> cDesugarKeys(n)
+			_ -> {
+				cDesugarSpine(n)
+				root := cPushRoot(n)
+				{
+					type: :assignment
+					tok: n.tok
+					local?: false
+					left: { type: :identifier, tok: root.tok, val: root.val }
+					right: n
+				}
+			}
+		}
+		_ -> cDesugarKeys(n)
+	}
+	_ -> n
+}
+
+// the identifier at the root of a left-nested << chain, else ?
+fn cPushRoot(n) if n.type = :binary & n.op = :pushArrow {
+	true -> if n.left.type {
+		:identifier -> if n.left.val = '_' {
+			true -> ?
+			_ -> n.left
+		}
+		:binary -> cPushRoot(n.left)
+	}
+}
+
+// desugar the right operands along a << chain's left spine (the spine
+// nodes themselves are not wrapped again: one write-back per chain)
+fn cDesugarSpine(n) if n.type = :binary & n.op = :pushArrow {
+	true -> {
+		n.right := cDesugarClasses(n.right)
+		cDesugarSpine(n.left)
+	}
+}
+
+fn cDesugarKeys(n) {
+	ks := keys(n)
+	fn dk(i) if i < len(ks) {
+		true -> {
+			if ks.(i) != 'tok' -> n.(ks.(i)) := cDesugarClasses(n.(ks.(i)))
+			dk(i + 1)
+		}
+	}
+	dk(0)
+	n
+}
+
+fn cArgc(node) if node.argc {
+	? -> if node.args { ? -> 0, _ -> len(node.args) }
+	_ -> node.argc
+}
+
 fn isRuntimeLib(name) {
 	found := false
 	RuntimeLibs |> std.each(fn(rl) if rl = name {
@@ -973,6 +1751,7 @@ fn cStringLit(s) {
 // ---------------------------------------------------------------------------
 
 fn renderCBundle(bundleNode) {
+	cDesugarClasses(bundleNode)
 	st := {
 		fns: {}
 		boxedOrder: []
@@ -1011,6 +1790,11 @@ fn renderCBundle(bundleNode) {
 		st.wrapCount <- st.wrapCount + 1
 		st.wrapCount
 	}
+	// wrapTok: closure placeholder, patched by resolveClosers. Delimited on
+	// both sides — a bare __MGCB5 prefix-matched __MGCB56 and left a stray
+	// 6 after the patched closure (gcc: expected ) before numeric constant)
+	fn wrapTok(cid) '__MGCB' + cid + '__'
+	fn wrapCid(token) std.slice(token, 6, len(token) - 2)
 	fn regWrapper(token, code) {
 		st.wrappers.(len(st.wrappers)) <- token
 		st.wrappers.(len(st.wrappers)) <- code
@@ -1024,8 +1808,8 @@ fn renderCBundle(bundleNode) {
 	fn fwdArgs(k) {
 		fn fa(i, acc) if i < k {
 			true -> fa(i + 1, if i {
-				0 -> 'a[0]'
-				_ -> acc + ', a[' + string(i) + ']'
+				0 -> 'MG_ARG(0)'
+				_ -> acc + ', MG_ARG(' + string(i) + ')'
 			})
 			_ -> acc
 		}
@@ -1065,9 +1849,11 @@ fn renderCBundle(bundleNode) {
 		_ -> acc
 	}
 	fn localIds(n2, acc) if n2.type {
+		// only `:=` declares; `<-` (local? = false) writes an enclosing
+		// binding, which must stay free so the closure captures it
 		:assignment -> if n2.local? {
-			? -> localIds(n2.right, acc)
-			_ -> localLeft(n2.left, localIds(n2.right, acc))
+			true -> localLeft(n2.left, localIds(n2.right, acc))
+			_ -> localIds(n2.right, acc)
 		}
 		:block -> if n2.exprs {
 			? -> acc
@@ -1088,6 +1874,14 @@ fn renderCBundle(bundleNode) {
 		:object -> if n2.entries {
 			? -> acc
 			_ -> walkO2(n2.entries, 0, acc)
+		}
+		// a named fn decl declares a local too (`fn loop { .. }` inside a
+		// capturing closure was taken as a capture of the enclosing fn's
+		// same-named slot, and its C var was never declared). Its body is
+		// its own scope — not walked.
+		:function -> if n2.name {
+			'' -> acc
+			_ -> acc + '|' + n2.name + '|'
 		}
 		_ -> acc
 	}
@@ -1112,7 +1906,13 @@ fn renderCBundle(bundleNode) {
 			? -> acc
 			_ -> walkF2(n2.exprs, 0, loc, acc)
 		}
-		:assignment -> scanFree(n2.right, loc, acc)
+		// `x := v` only reads v; `x <- v` / `o.k <- v` / `o.k := v` also
+		// reference the enclosing x / o (captured writes, object mutation)
+		// (synthesized nodes, e.g. jit.specialize lowering, may omit local?)
+		:assignment -> if n2.local? = true & n2.left.type = :identifier {
+			true -> scanFree(n2.right, loc, acc)
+			_ -> scanFree(n2.left, loc, scanFree(n2.right, loc, acc))
+		}
 		:binary -> scanFree(n2.right, loc, scanFree(n2.left, loc, acc))
 		:unary -> scanFree(n2.right, loc, acc)
 		// propertyAccess: left is the object; right is a property NAME for
@@ -1121,9 +1921,13 @@ fn renderCBundle(bundleNode) {
 			:identifier -> scanFree(n2.left, loc, acc)
 			_ -> scanFree(n2.right, loc, scanFree(n2.left, loc, acc))
 		}
+		// the spread operand of f(xs...) lives in restArg
 		:fnCall -> scanFree(n2.function, loc, if n2.args {
 			? -> acc
-			_ -> walkF2(n2.args, 0, loc, acc)
+			_ -> walkF2(n2.args, 0, loc, if n2.restArg {
+				? -> acc
+				_ -> scanFree(n2.restArg, loc, acc)
+			})
 		})
 		:list -> if n2.elems {
 			? -> acc
@@ -1137,10 +1941,8 @@ fn renderCBundle(bundleNode) {
 			? -> scanFree(n2.cond, loc, acc)
 			_ -> walkF3(n2.branches, 0, loc, scanFree(n2.cond, loc, acc))
 		}
-		:function -> if n2.name {
-			'' -> scanFree(n2.body, loc, acc)
-			_ -> acc
-		}
+		// nested fns (literal or named) close over the same enclosing names
+		:function -> scanFree(n2.body, loc, acc)
 		_ -> acc
 	}
 	fn walkF2(l, i, loc, acc) if i < len(l) {
@@ -1545,7 +2347,11 @@ fn renderCBundle(bundleNode) {
 	// host VM, so each check is its own helper (arms never exceed depth 3).
 	fn emitNamedCall(node, env, out) {
 		name := calleeName(node)
-		b2 := builtinCall(name, node, env, out)
+		// locals shadow builtins: an env-bound callee is a dynamic call
+		b2 := if env.(name) {
+			? -> builtinCall(name, node, env, out)
+			_ -> ?
+		}
 		if b2 {
 			? -> emitResolvedCall(name, node, env, out)
 			_ -> b2
@@ -1586,8 +2392,8 @@ fn renderCBundle(bundleNode) {
 				prevHoisted := swapHoisted([])
 				body2 := cBoxedBody('__mgcb' + cid, node.args, node.body, {}, '', frs)
 				swapHoisted(prevHoisted)
-				regWrapper('__MGCB' + cid, emitTrampoline(cid, node.args, body2, frs))
-				'__MGCB' + cid
+				regWrapper(wrapTok(cid), emitTrampoline(cid, node.args, body2, frs))
+				wrapTok(cid)
 			}
 		}
 	}
@@ -1606,7 +2412,7 @@ fn renderCBundle(bundleNode) {
 	// trampoline that binds a[i] to the __mg_v_ param names. Pure concat.
 	fn emitTrampoline(cid, names, body2, restName) {
 		fn bindA(i, acc) if i < len(names) {
-			true -> bindA(i + 1, acc + 'mg_val_t __mg_v_' + cIdent(names.(i)) + ' = a[' + string(i) + ']; ')
+			true -> bindA(i + 1, acc + 'mg_val_t __mg_v_' + cIdent(names.(i)) + ' = MG_ARG(' + string(i) + '); ')
 			_ -> acc
 		}
 		if restName != '' {
@@ -1641,9 +2447,20 @@ fn renderCBundle(bundleNode) {
 			_ -> acc
 		}
 		capIdx := idxL(0, {})
+		// a captured cell stays a cell inside the closure (reads/writes go
+		// through it, nested closures re-capture the cell); plain captures
+		// are lvalue slots of this closure's own env list
 		fn envL(i, acc) if i < len(capList) {
 			true -> {
-				acc.(capList.(i)) := 'mg_at(__mg_v_envlst, mg_mkint(' + capIdx.(capList.(i)) + '))'
+				nm := capList.(i)
+				slot := '(__mg_v_envlst.u.l->data[' + capIdx.(nm) + '])'
+				if env.('@cell|' + nm) {
+					? -> acc.(nm) := slot
+					_ -> {
+						acc.(nm) := '(' + slot + '.u.l->data[0])'
+						acc.('@cell|' + nm) := slot
+					}
+				}
 				envL(i + 1, acc)
 			}
 			_ -> acc
@@ -1663,7 +2480,7 @@ fn renderCBundle(bundleNode) {
 			}
 			_ -> {
 				fn trL(i, acc) if i < len(params) {
-					true -> trL(i + 1, acc + ', a[' + string(i) + ']')
+					true -> trL(i + 1, acc + ', MG_ARG(' + string(i) + ')')
 					_ -> acc
 				}
 				trL(0, '')
@@ -1687,7 +2504,7 @@ fn renderCBundle(bundleNode) {
 			_ -> '(void)envp; (void)n; mg_val_t __lst = *(mg_val_t*)envp; '
 		}
 		wcode := 'static mg_val_t __mgcbf' + cid + '(' + sigParams + ') {\n' + cbfBody + '\n}\nstatic mg_val_t __mgcb' + cid + '(void* envp, mg_val_t* a, int n) { ' + trHead + 'return __mgcbf' + cid + '(__lst' + trArgs + '); }'
-		regWrapper('__MGCB' + cid, wcode)
+		regWrapper(wrapTok(cid), wcode)
 		evn := '__mgev' + cid
 		out.(len(out)) <- 'mg_list_t* ' + evn + ' = mg_list_new(' + string(if len(capList) {
 			0 -> 1
@@ -1695,7 +2512,10 @@ fn renderCBundle(bundleNode) {
 		}) + ');'
 		fn pushL(i) if i < len(capList) {
 			true -> {
-				vExpr := env.(capList.(i))
+				vExpr := if env.('@cell|' + capList.(i)) {
+					? -> env.(capList.(i))
+					_ -> env.('@cell|' + capList.(i))
+				}
 				out.(len(out)) <- 'mg_list_push(' + evn + ', ' + vExpr + ');'
 				pushL(i + 1)
 			}
@@ -1751,7 +2571,7 @@ fn renderCBundle(bundleNode) {
 			}
 		}
 		:fnCall -> if calleeName(node) {
-			'__oak_modularize' -> if isRuntimeLib(node.args.0.val) {
+			'__oak_modularize' -> if false {
 				true -> ?
 				_ -> {
 					st.modules.(node.args.0.val) <- node.args.1
@@ -1881,6 +2701,12 @@ fn renderCBundle(bundleNode) {
 		nm
 	}
 
+	// hoistOnce adds a fn-scope declaration unless already present
+	fn hoistOnce(line) if std.some(st.hoisted, fn(h) h = line) {
+		true -> ?
+		_ -> st.hoisted << line
+	}
+
 	// atomId interns an atom name and returns its 1-based id (the count of
 	// known atoms after interning). Previously referenced but never defined
 	// — any program with :atom nodes (e.g. compute.oak stage tags) crashed
@@ -1983,6 +2809,7 @@ fn renderCBundle(bundleNode) {
 		// declarations and seed assignments BEFORE the loop
 		accVar2 := ?
 		sv9 := ?
+		strFlag9 := ''
 		fn preR(i) if i < len(chain) {
 			true -> {
 				if chain.(i).op = 'reduce' {
@@ -2070,9 +2897,12 @@ fn renderCBundle(bundleNode) {
 				// wave C7 fix: hi is the SECOND arg — range(lo, hi[, step]);
 				// args.(na - 1) picked the STEP for 3-arg ranges (latent bug,
 				// exposed when dotted std.range chains started fusing)
-				hi := if na > 1 {
-					true -> cStmt(subj.args.1, env, out)
-					_ -> 'mg_mkint(0)'
+				// range(n) is 0..n: the lone arg IS hi (fused loops ran zero
+				// times for every 1-arg range)
+				hi := if na {
+					0 -> 'mg_mkint(0)'
+					1 -> cStmt(subj.args.0, env, out)
+					_ -> cStmt(subj.args.1, env, out)
 				}
 				stepExpr := if na > 2 {
 					true -> cStmt(subj.args.2, env, out)
@@ -2091,6 +2921,10 @@ fn renderCBundle(bundleNode) {
 				sx := cStmt(subj, env, out)
 				sv9 <- hoist('mg_val_t')
 				out.(len(out)) <- sv9 + ' = ' + sx + ';'
+				// string subjects iterate their chars (engine: xs.(i) on a
+				// string) — map/filter results re-join below (c9ResBoxed)
+				strFlag9 <- hoist('int')
+				out.(len(out)) <- strFlag9 + ' = (' + sv9 + ').tag == MG_STR; if (' + strFlag9 + ') ' + sv9 + ' = mg_str_chars(' + sv9 + ');'
 				out.(len(out)) <- 'if ((' + sv9 + ').tag == MG_LIST) {'
 				out.(len(out)) <- 'for (int64_t ' + iterVar + ' = 0; ' + iterVar + ' < (' + sv9 + ').u.l->len; ' + iterVar + '++) {'
 				out.(len(out)) <- 'mg_val_t ' + elemVar + ' = (' + sv9 + ').u.l->data[' + iterVar + '];'
@@ -2194,8 +3028,8 @@ fn renderCBundle(bundleNode) {
 			_ -> stage(0)
 		}
 		// brace accounting: openBraces tracks every '{' emitChain opened
-		// (the iteration loop, the list-subject guard, and each non-final
-		// filter guard); the boxed path closes them via closeB — the raw
+		// (the iteration loop, the list-subject guard, and each filter
+		// guard); the boxed path closes them via closeB — the raw
 		// path appended its own closes to rawLines
 		openBraces := 1
 		if isRange {
@@ -2204,11 +3038,10 @@ fn renderCBundle(bundleNode) {
 		}
 		fn closeF(i) if i < len(chain) {
 			true -> {
+				// every filter stage (final included) opened an
+				// `if (mg_truthy(..)) {` guard in stage()
 				if chain.(i).op = 'filter' {
-					true -> if i != len(chain) - 1 {
-						true -> openBraces <- openBraces + 1
-						_ -> ?
-					}
+					true -> openBraces <- openBraces + 1
 					_ -> ?
 				}
 				closeF(i + 1)
@@ -2231,7 +3064,10 @@ fn renderCBundle(bundleNode) {
 			true -> c9ResRaw(finalOp, outList)
 			_ -> c9ResBoxed(finalOp, outList, accVar2)
 		}
-		rres
+		if strFlag9 != '' & (finalOp = 'map' | finalOp = 'filter') {
+			true -> 'mg_fuse_restr(' + strFlag9 + ', ' + rres + ')'
+			_ -> rres
+		}
 	}
 
 	// ---- Auto-AoS->SoA synthesis (§5.3 / TODO-21b) ----
@@ -2701,6 +3537,13 @@ fn renderCBundle(bundleNode) {
 	// args, operators, collections, and ANONYMOUS fn literals (fused HOF
 	// callback bodies are inlined into the enclosing scope). Named fn
 	// declarations compile to separate functions and are not descended.
+	// isTopFnNode: is this named fn node THE registered module/entry fn
+	// (not a nested fn that shares a hoisted fn's name, e.g. the many local
+	// `fn sub` helpers in std after the C10 hoist lifted the first one)
+	fn isTopFnNode(node) if st.fns.(boxedKey(node.name)) {
+		? -> false
+		_ -> st.fns.(boxedKey(node.name)).tok = node.tok
+	}
 	fn collectLocals(node, acc) if node.type {
 		:block -> if node.exprs {
 			? -> ?
@@ -2729,6 +3572,12 @@ fn renderCBundle(bundleNode) {
 						}
 						da(0)
 					}
+					// [a, b] := xs binds each identifier element
+					:list -> node.left.elems |> std.each(fn(el) if el.type {
+						:identifier -> if acc.(el.val) {
+							? -> acc.(el.val) <- true
+						}
+					})
 					_ -> ?
 				}
 				_ -> ?
@@ -2777,9 +3626,10 @@ fn renderCBundle(bundleNode) {
 		}
 		:function -> if node.name {
 			'' -> collectLocals(node.body, acc)
-			_ -> if st.fns.(boxedKey(node.name)) {
-				// top-level fns are registered separately, not locals
-				? -> acc.(node.name) <- true
+			// top-level fns are registered separately, not locals; a nested
+			// fn that merely shares a hoisted fn's name is still a local
+			_ -> if isTopFnNode(node) {
+				false -> acc.(node.name) <- true
 				_ -> ?
 			}
 		}
@@ -2809,8 +3659,30 @@ fn renderCBundle(bundleNode) {
 		regGlobals2(st, keys(locs2), 0)
 	}
 
-	// builtins (non-HOF): name -> C expression
-	fn builtinCall(name, node, env, out) if name {
+	// builtins (non-HOF): name -> C expression. Arms index node.args.0..2
+	// directly, so short calls are padded with ? literals first (a missing
+	// argument is ? at run time, as in the interpreter).
+	fn builtinCall(name, node, env, out) {
+		n := if node.args { ? -> 0, _ -> len(node.args) }
+		if n < 3 {
+			true -> {
+				padded := if node.args { ? -> [], _ -> std.slice(node.args) }
+				fn pad(i) if i < 3 {
+					true -> {
+						padded << {type: :null, tok: node.tok}
+						pad(i + 1)
+					}
+				}
+				pad(n)
+				copy := std.clone(node)
+				copy.args <- padded
+				copy.argc <- n
+				builtinCall0(name, copy, env, out)
+			}
+			_ -> builtinCall0(name, node, env, out)
+		}
+	}
+	fn builtinCall0(name, node, env, out) if name {
 		'print' -> {
 			out.(len(out)) <- 'mg_print(' + cStmt(node.args.0, env, out) + ');'
 			'mg_mknull()'
@@ -2840,21 +3712,23 @@ fn renderCBundle(bundleNode) {
 			lt := tmp(out, 'mg_val_t')
 			out.(len(out)) <- lt + ' = ' + l + ';'
 			lo := cStmt(node.args.1, env, out)
-			hi := if len(node.args) > 2 {
+			hi := if cArgc(node) > 2 {
 				true -> cStmt(node.args.2, env, out)
-				_ -> 'mg_len(' + lt + ')'
+				_ -> 'mg_mkint(mg_len(' + lt + '))'
 			}
 			'mg_slice(' + lt + ', (' + lo + ').u.i, (' + hi + ').u.i)'
 		}
 		'range' -> {
-			nra := len(node.args)
+			nra := cArgc(node)
 			a := if nra > 1 {
 				true -> cStmt(node.args.0, env, out)
 				_ -> 'mg_mkint(0)'
 			}
-			b := if nra > 0 {
-				true -> cStmt(node.args.(nra - 1), env, out)
-				_ -> 'mg_mkint(0)'
+			// range(n) | range(lo, hi[, step]): hi is args.1 when present
+			b := if nra {
+				0 -> 'mg_mkint(0)'
+				1 -> cStmt(node.args.0, env, out)
+				_ -> cStmt(node.args.1, env, out)
 			}
 			stp := if nra > 2 {
 				true -> cStmt(node.args.2, env, out)
@@ -2864,10 +3738,33 @@ fn renderCBundle(bundleNode) {
 		}
 		'import' -> if node.args.0.type {
 			:string -> if node.args.0.val {
-				'std' -> 'mg_std_object()'
 				_ -> 'mg_module_run(' + cStringLit(node.args.0.val) + ')'
 			}
 			_ -> 'mg_mknull() /* dynamic import: v2 */'
+		}
+		_ -> nativeBuiltinCall(name, node, env, out)
+	}
+	// nativeBuiltinCall: engine builtins implemented in the C runtime
+	// (mg_bi_*, closure ABI) — direct call with left-to-right argument
+	// temps. Program fns and globals of the same name win (? = miss).
+	fn nativeBuiltinCall(name, node, env, out) if CNativeBuiltins.(name) != ? & st.fns.(boxedKey(name)) = ? & st.globals.(name) = ? {
+		true -> {
+			na := cArgc(node)
+			argT := []
+			fn ea(i) if i < na {
+				true -> {
+					av := tmp(out, 'mg_val_t')
+					out << av + ' = ' + cStmt(node.args.(i), env, out) + ';'
+					argT << av
+					ea(i + 1)
+				}
+			}
+			ea(0)
+			arr := if na {
+				0 -> '(mg_val_t[1]){ mg_mknull() }'
+				_ -> '(mg_val_t[' + string(na) + ']){ ' + str.join(argT, ', ') + ' }'
+			}
+			'mg_bi_' + name + '(0, ' + arr + ', ' + string(na) + ')'
 		}
 		_ -> ?
 	}
@@ -2877,8 +3774,34 @@ fn renderCBundle(bundleNode) {
 	// any required statements into `out`.
 	// boxed binary-op rendering (wave C1: extracted so the raw-int fast
 	// path can fall back to it; operands stay fully boxed here)
+	// cHasCall reports whether an expression contains a call (a possible
+	// side effect), used to keep binary operands evaluated left to right
+	fn cHasCall(n2) if type(n2) {
+		:list -> std.some(n2, cHasCall)
+		:object -> if n2.type {
+			? -> false
+			:fnCall -> true
+			:function -> false
+			_ -> keys(n2) |> std.some(fn(k) if k {
+				'tok' -> false
+				'type' -> false
+				_ -> cHasCall(n2.(k))
+			})
+		}
+		_ -> false
+	}
 	fn cBinBoxed(node, env, out) {
-		l := cStmt(node.left, env, out)
+		l0 := cStmt(node.left, env, out)
+		// C leaves argument evaluation order unspecified: when the right
+		// operand may have effects, materialize the left one first
+		l := if str.contains?(l0, '(') & cHasCall(node.right) {
+			true -> {
+				lv := tmp(out, 'mg_val_t')
+				out << lv + ' = ' + l0 + ';'
+				lv
+			}
+			_ -> l0
+		}
 		r := cStmt(node.right, env, out)
 		if node.op {
 				:plus -> 'mg_add(' + l + ', ' + r + ')'
@@ -2943,22 +3866,37 @@ fn renderCBundle(bundleNode) {
 		}
 		:atom -> atomEmit(node.val)
 		:null -> 'mg_mknull()'
+		// the runtime _ value (deletes object keys on assignment)
+		:empty -> 'mg_mkempty()'
 		:identifier -> if node.val = 'null' {
 			// the null literal keyword
 			true -> 'mg_mknull()'
 			_ -> if env.(node.val) {
-			? -> if st.globals.(node.val) {
+			// a module's OWN named fn wins over a same-named global from
+			// another module (flat C global namespace): math-base's export
+			// table read the importer's `sqrt` global (?) instead of its fn
+			? -> if st.curModule != '' & st.fns.(boxedKey(node.val)) != ? {
+				true -> fnValueExpr(node.val)
+				_ -> if st.globals.(node.val) {
 				? -> if st.fns.(boxedKey(node.val)) {
 					? -> if node.val = 'map' | node.val = 'filter' | node.val = 'each' | node.val = 'reduce' | node.val = 'default' | node.val = 'append' | node.val = 'keys' | node.val = 'slice' | node.val = 'range' | node.val = 'clone' | node.val = 'every' | node.val = 'buf' | node.val = 'buflen' | node.val = 'bufget' | node.val = 'bufset' {
 						// std-builtin referenced as a VALUE (e.g. the implicit
 						// exports object binds them) — resolve through the
 						// runtime std object
 						true -> 'mg_obj_get(mg_std_object().u.o, ' + cStringLit(node.val) + ')'
-						_ -> '__mg_v_' + cIdent(node.val)
+						// bound nowhere (no local, global or fn): host-only
+						// builtins such as the native ___s_* string fast paths
+						// read as ? so `default(___s_x, ?)` guards fall back;
+						// engine builtins resolve through the builtins object
+						_ -> if CNativeBuiltins.(node.val) {
+							? -> 'mg_mknull()'
+							_ -> 'mg_std_fn(' + cStringLit(node.val) + ')'
+						}
 					}
 					_ -> fnValueExpr(node.val)
 				}
 				_ -> '__mg_g_' + cIdent(node.val)
+				}
 			}
 			_ -> env.(node.val)
 			}
@@ -2971,14 +3909,21 @@ fn renderCBundle(bundleNode) {
 					true -> cBinBoxed(node, env, out)
 					_ -> {
 						tv := tmp(out, 'mg_val_t')
-						out.(len(out)) <- tv + '.tag = MG_INT; ' + tv + '.u.i = ' + rawx + ';'
+						if cIsCmp(node) {
+							// raw comparisons are C 0/1 ints but Oak booleans
+							true -> out.(len(out)) <- tv + '.tag = MG_BOOL; ' + tv + '.u.b = ' + rawx + ';'
+							_ -> out.(len(out)) <- tv + '.tag = MG_INT; ' + tv + '.u.i = ' + rawx + ';'
+						}
 						tv
 					}
 				}
 			}
 		}
 		:unary -> if node.op {
+			// the parser spells logical not :exclam, bitwise complement :tilde
+			:exclam -> 'mg_not(' + cStmt(node.right, env, out) + ')'
 			:not -> 'mg_not(' + cStmt(node.right, env, out) + ')'
+			:tilde -> 'mg_bxor(' + cStmt(node.right, env, out) + ', mg_mkint(-1))'
 			:minus -> 'mg_neg(' + cStmt(node.right, env, out) + ')'
 			_ -> 'mg_mknull()'
 		}
@@ -3121,7 +4066,8 @@ fn renderCBundle(bundleNode) {
 			name := calleeName(node)
 			if name = '' {
 				true -> emitDynCall(cStmt(node.function, env, out), node, env, out)
-				_ -> if isHofName(name) {
+				// a local binding shadows the std HOF of the same name
+				_ -> if isHofName(name) & env.(name) = ? {
 					true -> {
 						// fused chain when the callback is a literal fn and
 						// the arity matches the stdlib HOF shape
@@ -3344,15 +4290,16 @@ fn renderCBundle(bundleNode) {
 								true -> out.(len(out)) <- 'if (' + kT + ' >= 0 && ' + kT + ' < __mg_gal_' + str.slice(o, 7, len(o)) + ') { __mg_ga_' + str.slice(o, 7, len(o)) + '[' + kT + '] = ' + vT + '.u.i; } ' + rv + ' = ' + vT + ';'
 								_ -> if c12w = 'bool' {
 									true -> out.(len(out)) <- 'if (' + kT + ' >= 0 && ' + kT + ' < __mg_gbl_' + str.slice(o, 7, len(o)) + ') { __mg_gb_' + str.slice(o, 7, len(o)) + '[' + kT + '] = (' + vT + '.u.b != 0) ? 1 : 0; } ' + rv + ' = ' + vT + ';'
-									_ -> out.(len(out)) <- 'if (' + o + '.tag == MG_LIST) { if (' + kT + ' >= 0 && ' + kT + ' < ' + o + '.u.l->len) ' + o + '.u.l->data[' + kT + '] = ' + vT + '; ' + rv + ' = ' + vT + '; } else ' + rv + ' = mg_set_at(' + o + ', mg_mkint(' + kT + '), ' + vT + ');'
+									_ -> out.(len(out)) <- 'if (' + o + '.tag == MG_LIST && ' + kT + ' >= 0 && ' + kT + ' < ' + o + '.u.l->len) { ' + o + '.u.l->data[' + kT + '] = ' + vT + '; ' + rv + ' = ' + o + '; } else ' + rv + ' = mg_set_at(' + o + ', mg_mkint(' + kT + '), ' + vT + ');'
 								}
 							}
 								rv
 							}
 							_ -> {
 								k := cStmt(node.left.right, env, out)
-								out.(len(out)) <- 'mg_set_at(' + o + ', ' + k + ', ' + rhs + ');'
-								rhs
+								rvs := tmp(out, 'mg_val_t')
+								out.(len(out)) <- rvs + ' = mg_set_at(' + o + ', ' + k + ', ' + rhs + ');'
+								rvs
 							}
 						}
 						_ -> if node.left.right.type = :identifier {
@@ -3375,13 +4322,14 @@ fn renderCBundle(bundleNode) {
 								st.icN <- st.icN + 1
 								ic := string(st.icN)
 								rv3 := tmp(out, 'mg_val_t')
-								out.(len(out)) <- '{ static int __mg_ic_' + ic + ' = -1; if (' + ov + '.tag == MG_OBJ) { int64_t __mg_ix_' + ic + ' = (' + ov + '.u.o->hidx == 0 && __mg_ic_' + ic + ' >= 0 && __mg_ic_' + ic + ' < ' + ov + '.u.o->len && strcmp(' + ov + '.u.o->keys[__mg_ic_' + ic + '], ' + cStringLit(node.left.right.val) + ') == 0) ? __mg_ic_' + ic + ' : mg_obj_idx(' + ov + '.u.o, ' + cStringLit(node.left.right.val) + '); if (__mg_ix_' + ic + ' >= 0) { __mg_ic_' + ic + ' = (int)__mg_ix_' + ic + '; ' + ov + '.u.o->vals[__mg_ix_' + ic + '] = ' + vT + '; } else mg_obj_set(' + ov + '.u.o, ' + cStringLit(node.left.right.val) + ', ' + vT + '); } else { char* __mg_wk_' + ic + ' = strdup(' + cStringLit(node.left.right.val) + '); mg_set_at(' + ov + ', mg_mkstr(__mg_wk_' + ic + ', (int64_t)strlen(__mg_wk_' + ic + ')), ' + vT + '); } } ' + rv3 + ' = ' + vT + ';'
+								out.(len(out)) <- '{ static int __mg_ic_' + ic + ' = -1; if (' + ov + '.tag == MG_OBJ) { int64_t __mg_ix_' + ic + ' = (' + ov + '.u.o->hidx == 0 && __mg_ic_' + ic + ' >= 0 && __mg_ic_' + ic + ' < ' + ov + '.u.o->len && strcmp(' + ov + '.u.o->keys[__mg_ic_' + ic + '], ' + cStringLit(node.left.right.val) + ') == 0) ? __mg_ic_' + ic + ' : mg_obj_idx(' + ov + '.u.o, ' + cStringLit(node.left.right.val) + '); if (__mg_ix_' + ic + ' >= 0 && ' + vT + '.tag != MG_EMPTY) { __mg_ic_' + ic + ' = (int)__mg_ix_' + ic + '; ' + ov + '.u.o->vals[__mg_ix_' + ic + '] = ' + vT + '; } else mg_obj_set(' + ov + '.u.o, ' + cStringLit(node.left.right.val) + ', ' + vT + '); } else { char* __mg_wk_' + ic + ' = strdup(' + cStringLit(node.left.right.val) + '); mg_set_at(' + ov + ', mg_mkstr(__mg_wk_' + ic + ', (int64_t)strlen(__mg_wk_' + ic + ')), ' + vT + '); } } ' + rv3 + ' = ' + ov + ';'
 								rv3
 							}
 							_ -> {
 								k := cStmt(node.left.right, env, out)
-								out.(len(out)) <- 'mg_set_at(' + o + ', ' + k + ', ' + rhs + ');'
-								rhs
+								rvs := tmp(out, 'mg_val_t')
+								out.(len(out)) <- rvs + ' = mg_set_at(' + o + ', ' + k + ', ' + rhs + ');'
+								rvs
 							}
 						}
 					}
@@ -3390,7 +4338,50 @@ fn renderCBundle(bundleNode) {
 					// destructuring: { a: a, b: b } := import('std') — bind each
 					// alias from the module's exports object. Previously a v2
 					// no-op, which left every alias undeclared.
-					if node.left.type = :object & node.right.type = :fnCall {
+					importCall? := if node.right.type = :fnCall {
+						true -> if node.right.function.type = :identifier {
+							true -> node.right.function.val = 'import'
+							_ -> false
+						}
+						_ -> false
+					}
+					fn aliasTarget(name) if st.globals.(name) {
+						? -> '__mg_v_' + cIdent(name)
+						_ -> '__mg_g_' + cIdent(name)
+					}
+					// data destructuring: {k: a} := expr / [a, b] := expr. Evaluate
+					// the value once; bind each identifier from it (missing -> ?).
+					// Previously any call on the right was taken for import(), so
+					// `{a: a} := opts |> default({})` emitted mg_module_run("")
+					dataDestructure? := importCall? = false & (node.left.type = :object | node.left.type = :list)
+					dataVal := if dataDestructure? {
+						true -> {
+							dv := tmp(out, 'mg_val_t')
+							out.(len(out)) <- dv + ' = ' + rhs + ';'
+							fn bindData(i, items) if i < len(items) {
+								true -> {
+									ent := items.(i)
+									if node.left.type {
+										:object -> if ent.val.type = :identifier {
+											true -> out.(len(out)) <- aliasTarget(ent.val.val) + ' = (' + dv + '.tag == MG_OBJ) ? mg_obj_get(' + dv + '.u.o, ' + cStringLit(string(ent.key.val)) + ') : mg_mknull();'
+										}
+										_ -> if ent.type = :identifier {
+											true -> out.(len(out)) <- aliasTarget(ent.val) + ' = mg_at(' + dv + ', mg_mkint(' + string(i) + '));'
+										}
+									}
+									bindData(i + 1, items)
+								}
+								_ -> ?
+							}
+							bindData(0, if node.left.type {
+								:object -> node.left.entries
+								_ -> node.left.elems
+							})
+							dv
+						}
+						_ -> ''
+					}
+					if node.left.type = :object & importCall? {
 						true -> {
 							modName := if node.right.args.0.type {
 								:string -> node.right.args.0.val
@@ -3413,7 +4404,10 @@ fn renderCBundle(bundleNode) {
 												? -> '__mg_v_' + cIdent(ent.val.val)
 												_ -> '__mg_g_' + cIdent(ent.val.val)
 											}
-											out.(len(out)) <- tgt2 + ' = mg_obj_get(' + exportsExpr + ', ' + cStringLit(key) + ');'
+											out.(len(out)) <- if modName = 'std' | modName = 'str' {
+												true -> tgt2 + ' = mg_std_alias(' + cStringLit(modName) + ', ' + cStringLit(key) + ');'
+												_ -> tgt2 + ' = mg_obj_get(' + exportsExpr + ', ' + cStringLit(key) + ');'
+											}
 										}
 									}
 									bindAlias(i + 1)
@@ -3423,8 +4417,13 @@ fn renderCBundle(bundleNode) {
 							bindAlias(0)
 						}
 					}
-					out.(len(out)) <- '/* destructuring assign: v2 */'
-					rhs
+					if dataDestructure? {
+						true -> dataVal
+						_ -> {
+							out.(len(out)) <- '/* destructuring assign: v2 */'
+							rhs
+						}
+					}
 				}
 			}
 			}
@@ -3565,9 +4564,10 @@ fn renderCBundle(bundleNode) {
 					v := cStmt(node.exprs.(i), env, out)
 					if i < len(node.exprs) - 1 {
 						true -> {
-							// intermediate statement: bare calls must be emitted
+							// intermediate statement: bare calls (and a nested block, whose
+							// last value may be a call) must be emitted
 							// explicitly or their side effect drops
-							if (node.exprs.(i).type = :fnCall) & (v != '') {
+							if (node.exprs.(i).type = :fnCall | node.exprs.(i).type = :block) & (v != '') {
 								true -> out.(len(out)) <- '(void)(' + v + ');'
 							}
 							r <- 'mg_mknull()'
@@ -3583,14 +4583,8 @@ fn renderCBundle(bundleNode) {
 		}
 		:function -> if node.name {
 			'' -> emitFnLiteral(node, env, out)
-			_ -> if st.fns.(boxedKey(node.name)) {
-				// LOCAL named fn (fn sub(...) inside a body): a real
-				// capturing closure bound to the local C var — previously
-				// silently dropped, so every recursive local helper
-				// (_mapRange's sub, _chunkBounds, ...) returned null.
-				// st.fns membership is the ONLY top-level test: the env always
-				// contains the collected local at boxed-body compile time
-				? -> emitLocalDecl(node, env, out)
+			_ -> if isTopFnNode(node) {
+				false -> emitLocalDecl(node, env, out)
 				_ -> {
 					// top-level fn declaration: registered at top level
 					ensureBoxed(node.name)
@@ -3687,12 +4681,18 @@ fn renderCBundle(bundleNode) {
 					_ -> ?
 				}
 				arm(0, true)
+				// raw int64 variants close with null-as-int (0), like the
+				// wave C3 arm closer
+				nullRet := if env.('@rawfn') {
+					true -> 'return 0;'
+					_ -> 'return (mg_mknull());'
+				}
 				if sawElse.(0) = false {
-					true -> out.(len(out)) <- 'else { return (mg_mknull()); }'
+					true -> out.(len(out)) <- 'else { ' + nullRet + ' }'
 					_ -> ?
 				}
 				if hadW.(0) = false {
-					true -> out.(len(out)) <- 'return mg_mknull();'
+					true -> out.(len(out)) <- nullRet
 					_ -> ?
 				}
 				true
@@ -3802,7 +4802,7 @@ fn renderCBundle(bundleNode) {
 							}
 							_ -> if env.('@rawfn') {
 								true -> out.(len(out)) <- 'return (' + rawv + ');'
-								_ -> out.(len(out)) <- 'return (mg_mkint(' + rawv + '));'
+								_ -> out.(len(out)) <- 'return (' + cBoxRaw(node, rawv) + ');'
 							}
 						}
 						true
@@ -3820,7 +4820,7 @@ fn renderCBundle(bundleNode) {
 							x := cStmt(node.exprs.(i), env, out)
 							// bare calls in statement position: cStmt returns the
 							// expression without emitting it — emit explicitly
-							if (node.exprs.(i).type = :fnCall) & (x != '') {
+							if (node.exprs.(i).type = :fnCall | node.exprs.(i).type = :block) & (x != '') {
 								true -> out.(len(out)) <- '(void)(' + x + ');'
 							}
 							pre(i + 1)
@@ -3841,7 +4841,7 @@ fn renderCBundle(bundleNode) {
 					}
 					_ -> if env.('@rawfn') {
 						true -> out.(len(out)) <- 'return (' + rawv + ');'
-						_ -> out.(len(out)) <- 'return (mg_mkint(' + rawv + '));'
+						_ -> out.(len(out)) <- 'return (' + cBoxRaw(node, rawv) + ');'
 					}
 				}
 				true
@@ -3884,6 +4884,46 @@ fn renderCBundle(bundleNode) {
 			_ -> lastDotIdx(nm, i + 1, ld)
 		}
 		_ -> ld
+	}
+	// cwScan collects identifiers assigned with `<-` inside fn nodes nested
+	// in a body (inFn true below the first fn boundary). Such a binding is
+	// shared between the enclosing fn and its closures, so it lives in a
+	// heap cell instead of a C local copied into each closure env.
+	fn cwScan(n2, inFn, acc) if type(n2) {
+		:list -> {
+			n2 |> std.each(fn(c) cwScan(c, inFn, acc))
+			acc
+		}
+		:object -> if n2.type {
+			? -> acc
+			:function -> cwScan(n2.body, true, acc)
+			:assignment -> {
+				if inFn & n2.left.type = :identifier & n2.local? != true {
+					true -> acc.(n2.left.val) := true
+				}
+				cwScan(n2.left, inFn, acc)
+				cwScan(n2.right, inFn, acc)
+			}
+			_ -> {
+				keys(n2) |> std.each(fn(k) if k {
+					'tok' -> ?
+					'type' -> ?
+					_ -> cwScan(n2.(k), inFn, acc)
+				})
+				acc
+			}
+		}
+		_ -> acc
+	}
+	// cellBind moves a param/local into a heap cell (1-element list): the
+	// env entry becomes an lvalue into the cell, and @cell|name records the
+	// cell value so capturing closures share it instead of copying
+	fn cellBind(envx, nm, out) {
+		cv := '__mg_c_' + cIdent(nm)
+		out << 'mg_val_t ' + cv + ' = mg_cell_new(' + envx.(nm) + ');'
+		envx.(nm) := '(' + cv + '.u.l->data[0])'
+		envx.('@cell|' + nm) := cv
+		0
 	}
 	fn cBoxedBody(fnName, params, body, extraEnv, selfName, restName) {
 		ld := lastDotIdx(fnName, 0, -1)
@@ -3953,6 +4993,10 @@ fn renderCBundle(bundleNode) {
 			}
 			_ -> ?
 		}
+		// closure-shared bindings: own params/locals written by nested fns
+		cw0 := cwScan(body, false, {})
+		cellNames := keys(cw0) |> std.filter(fn(nm) locs.(nm) != ? | giInList(params, nm, 0) | nm = restName)
+		cellNames |> std.each(fn(nm) ivx2.(nm) := ?)
 		env.('@intvars') <- ivx2
 		// wave C2: cInt call rendering context — the lexical module scope
 		// for callee resolution, the fixpoint tables, and THIS fn's env so
@@ -3974,6 +5018,7 @@ fn renderCBundle(bundleNode) {
 		}
 		decl(0)
 		bindLocals(env, names, 0)
+		cellNames |> std.each(fn(nm) cellBind(env, nm, out))
 		// wave C1: raw int64 shadow declarations
 		if ivx2 != {} {
 			true -> {
@@ -4058,6 +5103,23 @@ fn renderCBundle(bundleNode) {
 
 	// raw-int renderer: a C int64 expression string, or '' when not
 	// provably int. Pure/emission-free — callers may probe freely.
+	// cIsCmp: binary comparison (its raw C form is 0/1, its value a bool)
+	fn cIsCmp(node) if node.type {
+		:binary -> if node.op {
+			:eq, :neq, :less, :greater, :leq, :geq -> true
+			_ -> false
+		}
+		:block -> if len(node.exprs) = 1 {
+			true -> cIsCmp(node.exprs.0)
+			_ -> false
+		}
+		_ -> false
+	}
+	// cBoxRaw boxes a raw int64 rendering of node as its Oak value
+	fn cBoxRaw(node, raw) if cIsCmp(node) {
+		true -> 'mg_mkbool(' + raw + ')'
+		_ -> 'mg_mkint(' + raw + ')'
+	}
 	fn cInt(node, iv, env, out, wantVal) if node.type {
 		:int -> if node.val > 2147483647 | node.val < -2147483648 {
 			true -> string(node.val) + 'LL'
@@ -4093,7 +5155,8 @@ fn renderCBundle(bundleNode) {
 							:plus -> '((' + l + ') + (' + r + '))'
 							:minus -> '((' + l + ') - (' + r + '))'
 							:times -> '((' + l + ') * (' + r + '))'
-							:divide -> '((' + l + ') / (' + r + '))'
+							// int / int is a float unless exact: no raw C division
+							:divide -> ''
 							:modulus -> '((' + l + ') % (' + r + '))'
 							:eq -> '((' + l + ') == (' + r + '))'
 							:neq -> '((' + l + ') != (' + r + '))'
@@ -4703,7 +5766,10 @@ fn renderCBundle(bundleNode) {
 			true -> false
 			_ -> cBodyInt(node.exprs.(len(node.exprs) - 1), iv, rt, selfKey, selfTok, mod)
 		}
-		:assignment -> cIntVal(node.right, iv, rt, selfKey, selfTok, mod)
+		:assignment -> if node.left.type {
+			:identifier -> cIntVal(node.right, iv, rt, selfKey, selfTok, mod)
+			_ -> false
+		}
 		:fnCall -> cIntVal(node, iv, rt, selfKey, selfTok, mod)
 		:binary -> cIntVal(node, iv, rt, selfKey, selfTok, mod)
 		:identifier -> cIntVal(node, iv, rt, selfKey, selfTok, mod)
@@ -5383,6 +6449,12 @@ fn renderCBundle(bundleNode) {
 					giDestr(node.left, g, ok, 0)
 					giScan(node.right, g, iv, ok)
 				}
+				:list -> {
+					node.left.elems |> std.each(fn(el) if el.type = :identifier & el.val = g {
+						true -> ok.(0) <- false
+					})
+					giScan(node.right, g, iv, ok)
+				}
 				_ -> {
 					giScan(node.left, g, iv, ok)
 					giScan(node.right, g, iv, ok)
@@ -5610,7 +6682,9 @@ fn renderCBundle(bundleNode) {
 				_ -> if seen9.(pn) {
 					? -> {
 						c9O(seen9, pn, true)
-						c9L(out, 'int64_t __mgi_' + cIdent(pn) + ';')
+						// fn-scope, once: sibling chains reusing a param name
+						// redeclared it in the same C scope (gcc error)
+						hoistOnce('int64_t __mgi_' + cIdent(pn) + ';')
 					}
 					_ -> ?
 				}
@@ -6726,6 +7800,32 @@ fn renderCBundle(bundleNode) {
 		}
 		_ -> ?
 	}
+	// specMarkImport: ANY static import('m') (destructuring re-exports such
+	// as math's `{ sqrt: sqrt } := import('math-base')`, lazy imports in fn
+	// bodies) keeps m reachable from the importing module. Previously only
+	// `x := import(..)` aliases referenced by name counted, so math-base
+	// and math-geo were dropped as dead and math.sqrt read ? in C.
+	fn specMarkImport(mod) {
+		bn := '__import:' + mod
+		st.specBinds.(bn) <- mod
+		if st.specInEntry {
+			true -> st.specRefsE.(bn) <- true
+			_ -> st.specRefs.(st.specCur).(bn) <- true
+		}
+	}
+	fn importCallMod(n2) if n2.type = :fnCall {
+		true -> if n2.function.type = :identifier {
+			true -> if n2.function.val = 'import' & len(n2.args) = 1 {
+				true -> if n2.args.0.type = :string {
+					true -> n2.args.0.val
+					_ -> ?
+				}
+				_ -> ?
+			}
+			_ -> ?
+		}
+		_ -> ?
+	}
 	fn refScan(n2) if n2 {
 		? -> ?
 		_ -> if n2.type = :identifier {
@@ -6743,7 +7843,16 @@ fn renderCBundle(bundleNode) {
 		:assignment -> if n2.right.type = :fnCall {
 			true -> if n2.right.function.type = :identifier {
 				true -> if n2.right.function.val = 'import' {
-					true -> ?
+					// aliased imports stay name-tracked (x := import(..)
+					// is dead until x is referenced); destructuring binds
+					// module-level names that are re-exported, so it counts
+					true -> if n2.left.type = :identifier {
+						true -> ?
+						_ -> if m9 := importCallMod(n2.right) {
+							? -> ?
+							_ -> specMarkImport(m9)
+						}
+					}
 					_ -> {
 						refScan(n2.left)
 						refScan(n2.right)
@@ -6770,9 +7879,18 @@ fn renderCBundle(bundleNode) {
 			rb(0)
 		}
 		:fnCall -> {
-			if n2.function.type = :propertyAccess {
-				true -> refScan(n2.function.left)
-				_ -> ?
+			if n2.function.type {
+				:propertyAccess -> refScan(n2.function.left)
+				// a bare callee is a reference too: sqrt(16) after
+				// { sqrt: sqrt } := import(..) never marked sqrt alive
+				:identifier -> if n2.function.val {
+					'import' -> if m8 := importCallMod(n2) {
+						? -> ?
+						_ -> specMarkImport(m8)
+					}
+					_ -> refScan(n2.function)
+				}
+				_ -> refScan(n2.function)
 			}
 			fn ra(i) if i < len(n2.args) {
 				true -> {
@@ -7294,7 +8412,7 @@ fn renderCBundle(bundleNode) {
 		true -> {
 			token := st.wrappers.(i)
 			code := st.wrappers.(i + 1)
-			cid := token |> std.slice(6)
+			cid := wrapCid(token)
 			acc2 := acc + code + '\n'
 			acc2 <- acc2 + 'static mg_closure_t __mgclo' + cid + ' = { __mgcb' + cid + ', 0 };\n'
 			emitWrappers(i + 2, acc2)
@@ -7306,7 +8424,7 @@ fn renderCBundle(bundleNode) {
 		fn rep(i, acc) if i < len(st.wrappers) {
 			true -> {
 				token := st.wrappers.(i)
-				cid := token |> std.slice(6)
+				cid := wrapCid(token)
 				rep(i + 2, acc |> str.replace(token, 'mg_mkclo(&__mgclo' + cid + ')'))
 			}
 			_ -> acc
@@ -7377,7 +8495,7 @@ fn renderCBundle(bundleNode) {
 					// cStmt returns an EXPRESSION; a bare call in statement
 					// position must be emitted explicitly or its side effect
 					// is silently dropped (cStmt emits nothing for :fnCall)
-					if (e.type = :fnCall) & (x != '') {
+					if (e.type = :fnCall | e.type = :block) & (x != '') {
 						true -> out.(len(out)) <- '(void)(' + x + ');'
 					}
 				}
@@ -7474,7 +8592,7 @@ fn renderCBundle(bundleNode) {
 						// bare calls in statement position: cStmt returns
 						// the call expression without emitting it — emit
 						// explicitly so the side effect is not dropped
-						if e.type = :fnCall & x != '' {
+						if (e.type = :fnCall | e.type = :block) & x != '' {
 							true -> mainOut.(len(mainOut)) <- '(void)(' + x + ');'
 						}
 					}
@@ -7512,7 +8630,7 @@ fn renderCBundle(bundleNode) {
 			closureDeclsCode <- emitClosureDecls(0, '')
 			// thunks call mg_module_run for imports — the definition lives in
 			// the registry below, so forward-declare it
-			modCode <- ('static mg_val_t mg_module_run(const char* name);\n' + thunkCode + '\n' + emitExportAdapters(0, '') + '\n' + registry)
+			modCode <- ('static mg_val_t mg_module_run(const char* name);\n' + thunkCode + '\n' + emitExportAdapters(0, '') + '\n' + registry + '\n__attribute__((constructor)) static void __mg_hook_ctor(void) { mg_module_run_hook = mg_module_run; }\n')
 		}
 	}
 
@@ -7523,7 +8641,6 @@ fn renderCBundle(bundleNode) {
 	// the chan_recv envelope atom (TODO-23): interned in EVERY bundle so
 	// the runtime's mg_chan_data_env id lookup always succeeds
 	atomId('data')
-	atomInit := 'static const char* __mg_atoms[] = { '
 	fn atomItem(i, acc) if i < len(st.atomNames) {
 		true -> atomItem(i + 1, acc + if i {
 			0 -> cStringLit(st.atomNames.(i))
@@ -7531,7 +8648,11 @@ fn renderCBundle(bundleNode) {
 		})
 		_ -> acc
 	}
-	atomInit <- atomItem(0, atomInit) + ' };'
+	// rendered LAST (see the end of renderCBundle): emitBoxedAll below
+	// interns atoms too (std clone/reverse :list arms), and a table frozen
+	// here missed them — type(x) then interned fresh runtime ids that no
+	// compiled arm matched, so std.sorted/reverse silently misbehaved
+	fn atomTable() 'static const char* __mg_atoms[] = { ' + atomItem(0, '') + ' };'
 
 	mainStmts := if st.entryModule {
 		? -> mainOut |> str.join('\n')
@@ -7545,13 +8666,17 @@ fn renderCBundle(bundleNode) {
 		_ -> acc2
 	}
 	mainBody := emitClosureInits(0, '') + '\n' + hoM(0, '') + '\n' + mainStmts
-	mainCode := ['int main(void) {', 'mg_atom_names = (char**)__mg_atoms;', 'mg_atom_count = ' + string(len(st.atomNames)) + ';', mainBody, 'return 0;', '}'] |> str.join('\n')
+	// module globals sharing an engine builtin's name start out AS that
+	// builtin (flat C namespace): std's `__std_builtin_codepoint :=
+	// codepoint` re-export read the not-yet-assigned global as ?
+	builtinSeeds := keys(st.globals) |> std.filter(fn(g) CNativeBuiltins.(g) != ?) |> std.map(fn(g) '__mg_g_' + cIdent(g) + ' = mg_std_fn(' + cStringLit(g) + ');') |> str.join('\n')
+	mainCode := ['int main(int argc, char** argv) {', 'mg_argc_g = argc; mg_argv_g = argv;', 'mg_atom_names = (char**)__mg_atoms;', 'mg_atom_count = __MG_ATOM_COUNT__;', builtinSeeds, mainBody, 'return 0;', '}'] |> str.join('\n')
 
 	globalDeclsCode := st.globalDecls |> str.join('\n')
 
 	parts := []
 	parts.(len(parts)) <- CRuntime
-	parts.(len(parts)) <- atomInit
+	parts.(len(parts)) <- '__MG_ATOM_TABLE__'
 	parts.(len(parts)) <- globalDeclsCode
 	parts.(len(parts)) <- closureDeclsCode
 	parts.(len(parts)) <- protos |> str.join('\n')
@@ -7564,5 +8689,7 @@ fn renderCBundle(bundleNode) {
 	parts.(len(parts)) <- modCode
 	parts.(len(parts)) <- mainCode
 
-	resolveClosers(parts |> str.join('\n'))
+	finalTable := atomTable()
+	finalCount := string(len(st.atomNames))
+	resolveClosers(parts |> str.join('\n')) |> str.replace('__MG_ATOM_TABLE__', finalTable) |> str.replace('mg_atom_count = __MG_ATOM_COUNT__;', 'mg_atom_count = ' + finalCount + ';')
 }

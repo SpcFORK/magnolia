@@ -38,6 +38,8 @@
 	slice: slice
 	filter: filter
 	append: append
+	reduce: reduce
+	default: default
 } := import('std')
 {
 	join: join
@@ -123,6 +125,90 @@ fn _envMerge(envs, i, acc) if i < len(envs) {
 // walker: constant propagation + folding (env threaded through params)
 // ---------------------------------------------------------------------------
 
+fn _walkBinary(node, env) {
+	left := _walk(node.left, env)
+	right := _walk(node.right, env)
+	if _isLiteral(left) {
+		true -> if _isLiteral(right) {
+			true -> {
+				folded := _foldBinary(node.op, left.val, right.val)
+				if folded != ? {
+					true -> _lit(node.tok, folded)
+					_ -> { type: :binary, tok: node.tok, op: node.op, left: left, right: right }
+				}
+			}
+			_ -> { type: :binary, tok: node.tok, op: node.op, left: left, right: right }
+		}
+		_ -> { type: :binary, tok: node.tok, op: node.op, left: left, right: right }
+	}
+}
+
+// ---------------------------------------------------------------------------
+// statement effects: which bindings a statement invalidates
+// ---------------------------------------------------------------------------
+
+// _childNodes lists the child expressions of a node, NOT descending into
+// fn literals (their effects happen when called, and calls kill all)
+fn _childNodes(n) if n.type {
+	:function -> []
+	:binary -> [n.left, n.right]
+	:unary -> [n.right]
+	:assignment -> [n.left, n.right]
+	:propertyAccess -> [n.left, n.right]
+	:fnCall -> [n.function] |> append(n.args |> default([]))
+	:list -> n.elems |> default([])
+	:object -> n.entries |> default([]) |> map(fn(e) [e.key, e.val]) |> _flat()
+	:block -> n.exprs |> default([])
+	:ifExpr -> [n.cond] |> append(n.branches |> default([]) |> map(fn(b) [b.target, b.body]) |> _flat())
+	:whileExpr -> [n.cond, n.body]
+	_ -> []
+}
+
+fn _flat(xss) {
+	out := []
+	xss |> each(fn(xs) xs |> each(fn(x) out << x))
+	out
+}
+
+// _hasCall: does evaluating n perform a call (outside nested fn literals)?
+fn _hasCall(n) if n {
+	? -> false
+	_ -> if n.type {
+		:fnCall -> true
+		_ -> _anyChild(_childNodes(n), 0)
+	}
+}
+
+fn _anyChild(xs, i) if i < len(xs) {
+	true -> if _hasCall(xs.(i)) {
+		true -> true
+		_ -> _anyChild(xs, i + 1)
+	}
+	_ -> false
+}
+
+// _pushRootsInto collects identifiers mutated by `<<` chains in n
+fn _pushRootsInto(n, acc) if n {
+	? -> acc
+	_ -> {
+		if n.type = :binary & n.op = :pushArrow -> {
+			fn root(m) if m.type {
+				:identifier -> acc << m.val
+				:binary -> if m.op = :pushArrow -> root(m.left)
+			}
+			root(n.left)
+		}
+		_childNodes(n) |> each(fn(c) _pushRootsInto(c, acc))
+		acc
+	}
+}
+
+// _afterStmt applies a statement's invalidations to env
+fn _afterStmt(env, e) if _hasCall(e) {
+	true -> []
+	_ -> _pushRootsInto(e, []) |> reduce(env, fn(acc, name) _envKill(acc, name))
+}
+
 fn _walk(node, env) if node {
 	? -> node
 	_ -> if node.type {
@@ -147,22 +233,20 @@ fn _walk(node, env) if node {
 				_ -> { type: :unary, tok: node.tok, op: node.op, right: inner }
 			}
 		}
-		:binary -> {
-			left := _walk(node.left, env)
-			right := _walk(node.right, env)
-			if _isLiteral(left) {
-				true -> if _isLiteral(right) {
-					true -> {
-						folded := _foldBinary(node.op, left.val, right.val)
-						if folded != ? {
-							true -> _lit(node.tok, folded)
-							_ -> { type: :binary, tok: node.tok, op: node.op, left: left, right: right }
-						}
-					}
-					_ -> { type: :binary, tok: node.tok, op: node.op, left: left, right: right }
+		// `x << v` mutates x in place (strings and lists): the chain's root
+		// identifier is the mutated variable, never a constant to substitute
+		:binary -> if node.op = :pushArrow {
+			true -> {
+				type: :binary
+				tok: node.tok
+				op: node.op
+				left: if node.left.type {
+					:identifier -> node.left
+					_ -> _walk(node.left, env)
 				}
-				_ -> { type: :binary, tok: node.tok, op: node.op, left: left, right: right }
+				right: _walk(node.right, env)
 			}
+			_ -> _walkBinary(node, env)
 		}
 		:fnCall -> {
 			// a call may mutate captured nonlocals: walk args in a fresh
@@ -299,9 +383,9 @@ fn _walkBlock(node, env) {
 				_ -> cur <- []
 			}
 		}
-		if e.type = :fnCall {
-			true -> cur <- []
-		}
+		// any call anywhere in the statement (not only a bare call
+		// statement) may mutate tracked names; `<<` mutates its root
+		cur <- _afterStmt(cur, e)
 		walkExprs(i + 1)
 	}
 	fn walkOne(e, i) {
@@ -315,6 +399,7 @@ fn _walkBlock(node, env) {
 				_ -> cur <- _envKill(cur, e.left.val)
 			}
 			out << _walk(e, cur)
+			cur <- _afterStmt(cur, e.right)
 			walkExprs(i + 1)
 		}
 		if !isAssign -> walkOther(e, i)

@@ -32,9 +32,15 @@ package main
 // node object or a list of nodes). Keys holding scalars — identifier vals,
 // fn args as strings, tok positions, atom ops — fall through the
 // ObjectValue / *ListValue type checks and are skipped.
+//
+// "function" is the callee of a fnCall node. It was missing (only "fn" was
+// listed), so callee identifiers were invisible to every scan: a nested fn
+// that only CALLED an enclosing closure (sort!'s quicksort -> partition, or
+// a param like pred(x)) looked capture-free and was hoisted, leaving the
+// call dangling at module scope.
 var c10ChildKeys = []string{
 	"args", "restArg", "body", "exprs", "branches", "target", "cond",
-	"left", "right", "fn", "elems", "entries", "key", "val",
+	"left", "right", "fn", "function", "elems", "entries", "key", "val",
 	"staticExprs", "parents", "decls",
 }
 
@@ -280,8 +286,39 @@ func c10Enter(enc, own map[string]bool) map[string]bool {
 	return m
 }
 
+// c10PatternNames adds every identifier bound by a destructuring pattern
+// ({k: a} := ..., [a, b] := ...) to names.
+func c10PatternNames(pat ObjectValue, names map[string]bool) {
+	t, _ := pat["type"].(AtomValue)
+	switch string(t) {
+	case "identifier":
+		if n := c10Str(pat["val"]); n != "" && n != "_" {
+			names[n] = true
+		}
+	case "object":
+		if entries, ok := pat["entries"].(*ListValue); ok {
+			for _, e := range *entries {
+				if eo, ok := e.(ObjectValue); ok {
+					if v, ok := eo["val"].(ObjectValue); ok {
+						c10PatternNames(v, names)
+					}
+				}
+			}
+		}
+	case "list":
+		if elems, ok := pat["elems"].(*ListValue); ok {
+			for _, e := range *elems {
+				if eo, ok := e.(ObjectValue); ok {
+					c10PatternNames(eo, names)
+				}
+			}
+		}
+	}
+}
+
 // c10ModuleNames collects module-scope names: top-level named fn/class decls
-// and assignment-LHS identifiers (imports included).
+// and assignment-LHS names, including destructured imports
+// ({map: map} := import('std')).
 func c10ModuleNames(exprsV *ListValue) map[string]bool {
 	names := map[string]bool{}
 	for _, e := range *exprsV {
@@ -295,12 +332,8 @@ func c10ModuleNames(exprsV *ListValue) map[string]bool {
 				names[n] = true
 			}
 		case "assignment":
-			if id, _ := c10Node(o["left"]); id != nil {
-				if t2, _ := id["type"].(AtomValue); string(t2) == "identifier" {
-					if n := c10Str(id["val"]); n != "" {
-						names[n] = true
-					}
-				}
+			if pat, _ := c10Node(o["left"]); pat != nil {
+				c10PatternNames(pat, names)
 			}
 		}
 	}

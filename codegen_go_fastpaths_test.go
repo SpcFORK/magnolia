@@ -105,6 +105,18 @@ func TestEqualityMatchesDeepEqual(t *testing.T) {
                     want = x == float64(y)
                 }
             }
+            // a nil-backed and an empty list (or object) are both the Oak
+            // value [] ({}): Oak equality is by content, not Go representation
+            if x, ok := a.(OakList); ok {
+                if y, ok := b.(OakList); ok && len(x) == 0 && len(y) == 0 {
+                    want = true
+                }
+            }
+            if x, ok := a.(OakObject); ok {
+                if y, ok := b.(OakObject); ok && len(x) == 0 && len(y) == 0 {
+                    want = true
+                }
+            }
             if got := __oak_eq(a, b); got != want {
                 t.Fatalf("eq(%#v, %#v) = %v, want %v", a, b, got, want)
             }

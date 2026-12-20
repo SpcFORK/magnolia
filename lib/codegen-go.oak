@@ -140,6 +140,12 @@ type OakObject = map[string]OakValue
 // atoms are a distinct type so they print, compare and type() like native
 type OakAtom string
 
+// OakEmpty is the runtime _ value: equal to everything, and assigning it
+// to an object key deletes the key (engine parity: o.k := _)
+type OakEmpty struct{}
+
+var __oak_empty OakValue = OakEmpty{}
+
 // OakBuf is a mutable byte buffer (buf()); Shared marks worker.sharedBuf
 type OakBuf struct {
 	Data   []byte
@@ -152,6 +158,12 @@ var __Oak_Import_Aliases OakObject
 
 func __oak_eq(a, b OakValue) bool {
 	if a == nil && b == nil {
+		return true
+	}
+	if _, ok := a.(OakEmpty); ok {
+		return true
+	}
+	if _, ok := b.(OakEmpty); ok {
 		return true
 	}
 	if a == nil || b == nil {
@@ -192,6 +204,32 @@ func __oak_eq(a, b OakValue) bool {
 		return false
 	case *OakBuf:
 		return a == b
+	case OakList:
+		// element-wise through __oak_eq: _ is a wildcard at any depth and
+		// int/float mix like scalars (reflect.DeepEqual did neither, so
+		// patterns such as [0, _] never matched)
+		y, ok := b.(OakList)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for i := range x {
+			if !__oak_eq(x[i], y[i]) {
+				return false
+			}
+		}
+		return true
+	case OakObject:
+		y, ok := b.(OakObject)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for k, xv := range x {
+			yv, has := y[k]
+			if !has || !__oak_eq(xv, yv) {
+				return false
+			}
+		}
+		return true
 	}
 	if x, ok := a.(int); ok {
 		if y, ok := b.(float64); ok {
@@ -260,6 +298,10 @@ func __oak_acc(obj OakValue, key OakValue) OakValue {
 // property assignment evaluates to the container, like the engine
 func __oak_set(obj OakValue, key string, val OakValue) OakValue {
 	if o, ok := obj.(OakObject); ok {
+		if _, del := val.(OakEmpty); del {
+			delete(o, key)
+			return obj
+		}
 		o[key] = val
 		return obj
 	}
@@ -308,6 +350,100 @@ func mgIntStr(k int) string {
 	return strconv.Itoa(k)
 }
 
+// ordering: numbers by value (int/float mix), strings byte-wise like the
+// native engine; anything else keeps the old float coercion
+func __oak_lt(a, b OakValue) bool {
+	switch x := a.(type) {
+	case int:
+		switch y := b.(type) {
+		case int:
+			return x < y
+		case float64:
+			return float64(x) < y
+		}
+	case float64:
+		switch y := b.(type) {
+		case float64:
+			return x < y
+		case int:
+			return x < float64(y)
+		}
+	case string:
+		if y, ok := b.(string); ok {
+			return x < y
+		}
+	}
+	return __oak_to_float(a) < __oak_to_float(b)
+}
+func __oak_gt(a, b OakValue) bool {
+	switch x := a.(type) {
+	case int:
+		switch y := b.(type) {
+		case int:
+			return x > y
+		case float64:
+			return float64(x) > y
+		}
+	case float64:
+		switch y := b.(type) {
+		case float64:
+			return x > y
+		case int:
+			return x > float64(y)
+		}
+	case string:
+		if y, ok := b.(string); ok {
+			return x > y
+		}
+	}
+	return __oak_to_float(a) > __oak_to_float(b)
+}
+func __oak_le(a, b OakValue) bool {
+	switch x := a.(type) {
+	case int:
+		switch y := b.(type) {
+		case int:
+			return x <= y
+		case float64:
+			return float64(x) <= y
+		}
+	case float64:
+		switch y := b.(type) {
+		case float64:
+			return x <= y
+		case int:
+			return x <= float64(y)
+		}
+	case string:
+		if y, ok := b.(string); ok {
+			return x <= y
+		}
+	}
+	return __oak_to_float(a) <= __oak_to_float(b)
+}
+func __oak_ge(a, b OakValue) bool {
+	switch x := a.(type) {
+	case int:
+		switch y := b.(type) {
+		case int:
+			return x >= y
+		case float64:
+			return float64(x) >= y
+		}
+	case float64:
+		switch y := b.(type) {
+		case float64:
+			return x >= y
+		case int:
+			return x >= float64(y)
+		}
+	case string:
+		if y, ok := b.(string); ok {
+			return x >= y
+		}
+	}
+	return __oak_to_float(a) >= __oak_to_float(b)
+}
 func __oak_to_float(v OakValue) float64 {
 	switch n := v.(type) {
 	case int:
@@ -416,6 +552,8 @@ var __oak_go_type OakValue = OakFn(func(__oak_args ...OakValue) OakValue {
 		return OakAtom("null")
 	}
 	switch __oak_args[0].(type) {
+	case OakEmpty:
+		return OakAtom("empty")
 	case OakAtom:
 		return OakAtom("atom")
 	case *OakBuf:
@@ -916,12 +1054,11 @@ GoStdNatives := [
 	'\tif _, ok := obj.(OakFn); ok { return __oak_set(obj, __as_oak_string(key), val) }'
 	'\tswitch o := obj.(type) {'
 	'\tcase OakObject:'
-	'\t\tswitch kk := key.(type) {'
-	'\t\tcase int:'
-	'\t\t\to[mgIntStr(kk)] = val'
-	'\t\t\treturn obj'
-	'\t\t}'
-	'\t\to[__as_oak_string(key)] = val'
+	'\t\tks := __as_oak_string(key)'
+	'\t\tif kk, isInt := key.(int); isInt { ks = mgIntStr(kk) }'
+	'\t\t// o.k := _ deletes the key (engine parity)'
+	'\t\tif _, del := val.(OakEmpty); del { delete(o, ks); return obj }'
+	'\t\to[ks] = val'
 	'\t\treturn obj'
 	'\tcase OakList:'
 	'\t\ti, ok := key.(int)'
@@ -1236,6 +1373,8 @@ func __oak_repr(v OakValue, depth int) string {
 	switch x := v.(type) {
 	case nil:
 		return "?"
+	case OakEmpty:
+		return "_"
 	case string:
 		return "\'" + x + "\'"
 	case OakAtom:
@@ -5220,7 +5359,8 @@ fn renderGoBundle(bundleNode) {
 			:g19DynamicPush -> node.g19p + 'reset(__oak_push(' + node.g19p + 'box(), ' + renderNode(node.g19inner) + '))'
 
 			:null -> 'nil'
-			:empty -> 'nil'
+			// the runtime _ value (deletes keys on property assignment)
+			:empty -> '__oak_empty'
 
 			:string -> goStr(node.val)
 
@@ -5284,10 +5424,10 @@ fn renderGoBundle(bundleNode) {
 				:xor -> '__oak_bxor(' + renderNode(node.left) + ', ' + renderNode(node.right) + ')'
 				:eq, :deepEq -> '__oak_eq(' + renderNode(node.left) + ', ' + renderNode(node.right) + ')'
 				:neq -> '!__oak_eq(' + renderNode(node.left) + ', ' + renderNode(node.right) + ')'
-				:greater -> '(__oak_to_float(' + renderNode(node.left) + ') > __oak_to_float(' + renderNode(node.right) + '))'
-				:less -> '(__oak_to_float(' + renderNode(node.left) + ') < __oak_to_float(' + renderNode(node.right) + '))'
-				:geq -> '(__oak_to_float(' + renderNode(node.left) + ') >= __oak_to_float(' + renderNode(node.right) + '))'
-				:leq -> '(__oak_to_float(' + renderNode(node.left) + ') <= __oak_to_float(' + renderNode(node.right) + '))'
+				:greater -> '__oak_gt(' + renderNode(node.left) + ', ' + renderNode(node.right) + ')'
+				:less -> '__oak_lt(' + renderNode(node.left) + ', ' + renderNode(node.right) + ')'
+				:geq -> '__oak_ge(' + renderNode(node.left) + ', ' + renderNode(node.right) + ')'
+				:leq -> '__oak_le(' + renderNode(node.left) + ', ' + renderNode(node.right) + ')'
 				:pipe -> {
 					// a |> f(b, c) → f(a, b, c)
 					fnNode := node.right
@@ -5441,7 +5581,8 @@ fn renderGoBundle(bundleNode) {
 					_ -> ?
 				}
 				hoistCondAssign()
-				result <- result + '__oak_cond := ' + condExpr + '; '
+				// typed decl: `if ? {..}` renders the subject as untyped nil
+				result <- result + 'var __oak_cond OakValue = ' + condExpr + '; '
 				hasIf := false
 				hasElse := false
 				node.branches |> each(fn(br, i) {

@@ -1504,7 +1504,11 @@ func (co *compiler) compileIfTail(n ifExprNode, isTail bool) {
 					skipOffset := co.offset()
 					co.emitI32(0)
 					groupSkips = append(groupSkips, skipOffset)
-				} else if isLiteralPattern(t) {
+				} else {
+					// every non-bool arm compares with deep Eq, like the
+					// tree-walker's match: opEq is `=` (object identity), so
+					// object-literal arms such as {a: 1, b: _} never matched.
+					// Literal arms keep the same fused path (TODO-28d 2f).
 					// TODO-28d wave 2f: literal pattern arms push the pattern
 					// and fuse DUP;CONST;EQ;JUMP_FALSE into the M1-era
 					// opMatchJump (pop pattern, peek scrutinee, jump on no
@@ -1512,14 +1516,6 @@ func (co *compiler) compileIfTail(n ifExprNode, isTail bool) {
 					// identical stack flow (scrutinee stays under the pop).
 					co.compileNode(t)
 					co.emitOp(opMatchJump)
-					skipOffset := co.offset()
-					co.emitI32(0)
-					groupSkips = append(groupSkips, skipOffset)
-				} else {
-					co.emitOp(opDup)
-					co.compileNode(t)
-					co.emitOp(opEq)
-					co.emitOp(opJumpFalse)
 					skipOffset := co.offset()
 					co.emitI32(0)
 					groupSkips = append(groupSkips, skipOffset)
