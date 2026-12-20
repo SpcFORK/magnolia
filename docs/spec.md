@@ -66,7 +66,7 @@ Binary operators, tightest first. All are left-associative.
 | 75 | `**` | power |
 | 50 | `*` `/` | `int / int` yields a float unless exact |
 | 40 | `+` `-` | `+` also concatenates strings |
-| 30 | `=` `==` `!=` `<` `>` `<=` `>=` | `=` is shallow (identity for lists/objects), `==` deep with the `_` wildcard |
+| 30 | `=` `==` `!=` `<` `>` `<=` `>=` | `=` is shallow (identity for lists/objects), `==` deep with the `_` wildcard; `!=` is deep negation (`x != {}` tests emptiness); `_` on either side of `=`/`==` matches |
 | 20 | `&` | logical and on booleans (short-circuits: `false & f()` never calls `f`), bitwise on ints |
 | 15 | `^` | bitwise xor |
 | 10 | `\|` | logical or on booleans (short-circuits: `true \| f()` never calls `f`), bitwise on ints |

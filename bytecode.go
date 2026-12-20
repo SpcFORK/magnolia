@@ -4067,6 +4067,10 @@ func (vm *VM) run() (Value, *runtimeError) {
 					break
 				}
 			}
+			if _, ok := right.(EmptyValue); ok {
+				vm.push(BoolValue(true))
+				break
+			}
 			// Object identity parity with the tree-walker's eq (evalBinaryOp):
 			// `=` on object records compares map identity. Deep Eq here would
 			// recurse infinitely on cyclic graphs (lru nodes, parent links).
@@ -4076,6 +4080,12 @@ func (vm *VM) run() (Value, *runtimeError) {
 				} else {
 					vm.push(BoolValue(false))
 				}
+				break
+			}
+			// lists too: `=` is identity for composites (`==` is deep)
+			if ll, ok := left.(*ListValue); ok {
+				rl, ok2 := right.(*ListValue)
+				vm.push(BoolValue(ok2 && ll == rl))
 				break
 			}
 			// Fast path for single-byte string comparison (dominant in char loops)

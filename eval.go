@@ -1611,7 +1611,13 @@ func incompatibleError(op tokKind, left, right Value, position pos) *runtimeErro
 	}
 }
 
+// shallowEqual is `=`: identity for lists and objects (`==` is the deep,
+// structural comparison). Identity is O(1) and safe on cyclic graphs
+// (lru nodes, parent links), where a deep walk would never terminate.
 func shallowEqual(left, right Value) bool {
+	if _, ok := right.(EmptyValue); ok {
+		return true
+	}
 	switch l := left.(type) {
 	case *ListValue:
 		r, ok := right.(*ListValue)
