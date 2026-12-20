@@ -22,6 +22,15 @@ fmt := import('fmt')
 printf := fmt.printf
 str := import('str')
 bytes := import('bytes')
+
+// Chunk code / pools are int lists (bytesFromString / bytesFromAny) in
+// LITTLE-endian order (wasm-vm emitU16/emitI32). lib/bytes readers decode
+// binary STRINGS and its u16be/u32be are big-endian, so routing through them
+// (09feaae alias dedup) broke every operand fetch. Out-of-range reads give 0.
+fn _lat(bs, pos) (bs.(pos) |> default(0)) & 255
+fn _lu16(bs, pos) _lat(bs, pos) | (_lat(bs, pos + 1) << 8)
+fn _lu32(bs, pos) _lat(bs, pos) | (_lat(bs, pos + 1) << 8) |
+	(_lat(bs, pos + 2) << 16) | (_lat(bs, pos + 3) << 24)
 join := str.join
 strSplit := str.split
 
@@ -90,7 +99,7 @@ fn bytesFromAny(v) if type(v) {
 
 
 fn readI32(bs, at) {
-	u := bytes.u32be(bs, at)
+	u := _lu32(bs, at)
 	if u >= I32_SIGN {
 		true -> u - I32_WRAP
 		_ -> u
@@ -100,7 +109,7 @@ fn readI32(bs, at) {
 fn bytesToString(bs, start, count) {
 	if count <= 0 {
 		true -> ''
-		_ -> rangeN(count) |> map(fn(i) char(bytes.at(bs, start + i))) |> join('')
+		_ -> rangeN(count) |> map(fn(i) char(_lat(bs, start + i))) |> join('')
 	}
 }
 
@@ -130,7 +139,7 @@ fn decodeConstantPoolBytes(raw) {
 	if len(bs) < 4 {
 		true -> []
 		_ -> {
-			count := bytes.u32be(bs, 0)
+			count := _lu32(bs, 0)
 			cursor := 4
 			out := []
 
@@ -140,7 +149,7 @@ fn decodeConstantPoolBytes(raw) {
 					cursor <- cursor + 1
 					if cursor + 4 <= len(bs) {
 						true -> {
-							slen := bytes.u32be(bs, cursor)
+							slen := _lu32(bs, cursor)
 							cursor <- cursor + 4
 							payload := bytesToString(bs, cursor, slen)
 							cursor <- cursor + slen
@@ -170,15 +179,15 @@ fn decodeFunctionTableBytes(raw) {
 	if len(bs) < 4 {
 		true -> []
 		_ -> {
-			count := bytes.u32be(bs, 0)
+			count := _lu32(bs, 0)
 			cursor := 4
 			out := []
 
 			fn readEntry(i) if i < count & cursor + 9 <= len(bs) {
 				true -> {
-					off := bytes.u32be(bs, cursor)
-					ar := bytes.u16be(bs, cursor + 4)
-					lc := bytes.u16be(bs, cursor + 6)
+					off := _lu32(bs, cursor)
+					ar := _lu16(bs, cursor + 4)
+					lc := _lu16(bs, cursor + 6)
 					hr := bs.(cursor + 8) != 0
 					cursor <- cursor + 9
 
@@ -186,11 +195,11 @@ fn decodeFunctionTableBytes(raw) {
 					localNames := []
 					if cursor + 2 <= len(bs) {
 						true -> {
-							nameCount := bytes.u16be(bs, cursor)
+							nameCount := _lu16(bs, cursor)
 							cursor <- cursor + 2
 							fn readName(j) if j < nameCount & cursor + 2 <= len(bs) {
 								true -> {
-									nl := bytes.u16be(bs, cursor)
+									nl := _lu16(bs, cursor)
 									cursor <- cursor + 2
 									nameStr := bytesToString(bs, cursor, nl)
 									cursor <- cursor + nl
@@ -224,13 +233,13 @@ fn decodeNameListBytes(raw) {
 	if len(bs) < 4 {
 		true -> []
 		_ -> {
-			count := bytes.u32be(bs, 0)
+			count := _lu32(bs, 0)
 			cursor := 4
 			out := []
 
 			fn readEntry(i) if i < count & cursor + 2 <= len(bs) {
 				true -> {
-					nl := bytes.u16be(bs, cursor)
+					nl := _lu16(bs, cursor)
 					cursor <- cursor + 2
 					nameStr := bytesToString(bs, cursor, nl)
 					cursor <- cursor + nl
@@ -255,24 +264,24 @@ fn parseMBCBinary(raw) {
 			if magic != 'MGbc' {
 				true -> ?
 				_ -> {
-					_version := bytes.u16be(bs, 4)
+					_version := _lu16(bs, 4)
 					cursor := 6
 
 					// Section 1: Bytecode
-					bcLen := bytes.u32be(bs, cursor)
+					bcLen := _lu32(bs, cursor)
 					cursor <- cursor + 4
 					code := stdSlice(bs, cursor, cursor + bcLen)
 					cursor <- cursor + bcLen
 
 					// Section 2: Constant Pool
-					cpLen := bytes.u32be(bs, cursor)
+					cpLen := _lu32(bs, cursor)
 					cursor <- cursor + 4
 					cpData := stdSlice(bs, cursor, cursor + cpLen)
 					cursor <- cursor + cpLen
 					constants := decodeConstantPoolBytes(cpData)
 
 					// Section 3: Function Table
-					ftLen := bytes.u32be(bs, cursor)
+					ftLen := _lu32(bs, cursor)
 					cursor <- cursor + 4
 					ftData := stdSlice(bs, cursor, cursor + ftLen)
 					cursor <- cursor + ftLen
@@ -281,7 +290,7 @@ fn parseMBCBinary(raw) {
 					// Section 4: Top-Level Names (optional)
 					topLevelNames := if cursor + 4 <= len(bs) {
 						true -> {
-							tlLen := bytes.u32be(bs, cursor)
+							tlLen := _lu32(bs, cursor)
 							cursor <- cursor + 4
 							tlData := stdSlice(bs, cursor, cursor + tlLen)
 							cursor <- cursor + tlLen
@@ -624,7 +633,7 @@ fn fetchU8(vm) {
 }
 
 fn fetchU16(vm) {
-	v := bytes.u16be(vm.chunk.code, vm.pc)
+	v := _lu16(vm.chunk.code, vm.pc)
 	vm.pc <- vm.pc + 2
 	v
 }
@@ -701,6 +710,31 @@ fn vmGetProp(obj, key) if type(obj) {
 		}
 	}
 	_ -> ?
+}
+
+// objectFromPairs builds a host object from parallel key/value lists with
+// native LITERAL semantics: `{b: _}` keeps b (patterns like {a: 1, b: _}
+// rely on it), while assignment of _ deletes. A literal with computed keys
+// is the only host operation that stores _, so empty-valued keys come from
+// one padded literal (repeated keys collapse) and the rest are assigned.
+// Later duplicates win, as in a literal. Supports 16 empty-valued keys.
+fn objectFromPairs(ks, vs) {
+	lastIdx := {}
+	order := []
+	ks |> each(fn(k, i) {
+		if lastIdx.(k) = ? -> order << k
+		lastIdx.(k) <- i
+	})
+	empties := order |> std.filter(fn(k) type(vs.(lastIdx.(k))) = :empty)
+	obj := if len(empties) {
+		0 -> {}
+		_ -> {
+			fn k(i) empties.(i) |> default(empties.0)
+			{(k(0)): _, (k(1)): _, (k(2)): _, (k(3)): _, (k(4)): _, (k(5)): _, (k(6)): _, (k(7)): _, (k(8)): _, (k(9)): _, (k(10)): _, (k(11)): _, (k(12)): _, (k(13)): _, (k(14)): _, (k(15)): _}
+		}
+	}
+	order |> each(fn(k) if type(v := vs.(lastIdx.(k))) != :empty -> obj.(k) <- v)
+	obj
 }
 
 fn vmSetProp(obj, key, val) if type(obj) {
@@ -930,7 +964,9 @@ fn builtinAppend(x, y) if type(x) {
 fn callBuiltin(idx, args) if idx {
 	0 -> {
 		if len(args) > 0 {
-			true -> printf(string(args.(0)))
+			// raw host print: fmt.printf is println(format(..)) - it added a
+			// newline and expanded {{n}} placeholders in program output
+			true -> print(string(args.(0)))
 		}
 		?
 	}
@@ -1501,19 +1537,21 @@ fn runChunk(rawChunk, opts) {
 					}
 					opcode = op.MAKE_OBJECT -> {
 						count := fetchU16(vm)
-						obj := {}
+						// pairs are popped last-first; collect, then build in source
+						// order so later duplicate keys win like a literal
+						ks := []
+						vs := []
 						fn loop(i) if i < count & vm.sp >= 2 {
 							true -> {
 								vm.sp <- vm.sp - 1
-								val := vm.stack.(vm.sp)
+								vs << vm.stack.(vm.sp)
 								vm.sp <- vm.sp - 1
-								key := vm.stack.(vm.sp)
-								obj.(keyToString(key)) <- val
+								ks << keyToString(vm.stack.(vm.sp))
 								loop(i + 1)
 							}
 						}
 						loop(0)
-						stackPush(vm, obj)
+						stackPush(vm, objectFromPairs(std.reverse(ks), std.reverse(vs)))
 					}
 					opcode = op.GET_PROP -> {
 						key := stackPop(vm)
@@ -1660,7 +1698,10 @@ fn runChunk(rawChunk, opts) {
 						target := fetchI32(vm)
 						pat := stackPop(vm)
 						top := stackPeek(vm)
-						if !(top = pat) {
+						// pattern arms: deep equality with `_` as a wildcard at any
+						// depth == host `==` (native Value.Eq). `=` is identity for
+						// lists/objects, so [0, _] arms never matched.
+						if !(top == pat) {
 							true -> vm.pc <- target
 						}
 					}

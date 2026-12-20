@@ -56,13 +56,9 @@ cs VirtualMachine {
 	macros := {}
 
 	fn evalBinaryOp(op, left, right) if op {
-		:plus -> if type(left) {
-			:int -> left + right
-			:float -> left + right
-			:string -> left << right
-			:list -> left |> append(right)
-			_ -> ?
-		}
+		// host `+` = native semantics; `<<`/append on the left operand
+		// mutated the variable it came from (x + 'a' changed x)
+		:plus -> left + right
 		:minus -> left - right
 		:times -> left * right
 		:divide -> left / right
@@ -105,57 +101,65 @@ cs VirtualMachine {
 		// variables holding _ are stored as a sentinel atom instead
 		:identifier -> readVar(sc.(node.val))
 		:list -> node.elems |> map(fn(el) evalExpr(el, sc))
+		// literal semantics: `{b: _}` keeps b (assignment of _ deletes)
 		:object -> {
-			result := {}
+			ks := []
+			vs := []
 			node.entries |> each(fn(entry) {
-				key := if entry.key.type = :identifier {
+				ks << if entry.key.type = :identifier {
 					true -> entry.key.val
 					_ -> evalExpr(entry.key, sc) |> string()
 				}
-				result.(key) <- evalExpr(entry.val, sc)
+				vs << evalExpr(entry.val, sc)
 			})
-			result
+			vbc.objectFromPairs(ks, vs)
 		}
 		:function -> {
-			type: :function
-			params: node.args
-			restArg: node.restArg
-			body: node.body
-			closure: clone(sc)
+			fv := {
+				type: :function
+				params: node.args
+				restArg: node.restArg
+				body: node.body
+				closure: clone(sc)
+			}
+			// `fn name(..)` binds name in the defining scope and in its own
+			// closure (closures are scope copies, so self-recursion needs it)
+			if node.name != ? & node.name != '' -> {
+				sc.(node.name) <- fv
+				fv.closure.(node.name) <- fv
+			}
+			fv
 		}
 		:fnCall -> if node.function.type = :identifier & node.function.val = 'import' {
 			true -> {
 				arg0 := node.args.(0)
 				name := arg0.val
 				source := stdlibs.(name)
-				if source = ? {
+				// standard libraries resolve to the HOST module: their fns are
+				// host closures (called through the builtin path below, with
+				// virtual closures wrapped by hostArg). Re-interpreting the lib
+				// source in an empty scope returned its last expression, ?.
+				if ___runtime_lib?(name) {
+					true -> import(name)
+					_ -> if source = ? {
 					true -> std.error('Module not found: ' + name)
 					_ -> {
 						parsed := parseSource(source)
 						evalAst(parsed, {})
 					}
 				}
+				}
 			}
 			_ -> {
 				callee := evalExpr(node.function, sc)
 				args := node.args |> map(fn(arg) evalExpr(arg, sc))
 				if type(callee) = :object & callee.type = :function {
-					true -> {
-						fnScope := clone(callee.closure)
-						callee.params |> each(fn(param, i) {
-							fnScope.(param) <- args.(i) |> default(?)
-						})
-						if callee.restArg {
-							? -> ?
-							_ -> fnScope.(callee.restArg) :=
-								args |> slice(len(callee.params))
-						}
-						evalExpr(callee.body, fnScope)
-					}
+					true -> callVirtual(callee, args)
 					_ -> {
-						// try to call as builtin
+						// try to call as builtin; virtual closures passed to host
+						// fns (std.each(xs, fn ..)) become host-callable
 						if type(callee) = :function {
-							true -> callee(args...)
+							true -> callee(args |> map(hostArg)...)
 							_ -> ?
 						}
 					}
@@ -175,7 +179,8 @@ cs VirtualMachine {
 			obj := evalExpr(node.left, sc)
 			key := if node.right.type = :identifier {
 				true -> node.right.val
-				_ -> string(evalExpr(node.right, sc))
+				// raw key: lists need int indexes; host .() keys objects natively
+				_ -> evalExpr(node.right, sc)
 			}
 			obj.(key)
 		}
@@ -193,7 +198,7 @@ cs VirtualMachine {
 					obj := evalExpr(node.left.left, sc)
 					key := if node.left.right.type = :identifier {
 						true -> node.left.right.val
-						_ -> string(evalExpr(node.left.right, sc))
+						_ -> evalExpr(node.left.right, sc)
 					}
 					obj.(key) <- val
 				}
@@ -207,7 +212,9 @@ cs VirtualMachine {
 			node.branches |> each(fn(branch) if matched {
 				false -> {
 					target := evalExpr(branch.target, sc)
-					if target = cond {
+					// pattern equality: deep, `_` wildcard at any depth (host
+					// `==` is native Value.Eq). `=` is identity for lists/objects.
+					if target == cond {
 						true -> {
 							result <- evalExpr(branch.body, sc)
 							matched <- true
@@ -226,6 +233,23 @@ cs VirtualMachine {
 			result
 		}
 		_ -> ?
+	}
+
+	fn callVirtual(callee, args) {
+		fnScope := clone(callee.closure)
+		callee.params |> each(fn(param, i) {
+			fnScope.(param) <- args.(i) |> default(?)
+		})
+		if callee.restArg {
+			?, '' -> ?
+			_ -> fnScope.(callee.restArg) := args |> slice(len(callee.params))
+		}
+		evalExpr(callee.body, fnScope)
+	}
+
+	fn hostArg(a) if type(a) = :object & a.type = :function & a.body != ? {
+		true -> fn(xs...) callVirtual(a, xs)
+		_ -> a
 	}
 
 	fn evalNodes(nodes, sc) {
@@ -360,7 +384,9 @@ cs StandardVM {
 
 	// -- core language and reflection --
 	vm.registerBuiltin('print', fn(s) {
-		printf(string(s))
+		// raw print: fmt.printf = println(format(..)) added a newline and
+		// expanded {{n}} placeholders in program output
+		print(string(s))
 		s
 	})
 	vm.registerBuiltin('type', fn(x) {
