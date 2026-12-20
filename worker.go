@@ -26,6 +26,7 @@ import (
 	"sort"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 )
 
 // maxWireDepth bounds deep copies so cyclic values fail with an error instead
@@ -148,6 +149,9 @@ func wireCopy(v Value, depth int) (Value, error) {
 		s := StringValue(b)
 		return &s, nil
 	case BufValue:
+		if x.Shared {
+			return x, nil // shared memory: same bytes in every engine
+		}
 		b := make([]byte, len(x.Data))
 		copy(b, x.Data)
 		return BufValue{Data: b}, nil
@@ -218,7 +222,7 @@ func (c *Context) oakRuntimeContext(args []Value) (Value, *runtimeError) {
 		"worker":       BoolValue(self != nil),
 		"worklet":      BoolValue(false),
 		"spawn":        BoolValue(true),
-		"sharedMemory": BoolValue(false),
+		"sharedMemory": BoolValue(true),
 		"cores":        IntValue(runtime.NumCPU()),
 		"entry":        MakeString(c.eng.entryFile),
 		"name":         MakeString(name),
@@ -583,6 +587,217 @@ func (c *Context) browserOnly(name string) builtinFn {
 	}
 }
 
+// ---------------------------------------------------------------------------
+// Shared memory and atomics
+// ---------------------------------------------------------------------------
+
+// oakBufShared implements ___buf_shared(n): a zeroed buf whose bytes are
+// shared, not copied, when sent to another worker (the native counterpart of
+// a SharedArrayBuffer). The backing store is allocated as 64-bit words so
+// every 32-bit atomic lane is aligned.
+func (c *Context) oakBufShared(args []Value) (Value, *runtimeError) {
+	if err := c.requireArgLen("___buf_shared", args, 1); err != nil {
+		return nil, err
+	}
+	n, ok := args[0].(IntValue)
+	if !ok || n < 0 {
+		return nil, &runtimeError{reason: fmt.Sprintf("shared buf size must be a non-negative int, got %s", args[0])}
+	}
+	if n == 0 {
+		return BufValue{Data: []byte{}, Shared: true}, nil
+	}
+	words := make([]uint64, (int(n)+7)/8)
+	data := unsafe.Slice((*byte)(unsafe.Pointer(&words[0])), int(n))
+	return BufValue{Data: data, Shared: true}, nil
+}
+
+// oakAtomic implements ___atomic(op, buf, lane[, a[, b]]): a sequentially
+// consistent operation on 32-bit signed lane `lane` (bytes 4*lane..4*lane+3,
+// little-endian) of buf, mirroring JS Atomics on an Int32Array view.
+//
+//	:load                 -> value
+//	:store v              -> v
+//	:add/:sub/:and/:or/:xor/:exchange v -> previous value
+//	:cas expected v       -> previous value (stored only when it matched)
+func (c *Context) oakAtomic(args []Value) (Value, *runtimeError) {
+	if len(args) < 3 {
+		return nil, &runtimeError{reason: "___atomic expects (op, buf, lane, ...)"}
+	}
+	op, ok := args[0].(AtomValue)
+	if !ok {
+		return nil, &runtimeError{reason: fmt.Sprintf("___atomic op must be an atom, got %s", args[0])}
+	}
+	b, ok := args[1].(BufValue)
+	if !ok {
+		return nil, &runtimeError{reason: fmt.Sprintf("___atomic expects a buf, got %s", args[1])}
+	}
+	lane, ok := args[2].(IntValue)
+	if !ok || lane < 0 || int(lane)*4+4 > len(b.Data) {
+		return nil, &runtimeError{reason: fmt.Sprintf("___atomic lane %s out of range (%d lanes)", args[2], len(b.Data)/4)}
+	}
+	addr := unsafe.Pointer(&b.Data[int(lane)*4])
+	if uintptr(addr)%4 != 0 {
+		return nil, &runtimeError{reason: "___atomic needs a 4-byte aligned buf (use worker.sharedBuf)"}
+	}
+	p := (*int32)(addr)
+	arg := func(i int) (int32, *runtimeError) {
+		if len(args) <= i {
+			return 0, &runtimeError{reason: fmt.Sprintf("___atomic %s needs an operand", op)}
+		}
+		switch v := args[i].(type) {
+		case IntValue:
+			return int32(v), nil
+		case FloatValue:
+			return int32(int64(v)), nil
+		}
+		return 0, &runtimeError{reason: fmt.Sprintf("___atomic operand must be an int, got %s", args[i])}
+	}
+	rmw := func(f func(old, v int32) int32) (Value, *runtimeError) {
+		v, err := arg(3)
+		if err != nil {
+			return nil, err
+		}
+		for {
+			old := atomic.LoadInt32(p)
+			if atomic.CompareAndSwapInt32(p, old, f(old, v)) {
+				return IntValue(old), nil
+			}
+		}
+	}
+	switch op {
+	case "load":
+		return IntValue(atomic.LoadInt32(p)), nil
+	case "store":
+		v, err := arg(3)
+		if err != nil {
+			return nil, err
+		}
+		atomic.StoreInt32(p, v)
+		return IntValue(v), nil
+	case "add":
+		return rmw(func(o, v int32) int32 { return o + v })
+	case "sub":
+		return rmw(func(o, v int32) int32 { return o - v })
+	case "and":
+		return rmw(func(o, v int32) int32 { return o & v })
+	case "or":
+		return rmw(func(o, v int32) int32 { return o | v })
+	case "xor":
+		return rmw(func(o, v int32) int32 { return o ^ v })
+	case "exchange":
+		return rmw(func(_, v int32) int32 { return v })
+	case "cas":
+		expected, err := arg(3)
+		if err != nil {
+			return nil, err
+		}
+		v, err := arg(4)
+		if err != nil {
+			return nil, err
+		}
+		for {
+			old := atomic.LoadInt32(p)
+			if old != expected {
+				return IntValue(old), nil
+			}
+			if atomic.CompareAndSwapInt32(p, old, v) {
+				return IntValue(old), nil
+			}
+		}
+	}
+	return nil, &runtimeError{reason: fmt.Sprintf("___atomic: unknown op %s", op)}
+}
+
+// ---------------------------------------------------------------------------
+// Named locks (Web Locks API counterpart)
+// ---------------------------------------------------------------------------
+
+// namedLocks is process-wide, so a lock name means the same lock in every
+// worker engine -- like navigator.locks across a page and its workers.
+var namedLocks = struct {
+	sync.Mutex
+	m map[string]*namedLock
+}{m: map[string]*namedLock{}}
+
+type namedLock struct {
+	waiters []func()
+}
+
+// lockAcquire calls grant once the named lock is held by the caller (FIFO).
+func lockAcquire(name string, grant func()) {
+	namedLocks.Lock()
+	l, held := namedLocks.m[name]
+	if !held {
+		namedLocks.m[name] = &namedLock{}
+		namedLocks.Unlock()
+		grant()
+		return
+	}
+	l.waiters = append(l.waiters, grant)
+	namedLocks.Unlock()
+}
+
+// lockRelease hands the lock to the next waiter or frees it.
+func lockRelease(name string) {
+	namedLocks.Lock()
+	l := namedLocks.m[name]
+	if l == nil {
+		namedLocks.Unlock()
+		return
+	}
+	if len(l.waiters) == 0 {
+		delete(namedLocks.m, name)
+		namedLocks.Unlock()
+		return
+	}
+	next := l.waiters[0]
+	l.waiters = l.waiters[1:]
+	namedLocks.Unlock()
+	next()
+}
+
+// oakWorkerLock implements ___worker_lock(name, fn(release)): run fn once
+// the named lock is held; the lock is held until release() is called.
+func (c *Context) oakWorkerLock(args []Value) (Value, *runtimeError) {
+	if err := c.requireArgLen("___worker_lock", args, 2); err != nil {
+		return nil, err
+	}
+	nameVal, ok := args[0].(*StringValue)
+	if !ok {
+		if a, isAtom := args[0].(AtomValue); isAtom {
+			nameVal = MakeString(string(a))
+		} else {
+			return nil, &runtimeError{reason: fmt.Sprintf("___worker_lock name must be a string, got %s", args[0])}
+		}
+	}
+	name := string(*nameVal)
+	cb := args[1]
+	if !c.isCallableValue(cb) {
+		return nil, &runtimeError{reason: fmt.Sprintf("___worker_lock callback must be a function, got %s", cb)}
+	}
+	c.eng.Add(1)
+	lockAcquire(name, func() {
+		go func() {
+			defer c.eng.Done()
+			c.eng.awaitEntry()
+			var once sync.Once
+			release := BuiltinFnValue{name: "release", fn: func(_ []Value) (Value, *runtimeError) {
+				released := false
+				once.Do(func() {
+					released = true
+					lockRelease(name)
+				})
+				return BoolValue(released), nil
+			}}
+			if _, err := c.EvalFnValueAsync(cb, false, release); err != nil {
+				c.eng.reportErr(err)
+				once.Do(func() { lockRelease(name) }) // a crashed holder must not deadlock others
+			}
+		}()
+	})
+	return null, nil
+}
+
 func (c *Context) loadWorkerBuiltins() {
 	c.LoadFunc("___runtime_context", c.oakRuntimeContext)
 	c.LoadFunc("___worker_spawn", c.oakWorkerSpawn)
@@ -595,6 +810,9 @@ func (c *Context) loadWorkerBuiltins() {
 	c.LoadFunc("___worker_data", c.oakWorkerData)
 	c.LoadFunc("___worker_close", c.oakWorkerClose)
 	c.LoadFunc("___worker_yield", c.oakWorkerYield)
+	c.LoadFunc("___worker_lock", c.oakWorkerLock)
+	c.LoadFunc("___buf_shared", c.oakBufShared)
+	c.LoadFunc("___atomic", c.oakAtomic)
 	for _, name := range []string{"___worker_register_service", "___worker_on", "___worker_add_worklet", "___worker_register_worklet"} {
 		c.LoadFunc(name, c.browserOnly(name))
 	}

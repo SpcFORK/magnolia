@@ -1,6 +1,6 @@
 // One bundle, every context: page, dedicated workers, shared worker,
 // service worker, audio + paint worklets (animation: graceful fallback).
-{ println: println, range: range, each: each } := import('std')
+{ println: println, range: range, each: each, map: map } := import('std')
 { endsWith?: endsWith? } := import('str')
 worker := import('worker')
 
@@ -16,6 +16,23 @@ worker.task(:where, fn(_) {
 	name: worker.name()
 	data: worker.data()
 })
+// shared memory: lane 0 is bumped lock-free, lane 1 by a load + store that
+// is only correct because it runs under a Web Lock
+worker.taskAsync(:count, fn(p, done) {
+	fn loop(i) if i < p.n {
+		true -> {
+			worker.atomicAdd(p.buf, 0, 1)
+			worker.lock('counter', fn(release) {
+				worker.atomicStore(p.buf, 1, worker.atomicLoad(p.buf, 1) + 1)
+				release()
+				loop(i + 1)
+			})
+		}
+		_ -> done(true)
+	}
+	loop(0)
+})
+
 // shared-worker state: every connected page hits the same counter
 hits := {n: 0}
 worker.task(:hit, fn(_) {
@@ -86,6 +103,20 @@ fn animation(next) worker.addWorklet(:animation, ?, fn(r) {
 	next()
 })
 
+fn memory(pool, next) if worker.info().sharedMemory {
+	true -> {
+		sb := worker.sharedBuf(8)
+		pool.map(:count, range(4) |> map(fn(_) {buf: sb, n: 100}), fn(_) {
+			step('memory', [worker.atomicLoad(sb, 0), worker.atomicLoad(sb, 1)])
+			next()
+		})
+	}
+	_ -> {
+		step('memory', worker.sharedBuf(8).type)
+		next()
+	}
+}
+
 fn shared(next) {
 	a := worker.spawnShared({name: 'hub'})
 	b := worker.spawnShared({name: 'hub'})
@@ -116,8 +147,10 @@ if worker.main?() {
 			step('fib', fibs)
 			pool.run(:where, ?, fn(w) {
 				step('where', [w.context, w.host, w.name, w.data])
-				pool.close()
-				shared(fn() service(fn() audio(fn() paint(fn() animation(fn() println('done'))))))
+				memory(pool, fn() {
+					pool.close()
+					shared(fn() service(fn() audio(fn() paint(fn() animation(fn() println('done'))))))
+				})
 			})
 		})
 	}

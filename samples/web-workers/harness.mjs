@@ -35,7 +35,9 @@ let args = [];
 if (!executablePath) {
 	const chromium = (await import('@sparticuz/chromium')).default;
 	executablePath = await chromium.executablePath();
-	args = chromium.args;
+	// --disable-web-security also turns off cross-origin isolation, which
+	// would hide SharedArrayBuffer behind crossOriginIsolated === false
+	args = chromium.args.filter((a) => a !== '--disable-web-security');
 }
 const browser = await puppeteer.launch({ executablePath, args, headless: true });
 const page = await browser.newPage();

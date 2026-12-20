@@ -167,6 +167,9 @@ func (v FloatValue) Eq(u Value) bool {
 // to plain C array indexing, making typed hot loops C-speed (A3 track).
 type BufValue struct {
 	Data []byte
+	// Shared bufs (worker.sharedBuf) cross worker boundaries by reference:
+	// every engine sees the same bytes, coordinated with ___atomic.
+	Shared bool
 }
 
 func (v BufValue) String() string {

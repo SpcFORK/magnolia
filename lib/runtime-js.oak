@@ -3341,7 +3341,7 @@ function ___runtime_context() {
 // byte representation, identical on both ends); host objects (ArrayBuffer,
 // ImageBitmap, OffscreenCanvas, MessagePort, ...) pass through untouched.
 const __Oak_Wire_Tag = String.fromCharCode(1) + "mg";
-function __oak_wire_enc(v, depth) {
+function __oak_wire_enc(v, depth, xfer) {
 	depth = depth || 0;
 	if (depth > 10000) throw new Error("worker message is nested more than 10000 levels deep (cyclic value?)");
 	if (v == null) return null;
@@ -3356,14 +3356,28 @@ function __oak_wire_enc(v, depth) {
 			throw new Error("cannot send a function to another context");
 	}
 	if (__is_oak_string(v)) return v.valueOf();
-	if (Array.isArray(v)) return v.map((x) => __oak_wire_enc(x, depth + 1));
-	if (v instanceof __Oak_Buf) return { [__Oak_Wire_Tag]: ["b", v.data.slice()] };
+	if (Array.isArray(v)) return v.map((x) => __oak_wire_enc(x, depth + 1, xfer));
+	if (v instanceof __Oak_Buf) {
+		// shared bufs keep their SharedArrayBuffer: structured clone shares it
+		if (v.shared) return { [__Oak_Wire_Tag]: ["B", v.data] };
+		// transfer moves the bytes (zero-copy); the sender keeps an empty buf
+		if (xfer) {
+			const moved = v.data;
+			v.data = new Uint8Array(0);
+			if (moved.byteOffset === 0 && moved.byteLength === moved.buffer.byteLength) {
+				xfer.push(moved.buffer);
+				return { [__Oak_Wire_Tag]: ["b", moved] };
+			}
+			return { [__Oak_Wire_Tag]: ["b", moved.slice()] };
+		}
+		return { [__Oak_Wire_Tag]: ["b", v.data.slice()] };
+	}
 	if (v instanceof __Oak_Pointer) return v._addr;
 	if (v.__oak_chan === true) throw new Error("cannot send a channel to another context");
 	const proto = Object.getPrototypeOf(v);
 	if (proto !== Object.prototype && proto !== null) return v;
 	const o = {};
-	for (const k of Object.keys(v)) o[k] = __oak_wire_enc(v[k], depth + 1);
+	for (const k of Object.keys(v)) o[k] = __oak_wire_enc(v[k], depth + 1, xfer);
 	return o;
 }
 function __oak_wire_dec(v) {
@@ -3379,7 +3393,13 @@ function __oak_wire_dec(v) {
 		if (t[0] === "e") return __Oak_Empty;
 		if (t[0] === "b") {
 			const b = new __Oak_Buf(0);
-			b.data = Uint8Array.from(t[1]);
+			b.data = t[1] instanceof Uint8Array ? t[1] : Uint8Array.from(t[1]);
+			return b;
+		}
+		if (t[0] === "B") {
+			const b = new __Oak_Buf(0);
+			b.data = t[1] instanceof Uint8Array ? t[1] : Uint8Array.from(t[1]);
+			b.shared = typeof SharedArrayBuffer === "function" && b.data.buffer instanceof SharedArrayBuffer;
 			return b;
 		}
 	}
@@ -3412,6 +3432,7 @@ function __oak_worker_emit(w, evt) {
 }
 function __oak_worker_message(w, m) {
 	const t = m != null && typeof m === "object" ? m[__Oak_Wire_Tag] : undefined;
+	if (Array.isArray(t) && __oak_lock_message(t, w)) return;
 	if (Array.isArray(t) && t[0] === "err") {
 		const err = __oak_err_obj(t[1]);
 		if (t[2]) err.kind = Symbol.for(t[2]);
@@ -3431,6 +3452,11 @@ function __oak_worker_error(w, message) {
 function __oak_worker_exit(w, code) {
 	if (!w.alive) return;
 	w.alive = false;
+	// locks held on behalf of a dead worker must not stay held
+	if (w.locks) {
+		for (const release of w.locks.values()) release();
+		w.locks.clear();
+	}
 	// a parent-terminated worker exits cleanly on every host (Node would
 	// report 1, browsers report nothing)
 	__oak_worker_emit(w, { type: Symbol.for("exit"), code: w.terminated ? 0 : code | 0, terminated: !!w.terminated });
@@ -3463,7 +3489,7 @@ function ___worker_spawn(opts) {
 	}
 	const url = __oak_worker_resolve(file);
 	if (!url) return __oak_err_obj("cannot spawn a worker: this bundle has no URL (pass {file: ...})");
-	const w = { id: __Oak_Worker_NextID++, kind: opts.shared ? "shared" : "dedicated", name, file: url, alive: true, listener: null, queue: [], post: null, kill: null };
+	const w = { id: __Oak_Worker_NextID++, kind: opts.shared ? "shared" : "dedicated", name, file: url, alive: true, listener: null, queue: [], post: null, kill: null, locks: new Map() };
 	try {
 		if (ctx.host === "node" || ctx.host === "bun") {
 			const wt = __oak_node_module("worker_threads");
@@ -3472,7 +3498,7 @@ function ___worker_spawn(opts) {
 			t.on("messageerror", (e) => __oak_worker_error(w, String(e)));
 			t.on("error", (e) => __oak_worker_error(w, e && e.message ? e.message : e));
 			t.on("exit", (code) => __oak_worker_exit(w, code));
-			w.post = (m) => t.postMessage(m);
+			w.post = (m, xfer) => t.postMessage(m, xfer || []);
 			w.kill = () => t.terminate();
 		} else {
 			const label = __oak_wire_json({ n: name, d: data });
@@ -3484,7 +3510,7 @@ function ___worker_spawn(opts) {
 				port.onmessageerror = () => __oak_worker_error(w, "message could not be deserialized");
 				s.onerror = (e) => __oak_worker_error(w, e && e.message ? e.message : "shared worker error");
 				port.start();
-				w.post = (m) => port.postMessage(m);
+				w.post = (m, xfer) => port.postMessage(m, xfer || []);
 				w.kill = () => { port.close(); __oak_worker_exit(w, 0); };
 			} else {
 				const t = new Worker(url, { name: label, type });
@@ -3494,7 +3520,7 @@ function ___worker_spawn(opts) {
 					if (e && e.preventDefault) e.preventDefault();
 					__oak_worker_error(w, e && e.message ? e.message : "worker error");
 				};
-				w.post = (m) => t.postMessage(m);
+				w.post = (m, xfer) => t.postMessage(m, xfer || []);
 				w.kill = () => { t.terminate(); __oak_worker_exit(w, 0); };
 			}
 		}
@@ -3509,16 +3535,17 @@ function __oak_worker_handle(h, fnName) {
 	if (!w) throw new Error(fnName + " expects a worker handle, got " + string(h));
 	return w;
 }
-function ___worker_send(h, msg) {
+function ___worker_send(h, msg, transfer) {
 	const w = __oak_worker_handle(h, "___worker_send");
 	if (!w.alive) return false;
+	const xfer = transfer === true ? [] : null;
 	let m;
 	try {
-		m = __oak_wire_enc(msg);
+		m = __oak_wire_enc(msg, 0, xfer);
 	} catch (e) {
 		return __oak_err_obj(e.message);
 	}
-	w.post(m);
+	w.post(m, xfer);
 	return true;
 }
 function ___worker_listen(h, cb) {
@@ -3574,6 +3601,8 @@ function __oak_worker_self() {
 	const g = globalThis;
 	const ctx = __oak_context().context;
 	const deliver = (data, port) => {
+		const t = data != null && typeof data === "object" ? data[__Oak_Wire_Tag] : undefined;
+		if (Array.isArray(t) && __oak_lock_message(t, null)) return;
 		let evt;
 		try {
 			evt = { type: Symbol.for("message"), data: __oak_wire_dec(data), port };
@@ -3611,12 +3640,12 @@ function __oak_worker_self() {
 			// MessagePort queues until a listener is attached; attaching only
 			// on demand lets a worker that never listens exit on its own
 			self.attach = () => wt.parentPort.on("message", (m) => deliver(m, 0));
-			self.post = (m) => wt.parentPort.postMessage(m);
+			self.post = (m, port, xfer) => wt.parentPort.postMessage(m, xfer || []);
 			self.close = () => wt.parentPort.close();
 		} else if (ctx === "worker") {
 			label();
 			g.addEventListener("message", (e) => deliver(e.data, 0));
-			self.post = (m) => g.postMessage(m);
+			self.post = (m, port, xfer) => g.postMessage(m, xfer || []);
 			self.close = () => g.close();
 		} else if (ctx === "sharedWorker") {
 			label();
@@ -3628,10 +3657,10 @@ function __oak_worker_self() {
 				port.start();
 				event({ type: Symbol.for("connect"), port: id });
 			});
-			self.post = (m, port) => {
+			self.post = (m, port, xfer) => {
 				if (port) {
 					const p = self.ports.get(port);
-					if (p) p.postMessage(m);
+					if (p) p.postMessage(m, xfer || []);
 				} else {
 					for (const p of self.ports.values()) p.postMessage(m);
 				}
@@ -3682,16 +3711,17 @@ function __oak_worker_self_call(self, evt) {
 // eagerly arm the worker-side inbox in worker contexts (kept only when the
 // program uses workers, like everything else the tree shake can drop)
 const __Oak_Worker_Armed = __oak_worker_self();
-function ___worker_self_post(msg, port) {
+function ___worker_self_post(msg, port, transfer) {
 	const self = __Oak_Worker_Armed;
 	if (!self.post) throw new Error("___worker_self_post: not running in a worker context");
+	const xfer = transfer === true ? [] : null;
 	let m;
 	try {
-		m = __oak_wire_enc(msg);
+		m = __oak_wire_enc(msg, 0, xfer);
 	} catch (e) {
 		return __oak_err_obj(e.message);
 	}
-	self.post(m, port);
+	self.post(m, port, xfer);
 	return true;
 }
 function ___worker_self_listen(cb) {
@@ -3700,7 +3730,10 @@ function ___worker_self_listen(cb) {
 	if (typeof cb !== "function") throw new Error("___worker_self_listen callback must be a function, got " + string(cb));
 	if (self.listener) return __oak_err_obj("worker already has a message listener");
 	self.listener = cb;
-	if (self.attach) self.attach();
+	if (self.attach && !self.attached) {
+		self.attached = true;
+		self.attach();
+	}
 	const queued = self.queue.splice(0);
 	if (queued.length) __oak_later(() => queued.forEach((evt) => __oak_worker_self_call(self, evt)));
 	return null;
@@ -3726,6 +3759,124 @@ function ___worker_yield(cb, micro) {
 		ch.port2.postMessage(0);
 	} else if (typeof setTimeout === "function") setTimeout(run, 0);
 	else Promise.resolve().then(run);
+	return null;
+}
+
+// shared memory: a buf over a SharedArrayBuffer is shared, not copied, when
+// sent to another context (needs cross-origin isolation in browsers)
+function ___buf_shared(n) {
+	n = int(n);
+	if (n == null || n < 0) throw new Error("shared buf size must be a non-negative int, got " + string(arguments[0]));
+	if (!__oak_context().sharedMemory) return __oak_err_obj("shared memory is not available in the " + __oak_context().context + " context (browsers need cross-origin isolation: COOP + COEP headers)");
+	const b = new __Oak_Buf(0);
+	b.data = new Uint8Array(new SharedArrayBuffer(n));
+	b.shared = true;
+	return b;
+}
+// ___atomic(op, buf, lane, a, b): Atomics on 32-bit lane `lane` (env: worker.go)
+function ___atomic(op, b, lane, a, c) {
+	if (!(b instanceof __Oak_Buf)) throw new Error("___atomic expects a buf, got " + string(b));
+	const lanes = b.data.byteLength >> 2;
+	if (typeof lane !== "number" || !Number.isInteger(lane) || lane < 0 || lane >= lanes) throw new Error("___atomic lane " + string(lane) + " out of range (" + lanes + " lanes)");
+	if (b.data.byteOffset % 4 !== 0) throw new Error("___atomic needs a 4-byte aligned buf (use worker.sharedBuf)");
+	const view = b.__i32 && b.__i32.buffer === b.data.buffer ? b.__i32 : (b.__i32 = new Int32Array(b.data.buffer, b.data.byteOffset, lanes));
+	const name = typeof op === "symbol" ? Symbol.keyFor(op) : String(op);
+	switch (name) {
+		case "load": return Atomics.load(view, lane);
+		case "store": return Atomics.store(view, lane, a | 0);
+		case "add": return Atomics.add(view, lane, a | 0);
+		case "sub": return Atomics.sub(view, lane, a | 0);
+		case "and": return Atomics.and(view, lane, a | 0);
+		case "or": return Atomics.or(view, lane, a | 0);
+		case "xor": return Atomics.xor(view, lane, a | 0);
+		case "exchange": return Atomics.exchange(view, lane, a | 0);
+		case "cas": return Atomics.compareExchange(view, lane, a | 0, c | 0);
+	}
+	throw new Error("___atomic: unknown op " + name);
+}
+// named locks: navigator.locks (a page and its workers share them) where
+// available. Elsewhere (Node, insecure contexts) a worker forwards lock
+// requests to its parent, so the top context arbitrates for every thread,
+// like the process-wide lock table of native workers.
+const __Oak_Locks = new Map();
+let __Oak_Lock_NextID = 1;
+const __Oak_Lock_Pending = new Map();
+function __oak_lock_local(n, grant) {
+	const release = () => {
+		const q = __Oak_Locks.get(n);
+		if (q && q.length) __oak_later(q.shift());
+		else __Oak_Locks.delete(n);
+	};
+	const give = () => grant(release);
+	if (__Oak_Locks.has(n)) __Oak_Locks.get(n).push(give);
+	else {
+		__Oak_Locks.set(n, []);
+		__oak_later(give);
+	}
+}
+// grant(release) runs once lock n is held by this context
+function __oak_lock_acquire(n, grant) {
+	const locks = typeof navigator === "object" && navigator ? navigator.locks : null;
+	if (locks && typeof locks.request === "function") {
+		locks.request(n, () => new Promise((resolve) => grant(resolve)));
+		return;
+	}
+	const self = __Oak_Worker_Armed;
+	if (self.post && __oak_context().context !== "serviceWorker") {
+		const id = __Oak_Lock_NextID++;
+		__Oak_Lock_Pending.set(id, grant);
+		if (self.attach && !self.attached) {
+			self.attached = true;
+			self.attach();
+		}
+		self.post({ [__Oak_Wire_Tag]: ["lk", id, n] });
+		return;
+	}
+	__oak_lock_local(n, grant);
+}
+// lock protocol messages between a worker and its parent
+function __oak_lock_message(t, w) {
+	if (t[0] === "lk" && w) {
+		// a child asks for a lock: acquire it here (or further up) for it
+		__oak_lock_acquire(t[2], (release) => {
+			if (!w.alive) return release();
+			w.locks.set(t[1], release);
+			w.post({ [__Oak_Wire_Tag]: ["lg", t[1]] });
+		});
+		return true;
+	}
+	if (t[0] === "lr" && w) {
+		const release = w.locks.get(t[1]);
+		w.locks.delete(t[1]);
+		if (release) release();
+		return true;
+	}
+	if (t[0] === "lg") {
+		const grant = __Oak_Lock_Pending.get(t[1]);
+		__Oak_Lock_Pending.delete(t[1]);
+		if (grant) grant(() => __Oak_Worker_Armed.post({ [__Oak_Wire_Tag]: ["lr", t[1]] }));
+		return true;
+	}
+	return false;
+}
+function ___worker_lock(name, cb) {
+	if (typeof cb !== "function") throw new Error("___worker_lock callback must be a function, got " + string(cb));
+	const n = typeof name === "symbol" ? Symbol.keyFor(name) : __oak_utf8_decode(__oak_to_string_value(name));
+	__oak_lock_acquire(n, (release) => {
+		let done = false;
+		const rel = () => {
+			if (done) return false;
+			done = true;
+			release();
+			return true;
+		};
+		try {
+			__oak_resolve_trampoline(cb, rel);
+		} catch (e) {
+			rel();
+			if (typeof console === "object") console.error(e);
+		}
+	});
 	return null;
 }
 

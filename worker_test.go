@@ -184,3 +184,143 @@ func TestRuntimeContextOnMain(t *testing.T) {
 	expectProgramToReturn(t, "___worker_data()", null)
 	expectProgramToReturn(t, "___worker_on(:fetch, fn(e) ?).type", AtomValue("error"))
 }
+
+func TestAtomicOps(t *testing.T) {
+	expectProgramToReturn(t, `b := ___buf_shared(8)
+[
+	___atomic(:store, b, 0, 5)
+	___atomic(:add, b, 0, 3)
+	___atomic(:sub, b, 0, 1)
+	___atomic(:load, b, 0)
+	___atomic(:or, b, 1, 12)
+	___atomic(:and, b, 1, 10)
+	___atomic(:xor, b, 1, 15)
+	___atomic(:exchange, b, 1, 99)
+	___atomic(:cas, b, 1, 0, 1)
+	___atomic(:cas, b, 1, 99, 1)
+	___atomic(:load, b, 1)
+	bufget(b, 0)
+]`, MakeList(
+		IntValue(5), IntValue(5), IntValue(8), IntValue(7),
+		IntValue(0), IntValue(12), IntValue(8), IntValue(7),
+		IntValue(99), IntValue(99), IntValue(1), IntValue(7),
+	))
+	// lanes wrap like a JS Int32Array
+	expectProgramToReturn(t, `b := ___buf_shared(4)
+___atomic(:store, b, 0, 2147483647)
+___atomic(:add, b, 0, 1)
+___atomic(:load, b, 0)`, IntValue(-2147483648))
+	expectProgramToReturn(t, `type(___buf_shared(3))`, AtomValue("buf"))
+	expectProgramToReturn(t, `buflen(___buf_shared(10))`, IntValue(10))
+}
+
+func TestAtomicErrors(t *testing.T) {
+	for _, src := range []string{
+		`___atomic(:load, ___buf_shared(4), 1)`,
+		`___atomic(:load, ___buf_shared(4), -1)`,
+		`___atomic(:frob, ___buf_shared(4), 0)`,
+		`___atomic(:add, ___buf_shared(4), 0)`,
+		`___atomic(:load, 'abcd', 0)`,
+		`___buf_shared(-1)`,
+		`___worker_lock('x', 3)`,
+	} {
+		ctx := NewContext("/tmp")
+		ctx.LoadBuiltins()
+		if _, err := ctx.Eval(strings.NewReader(src)); err == nil {
+			t.Errorf("%s: expected a runtime error", src)
+		}
+	}
+}
+
+func TestSharedBufAcrossWorkers(t *testing.T) {
+	src := `{ println: println } := import('std')
+fn loop(n, b) if n > 0 {
+	true -> {
+		___atomic(:add, b, 0, 1)
+		loop(n - 1, b)
+	}
+}
+if ___runtime_context().main {
+	true -> {
+		b := ___buf_shared(4)
+		state := { left: 4 }
+		fn spawnOne(i) {
+			h := ___worker_spawn({ name: 'w' })
+			___worker_listen(h, fn(e) if e.type {
+				:message -> {
+					state.left := state.left - 1
+					if state.left {
+						0 -> println('atomic', ___atomic(:load, b, 0))
+					}
+				}
+			})
+			___worker_send(h, b)
+		}
+		spawnOne(0), spawnOne(1), spawnOne(2), spawnOne(3)
+	}
+	_ -> ___worker_self_listen(fn(e) if e.type {
+		:message -> {
+			loop(5000, e.data)
+			___worker_self_post(:done)
+			___worker_close()
+		}
+	})
+}`
+	if got := runWorkerProgram(t, src); got != "atomic 20000\n" {
+		t.Fatalf("got %q, want %q", got, "atomic 20000\n")
+	}
+}
+
+func TestWorkerLockFIFOAndCrashRelease(t *testing.T) {
+	src := `{ println: println } := import('std')
+if ___runtime_context().main {
+	true -> {
+		b := ___buf_shared(8)
+		// main takes the lock first; workers queue behind it in spawn order
+		___worker_lock('L', fn(release) {
+			fn spawnOne(i) {
+				h := ___worker_spawn({ name: 'w' + string(i), data: i })
+				___worker_listen(h, fn(e) if e.type {
+					:message -> println('got', e.data)
+				})
+				___worker_send(h, b)
+				// wait until this worker is queued on L before spawning the next
+				fn wait() if ___atomic(:load, b, 1) < i + 1 {
+					true -> wait()
+				}
+				wait()
+			}
+			spawnOne(0), spawnOne(1), spawnOne(2)
+			println('main releases')
+			release()
+		})
+	}
+	_ -> ___worker_self_listen(fn(e) if e.type {
+		:message -> {
+			b := e.data
+			i := ___worker_data()
+			___atomic(:add, b, 1, 1)
+			___worker_lock('L', fn(release) {
+				// lane 0 records acquisition order as base-10 digits
+				___atomic(:store, b, 0, ___atomic(:load, b, 0) * 10 + i + 1)
+				if i {
+					1 -> {
+						// a crashing holder must release the lock
+						___worker_close()
+						crash.here
+					}
+				}
+				___worker_self_post([i, ___atomic(:load, b, 0)])
+				release()
+				___worker_close()
+			})
+		}
+	})
+}`
+	got := runWorkerProgram(t, src)
+	for _, line := range []string{"main releases\n", "got [0, 1]\n", "got [2, 123]\n"} {
+		if !strings.Contains(got, line) {
+			t.Fatalf("missing %q in output:\n%s", line, got)
+		}
+	}
+}
