@@ -602,6 +602,8 @@ static mg_val_t mg_std_object(void) {
    impls), then the compiled module export for names the subset lacks
    (identity, ...). The module registry installs the hook when present. */
 static mg_val_t (*mg_module_run_hook)(const char* name) = 0;
+/* defined with the module registry; any function body may import() */
+static mg_val_t mg_module_run(const char* name);
 static mg_val_t mg_std_alias(const char* mod, const char* key) {
     mg_val_t v = mg_obj_get(mg_std_object().u.o, key);
     if (v.tag != MG_NULLV || !mg_module_run_hook) return v;
@@ -2039,7 +2041,7 @@ fn renderCBundle(bundleNode) {
 			:block -> { type: :block, tok: n2.tok, exprs: n2.exprs |> std.map(fn(e) specSub(e, binds)) }
 			:list -> { type: :list, tok: n2.tok, elems: n2.elems |> std.map(fn(e) specSub(e, binds)) }
 			:object -> { type: :object, tok: n2.tok, entries: n2.entries |> std.map(fn(en) { key: en.key, val: specSub(en.val, binds) }) }
-			:ifExpr -> { type: :ifExpr, tok: n2.tok, cond: specSub(n2.cond, binds), branches: n2.branches |> std.map(fn(br) { target: br.target, body: specSub(br.body, binds) }) }
+			:ifExpr -> { type: :ifExpr, tok: n2.tok, cond: specSub(n2.cond, binds), branches: n2.branches |> std.map(fn(br) { type: :ifBranch, tok: br.tok, target: br.target, body: specSub(br.body, binds) }) }
 			:assignment -> { type: :assignment, tok: n2.tok, local?: n2.local?, left: specSub(n2.left, binds), right: specSub(n2.right, binds) }
 			:fnCall -> { type: :fnCall, tok: n2.tok, function: n2.function, args: n2.args |> std.map(fn(a) specSub(a, binds)), restArg: n2.restArg }
 			_ -> n2
@@ -2104,8 +2106,8 @@ fn renderCBundle(bundleNode) {
 					outPush := { type: :assignment, tok: kern.tok, left: { type: :propertyAccess, tok: kern.tok, left: { type: :identifier, tok: kern.tok, val: 'specAccOut' }, right: { type: :block, tok: kern.tok, exprs: [{ type: :identifier, tok: kern.tok, val: 'i' }] } }, right: elemBody }
 					lpCall := { type: :fnCall, tok: kern.tok, function: { type: :identifier, tok: kern.tok, val: 'lp' }, args: [{ type: :binary, tok: kern.tok, op: :plus, left: { type: :identifier, tok: kern.tok, val: 'i' }, right: { type: :int, tok: kern.tok, val: 1 } }], restArg: ? }
 					lpFn := { type: :function, tok: kern.tok, name: 'lp', args: ['i'], body: { type: :ifExpr, tok: kern.tok, cond: { type: :binary, tok: kern.tok, op: :less, left: { type: :identifier, tok: kern.tok, val: 'i' }, right: { type: :fnCall, tok: kern.tok, function: { type: :identifier, tok: kern.tok, val: 'len' }, args: [{ type: :identifier, tok: kern.tok, val: 'xs' }], restArg: ? } }, branches: [
-						{ target: { type: :bool, tok: kern.tok, val: true }, body: { type: :block, tok: kern.tok, exprs: [outPush, lpCall] } },
-						{ target: { type: :empty, tok: kern.tok }, body: { type: :null, tok: kern.tok } }
+						{ type: :ifBranch, tok: kern.tok, target: { type: :bool, tok: kern.tok, val: true }, body: { type: :block, tok: kern.tok, exprs: [outPush, lpCall] } },
+						{ type: :ifBranch, tok: kern.tok, target: { type: :empty, tok: kern.tok }, body: { type: :null, tok: kern.tok } }
 					] }, restArg: '' }
 					manyBody := { type: :block, tok: kern.tok, exprs: [outDecl, lpFn, { type: :fnCall, tok: kern.tok, function: { type: :identifier, tok: kern.tok, val: 'lp' }, args: [{ type: :int, tok: kern.tok, val: 0 }], restArg: ? }, { type: :identifier, tok: kern.tok, val: 'specAccOut' }] }
 					litMany := { type: :function, tok: kern.tok, name: '', args: ['xs'], body: manyBody, restArg: '' }
@@ -4894,8 +4896,9 @@ fn renderCBundle(bundleNode) {
 			n2 |> std.each(fn(c) cwScan(c, inFn, acc))
 			acc
 		}
+		// typeless objects (rebuilt if-branches) are descended, not skipped:
+		// skipping them hid `x <- v` in closures and left x uncelled
 		:object -> if n2.type {
-			? -> acc
 			:function -> cwScan(n2.body, true, acc)
 			:assignment -> {
 				if inFn & n2.left.type = :identifier & n2.local? != true {
@@ -4968,7 +4971,7 @@ fn renderCBundle(bundleNode) {
 		}
 		// wave C8: proven-int globals join the raw-int context — reads
 		// render the file-scope __mgi_ shadow (synced on every write).
-		// Params/locals keep their meaning: their names are never merged.
+		// Params/locals/captures keep their meaning: their names are never merged.
 		if st.intGlobals != {} {
 			true -> {
 				gk9 := keys(st.intGlobals)
@@ -4980,7 +4983,10 @@ fn renderCBundle(bundleNode) {
 								true -> ?
 								_ -> if locs.(g9) {
 									true -> ?
-									_ -> ivx2.(g9) <- true
+									// a closure capture (env-bound) shadows the global
+									_ -> if env.(g9) {
+										? -> ivx2.(g9) <- true
+									}
 								}
 							}
 							_ -> ?
@@ -7731,7 +7737,7 @@ fn renderCBundle(bundleNode) {
 			:propertyAccess -> { type: :propertyAccess, tok: n2.tok, left: specWalkNode(n2.left), right: n2.right }
 			:list -> { type: :list, tok: n2.tok, elems: n2.elems |> std.map(fn(e) specWalkNode(e)) }
 			:object -> { type: :object, tok: n2.tok, entries: n2.entries |> std.map(fn(en) { key: en.key, val: specWalkNode(en.val) }) }
-			:ifExpr -> { type: :ifExpr, tok: n2.tok, cond: specWalkNode(n2.cond), branches: n2.branches |> std.map(fn(br) { target: br.target, body: specWalkNode(br.body) }) }
+			:ifExpr -> { type: :ifExpr, tok: n2.tok, cond: specWalkNode(n2.cond), branches: n2.branches |> std.map(fn(br) { type: :ifBranch, tok: br.tok, target: br.target, body: specWalkNode(br.body) }) }
 			:function -> { type: :function, tok: n2.tok, name: n2.name, args: n2.args, body: specWalkNode(n2.body), restArg: n2.restArg }
 			_ -> n2
 		}
@@ -8219,7 +8225,7 @@ fn renderCBundle(bundleNode) {
 			_ -> if n2.type = :block {
 				true -> { type: :block, tok: n2.tok, exprs: n2.exprs |> std.map(fn(e) specNeutral(e)) }
 				_ -> if n2.type = :ifExpr {
-					true -> { type: :ifExpr, tok: n2.tok, cond: specNeutral(n2.cond), branches: n2.branches |> std.map(fn(br) { target: br.target, body: specNeutral(br.body) }) }
+					true -> { type: :ifExpr, tok: n2.tok, cond: specNeutral(n2.cond), branches: n2.branches |> std.map(fn(br) { type: :ifBranch, tok: br.tok, target: br.target, body: specNeutral(br.body) }) }
 					_ -> if n2.type = :function {
 						true -> { type: :function, tok: n2.tok, name: n2.name, args: n2.args, body: specNeutral(n2.body), restArg: n2.restArg }
 						_ -> n2
