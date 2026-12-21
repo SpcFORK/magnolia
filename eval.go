@@ -673,6 +673,10 @@ type ClassValue struct {
 	defn   *classNode
 	scope  scope
 	static ObjectValue
+	// vmCtor: for a bytecode-lowered class (___class_make, no parents) the
+	// compiled constructor closure; a call is a pure forward to it, so the
+	// VM dispatches it directly instead of bouncing through the tree-walker
+	vmCtor *closureVal
 }
 
 func (v ClassValue) String() string {

@@ -4601,6 +4601,10 @@ func (vm *VM) run() (Value, *runtimeError) {
 			if fn, ok := callee.(*closureVal); ok {
 				vm.callClosureFn(fn.fnIdx, fn.parentScope, arity, 1)
 				continue
+			} else if cv, ok := callee.(ClassValue); ok && cv.vmCtor != nil {
+				vm.stack[vm.sp-arity-1] = cv.vmCtor
+				vm.callClosureFn(cv.vmCtor.fnIdx, cv.vmCtor.parentScope, arity, 1)
+				continue
 			} else {
 				// General path for builtins, FnValue, ClassValue
 				args := make([]Value, arity)

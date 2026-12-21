@@ -56,7 +56,8 @@ fn run(t) {
 	// one hint per chain: inner levels and inner sugar-if spans are dropped
 	// so the innermost-wins fixer cannot break the chain first
 	{
-		src := 'x := if a {\n\ttrue -> 1\n\t_ -> if b {\n\t\ttrue -> 2\n\t\t_ -> if c {\n\t\t\ttrue -> 3\n\t\t}\n\t}\n}\n'
+		src :=
+			'x := if a {\n\ttrue -> 1\n\t_ -> if b {\n\t\ttrue -> 2\n\t\t_ -> if c {\n\t\t\ttrue -> 3\n\t\t}\n\t}\n}\n'
 		toks := syntax.tokenize(src)
 		hs := hints.checkTokens(toks, src, false, len(toks), true)
 		'if-fold: one hint per chain' |> t.eq(len(hs |> std.filter(fn(h) h.rule = 'if-fold')), 1)
@@ -81,12 +82,16 @@ fn run(t) {
 			toks := syntax.tokenize(src)
 			subr.planToksReport(toks, src, subr.endOffs(toks, src, len(toks))).pieces
 		}
-		tiny := 'fn kind(k, j, m) {\n\ta := k = \'x\'\n\tb := j = \'y\'\n\tc := m = \'z\'\n\t[a, b, c]\n}\n'
+		tiny :=
+			'fn kind(k, j, m) {\n\ta := k = \'x\'\n\tb := j = \'y\'\n\tc := m = \'z\'\n\t[a, b, c]\n}\n'
 		'subrtopti: tiny compare piece rejected (would grow code)' |> t.eq(len(piecesOf(tiny)), 0)
-		line := fn(a, b) '\tprintln(\'value of the measurement: \' + string(' + a + ' * 2 + ' + b + ') + \' units (checked)\')\n'
+		line := fn(a, b) '\tprintln(\'value of the measurement: \' + string(' + a + ' * 2 + ' + b +
+			') + \' units (checked)\')\n'
 		// names must resolve at the def site (import header), else the
 		// planner stays conservative and abstracts nothing
-		big := '{ println: println } := import(\'std\')\nfn report(alpha, beta, gamma, delta) {\n' + line('alpha', 'beta') + line('beta', 'gamma') + line('gamma', 'delta') + line('delta', 'alpha') + '}\n'
+		big := '{ println: println } := import(\'std\')\nfn report(alpha, beta, gamma, delta) {\n' +
+			line('alpha', 'beta') + line('beta', 'gamma') + line('gamma', 'delta') + line('delta', 'alpha') +
+			'}\n'
 		ps := piecesOf(big)
 		'subrtopti: shrinking piece accepted' |> t.eq([len(ps), ps.0.count, len(ps.0.params)], [1, 4, 2])
 		transpile := import('transpile')
@@ -95,5 +100,173 @@ fn run(t) {
 			[import('str').contains?(out, 'reportPiece1(beta, gamma)'), len(out) < len(big)]
 			[true, true]
 		)
+	}
+
+	// fixSource applies every accepted hint to the ORIGINAL source in one
+	// descending sweep: an insert at 0 from one rule must not shift a later
+	// splice from another rule (it landed inside a comment and deleted code)
+	{
+		src := '// head\nx := 1\ny := 2\n'
+		hs := [
+			{ rule: 'a', start: 0, end: 0, replacement: 'INS\n', line: 1, col: 1 }
+			{ rule: 'b', start: 15, end: 21, replacement: 'y := 3', line: 3, col: 1 }
+		]
+		'fixSource: cross-group offsets stay anchored to the original' |>
+			t.eq(hints.fixSource(src, hs).source, 'INS\n// head\nx := 1\ny := 3\n')
+	}
+
+	// import-position: comments are not statements, exact repeats are only
+	// deleted, and nothing is hoisted above a use of its name or when the
+	// path is not a literal
+	{
+		fn ipFix(src) {
+			toks := syntax.tokenize(src)
+			hs2 := hints.ruleImportPosFor(toks, src)
+			hints.fixSource(src, hs2).source
+		}
+		'import-position: hoist below header comment, drop duplicate' |> t.eq(
+			ipFix('// header\n\nstd := import(\'std\')\nx := std.default\nfmt := import(\'fmt\')\nstd := import(\'std\')\nprint(fmt.format(\'a\'))\n')
+			'// header\n\nstd := import(\'std\')\nfmt := import(\'fmt\')\nx := std.default\nprint(fmt.format(\'a\'))\n'
+		)
+		'import-position: never hoist above a use of the bound name' |> t.eq(
+			len(hints.ruleImportPosFor(syntax.tokenize('x := 1\nfmt := 2\nprint(fmt)\nfmt := import(\'fmt\')\n'),
+				'x := 1\nfmt := 2\nprint(fmt)\nfmt := import(\'fmt\')\n'))
+			0
+		)
+		'import-position: never hoist a computed path' |> t.eq(
+			len(hints.ruleImportPosFor(syntax.tokenize('name := \'fmt\'\nm := import(name)\n'),
+				'name := \'fmt\'\nm := import(name)\n'))
+			0
+		)
+	}
+
+	// null-arm deletes leave no debris
+	{
+		fn naFix(src) {
+			toks := syntax.tokenize(src)
+			hs := hints.checkTokens(toks, src, false, len(toks), true) |>
+				std.filter(fn(h) h.rule = 'null-arm')
+			hints.fixSource(src, hs).source
+		}
+		'null-arm: own-line arm removes the whole line' |>
+			t.eq(naFix('y := if a {\n\ttrue -> 1\n\t_ -> ?\n}\n'), 'y := if a {\n\ttrue -> 1\n}\n')
+		'null-arm: inline last arm takes its comma' |>
+			t.eq(naFix('y := if a { true -> 1, _ -> ? }\n'), 'y := if a { true -> 1 }\n')
+	}
+
+	// unused-param / pipe-with must keep semantics
+	{
+		fn ruleHints(src, rule) {
+			toks := syntax.tokenize(src)
+			hints.checkTokens(toks, src, false, len(toks), true) |> std.filter(fn(h) h.rule = rule)
+		}
+		fn ruleFix(src, rule) hints.fixSource(src, ruleHints(src, rule)).source
+		'unused-param: a middle param is never dropped' |>
+			t.eq(len(ruleHints('f := fn(x, i) i\n', 'unused-param')), 0)
+		'unused-param: trailing unused params go' |>
+			t.eq(ruleFix('f := fn(x, i) x\n', 'unused-param'), 'f := fn(x) x\n')
+		'pipe-with: not as an operand' |>
+			t.eq(len(ruleHints('y := !some(xs, fn(x) x)\nz := 1 + count(xs, fn(x) x)\nw := obj.map(xs, fn(x) x)\nv := map(xs, fn(x) x).0\n',
+			'pipe-with')), 0)
+		'pipe-with: whole expression still expands' |>
+			t.eq(ruleFix('y := map(xs, fn(x) x)\n', 'pipe-with'), 'y := xs |> with map() fn(x) x\n')
+	}
+
+	// line-len never breaks on the synthetic comma before a closer
+	{
+		fn llFix(src) {
+			toks := syntax.tokenize(src)
+			hints.fixSource(src, hints.ruleLineLen(toks, src, len(toks))).source
+		}
+		long :=
+			'y := fooBarBazQuux(alphaAlphaAlpha, betaBetaBetaBeta, gammaGammaGamma, deltaDeltaDelta, epsilonEpsilon) - 1\n'
+		'line-len: break at the last op that fits, never after the closer' |>
+			t.eq(llFix(long),
+			'y := fooBarBazQuux(alphaAlphaAlpha, betaBetaBetaBeta, gammaGammaGamma, deltaDeltaDelta,\n\tepsilonEpsilon) - 1\n')
+		long3 :=
+			'y := someObject.someField.anotherField.yetAnotherField.moreFields.evenMoreFields.lastField.finalOne\n'
+		'line-len: never splits a property path' |> t.eq(llFix(long3), long3)
+		spaced :=
+			'fn f() {\n    y := fooBarBazQuux(alphaAlphaAlpha, betaBetaBetaBeta, gammaGammaGamma, deltaDeltaDelta, epsilonEp) - 1\n}\n'
+		mixed := 'fn g() {\n\tz := 1\n}\nfn f() {\n    y := fooBarBazQuux(alphaAlphaAlpha, betaBetaBetaBeta, gammaGammaGamma, deltaDeltaDelta, epsilonEp) - 1\n}\n'
+		fn ruleFixNA(src) {
+			toks := syntax.tokenize(src)
+			hints.fixSource(src, hints.checkTokens(toks, src, false, len(toks), true) |> std.filter(fn(h) h.rule = 'null-arm')).source
+		}
+		'null-arm: a trailing comment stays at the arm indent, no stray space' |>
+			t.eq(ruleFixNA('fn f(x) if x {\n\t1 -> 2\n\t_ -> ? // c\n}\n'), 'fn f(x) if x {\n\t1 -> 2\n\t// c\n}\n')
+		'line-len: a space-indented line in a mixed file still continues with spaces' |>
+			t.eq(llFix(mixed), 'fn g() {\n\tz := 1\n}\nfn f() {\n    y := fooBarBazQuux(alphaAlphaAlpha, betaBetaBetaBeta, gammaGammaGamma, deltaDeltaDelta,\n        epsilonEp) - 1\n}\n')
+		'line-len: a space-indented file continues with its own unit, not a tab' |>
+			t.eq(llFix(spaced),
+			'fn f() {\n    y := fooBarBazQuux(alphaAlphaAlpha, betaBetaBetaBeta, gammaGammaGamma, deltaDeltaDelta,\n        epsilonEp) - 1\n}\n')
+		long2 :=
+			'y := fooBarBazQuux(alphaAlphaAlpha, betaBetaBetaBeta, gammaGammaGamma, deltaDeltaDelta, epsilonEpsilonEps)\n'
+		'line-len: args-only line breaks after a real comma' |>
+			t.eq(llFix(long2),
+			'y := fooBarBazQuux(alphaAlphaAlpha, betaBetaBetaBeta, gammaGammaGamma, deltaDeltaDelta,\n\tepsilonEpsilonEps)\n')
+	}
+
+	// import-position never moves an import across a call (imports run module code)
+	{
+		src :=
+			'std := import(\'std\')\nt0 := nanotime()\nfmt := import(\'fmt\')\nt1 := nanotime()\nd := std.default\nstr := import(\'str\')\n'
+		hs := hints.ruleImportPosFor(syntax.tokenize(src), src)
+		'import-position: blocked by an intervening call' |> t.eq(len(hs), 0)
+		src2 := 'std := import(\'std\')\nd := std.default\nfn f(x) g(x)\nstr := import(\'str\')\n'
+		'import-position: property reads and fn defs do not block' |>
+			t.eq(hints.fixSource(src2, hints.ruleImportPosFor(syntax.tokenize(src2), src2)).source,
+			'std := import(\'std\')\nstr := import(\'str\')\nd := std.default\nfn f(x) g(x)\n')
+	}
+
+	// arm-chain merges only adjacent arms
+	{
+		fn acHints(src) {
+			toks := syntax.tokenize(src)
+			hints.checkTokens(toks, src, false, len(toks), true) |> std.filter(fn(h) h.rule = 'arm-chain')
+		}
+		src := 'y := if k {\n\t:a -> f(x)\n\t:b -> {\n\t\tg(1)\n\t\th(2)\n\t}\n\t:c -> f(x)\n}\n'
+		'arm-chain: never pairs across another arm' |> t.eq(len(acHints(src)), 0)
+		src2 := 'y := if k {\n\t:a -> f(x)\n\t:c -> f(x)\n\t:d -> 2\n}\n'
+		'arm-chain: adjacent arms still chain' |>
+			t.eq(hints.fixSource(src2, acHints(src2)).source,
+			'y := if k {\n\t:a, :c -> f(x)\n\t:d -> 2\n}\n')
+	}
+
+	// continuation newlines (after an op) do not end a lambda body / arm
+	{
+		fn rh(src, rule) {
+			toks := syntax.tokenize(src)
+			hints.checkTokens(toks, src, false, len(toks), true) |> std.filter(fn(h) h.rule = rule)
+		}
+		'unused-param: body continues past `|>` NEWLINE' |>
+			t.eq(len(rh('f := fn(y) range(7) |>\n\teach(fn(x) g(x, y))\n', 'unused-param')), 0)
+		'arm-chain: arms equal only up to a continuation are not merged' |>
+			t.eq(len(rh('z := if k {\n\t1 -> a +\n\t\tb\n\t2 -> a +\n\t\tc\n}\n', 'arm-chain')), 0)
+	}
+
+	// line-len: a break on a continuation line keeps its indent (no staircase)
+	{
+		src :=
+			'y := 1 +\n\taaaaaaaaaa + bbbbbbbbbb + cccccccccc + dddddddddd + eeeeeeeeee + ffffffffff + gggggggggg + hhhhhhhhhh\n'
+		toks := syntax.tokenize(src)
+		out := hints.fixSource(src, hints.ruleLineLen(toks, src, len(toks))).source
+		'line-len: continuation break keeps the continuation indent' |>
+			t.eq(out,
+			'y := 1 +\n\taaaaaaaaaa + bbbbbbbbbb + cccccccccc + dddddddddd + eeeeeeeeee + ffffffffff + gggggggggg +\n\thhhhhhhhhh\n')
+	}
+
+	// SubrtOpti never starts a site after a continuation (`a.` NEWLINE `('k').code`)
+	// and puts piece defs below a leading comment
+	{
+		subr := import('syntax-subrtopti')
+		src := '// head\nstd := import(\'std\')\n'
+		toks := syntax.tokenize(src)
+		'subrtopti: import header skips the leading comment' |>
+			t.eq(subr.importHeaderEnd(toks, len(toks)) > 3, true)
+		src2 := '// head\nx := 1\n'
+		toks2 := syntax.tokenize(src2)
+		'subrtopti: header end is past a leading comment even without imports' |>
+			t.eq(toks2.(subr.importHeaderEnd(toks2, len(toks2))).type, :identifier)
 	}
 }

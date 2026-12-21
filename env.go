@@ -1933,6 +1933,9 @@ func (c *Context) oakClassMake(args []Value) (Value, *runtimeError) {
 		scope:  sc,
 		static: ObjectValue{},
 	}
+	if cl, ok := args[1].(*closureVal); ok {
+		class.vmCtor = cl
+	}
 	if _, isNull := args[2].(NullValue); !isNull {
 		members, err := c.evalFnCall(args[2], false, []Value{class})
 		if err != nil {
