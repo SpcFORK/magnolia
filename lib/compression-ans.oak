@@ -140,7 +140,7 @@ fn _parseFields(s, off, widths) {
 					values <- values << v
 					sub(i + 1, pos + w)
 				}
-			}}
+			} }
 		}
 	}
 	sub(0, off)
@@ -235,184 +235,184 @@ fn _chooseR(nLive) if true {
 }
 
 fn _makeTable(counts) if len(keys(counts)) = 0 {
-		true -> { symbols: [], freqs: [], cum: [], L: 1, R: 0, esc: 0, index: {} }
-		_ -> {
-			// Symbols must be in ascending byte order so cumulative bounds are
-			// monotone (the decoder's binary search relies on it).
-			//
-			// Two failed attempts are worth recording. Sorting the entry pairs
-			// with a closure comparator cost 4.4 ms per table. Scattering into
-			// a freshly grown 256-element dense array then cost another
-			// ~256 recursive appends per call. Both are dwarfed by the real
-			// fix: the symbol table is a pure function of the count row, and
-			// the count row is a pure function of (prior row, window row). So
-			// tables are memoised by a content key instead of being rebuilt.
-			// See _tableFor.
-			// Byte values are bounded by 256, so bucket them instead of
-			// sorting entry pairs. `slots` is reused across calls (reset by
-			// stamping) so no per-call allocation of 256 elements is needed.
-			symbols := []
-			raw := []
-			seen := {}
-			counts |> entries() |> each(fn(e) seen.(int(e.0)) <- int(e.1))
-			fn collect(b) if b >= 256 {
-				true -> ?
-				_ -> {
-					v := seen.(b)
-					if v != ? -> {
-							symbols <- symbols << b
-							raw <- raw << v
-						}
-					collect(b + 1)
+	true -> { symbols: [], freqs: [], cum: [], L: 1, R: 0, esc: 0, index: {} }
+	_ -> {
+		// Symbols must be in ascending byte order so cumulative bounds are
+		// monotone (the decoder's binary search relies on it).
+		//
+		// Two failed attempts are worth recording. Sorting the entry pairs
+		// with a closure comparator cost 4.4 ms per table. Scattering into
+		// a freshly grown 256-element dense array then cost another
+		// ~256 recursive appends per call. Both are dwarfed by the real
+		// fix: the symbol table is a pure function of the count row, and
+		// the count row is a pure function of (prior row, window row). So
+		// tables are memoised by a content key instead of being rebuilt.
+		// See _tableFor.
+		// Byte values are bounded by 256, so bucket them instead of
+		// sorting entry pairs. `slots` is reused across calls (reset by
+		// stamping) so no per-call allocation of 256 elements is needed.
+		symbols := []
+		raw := []
+		seen := {}
+		counts |> entries() |> each(fn(e) seen.(int(e.0)) <- int(e.1))
+		fn collect(b) if b >= 256 {
+			true -> ?
+			_ -> {
+				v := seen.(b)
+				if v != ? -> {
+					symbols <- symbols << b
+					raw <- raw << v
 				}
-			}
-			collect(0)
-			nLive := len(symbols)
-			R := _chooseR(nLive)
-			L := 1 << R
-			esc := if L > EscDivisor * 8 { true -> _idiv(L, EscDivisor), _ -> 1 }
-			total := raw |> reduce(0, fn(a, b) a + b)
-			budget := L
-
-			freqs := raw |> map(fn(c) {
-				f := _idiv(c * budget, total)
-				if f < 1 { true -> 1, _ -> f }
-			})
-			sum := freqs |> reduce(0, fn(a, b) a + b)
-
-			// Round the slot counts to exactly `budget`.
-			//
-			// The obvious implementation - walk sorted symbols adjusting one
-			// slot at a time - is O(deficit * nLive) because the position wraps
-			// modulo nLive, and a 1024-slot table can need ~1000 corrections.
-			// That measured at 3.9 ms per table at 24 symbols and 20 ms at 90,
-			// which dominated the whole encoder.
-			//
-			// Instead: every symbol gets its floor, then the remaining slots go
-			// to the symbols with the largest fractional remainders (the
-			// largest-remainder apportionment rule). Exact, O(nLive), and every
-			// live symbol keeps at least one slot by construction.
-			freqs := []
-			frac := []
-			allocated := 0
-			raw |> each(fn(c) {
-				num := c * budget
-				f := _idiv(num, total)
-				f := if f < 1 { true -> 1, _ -> f }
-				freqs <- freqs << f
-				allocated <- allocated + f
-				frac <- frac << (num - _idiv(num, total) * total)
-			})
-
-			freqs := if true {
-				allocated < budget -> {
-					// Largest-remainder apportionment. `rem` is at most nLive,
-					// so instead of sorting every remainder (an O(n log n)
-					// closure sort measured at ~0.7 ms per table) pick the
-					// top `rem` with a bounded selection pass.
-					rem := budget - allocated
-					taken := {}
-					fn pick() {
-						best := [-1]
-						bestVal := [-1]
-						range(nLive) |> each(fn(i) if taken.(i) = ? & frac.(i) > bestVal.0 {
-								true -> {
-									bestVal.0 <- frac.(i)
-									best.0 <- i
-								}
-							})
-						if best.0 >= 0 -> {
-								taken.(best.0) <- true
-								freqs.(best.0) <- freqs.(best.0) + 1
-							}
-					}
-					fn give(left) if left <= 0 {
-						true -> freqs
-						_ -> {
-							pick()
-							give(left - 1)
-						}
-					}
-					give(rem)
-				}
-				allocated > budget -> {
-					// Over-allocated: take back from the least frequent
-					// symbols, never below 1 slot. Bounded by nLive plus the
-					// rounding overshoot, so this stays cheap.
-					excess := allocated - budget
-					order := range(nLive) |> sort(fn(i) raw.(i))
-					pos := [0]
-					left := [excess]
-					fn drain() if left.0 > 0 -> {
-							k := order.(pos.0 % nLive)
-							if freqs.(k) > 1 {
-								true -> {
-									freqs.(k) <- freqs.(k) - 1
-									left.0 <- left.0 - 1
-								}
-							}
-							pos.0 <- pos.0 + 1
-							drain()
-						}
-					drain()
-					freqs
-				}
-				_ -> freqs
-			}
-
-			// Carve the escape reserve out of the largest symbol so the
-			// multiset keeps summing to exactly L. The escape owns the tail
-			// [L - esc, L) and holds no entry in `symbols`; forgetting this
-			// step makes sum(freqs) + esc exceed L, which lands slots outside
-			// every symbol's range and decodes into garbage. The test suite
-			// asserts `sum(freqs) + esc = L` specifically to catch it.
-			if esc > 0 -> {
-					// Only the argmax is needed, so a linear scan beats a full
-					// sort (the sort cost ~0.7 ms per table by itself).
-					biggest := [0]
-					range(nLive) |> each(fn(i) if freqs.(i) > freqs.(biggest.0) {
-							true -> biggest.0 <- i
-						})
-					if freqs.(biggest.0) - esc > 0 {
-						true -> freqs.(biggest.0) <- freqs.(biggest.0) - esc
-						_ -> freqs.(biggest.0) <- 1
-					}
-				}
-
-			cum := []
-			acc := 0
-			freqs |> each(fn(f) {
-				cum <- cum << acc
-				acc <- acc + f
-			})
-
-			index := {}
-			symbols |> each(fn(sym) index.(sym) <- len(index))
-
-			{
-				symbols: symbols
-				freqs: freqs
-				cum: cum
-				L: L
-				R: R
-				esc: esc
-				index: index
+				collect(b + 1)
 			}
 		}
+		collect(0)
+		nLive := len(symbols)
+		R := _chooseR(nLive)
+		L := 1 << R
+		esc := if L > EscDivisor * 8 { true -> _idiv(L, EscDivisor), _ -> 1 }
+		total := raw |> reduce(0, fn(a, b) a + b)
+		budget := L
+
+		freqs := raw |> map(fn(c) {
+			f := _idiv(c * budget, total)
+			if f < 1 { true -> 1, _ -> f }
+		})
+		sum := freqs |> reduce(0, fn(a, b) a + b)
+
+		// Round the slot counts to exactly `budget`.
+		//
+		// The obvious implementation - walk sorted symbols adjusting one
+		// slot at a time - is O(deficit * nLive) because the position wraps
+		// modulo nLive, and a 1024-slot table can need ~1000 corrections.
+		// That measured at 3.9 ms per table at 24 symbols and 20 ms at 90,
+		// which dominated the whole encoder.
+		//
+		// Instead: every symbol gets its floor, then the remaining slots go
+		// to the symbols with the largest fractional remainders (the
+		// largest-remainder apportionment rule). Exact, O(nLive), and every
+		// live symbol keeps at least one slot by construction.
+		freqs := []
+		frac := []
+		allocated := 0
+		raw |> each(fn(c) {
+			num := c * budget
+			f := _idiv(num, total)
+			f := if f < 1 { true -> 1, _ -> f }
+			freqs <- freqs << f
+			allocated <- allocated + f
+			frac <- frac << (num - _idiv(num, total) * total)
+		})
+
+		freqs := if true {
+			allocated < budget -> {
+				// Largest-remainder apportionment. `rem` is at most nLive,
+				// so instead of sorting every remainder (an O(n log n)
+				// closure sort measured at ~0.7 ms per table) pick the
+				// top `rem` with a bounded selection pass.
+				rem := budget - allocated
+				taken := {}
+				fn pick() {
+					best := [-1]
+					bestVal := [-1]
+					range(nLive) |> each(fn(i) if taken.(i) = ? & frac.(i) > bestVal.0 {
+						true -> {
+							bestVal.0 <- frac.(i)
+							best.0 <- i
+						}
+					})
+					if best.0 >= 0 -> {
+						taken.(best.0) <- true
+						freqs.(best.0) <- freqs.(best.0) + 1
+					}
+				}
+				fn give(left) if left <= 0 {
+					true -> freqs
+					_ -> {
+						pick()
+						give(left - 1)
+					}
+				}
+				give(rem)
+			}
+			allocated > budget -> {
+				// Over-allocated: take back from the least frequent
+				// symbols, never below 1 slot. Bounded by nLive plus the
+				// rounding overshoot, so this stays cheap.
+				excess := allocated - budget
+				order := range(nLive) |> sort(fn(i) raw.(i))
+				pos := [0]
+				left := [excess]
+				fn drain() if left.0 > 0 -> {
+					k := order.(pos.0 % nLive)
+					if freqs.(k) > 1 {
+						true -> {
+							freqs.(k) <- freqs.(k) - 1
+							left.0 <- left.0 - 1
+						}
+					}
+					pos.0 <- pos.0 + 1
+					drain()
+				}
+				drain()
+				freqs
+			}
+			_ -> freqs
+		}
+
+		// Carve the escape reserve out of the largest symbol so the
+		// multiset keeps summing to exactly L. The escape owns the tail
+		// [L - esc, L) and holds no entry in `symbols`; forgetting this
+		// step makes sum(freqs) + esc exceed L, which lands slots outside
+		// every symbol's range and decodes into garbage. The test suite
+		// asserts `sum(freqs) + esc = L` specifically to catch it.
+		if esc > 0 -> {
+			// Only the argmax is needed, so a linear scan beats a full
+			// sort (the sort cost ~0.7 ms per table by itself).
+			biggest := [0]
+			range(nLive) |> each(fn(i) if freqs.(i) > freqs.(biggest.0) {
+				true -> biggest.0 <- i
+			})
+			if freqs.(biggest.0) - esc > 0 {
+				true -> freqs.(biggest.0) <- freqs.(biggest.0) - esc
+				_ -> freqs.(biggest.0) <- 1
+			}
+		}
+
+		cum := []
+		acc := 0
+		freqs |> each(fn(f) {
+			cum <- cum << acc
+			acc <- acc + f
+		})
+
+		index := {}
+		symbols |> each(fn(sym) index.(sym) <- len(index))
+
+		{
+			symbols: symbols
+			freqs: freqs
+			cum: cum
+			L: L
+			R: R
+			esc: esc
+			index: index
+		}
 	}
+}
 
 // _priorRows computes (once, lazily) the built-in prior's global row and
 // per-context rows at every supported order, so rebuilds only scan the window.
 _priorCache := {}
 
 fn _priorFor(order) if _priorCache.(order) != ? {
-		true -> _priorCache.(order)
-		_ -> {
-			rows := _gather(DefaultPrior, 0, len(DefaultPrior), order)
-			_priorCache.(order) <- rows
-			rows
-		}
+	true -> _priorCache.(order)
+	_ -> {
+		rows := _gather(DefaultPrior, 0, len(DefaultPrior), order)
+		_priorCache.(order) <- rows
+		rows
 	}
+}
 
 // _epochModel builds the model for an epoch that starts at `start`: the
 // built-in prior blended with the last WindowSize bytes before `start`.
@@ -458,18 +458,18 @@ cs _epochModel(source, start, order) {
 // row. The decoder walks the identical branch structure, so both sides always
 // agree.
 fn _tableFor(model, ck, cache) if cache.0.(ck) != ? {
-		true -> cache.0.(ck)
-		_ -> {
-			row := if true {
-				model.perCtx.(ck) != ? -> model.perCtx.(ck)
-				model.priorPerCtx.(ck) != ? -> model.priorPerCtx.(ck)
-				_ -> model.global
-			}
-			t := _makeTable(row)
-			cache.0.(ck) <- t
-			t
+	true -> cache.0.(ck)
+	_ -> {
+		row := if true {
+			model.perCtx.(ck) != ? -> model.perCtx.(ck)
+			model.priorPerCtx.(ck) != ? -> model.priorPerCtx.(ck)
+			_ -> model.global
 		}
+		t := _makeTable(row)
+		cache.0.(ck) <- t
+		t
 	}
+}
 
 // ---------------------------------------------------------------------------
 // encoder
@@ -500,10 +500,10 @@ cs _encodeSymbol(x, table, cum, freq) {
 	x := x
 	pushed := []
 	fn renorm() if x >= xmax -> {
-			pushed <- pushed << (x & 255)
-			x <- _idiv(x, 256)
-			renorm()
-		}
+		pushed <- pushed << (x & 255)
+		x <- _idiv(x, 256)
+		renorm()
+	}
 	renorm()
 	x <- _idiv(x, freq) * table.L + (x % freq) + cum
 	{
@@ -543,18 +543,18 @@ cs _encodePass(input, order) {
 			table := _tableFor(epoch.model, ck, epoch.cache)
 			pos := table.index.(sym)
 			if pos != ? -> {
-					step := _encodeSymbol(state.0, table, table.cum.(pos), table.freqs.(pos))
-					state.0 <- step.state
-					step.pushed |> each(fn(b) emitted <- emitted << b)
-				}
+				step := _encodeSymbol(state.0, table, table.cum.(pos), table.freqs.(pos))
+				state.0 <- step.state
+				step.pushed |> each(fn(b) emitted <- emitted << b)
+			}
 			if pos = ? -> {
-					// Escape: fold through the reserved tail of the interval,
-					// then record the raw byte in the raw plane.
-					step := _encodeSymbol(state.0, table, table.L - table.esc, table.esc)
-					state.0 <- step.state
-					step.pushed |> each(fn(b) emitted <- emitted << b)
-					rawBytes <- rawBytes << sym
-				}
+				// Escape: fold through the reserved tail of the interval,
+				// then record the raw byte in the raw plane.
+				step := _encodeSymbol(state.0, table, table.L - table.esc, table.esc)
+				state.0 <- step.state
+				step.pushed |> each(fn(b) emitted <- emitted << b)
+				rawBytes <- rawBytes << sym
+			}
 			encodeAt(i - 1)
 		}
 	}
@@ -563,11 +563,11 @@ cs _encodePass(input, order) {
 	x := state.0
 	handle := ''
 	if x >= 0 -> {
-			handle <- handle << char((x >> 24) & 255)
-			handle <- handle << char((x >> 16) & 255)
-			handle <- handle << char((x >> 8) & 255)
-			handle <- handle << bytes.u8(x)
-		}
+		handle <- handle << char((x >> 24) & 255)
+		handle <- handle << char((x >> 16) & 255)
+		handle <- handle << char((x >> 8) & 255)
+		handle <- handle << bytes.u8(x)
+	}
 	// Renormalisation bytes were pushed last-symbol-first; the decoder reads
 	// them first-symbol-first, so reverse before writing.
 	emitted |> reverse() |> each(fn(b) handle <- handle << char(b))
@@ -599,9 +599,9 @@ cs _encodePass(input, order) {
 // Both techniques are used here; mixing them is what produced the "unexpected
 // token }" parse errors this comment replaces.
 fn _decodePass(handle, raw, inLen, order) if len(handle) < 4 {
-		true -> :error
-		_ -> _decodeBody(handle, raw, inLen, order)
-	}
+	true -> :error
+	_ -> _decodeBody(handle, raw, inLen, order)
+}
 
 fn _decodeBody(handle, raw, inLen, order) {
 	b0 := bytes.at(handle, 0)
@@ -639,13 +639,13 @@ fn _decodeLoop(state, handle, raw, inLen, order) {
 		lo := [0]
 		hi := [len(table.symbols)]
 		fn loop() if hi.0 - lo.0 > 1 -> {
-				mid := _idiv(lo.0 + hi.0, 2)
-				if slot < table.cum.(mid) {
-					true -> hi.0 <- mid
-					_ -> lo.0 <- mid
-				}
-				loop()
+			mid := _idiv(lo.0 + hi.0, 2)
+			if slot < table.cum.(mid) {
+				true -> hi.0 <- mid
+				_ -> lo.0 <- mid
 			}
+			loop()
+		}
 		loop()
 		ok := [lo.0 < len(table.symbols)]
 		ok <- ok << (slot >= table.cum.(lo.0) & slot < table.cum.(lo.0) + table.freqs.(lo.0))
@@ -671,23 +671,23 @@ fn _decodeLoop(state, handle, raw, inLen, order) {
 	}
 
 	fn escapeStep(table, slot, i) if rawPos.0 >= len(raw) {
-			true -> :error
-			_ -> {
-				folded := _idiv(state.0, table.L) * table.esc + slot - (table.L - table.esc)
-				r := _renormDecode(folded, handle, pos)
-				if type(r) = :object {
-					true -> {
-						pos <- r.nextPos
-						state.0 <- r.value
-						sym := bytes.at(raw, rawPos.0)
-						rawPos.0 <- rawPos.0 + 1
-						out <- out << char(sym)
-						decodeAt(i + 1)
-					}
-					_ -> :error
+		true -> :error
+		_ -> {
+			folded := _idiv(state.0, table.L) * table.esc + slot - (table.L - table.esc)
+			r := _renormDecode(folded, handle, pos)
+			if type(r) = :object {
+				true -> {
+					pos <- r.nextPos
+					state.0 <- r.value
+					sym := bytes.at(raw, rawPos.0)
+					rawPos.0 <- rawPos.0 + 1
+					out <- out << char(sym)
+					decodeAt(i + 1)
 				}
+				_ -> :error
 			}
 		}
+	}
 
 	fn decodeAt(i) if i >= inLen {
 		true -> out
@@ -731,13 +731,13 @@ fn _renormDecode(x, handle, pos) {
 	p := pos
 	stuck := false
 	fn loop() if x < RenormFloor -> if p < len(handle) {
-			true -> {
-				x <- x * 256 + (bytes.at(handle, p))
-				p <- p + 1
-				loop()
-			}
-			_ -> { stuck <- true, ? }
+		true -> {
+			x <- x * 256 + (bytes.at(handle, p))
+			p <- p + 1
+			loop()
 		}
+		_ -> { stuck <- true, ? }
+	}
 	loop()
 	if stuck { true -> :error, _ -> { value: x, nextPos: p } }
 }
@@ -792,9 +792,9 @@ fn compress(input, order) {
 			orders |> each(fn(k) {
 				cand := _frame(input, k)
 				if cand != :error -> if true {
-						len(best) = 0 -> best <- [cand.frame]
-						len(cand.frame) < len(best.0) -> best.0 <- cand.frame
-					}
+					len(best) = 0 -> best <- [cand.frame]
+					len(cand.frame) < len(best.0) -> best.0 <- cand.frame
+				}
 			})
 			if len(best) = 0 { true -> :error, _ -> best.0 }
 		}
