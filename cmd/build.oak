@@ -1,6 +1,14 @@
-// oak build -- unified CLI adapter: Builder's Oak/JS/HTML bundler plus the
-// JVM-input adapter and the applet subcommands (inspect, coverage, build,
-// run, transpile, restore, recompile), folded into the build command.
+// oak build -- CLI adapter for the Builder (lib/build.oak).
+//
+// Ordinary builds: `magnolia build [--target-flag] --entry SRC --output DEST`
+// (the entry may also be given positionally). JVM inputs (.class .jar .zip
+// .java .html .htm .jnlp .applet.json) and edited .oak -> .class/.jar
+// recompiles are routed by build.run through the lazy applet adapter.
+//
+// The JVM/applet subcommands (inspect, coverage, build, run, transpile,
+// restore, recompile) run ONLY when named explicitly as the first argument,
+// and the command exits as soon as they finish. Nothing applet-related is
+// imported or printed on an ordinary build. Full text: lib/cli-help.oak.
 
 std := import('std')
 cli := import('cli')
@@ -9,36 +17,26 @@ json := import('json')
 fs := import('fs')
 str := import('str')
 path := import('path')
-app := import('applet')
 default := std.default
 println := std.println
-{
-	println: println
-} := import('fmt')
 
 Cli := cli.parse()
-cli := Cli // alias for the parsed CLI, used by the applet subcommand helpers
+// applet library, loaded lazily by the applet subcommands only
+app := ?
 
+AppletVerbs := ['inspect', 'coverage', 'build', 'run', 'transpile', 'restore', 'recompile']
+TargetFlags := ['web', 'wasm', 'ast', 'bin', 'doc', 'ts', 'lua', 'java', 'go', 'c', 'cc', 'native', 'graph']
 
-usage := 'Usage: magnolia build <inspect|coverage|build|run|transpile|restore|recompile> --entry FILE.class|FILE.jar|FILE.java|FILE.applet.json|FILE.html|FILE.jnlp [options]\n' +
-	'  inspect   Show class metadata and, with --check, executable-subset diagnostic\n' +
-	'  coverage  Inventory EVERY input method/field, including unreachable blockers; exit 1 if blocked\n' +
-	'  build     Package class files as a verified .applet.json (or .applet) archive\n' +
-	'  run       Run verified applet init/start and optional paint(Graphics)\n' +
-	'  transpile  Route conversion through Magnolia Builder: standalone .oak (default), .js, .html or .java\n' +
-	'  restore   Losslessly restore original .class, .jar/.zip, or .applet.json from .oak\n' +
-	'  recompile Assemble checked Oak instructions into NEW .class, .jar or class directory\n' +
-	'Options: --output FILE, --target oak|js|html|java, --class JVM/name,\n' +
-	'         --select-class JVM/name (JAR: inspect ONE class; no whole-JAR build),\n' +
-	'         --include file.class[,more.class], --java-files file.java[,more.java],\n' +
-	'         --java-backend auto|javac|oak, --javac-path EXEC, --java-release 8,\n' +
-	'         --param name=value, --params params.json, --method NAME --desc (I)I,\n' +
-	'         --args [1,2], --paint [--width 320 --height 200],\n' +
-	'         --max-steps 100000, --no-optimize, --no-original-jar\n' +
-	'         --json (coverage output), (run --paint --output drawing.svg)\n'
+shortUsage := 'Usage: magnolia build [--web|--ts|--wasm|--bin|--ast|--doc|--graph|--lua|--java|--go|--c|--native]\n' +
+	'                      --entry <src> --output <dest> [--include mods] [--includeVFS path]\n' +
+	'       magnolia build <inspect|coverage|build|run|transpile|restore|recompile> --entry <jvm input> [options]\n' +
+	'Run `magnolia build help` for every target, option and subcommand.'
+usage := shortUsage
 
+// applet subcommands keep their documented `[applet] ...` error prefix
+DiePrefix := '[magnolia build] '
 fn die(message) {
-	println('[applet] ' + message)
+	println(DiePrefix + message)
 	exit(1)
 }
 fn requireFile(file) if data := fs.readFile(file) {
@@ -47,39 +45,39 @@ fn requireFile(file) if data := fs.readFile(file) {
 }
 
 fn parseInputs(requireEntry?) {
-	filename := cli.opts.entry |> std.default(cli.args.0)
+	filename := Cli.opts.entry |> std.default(Cli.args.0)
 	if filename = ? -> die('missing --entry\n' + usage)
-	more := if cli.opts.entry != ? { true -> cli.args, _ -> std.slice(cli.args, 1) }
-	if cli.opts.include != ? -> more <- std.append(more, str.split(cli.opts.include, ','))
+	more := if Cli.opts.entry != ? { true -> Cli.args, _ -> std.slice(Cli.args, 1) }
+	if Cli.opts.include != ? -> more <- std.append(more, str.split(Cli.opts.include, ','))
 	suffix := str.lower(filename)
 	archive? := str.endsWith?(suffix, '.applet.json') | str.endsWith?(suffix, '.applet')
 	jar? := str.endsWith?(suffix, '.jar') | str.endsWith?(suffix, '.zip')
 	java? := str.endsWith?(suffix, '.java')
 	descriptor? := str.endsWith?(suffix, '.html') | str.endsWith?(suffix, '.htm') |
 		str.endsWith?(suffix, '.jnlp')
-	if cli.opts.('select-class') != ? & !jar? ->
+	if Cli.opts.('select-class') != ? & !jar? ->
 		die('--select-class requires a .jar or .zip input')
 	if java? {
 		true -> {
-			version := if cli.opts.('java-release') != ? {
-				true -> int(cli.opts.('java-release'))
+			version := if Cli.opts.('java-release') != ? {
+				true -> int(Cli.opts.('java-release'))
 				_ -> 8
 			}
 			if version = ? -> die('--java-release must be an integer')
-			javaFiles := if cli.opts.('java-files') != ? {
-				true -> str.split(cli.opts.('java-files'), ',')
+			javaFiles := if Cli.opts.('java-files') != ? {
+				true -> str.split(Cli.opts.('java-files'), ',')
 				_ -> []
 			}
 			loaded := import('jvm-bridge').load({ entry: filename }, {
-				javaBackend: cli.opts.('java-backend') |> std.default('auto')
+				javaBackend: Cli.opts.('java-backend') |> std.default('auto')
 				javaRelease: version
-				javacPath: cli.opts.('javac-path') |> std.default('javac')
+				javacPath: Cli.opts.('javac-path') |> std.default('javac')
 				javaFiles: javaFiles
 				classFiles: more
 			})
 			if loaded.type = :error -> die(loaded.message)
 			more |> std.each(fn(file) loaded.classes << requireFile(file))
-			selected := cli.opts.class |> std.default(loaded.entry)
+			selected := Cli.opts.class |> std.default(loaded.entry)
 			if selected = ? {
 				true -> {
 					chosen := import('build-applet').chooseEntry(loaded.classes)
@@ -96,8 +94,8 @@ fn parseInputs(requireEntry?) {
 				if len(more) != 0 -> die('descriptor does not accept extra class files; use --class with its declared resources')
 				loaded := import('applet-manifest').load(filename, requireFile(filename))
 				if loaded.type = :error -> die(loaded.message)
-				{ classes: loaded.classes, entry: cli.opts.class |> std.default(loaded.entry)
-					archive?: false, sourceJar: if cli.opts.('no-original-jar') != ? {
+				{ classes: loaded.classes, entry: Cli.opts.class |> std.default(loaded.entry)
+					archive?: false, sourceJar: if Cli.opts.('no-original-jar') != ? {
 						true -> ?, _ -> loaded.jar }
 					params: loaded.params, width: loaded.width, height: loaded.height
 					args: loaded.args }
@@ -108,11 +106,11 @@ fn parseInputs(requireEntry?) {
 					if jar? {
 						true -> {
 							raw := requireFile(filename)
-							if cli.opts.('select-class') != ? {
+							if Cli.opts.('select-class') != ? {
 								true -> {
-									selected := import('applet-zip').selectClass(raw, cli.opts.('select-class'))
+									selected := import('applet-zip').selectClass(raw, Cli.opts.('select-class'))
 									if selected.type = :error -> die(selected.message)
-									if cli.opts.class != ? & cli.opts.class != selected.name ->
+									if Cli.opts.class != ? & Cli.opts.class != selected.name ->
 										die('--class must match --select-class in selective JAR mode')
 									{ classes: [selected.value], entry: selected.name
 										archive?: false, sourceJar: ? }
@@ -120,23 +118,23 @@ fn parseInputs(requireEntry?) {
 								_ -> {
 									parsed := import('applet-zip').entries(raw)
 									if parsed.type = :error -> die(parsed.message)
-									{ classes: parsed.classes, entry: cli.opts.class |> std.default(parsed.entry), archive?: false
-										sourceJar: if cli.opts.('no-original-jar') != ? { true -> ?, _ -> raw } }
+									{ classes: parsed.classes, entry: Cli.opts.class |> std.default(parsed.entry), archive?: false
+										sourceJar: if Cli.opts.('no-original-jar') != ? { true -> ?, _ -> raw } }
 								}
 							}
 						}
 						_ -> {
 							archive := app.unbundle(requireFile(filename))
 							if archive.type = :error -> die(archive.message)
-							{ classes: archive.value, entry: cli.opts.class |> std.default(archive.entry), archive?: true
-								sourceJar: if cli.opts.('no-original-jar') != ? { true -> ?, _ -> archive.jar } }
+							{ classes: archive.value, entry: Cli.opts.class |> std.default(archive.entry), archive?: true
+								sourceJar: if Cli.opts.('no-original-jar') != ? { true -> ?, _ -> archive.jar } }
 						}
 					}
 				}
 				_ -> {
 					paths := [filename] |> std.append(more)
 					if len(paths) > 256 -> die('too many class files')
-					{ classes: paths |> std.map(requireFile), entry: cli.opts.class, archive?: false }
+					{ classes: paths |> std.map(requireFile), entry: Cli.opts.class, archive?: false }
 				}
 			}
 		}
@@ -144,14 +142,14 @@ fn parseInputs(requireEntry?) {
 }
 fn params(data) {
 	p := std.clone(data.params |> std.default({}))
-	if cli.opts.params != ? -> {
-		overrides := json.parse(requireFile(cli.opts.params))
+	if Cli.opts.params != ? -> {
+		overrides := json.parse(requireFile(Cli.opts.params))
 		if type(overrides) != :object -> die('--params must be a JSON object')
 		keys(overrides) |> std.each(fn(key) p.(key) <- overrides.(key))
 	}
 	if type(p) != :object -> die('--params must be a JSON object')
-	if cli.opts.param != ? -> {
-		pair := str.cut(cli.opts.param, '=')
+	if Cli.opts.param != ? -> {
+		pair := str.cut(Cli.opts.param, '=')
 		if pair.(0) = '' -> die('--param needs name=value')
 		p.(pair.(0)) <- pair.(1)
 	}
@@ -167,42 +165,42 @@ fn params(data) {
 	p
 }
 cs options(data) {
-	if cli.opts.paint != ? & cli.opts.method != ? -> die('--paint and --method are mutually exclusive')
-	parsedArgs := if cli.opts.args != ? {
-		true -> json.parse(cli.opts.args)
+	if Cli.opts.paint != ? & Cli.opts.method != ? -> die('--paint and --method are mutually exclusive')
+	parsedArgs := if Cli.opts.args != ? {
+		true -> json.parse(Cli.opts.args)
 		_ -> data.args |> std.default([])
 	}
 	if type(parsedArgs) != :list -> die('--args must be a JSON list')
-	steps := if cli.opts.('max-steps') != ? { true -> int(cli.opts.('max-steps')), _ -> 100000 }
+	steps := if Cli.opts.('max-steps') != ? { true -> int(Cli.opts.('max-steps')), _ -> 100000 }
 	if steps = ? | steps < 1 | steps > 10000000 -> die('--max-steps must be 1..10000000')
-	width := if cli.opts.width != ? { true -> int(cli.opts.width)
+	width := if Cli.opts.width != ? { true -> int(Cli.opts.width)
 		_ -> data.width |> std.default(320) }
-	height := if cli.opts.height != ? { true -> int(cli.opts.height)
+	height := if Cli.opts.height != ? { true -> int(Cli.opts.height)
 		_ -> data.height |> std.default(200) }
 	if width = ? | height = ? | width < 1 | height < 1 | width > 4096 | height > 4096 ->
 		die('--width and --height must be 1..4096')
 	{
-		method: cli.opts.method
-		desc: cli.opts.desc |> std.default('()V')
+		method: Cli.opts.method
+		desc: Cli.opts.desc |> std.default('()V')
 		args: parsedArgs
-		paint?: cli.opts.paint != ?
-		emitDraw?: cli.opts.('emit-draw') != ? | cli.opts.paint != ?
+		paint?: Cli.opts.paint != ?
+		emitDraw?: Cli.opts.('emit-draw') != ? | Cli.opts.paint != ?
 		width: width
 		height: height
 		maxSteps: steps
 	}
 }
 cs config(entry) {
-	if cli.opts.paint != ? & cli.opts.method != ? -> die('--paint and --method are mutually exclusive')
+	if Cli.opts.paint != ? & Cli.opts.method != ? -> die('--paint and --method are mutually exclusive')
 	{
 		entry: entry
-		method: cli.opts.method
-		desc: cli.opts.desc |> std.default('()V')
-		optimize?: cli.opts.('no-optimize') = ?
-		paint?: cli.opts.paint != ?
+		method: Cli.opts.method
+		desc: Cli.opts.desc |> std.default('()V')
+		optimize?: Cli.opts.('no-optimize') = ?
+		paint?: Cli.opts.paint != ?
 	}
 }
-fn target(output) if cli.opts.target {
+fn target(output) if Cli.opts.target {
 	? -> if {
 		str.endsWith?(output, '.oak') -> 'oak'
 		str.endsWith?(output, '.js') -> 'js'
@@ -210,17 +208,12 @@ fn target(output) if cli.opts.target {
 		str.endsWith?(output, '.java') -> 'java'
 		_ -> die('cannot infer target; use --target oak|js|html|java')
 	}
-	_ -> cli.opts.target
+	_ -> Cli.opts.target
 }
 
 
-
-// --- Unified JVM/applet subcommands ---
-// When the verb is an applet operation, dispatch to it and exit; the
-// Builder build path below handles ordinary Oak/JS/HTML builds and the
-// JVM-input transpile/recompile adapter.
-if cli.verb {
-	'help', ? -> println(usage)
+// --- JVM/applet subcommands: explicit verb only, then exit ---
+fn appletVerb(verb) if verb {
 	'inspect' -> {
 		data := parseInputs()
 		data.classes |> std.each(fn(raw) {
@@ -230,7 +223,7 @@ if cli.verb {
 			println(cls.name + ' extends ' + string(cls.super) + ' (JVM ' + string(cls.major) + '.' + string(cls.minor) + ')')
 			cls.methods |> std.each(fn(m) println('  ' + m.name + m.desc + ' (' + string(len(m.code |> std.default(''))) + ' bytecode bytes)'))
 		})
-		if cli.opts.check != ? {
+		if Cli.opts.check != ? {
 			true -> {
 				checked := app.compile(data.classes, config(data.entry))
 				if checked.type = :error { true -> println('Unsupported: ' + checked.message), _ -> println('Executable subset: yes') }
@@ -242,7 +235,7 @@ if cli.verb {
 		report := import('jvm-bridge').coverage({
 			type: :ok, classes: data.classes, entry: data.entry })
 		if report.type = :error -> die(report.message)
-		if cli.opts.json != ? {
+		if Cli.opts.json != ? {
 			true -> println(json.serialize(report))
 			_ -> {
 				println('Whole-input decoder inventory: ' + string(report.classes) +
@@ -259,7 +252,7 @@ if cli.verb {
 	}
 	'build' -> {
 		data := parseInputs()
-		output := cli.opts.output |> std.default(cli.opts.o)
+		output := Cli.opts.output |> std.default(Cli.opts.o)
 		if output = ? -> die('missing --output')
 		if data.archive? -> die('build expects .class inputs, not an existing archive')
 		result := if data.sourceJar != ? {
@@ -271,8 +264,8 @@ if cli.verb {
 		println('Built ' + output)
 	}
 	'restore' -> {
-		input := cli.opts.entry |> std.default(cli.args.0)
-		output := cli.opts.output |> std.default(cli.opts.o)
+		input := Cli.opts.entry |> std.default(Cli.args.0)
+		output := Cli.opts.output |> std.default(Cli.opts.o)
 		if input = ? | output = ? -> die('restore needs --entry converted.oak --output FILE.class|FILE.jar|FILE.applet.json|DIRECTORY')
 		restored := app.fromOak(requireFile(input))
 		if restored.type = :error -> die(restored.message)
@@ -327,8 +320,8 @@ if cli.verb {
 		}
 	}
 	'recompile' -> {
-		input := cli.opts.entry |> std.default(cli.args.0)
-		output := cli.opts.output |> std.default(cli.opts.o)
+		input := Cli.opts.entry |> std.default(Cli.args.0)
+		output := Cli.opts.output |> std.default(Cli.opts.o)
 		if input = ? | output = ? -> die('recompile needs --entry converted.oak --output NEW.class|NEW.jar|DIRECTORY')
 		edited := import('applet-api').recompileTo(requireFile(input), output)
 		if edited.type = :error -> die(edited.message)
@@ -341,7 +334,7 @@ if cli.verb {
 		p := params(data)
 		compiled := app.compile(data.classes, config(data.entry))
 		if compiled.type = :error -> die(compiled.message)
-		if cli.verb = 'run' {
+		if verb = 'run' {
 			true -> {
 				result := app.run(compiled.value, p, opts)
 				if result.output != '' -> print(result.output)
@@ -353,7 +346,7 @@ if cli.verb {
 				}
 				if opts.paint? = true {
 					true -> {
-						drawing := cli.opts.output |> std.default(cli.opts.o)
+						drawing := Cli.opts.output |> std.default(Cli.opts.o)
 						if drawing != ? {
 							true -> {
 								if !str.endsWith?(drawing, '.svg') -> die('paint output must end in .svg')
@@ -367,10 +360,10 @@ if cli.verb {
 				}
 			}
 			_ -> {
-				output := cli.opts.output |> std.default(cli.opts.o)
+				output := Cli.opts.output |> std.default(Cli.opts.o)
 				if output = ? {
 					true -> {
-						if cli.opts.target != ? & cli.opts.target != 'oak' -> die('non-Oak target requires --output')
+						if Cli.opts.target != ? & Cli.opts.target != 'oak' -> die('non-Oak target requires --output')
 						output <- path.base(compiled.value.entry) + '.oak'
 						if fs.statFile(output) != ? -> die('refusing to overwrite default ' + output + '; use --output')
 					}
@@ -385,7 +378,7 @@ if cli.verb {
 				// JVM input adapter. It uses an in-memory Oak entrypoint for
 				// JS/HTML and no longer stages intermediate files.
 				made := import('build').run({
-					entry: cli.opts.entry |> std.default(cli.args.0)
+					entry: Cli.opts.entry |> std.default(Cli.args.0)
 					output: output
 					web?: format = 'js' | format = 'html'
 					java?: format = 'java'
@@ -395,7 +388,7 @@ if cli.verb {
 						originalJar: data.sourceJar
 						params: p
 						options: opts
-						optimize?: cli.opts.('no-optimize') = ?
+						optimize?: Cli.opts.('no-optimize') = ?
 					}
 				})
 				if made.type = :error -> die(made.message)
@@ -403,12 +396,38 @@ if cli.verb {
 			}
 		}
 	}
-	_ -> die('unknown command\n' + usage)
 }
 
-// --- Builder build path (ordinary Oak/JS/HTML + JVM-input adapter) ---
-input := Cli.opts.entry
-suffix := if type(input) = :string { true -> str.lower(input), _ -> '' }
+Verb := Cli.verb
+if Verb = 'help' | Cli.opts.help != ? | Cli.opts.h != ? -> {
+	println(import('cli-help').Build)
+	exit(0)
+}
+if std.contains?(AppletVerbs, Verb) -> {
+	app <- import('applet')
+	DiePrefix <- '[applet] '
+	appletVerb(Verb)
+	exit(0)
+}
+
+// --- Builder build path (ordinary Oak + every target, JVM-input adapter) ---
+
+// cli.parse() binds the first bare word to the verb slot, and a boolean flag
+// swallows the following word (`--web app.oak` parses as web: 'app.oak').
+// Recover the entry from whichever of those slots holds it.
+positional := if Verb {
+	? -> Cli.args.0
+	_ -> Verb
+}
+swallowed := TargetFlags |> std.map(fn(flag) Cli.opts.(flag)) |>
+	std.filter(fn(value) type(value) = :string)
+input := Cli.opts.entry |> default(positional) |> default(swallowed.0)
+if Verb != ? & Cli.opts.entry != ? ->
+	die('unknown build subcommand \'' + Verb + '\'\n' + shortUsage)
+output := Cli.opts.output |> default(Cli.opts.o)
+if type(input) != :string | input = '' -> die('missing --entry\n' + shortUsage)
+if type(output) != :string | output = '' -> die('missing --output\n' + shortUsage)
+suffix := str.lower(input)
 applet? := (
 	str.endsWith?(suffix, '.class') | str.endsWith?(suffix, '.jar') |
 		str.endsWith?(suffix, '.zip') | str.endsWith?(suffix, '.java') |
@@ -512,9 +531,9 @@ if applet? -> {
 
 result := build.run({
 	entry: input
-	output: Cli.opts.output |> default(Cli.opts.o)
+	output: output
 	includes: Cli.opts.include
-	includeVFS: Cli.opts.includeVFS
+	includeVFS: Cli.opts.includeVFS |> default(Cli.opts.('include-vfs'))
 	web?: Cli.opts.web != ?
 	wasm?: Cli.opts.wasm != ?
 	ast?: Cli.opts.ast != ?
@@ -528,8 +547,9 @@ result := build.run({
 	cc?: Cli.opts.cc != ?
 	native?: Cli.opts.native != ?
 	graph?: Cli.opts.graph != ?
-	c?: Cli.opts.c != ?
-	cc?: Cli.opts.cc != ?
+	optimize?: Cli.opts.('no-optimize') = ?
+	transpile?: Cli.opts.('no-transpile') = ?
+	transpileVerbose?: Cli.opts.('transpile-verbose') != ?
 	applet: settings
 })
 if result.type = :error {
@@ -538,9 +558,9 @@ if result.type = :error {
 		exit(1)
 	}
 	_ -> {
-		if applet? -> std.println('[magnolia build] Wrote ' + string(Cli.opts.output |> default(Cli.opts.o)) +
+		if applet? -> std.println('[magnolia build] Wrote ' + output +
 			' (' + result.kind + ', ' + string(result.stats.methods) + ' verified methods)')
-		if recompile? -> std.println('[magnolia build] Wrote ' + string(Cli.opts.output |> default(Cli.opts.o)) +
+		if recompile? -> std.println('[magnolia build] Wrote ' + output +
 			' (' + string(result.changedInstructions) + ' recompiled instruction edits)')
 	}
 }
