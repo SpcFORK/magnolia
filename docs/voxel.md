@@ -47,8 +47,8 @@ back := voxel.oakToVoxel('x := 1')
 // { voxel, diagnostics, errors, ok }; unsupported Oak nodes fail closed.
 ```
 
-`voxelToOak` reports lexical and parse failures through `errors`; an `ok`
-result does not mean that all referenced runtime helpers exist. Diagnostics
+`voxelToOak` reports lexical, parse and missing-runtime-helper failures through
+`errors`. An `ok` result does not guarantee semantic equivalence: diagnostics
 are currently advisory and do not enumerate every semantic difference.
 `oakToVoxel` rejects some unsupported AST nodes, but supported constructs can
 still differ semantically. Neither direction is a lossless round trip.
@@ -64,7 +64,8 @@ for the opt-in module adapter; it does not insert runtime imports.
 
 - Classes, prototypes, getters/setters, `this`, `super`, many standard-library
   methods, imports, syscalls and dynamic `is`/`inherits` lack runtime support.
-  A generated program that references a missing helper will fail at runtime.
+  The source wrapper rejects missing helpers; AST-level conversion leaves
+  linking and validation to the caller.
 - Numbers currently use Oak's integer/float64 arithmetic instead of Voxel's
   float32 arithmetic. Number stringification approximates Voxel's six-digit
   output and can differ near rounding thresholds. Bitwise helpers use 32-bit
