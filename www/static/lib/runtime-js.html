@@ -112,6 +112,17 @@ let __oak_empty_assgn_tgt;
 // identifier `this` to __oak_js_this, which must always be defined.
 // `undefined` mirrors strict-mode JS top level and plain calls.
 let __oak_js_this = undefined;
+// `=`: identity for lists and objects, value equality otherwise (`==` and
+// match arms use the deep __oak_eq). Same rule as the native engine.
+function __oak_is_composite(x) {
+	return x !== null &amp;&amp; typeof x === \'object\' &amp;&amp; !x.__mark_oak_string &amp;&amp;
+		!(x instanceof __Oak_Pointer) &amp;&amp; !(x instanceof __Oak_Buf);
+}
+function __oak_ideq(a, b) {
+	if (a === b || a === __Oak_Empty || b === __Oak_Empty) return true;
+	if (__oak_is_composite(a) || __oak_is_composite(b)) return false;
+	return __oak_eq(a, b);
+}
 function __oak_eq(a, b) {
 	if (a === __Oak_Empty || b === __Oak_Empty) return true;
 
@@ -154,12 +165,63 @@ function __oak_acc(tgt, prop) {
 	if (tgt == null) return null;
 	return (__is_oak_string(tgt) ? __as_oak_string(tgt.valueOf()[prop]) : tgt[prop]) ?? null;
 }
+// Object keys that are Oak identifiers compile to mangled JS property
+// names (build-ident formatIdent: ? -&gt; __oak_qm, ! -&gt; __oak_exclam,
+// reserved words -&gt; __oak_js_&lt;word&gt;, _ -&gt; __oak_empty_ident), so {local?: 1}
+// holds "local__oak_qm". Dynamic keys go through the same mapping on the
+// way in (__oak_key_in) and keys()/printing map back (__oak_key_out), so
+// o.(k), o.local? and keys(o) all agree on the Oak name.
+const __Oak_JSReserved = new Set([\'await\', \'break\', \'case\', \'catch\', \'class\', \'const\', \'continue\', \'debugger\', \'default\', \'delete\', \'do\', \'else\', \'enum\', \'export\', \'extends\', \'false\', \'finally\', \'for\', \'function\', \'if\', \'in\', \'instanceof\', \'let\', \'new\', \'null\', \'return\', \'super\', \'switch\', \'this\', \'throw\', \'true\', \'try\', \'typeof\', \'var\', \'void\', \'while\', \'with\', \'yield\']);
+function __oak_key_in(k) {
+	if (k === \'_\') return \'__oak_empty_ident\';
+	if (__Oak_JSReserved.has(k)) return \'__oak_js_\' + k;
+	if (k.indexOf(\'?\') &lt; 0 &amp;&amp; k.indexOf(\'!\') &lt; 0) return k;
+	return k.replace(/\\?/g, \'__oak_qm\').replace(/!/g, \'__oak_exclam\');
+}
+function __oak_key_out(k) {
+	if (typeof k !== \'string\' || k.indexOf(\'__oak_\') &lt; 0) return k;
+	if (k === \'__oak_empty_ident\') return \'_\';
+	if (k.startsWith(\'__oak_js_\') &amp;&amp; __Oak_JSReserved.has(k.slice(9))) return k.slice(9);
+	return k.replace(/__oak_qm/g, \'?\').replace(/__oak_exclam/g, \'!\');
+}
 function __oak_obj_key(x) {
-	return typeof x === \'symbol\' ? Symbol.keyFor(x) : x;
+	if (typeof x === \'symbol\') return __oak_key_in(Symbol.keyFor(x));
+	if (typeof x === \'string\') return __oak_key_in(x);
+	if (x != null &amp;&amp; x.__mark_oak_string) return __oak_key_in(x.valueOf());
+	return x;
+}
+// Oak ints are 64-bit; JS bitwise operators are 32-bit signed. Operands
+// that fit in int32 give the same &amp; | ^ result either way (sign extension
+// commutes with them), so that stays the fast path; anything wider goes
+// through BigInt and wraps to int64 like the native engine. Results past
+// 2^53 still round to the nearest double: a JS number limit.
+function __oak_bitwide(a, b, op) {
+	if (typeof a !== "number" || typeof b !== "number" || !Number.isFinite(a) || !Number.isFinite(b)) {
+		return op === 0 ? a &amp; b : op === 1 ? a | b : a ^ b;
+	}
+	const x = BigInt(Math.trunc(a)), y = BigInt(Math.trunc(b));
+	return Number(BigInt.asIntN(64, op === 0 ? x &amp; y : op === 1 ? x | y : x ^ y));
+}
+function __oak_shl(a, b) {
+	if (Number.isInteger(a) &amp;&amp; Number.isInteger(b) &amp;&amp; b &gt;= 0) {
+		if (b &lt; 64) {
+			const r = a * Math.pow(2, b);
+			if (Number.isSafeInteger(r)) return r;
+		}
+		return Number(BigInt.asIntN(64, BigInt(a) &lt;&lt; BigInt(Math.min(b, 64))));
+	}
+	return a &lt;&lt; b;
+}
+function __oak_shr(a, b) {
+	if (a === (a | 0) &amp;&amp; b &gt;= 0 &amp;&amp; b &lt; 32) return a &gt;&gt; b;
+	if (Number.isInteger(a) &amp;&amp; Number.isInteger(b) &amp;&amp; b &gt;= 0) {
+		return Number(BigInt.asIntN(64, BigInt(a)) &gt;&gt; BigInt(Math.min(b, 63)));
+	}
+	return a &gt;&gt; b;
 }
 function __oak_push(a, b) {
 	if (typeof a === \'number\' &amp;&amp; typeof b === \'number\') {
-		return a &lt;&lt; b;
+		return __oak_shl(a, b);
 	}
 	a = __as_oak_string(a);
 	a.push(b);
@@ -179,7 +241,7 @@ function __oak_and(a, b) {
 		}
 		return res;
 	}
-	return a &amp; b;
+	return a === (a | 0) &amp;&amp; b === (b | 0) ? a &amp; b : __oak_bitwide(a, b, 0);
 }
 function __oak_or(a, b) {
 	if (typeof a === \'boolean\' &amp;&amp; typeof b === \'boolean\') {
@@ -195,7 +257,7 @@ function __oak_or(a, b) {
 		}
 		return res;
 	}
-	return a | b;
+	return a === (a | 0) &amp;&amp; b === (b | 0) ? a | b : __oak_bitwide(a, b, 1);
 }
 function __oak_xor(a, b) {
 	if (typeof a === \'boolean\' &amp;&amp; typeof b === \'boolean\') {
@@ -211,7 +273,7 @@ function __oak_xor(a, b) {
 		}
 		return res;
 	}
-	return a ^ b;
+	return a === (a | 0) &amp;&amp; b === (b | 0) ? a ^ b : __oak_bitwide(a, b, 2);
 }
 const __Oak_Empty = Symbol(\'__Oak_Empty\');
 
@@ -394,7 +456,7 @@ function string(x) {
 	function display(x) {
 		x = __as_oak_string(x);
 		if (__is_oak_string(x)) {
-			return \'\\\'\' + x.valueOf().replace(\'\\\\\', \'\\\\\\\\\').replace(\'\\\'\', \'\\\\\\\'\') + \'\\\'\';
+			return "\\\'" + x.valueOf() + "\\\'";
 		} else if (typeof x === \'symbol\') {
 			if (x === __Oak_Empty) return \'_\';
 			return \':\' + Symbol.keyFor(x);
@@ -420,8 +482,10 @@ function string(x) {
 		return \'[\' + x.map(display).join(\', \') + \']\';
 	} else if (typeof x === \'object\') {
 		const entries = [];
-		for (const key of keys(x).sort()) {
-			entries.push(`${key}: ${display(x[key])}`);
+		const names = Object.getOwnPropertyNames(x).map(k =&gt; [__oak_key_out(k), k]);
+		names.sort((p, q) =&gt; p[0] &lt; q[0] ? -1 : p[0] &gt; q[0] ? 1 : 0);
+		for (const [key, raw] of names) {
+			entries.push(`${key}: ${display(x[raw])}`);
 		}
 		return \'{\' + entries.join(\', \') + \'}\';
 	}
@@ -432,7 +496,9 @@ function codepoint(c) {
 	return c.valueOf().charCodeAt(0);
 }
 function char(n) {
-	return String.fromCharCode(n);
+	// Oak strings are byte strings: native clamps the code to 0..255
+	n = Math.trunc(Number(n));
+	return String.fromCharCode(n &lt; 0 || n !== n ? 0 : n &gt; 255 ? 255 : n);
 }
 function type(x) {
 	x = __as_oak_string(x);
@@ -480,7 +546,7 @@ function keys(x) {
 		for (let i = 0; i &lt; x.length; i ++) k.push(i);
 		return k;
 	} else if (typeof x === \'object\' &amp;&amp; x !== null) {
-		return Object.getOwnPropertyNames(x).map(__as_oak_string);
+		return Object.getOwnPropertyNames(x).map(k =&gt; __as_oak_string(__oak_key_out(k)));
 	}
 	throw new Error(\'keys() takes a composite value, but got \' + string(x).valueOf());
 }
@@ -577,7 +643,20 @@ function srand(length) {
 	return __as_oak_string(Array.from(bytes).map(b =&gt; String.fromCharCode(b)).join(\'\'));
 }
 function wait(duration, cb) {
-	setTimeout(cb, duration * 1000);
+	const ms = Math.max(0, Number(duration) * 1000 || 0);
+	if (typeof cb === "function") {
+		setTimeout(cb, ms);
+		return null;
+	}
+	// native wait(d) with no callback blocks the caller for d seconds.
+	// Atomics.wait is the blocking sleep (Node, workers); a browser main
+	// thread forbids it, so fall back to a timed spin there.
+	try {
+		Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+	} catch (e) {
+		const end = Date.now() + ms;
+		while (Date.now() &lt; end) {}
+	}
 	return null;
 }
 function exit(code) {
@@ -744,18 +823,18 @@ function go(fn, ...args) {
 
 // live-channel registry for ___runtime_chans (weakly held: inventory must
 // not keep dropped channels alive)
-let __Oak_Chan_NextID = 1;
+let __Oak_Chan_NextID = 0;
 const __Oak_Chan_Registry = new Map();
 function make_chan(size) {
 	const cap = int(size) ?? 0;
-	const ch = {
-		type: Symbol.for("channel"),
-		__oak_chan: true,
-		cap: cap &lt; 0 ? 0 : cap,
-		queue: [],
-		receivers: [],
-	};
 	const id = __Oak_Chan_NextID++;
+	// own fields match the native handle {cap, id, type}; the queue
+	// machinery lives on a per-channel prototype so keys()/string(), which
+	// list own properties, do not expose it
+	const ch = Object.create({ __oak_chan: true, queue: [], receivers: [] });
+	ch.type = Symbol.for("channel");
+	ch.id = id;
+	ch.cap = cap &lt; 0 ? 0 : cap;
 	__Oak_Chan_Registry.set(id, typeof WeakRef === "function" ? new WeakRef(ch) : ch);
 	return ch;
 }
@@ -803,6 +882,20 @@ function chan_try_recv(ch) {
 	}
 	if (ch.queue.length &gt; 0) {
 		return { ok: true, data: ch.queue.shift() };
+	}
+	return { ok: false };
+}
+function chan_try_send(ch, value) {
+	if (ch == null || ch.__oak_chan !== true) {
+		return { ok: false };
+	}
+	if (ch.receivers.length &gt; 0) {
+		ch.receivers.shift()({ type: Symbol.for("data"), data: value });
+		return { ok: true };
+	}
+	if (ch.queue.length &lt; ch.cap) {
+		ch.queue.push(value);
+		return { ok: true };
 	}
 	return { ok: false };
 }
@@ -1291,10 +1384,10 @@ function mkdir() {
 }
 function stat() {
 	const target = __oak_to_string_value(arguments[0]);
-	vfs = __oak_get_vfs();
+	const vfs = __oak_get_vfs();
 	if (vfs &amp;&amp; typeof vfs.statFile === "function" &amp;&amp; !__Is_Oak_Node) {
 		const st = vfs.statFile(target);
-		if (st == null) return __oak_to_event_data(null);
+		if (st == null) return { type: Symbol.for("data"), data: null };
 		return __oak_to_event_data({
 			name: __as_oak_string(st.name ?? target),
 			len: int(st.size ?? 0) ?? 0,
@@ -1314,7 +1407,7 @@ function stat() {
 				mod: int(Math.floor(st.mtimeMs / 1000)) ?? 0,
 			});
 		} catch (e) {
-			if (e &amp;&amp; (e.code === "ENOENT" || e.code === "ENOTDIR")) return __oak_to_event_data(null);
+			if (e &amp;&amp; (e.code === "ENOENT" || e.code === "ENOTDIR")) return { type: Symbol.for("data"), data: null };
 			return __oak_io_error("stat() failed: " + e);
 		}
 	}
@@ -3218,6 +3311,30 @@ function ___s_split(s, sep) {
 	}
 	return out;
 }
+// native fast path for lib/sort.oak sort!: stable in-place sort of xs by
+// a parallel key list when every key is a number or every key a string;
+// otherwise null so the Oak quicksort keeps the language semantics
+function ___sort_by(xs, keys) {
+	if (!Array.isArray(xs) || !Array.isArray(keys) || xs.length !== keys.length) return null;
+	const n = keys.length;
+	if (n &lt; 2) return xs;
+	const num = typeof keys[0] === \'number\';
+	const ks = new Array(n);
+	for (let i = 0; i &lt; n; i++) {
+		const k = keys[i];
+		if (num) { if (typeof k !== \'number\' || k !== k) return null; ks[i] = k; }
+		else if (__is_oak_string(k)) ks[i] = __oak_s(k);
+		else return null;
+	}
+	const perm = new Array(n);
+	for (let i = 0; i &lt; n; i++) perm[i] = i;
+	perm.sort((a, b) =&gt; ks[a] &lt; ks[b] ? -1 : ks[b] &lt; ks[a] ? 1 : a - b);
+	const sx = perm.map(j =&gt; xs[j]);
+	const sk = perm.map(j =&gt; keys[j]);
+	for (let i = 0; i &lt; n; i++) xs[i] = sx[i];
+	if (keys !== xs) for (let i = 0; i &lt; n; i++) keys[i] = sk[i];
+	return xs;
+}
 function ___s_join(xs, sep) {
 	const sp = sep == null ? \'\' : __oak_s(sep);
 	return __Oak_String(xs.map(__oak_s).join(sp));
@@ -4090,8 +4207,8 @@ function ___worker_register_worklet(kind, name, def) {
 	return null;
 }
 
-// builtin aliases for the __std_builtin_&lt;name&gt; := &lt;name&gt; capture idiom
-// (lib/std.oak). Module closures shadow bare global builtin names with
+// builtin aliases for the __&lt;ns&gt;_builtin_&lt;name&gt; := &lt;name&gt; capture idiom
+// (lib/std.oak, lib/math.oak). Module closures shadow bare global builtin names with
 // their own same-named bindings; these never-shadowed aliases give the
 // capture idiom a path back to the real globals. Only the builtins that
 // are actually destructured from import(\'std\') by lib modules are listed.
@@ -4100,14 +4217,20 @@ function ___worker_register_worklet(kind, name, def) {
 var __oak_builtin_bits = bits;
 var __oak_builtin_char = char;
 var __oak_builtin_codepoint = codepoint;
+var __oak_builtin_acos = acos;
+var __oak_builtin_asin = asin;
+var __oak_builtin_atan = atan;
 var __oak_builtin_cos = cos;
 var __oak_builtin_float = float;
 var __oak_builtin_int = int;
 var __oak_builtin_keys = keys;
 var __oak_builtin_len = len;
+var __oak_builtin_log = log;
+var __oak_builtin_pow = pow;
 var __oak_builtin_rand = rand;
 var __oak_builtin_sin = sin;
 var __oak_builtin_string = string;
+var __oak_builtin_tan = tan;
 var __oak_builtin_time = time;
 var __oak_builtin_type = type;
 var __oak_builtin_wait = wait;
