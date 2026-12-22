@@ -358,7 +358,9 @@ fn _renderParams(node) '(' + (node.params |> map(fn(p, i) if i = node.restIndex 
 }) |> join(', ')) + ')'
 
 // statements that end in a block do not take a trailing semicolon
-fn _blockStatement?(node) node != ? & contains?([:voxelIf, :voxelWhile, :voxelFor, :voxelTry, :voxelEnum], node.type) | (node != ? & node.type = :voxelFunction & node.name != ?) | (node != ? & node.type = :voxelClass & node.name != ?)
+// Functions and classes are expressions in Voxel; terminate them so a
+// following parenthesized expression cannot be parsed as a call.
+fn _blockStatement?(node) node != ? & contains?([:voxelIf, :voxelWhile, :voxelFor, :voxelTry, :voxelEnum], node.type)
 
 fn _renderBody(stmts, indent) {
 	inner := indent + '    '
@@ -1149,5 +1151,197 @@ fn voxelToOak(text, opts) {
 				ok: true
 			}
 		}
+	}
+}
+
+// ===========================================================================
+// fromOak -- Oak AST -> Voxel AST
+// ===========================================================================
+// Oak is expression-oriented while Voxel functions return explicitly. Blocks
+// and if expressions are therefore emitted as immediately invoked functions.
+// Unsupported constructs are diagnosed and make oakToVoxel return ok:false;
+// they must not silently turn into a usable but incorrect program.
+OakToVoxelUnsupported := false
+
+fn _oakUnsupported(msg) {
+	OakToVoxelUnsupported <- true
+	_diagnose('Oak to Voxel: ' + msg)
+	voxelNull()
+}
+
+fn _oakName(name) {
+	out := name |> replace('?', '_q_') |> replace(char(39), '_quote_')
+	out := if contains?(VoxelReserved, out) {
+		true -> '_oak_' + out
+		_ -> out
+	}
+	if out != name -> _diagnose('Oak identifier ' + name + ' renamed to ' + out + '; check for collisions')
+	out
+}
+
+// Emit the last expression as an explicit return inside an IIFE/function.
+fn _oakBody(node) {
+	exprs := if node.type {
+		:block -> node.exprs
+		_ -> [node]
+	}
+	if len(exprs) {
+		0 -> [voxelReturn(voxelNull())]
+		_ -> (slice(exprs, 0, len(exprs) - 1) |> map(fromOak)) << voxelReturn(fromOak(exprs.(len(exprs) - 1)))
+	}
+}
+
+fn _oakObjectEntry(entry) if entry.key.type {
+	:identifier, :string, :atom -> voxelObjectEntry(entry.key.val, fromOak(entry.val), false)
+	_ -> {
+		_oakUnsupported('computed object keys are not supported')
+		voxelObjectEntry('', voxelNull(), false)
+	}
+}
+
+fn _oakBinary(node) {
+	op := if node.op {
+		:plus -> '+'
+		:minus -> '-'
+		:times -> '*'
+		:divide -> '/'
+		:modulus -> '%'
+		:eq -> '==='
+		:deepEq -> '=='
+		:neq -> '!='
+		:greater -> '>'
+		:less -> '<'
+		:geq -> '>='
+		:leq -> '<='
+		_ -> ?
+	}
+	if op {
+		? -> _oakUnsupported('binary operator ' + string(node.op) + ' requires Oak-specific semantics')
+		_ -> voxelBinary(op, fromOak(node.left), fromOak(node.right))
+	}
+}
+
+// Avoid shadowing any identifier used by the match or its arms.
+fn _oakUsesName?(node, name) if type(node) {
+	:list -> node |> reduce(false, fn(found, n) found | _oakUsesName?(n, name))
+	:object -> if node.type = :identifier & node.val = name {
+		true -> true
+		_ -> keys(node) |> reduce(false, fn(found, k) found | (k != 'tok' & _oakUsesName?(node.(k), name)))
+	}
+	_ -> false
+}
+
+fn _oakMatchName(node) {
+	name := '_oak_match_' + string(VoxelTempCounter)
+	VoxelTempCounter <- VoxelTempCounter + 1
+	if _oakUsesName?(node, name) {
+		true -> _oakMatchName(node)
+		_ -> name
+	}
+}
+
+// Evaluate the match subject once, then compare each branch in source order.
+fn _oakIf(node) {
+	name := _oakMatchName(node)
+	result := voxelNull()
+	branches := default(node.branches, [])
+	idx := len(branches) - 1
+	fn build(i, otherwise) if i < 0 {
+		true -> otherwise
+		_ -> {
+			branch := branches.(i)
+			body := fromOak(branch.body)
+			if branch.target.type {
+				:empty -> build(i - 1, body)
+				_ -> build(i - 1, voxelTernary(voxelBinary('===', voxelIdentifier(name), fromOak(branch.target)), body, otherwise))
+			}
+		}
+	}
+	voxelCall(voxelFunction(?, [], ?, [
+		voxelAssignment('=', voxelIdentifier(name), fromOak(node.cond), true)
+		voxelReturn(build(idx, result))
+	]), [])
+}
+
+// Converts a parsed Oak node, or a top-level list of nodes, into Voxel AST.
+// Diagnostics accumulate until takeDiagnostics() or clearDiagnostics().
+fn fromOak(node) if type(node) {
+	:list -> voxelModule('main', node |> map(fromOak), [], {})
+	:null -> voxelNull()
+	:object -> {
+		result := if node.type {
+			:null -> voxelNull()
+			:bool -> voxelBool(node.val)
+			:int, :float -> voxelNumber(node.val)
+			:string -> voxelString(node.val)
+			:atom -> {
+				_diagnose('Oak atom :' + node.val + ' becomes a Voxel string')
+				voxelString(node.val)
+			}
+			:identifier -> voxelIdentifier(_oakName(node.val))
+			:list -> voxelList(node.elems |> map(fromOak))
+			:object -> voxelObject(node.entries |> map(_oakObjectEntry))
+			:unary -> if node.op {
+				:minus -> voxelUnary('-', fromOak(node.right))
+				:exclam -> voxelUnary('!', fromOak(node.right))
+				:tilde -> voxelUnary('~', fromOak(node.right))
+				_ -> _oakUnsupported('unary operator ' + string(node.op))
+			}
+			:binary -> _oakBinary(node)
+			:assignment -> if node.left.type {
+				:identifier -> voxelAssignment('=', fromOak(node.left), fromOak(node.right), node.local?)
+				:propertyAccess -> if node.local? {
+					true -> _oakUnsupported('local declaration of a property')
+					_ -> voxelAssignment('=', fromOak(node.left), fromOak(node.right), false)
+				}
+				_ -> _oakUnsupported('destructuring assignment')
+			}
+			:propertyAccess -> if node.right.type {
+				:identifier -> voxelIndex(fromOak(node.left), voxelString(node.right.val))
+				:block -> if len(node.right.exprs) {
+					1 -> voxelIndex(fromOak(node.left), fromOak(node.right.exprs.0))
+					_ -> voxelIndex(fromOak(node.left), fromOak(node.right))
+				}
+				_ -> _oakUnsupported('property access with ' + string(node.right.type))
+			}
+			:fnCall -> {
+				args := node.args |> map(fromOak)
+				if node.restArg != ? -> args << voxelSpread(fromOak(node.restArg))
+				voxelCall(fromOak(node.function), args)
+			}
+			:function -> {
+				params := node.args |> map(_oakName)
+				rest := ?
+				if node.restArg != ? & node.restArg != '' -> {
+					rest <- len(params)
+					params << _oakName(node.restArg)
+				}
+				voxelFunction(if node.name = '' { true -> ?, _ -> _oakName(node.name) }, params, rest, _oakBody(node.body))
+			}
+			:block -> voxelCall(voxelFunction(?, [], ?, _oakBody(node)), [])
+			:ifExpr -> _oakIf(node)
+			_ -> _oakUnsupported('node type ' + string(node.type))
+		}
+		withTok(result, node.tok)
+	}
+	_ -> _oakUnsupported('expected an Oak AST node, got ' + string(type(node)))
+}
+
+// Parse Oak source and emit Voxel source. Fail closed for unsupported nodes.
+// The diagnostics describe approximations and unsupported constructs.
+fn oakToVoxel(text) {
+	clearDiagnostics()
+	OakToVoxelUnsupported <- false
+	parsed := import('syntax').parse(text)
+	if type(parsed) {
+		:list -> {
+			ast := fromOak(parsed)
+			text := if OakToVoxelUnsupported {
+				true -> ?
+				_ -> renderVoxel(ast)
+			}
+			{ voxel: text, diagnostics: takeDiagnostics(), errors: [], ok: !OakToVoxelUnsupported }
+		}
+		_ -> { voxel: ?, diagnostics: [], errors: [parsed], ok: false }
 	}
 }
