@@ -89,3 +89,13 @@ for the opt-in module adapter; it does not insert runtime imports.
 
 The test suite can be run with `magnolia test/main.oak voxel` after rebuilding
 the binary, since Magnolia embeds `lib/` at build time.
+
+For a native end-to-end smoke test (transpile, execute the generated Oak in a
+fresh Magnolia process, and compare output), run from the repository root:
+
+```sh
+magnolia --no-hints tools/voxel/smoke.oak
+```
+
+The fixture checks the documented list-alias divergence as well as function,
+loop, method and syscall handling. It is not a Voxel conformance suite.
