@@ -505,3 +505,649 @@ fn renderVoxel(node, indent) {
 		}
 	}
 }
+
+// ===========================================================================
+// transpileToOak -- Voxel AST -> Oak AST
+// ===========================================================================
+//
+// Semantics bridged here, with the rest delegated to lib/voxel-runtime:
+//   · truthiness: Voxel tests are truthy-based (empty string/list/object,
+//     0 and null are false); conditions go through __vxTruthy unless the
+//     operand is already boolean.
+//   · `&&` / `||` short-circuit and yield booleans (Oak `&` / `|` on bools
+//     short-circuit too); `&&&` / `|||` are eager; `??` tests for null.
+//   · `+` concatenates when either side is not a number (__vxAdd); bitwise
+//     operators work on int32 (__vxBand, __vxShl, ...).
+//   · `==` is deep equality (Oak `==`), `===` is identity (Oak `=`).
+//   · property reads/writes/calls go through __vxGet / __vxSet / __vxInvoke
+//     so builtin members (list.length, str.split(...)), getters, setters,
+//     prototypes and the `this` receiver behave as in Voxel.
+//   · return / break / continue / throw become signal values
+//     {__t: :vxReturn|:vxBreak|:vxContinue|:vxThrow, v} threaded through
+//     statement sequences (Oak has no exceptions or early return); loops and
+//     try/catch are runtime helpers that consume them.
+//   · `var` is function scoped: every name a function (or the module)
+//     declares or assigns is hoisted to `name := ?` at the top, and all
+//     assignments become `name <- value`.
+// Known divergences (documented in docs/voxel.md): Oak numbers are int /
+// float64 rather than float32, closures capture by reference, list-
+// shrinking builtins rebind only the receiver expression, and a throw
+// nested inside a larger expression is only caught when its value reaches
+// a statement boundary.
+
+fn _ident(name) { type: :identifier, tok: _tok(), val: name }
+fn _null() { type: :null, tok: _tok(), val: ? }
+fn _bool(val) { type: :bool, tok: _tok(), val: val }
+fn _str(val) { type: :string, tok: _tok(), val: val }
+fn _atom(name) { type: :atom, tok: _tok(), val: name }
+fn _empty() { type: :empty, tok: _tok() }
+fn _num(val) if {
+	val != val -> _call('float', [_str('nan')])
+	val = float('inf') -> _call('float', [_str('inf')])
+	val = -float('inf') -> { type: :unary, tok: _tok(), op: :minus, right: _call('float', [_str('inf')]) }
+	type(val) = :int -> { type: :int, tok: _tok(), val: val }
+	int(val) = val -> { type: :float, tok: { pos: [0, 1, 1], type: :numberLiteral, val: string(int(val)) + '.0' }, val: val }
+	_ -> { type: :float, tok: _tok(), val: val }
+}
+fn _call(callee, args) {
+	type: :fnCall
+	tok: _tok()
+	function: if type(callee) {
+		:string -> _ident(callee)
+		_ -> callee
+	}
+	args: args
+	restArg: ?
+}
+fn _bin(op, left, right) { type: :binary, tok: _tok(), op: op, left: left, right: right }
+fn _not(x) { type: :unary, tok: _tok(), op: :exclam, right: x }
+fn _list(elems) { type: :list, tok: _tok(), elems: elems }
+fn _object(pairs) {
+	type: :object
+	tok: _tok()
+	entries: pairs |> map(fn(p) { key: if _plainKey?(p.0) & !contains?(OakReserved, p.0) {
+		true -> _ident(p.0)
+		_ -> _str(p.0)
+	}, val: p.1 })
+}
+fn _block(exprs) if len(exprs) {
+	0 -> _null()
+	_ -> { type: :block, tok: { pos: [0, 1, 1], type: :leftParen, val: ? }, exprs: exprs }
+}
+fn _define(name, right) { type: :assignment, tok: _tok(), local?: true, left: _ident(name), right: right }
+fn _rebind(left, right) { type: :assignment, tok: _tok(), local?: false, left: left, right: right }
+fn _member(obj, name) { type: :propertyAccess, tok: _tok(), left: obj, right: _ident(name) }
+fn _fn(name, args, restArg, body) {
+	type: :function
+	tok: _tok()
+	name: name
+	args: args
+	restArg: restArg
+	body: body
+}
+fn _thunk(body) _fn('', [], '', body)
+fn _ifBool(cond, whenTrue, whenFalse) {
+	type: :ifExpr
+	tok: _tok()
+	cond: cond
+	branches: [
+		{ type: :ifBranch, tok: _tok(), target: _bool(true), body: whenTrue }
+		{ type: :ifBranch, tok: _tok(), target: _empty(), body: whenFalse }
+	]
+}
+fn _ifNull(subject, whenNull, otherwise) {
+	type: :ifExpr
+	tok: _tok()
+	cond: subject
+	branches: [
+		{ type: :ifBranch, tok: _tok(), target: _null(), body: whenNull }
+		{ type: :ifBranch, tok: _tok(), target: _empty(), body: otherwise }
+	]
+}
+fn _signal(tag, value) _object([['__t', _atom(tag)], ['v', value]])
+
+// Voxel identifiers that are Oak keywords or collide with the
+// transpiler's __vx* helpers/temps are renamed
+fn _vxIdentToOak(name) if {
+	startsWith?(name, '__vx') -> '_' + name
+	contains?(OakReserved, name) -> '_kw_' + name
+	_ -> name |> replace('$', '_dlr_')
+}
+
+// expressions whose Oak lowering is already a boolean
+fn _boolean?(node) node != ? & if node.type {
+	:voxelBool, :voxelIs -> true
+	:voxelUnary -> node.op = '!'
+	:voxelBinary -> contains?(['==', '!=', '===', '!==', '<', '>', '<=', '>=', '&&', '||', '&&&', '|||', 'is', 'inherits'], node.op)
+	_ -> false
+}
+
+fn _truthy(node, ctx) if _boolean?(node) {
+	true -> transpileToOak(node, ctx)
+	_ -> _call('__vxTruthy', [transpileToOak(node, ctx)])
+}
+
+// -- scope analysis: names a function body declares or assigns --
+fn _collectNames(node, acc) if type(node) {
+	:list -> node |> each(fn(n) _collectNames(n, acc))
+	:object -> if node.type {
+		? -> ?
+		:voxelFunction -> if node.name != ? & node.statement? = true -> acc << node.name
+		:voxelClass -> if node.name != ? & node.statement? = true -> acc << node.name
+		:voxelEnum, :voxelImport -> acc << default(node.alias, node.name)
+		:voxelAssignment -> {
+			if node.target.type = :voxelIdentifier -> acc << node.target.val
+			_collectNames(node.target, acc)
+			_collectNames(node.val, acc)
+		}
+		:voxelUpdate -> if node.target.type = :voxelIdentifier -> acc << node.target.val
+		_ -> keys(node) |> each(fn(k) if k != 'tok' -> _collectNames(node.(k), acc))
+	}
+}
+
+fn _unique(names) names |> reduce([], fn(acc, n) if contains?(acc, n) {
+	true -> acc
+	_ -> acc << n
+})
+
+// does a statement list contain a control-flow signal that escapes it
+// (outside nested functions and classes)? break/continue inside a loop are
+// consumed by the loop helper and do not escape.
+fn _hasSignals?(node) _escapes?(node, false)
+
+fn _escapes?(node, inLoop?) if type(node) {
+	:list -> node |> reduce(false, fn(found, n) found | _escapes?(n, inLoop?))
+	:object -> if node.type {
+		? -> false
+		:voxelReturn, :voxelThrow -> true
+		:voxelBreak, :voxelContinue -> !inLoop?
+		:voxelFunction, :voxelClass -> false
+		:voxelWhile, :voxelFor -> keys(node) |> reduce(false, fn(found, k) found | (k != 'tok' & _escapes?(node.(k), true)))
+		_ -> keys(node) |> reduce(false, fn(found, k) found | (k != 'tok' & _escapes?(node.(k), inLoop?)))
+	}
+	_ -> false
+}
+
+// mark named function/class expressions that stand as statements so they
+// declare their name in the enclosing scope
+fn _markStatements(stmts) default(stmts, []) |> each(fn(s) if s != ? & (s.type = :voxelFunction | s.type = :voxelClass) -> s.statement? := true)
+
+// thread a statement list so signals short-circuit the rest of it
+fn _threadFrom(i, stmts, ctx) {
+	expr := transpileToOak(stmts.(i), ctx)
+	if i + 1 = len(stmts) {
+		true -> expr
+		_ -> _block([
+			_define('__vx_s', expr)
+			_ifBool(
+				_call('__vxSignal?', [_ident('__vx_s')])
+				_ident('__vx_s')
+				_threadFrom(i + 1, stmts, ctx)
+			)
+		])
+	}
+}
+
+fn _lowerStatements(stmts, ctx) {
+	stmts := default(stmts, [])
+	_markStatements(stmts)
+	if len(stmts) {
+		0 -> _null()
+		_ -> if ctx.threaded? {
+			true -> _threadFrom(0, stmts, ctx)
+			_ -> _block(stmts |> map(fn(s) transpileToOak(s, ctx)))
+		}
+	}
+}
+
+// a function-like scope: hoist declarations, thread signals if needed and
+// make the body evaluate to the Voxel return value (null by default)
+fn _lowerScope(stmts, params, ctx, functionBody?) {
+	stmts := default(stmts, [])
+	_markStatements(stmts)
+	declared := []
+	_collectNames(stmts, declared)
+	hoisted := _unique(declared) |> filter(fn(n) !contains?(params, n))
+	signals? := _hasSignals?(stmts)
+	inner := ctx |> _extendCtx({ threaded?: signals? })
+	body := _lowerStatements(stmts, inner)
+	finished := if {
+		signals? & functionBody? -> [_define('__vx_r', body), _call('__vxFunctionReturn', [_ident('__vx_r')])]
+		signals? -> [_define('__vx_r', body), _call('__vxModuleResult', [_ident('__vx_r')])]
+		functionBody? -> _spliced(body) << _null()
+		_ -> _spliced(body)
+	}
+	_block((hoisted |> map(fn(n) _define(_vxIdentToOak(n), _null()))) |> append(finished))
+}
+
+// statements of an unthreaded body, inlined into the enclosing block
+fn _spliced(body) if body.type {
+	:block -> slice(body.exprs)
+	_ -> [body]
+}
+
+fn _extendCtx(ctx, fields) {
+	out := {}
+	keys(ctx) |> each(fn(k) out.(k) := ctx.(k))
+	keys(fields) |> each(fn(k) out.(k) := fields.(k))
+	out
+}
+
+// argument list: plain Oak args, or a single list expression when spreads
+// are present (calls then go through __vxApply)
+fn _spread?(args) default(args, []) |> reduce(false, fn(found, a) found | a.type = :voxelSpread)
+
+fn _argList(args, ctx) if _spread?(args) {
+	false -> _list(args |> map(fn(a) transpileToOak(a, ctx)))
+	_ -> {
+		segments := []
+		pending := []
+		args |> each(fn(a) if a.type {
+			:voxelSpread -> {
+				if len(pending) > 0 -> segments << _list(pending)
+				pending <- []
+				segments << transpileToOak(a.argument, ctx)
+			}
+			_ -> pending << transpileToOak(a, ctx)
+		})
+		if len(pending) > 0 -> segments << _list(pending)
+		_call('__vxConcat', segments)
+	}
+}
+
+fn _memberKey(node, ctx) if node.type {
+	:voxelProperty -> _str(node.name)
+	_ -> transpileToOak(node.index, ctx)
+}
+
+fn _simple?(node) node != ? & contains?([:voxelIdentifier, :voxelThis, :voxelNumber, :voxelString, :voxelBool, :voxelNull], node.type)
+
+// -- binary operators on already-lowered operands --
+fn _binaryOak(op, left, right, leftNode, rightNode) if op {
+	'+' -> if {
+		leftNode != ? & rightNode != ? & leftNode.type = :voxelNumber & rightNode.type = :voxelNumber -> _bin(:plus, left, right)
+		leftNode != ? & rightNode != ? & leftNode.type = :voxelString & rightNode.type = :voxelString -> _bin(:plus, left, right)
+		_ -> _call('__vxAdd', [left, right])
+	}
+	'-' -> _bin(:minus, left, right)
+	'*' -> _bin(:times, left, right)
+	'/' -> _bin(:divide, left, right)
+	'%' -> _bin(:modulus, left, right)
+	'==' -> _bin(:deepEq, left, right)
+	'!=' -> _bin(:neq, left, right)
+	'===' -> _bin(:eq, left, right)
+	'!==' -> _not(_bin(:eq, left, right))
+	'<' -> _bin(:less, left, right)
+	'>' -> _bin(:greater, left, right)
+	'<=' -> _bin(:leq, left, right)
+	'>=' -> _bin(:geq, left, right)
+	'&' -> _call('__vxBand', [left, right])
+	'|' -> _call('__vxBor', [left, right])
+	'^' -> _call('__vxBxor', [left, right])
+	'<<' -> _call('__vxShl', [left, right])
+	'>>' -> _call('__vxShr', [left, right])
+	'>>>' -> _call('__vxUshr', [left, right])
+	'&&' -> _bin(:and, _boolOak(left, leftNode), _boolOak(right, rightNode))
+	'||' -> _bin(:or, _boolOak(left, leftNode), _boolOak(right, rightNode))
+	'&&&' -> _call('__vxAnd', [left, right])
+	'|||' -> _call('__vxOr', [left, right])
+	'??' -> {
+		tmp := freshTemp()
+		_block([_define(tmp, left), _ifNull(_ident(tmp), right, _ident(tmp))])
+	}
+	'is' -> _call('__vxIs', [left, right, _bool(false)])
+	'inherits' -> _call('__vxIs', [left, right, _bool(true)])
+	_ -> {
+		_diagnose('unknown Voxel binary operator: ' + op)
+		_null()
+	}
+}
+
+fn _boolOak(oak, node) if _boolean?(node) {
+	true -> oak
+	_ -> _call('__vxTruthy', [oak])
+}
+
+// -- assignment and update on identifiers / members --
+fn _assignOak(node, ctx) {
+	target := node.target
+	op := node.op
+	base := slice(op, 0, len(op) - 1)
+	if target.type {
+		:voxelIdentifier -> {
+			name := _ident(_vxIdentToOak(target.val))
+			if {
+				node.val = ? -> _rebind(name, _null())
+				op = '=' -> _rebind(name, transpileToOak(node.val, ctx))
+				op = '??=' -> _ifNull(name, _rebind(name, transpileToOak(node.val, ctx)), name)
+				_ -> _rebind(name, _binaryOak(base, name, transpileToOak(node.val, ctx), target, node.val))
+			}
+		}
+		:voxelProperty, :voxelIndex -> if op {
+			'=' -> _call('__vxSet', [transpileToOak(target.object, ctx), _memberKey(target, ctx), transpileToOak(node.val, ctx)])
+			_ -> {
+				obj := freshTemp()
+				key := freshTemp()
+				current := _call('__vxGet', [_ident(obj), _ident(key)])
+				update := _call('__vxSet', [_ident(obj), _ident(key), _binaryOak(base, current, transpileToOak(node.val, ctx), ?, node.val)])
+				_block([
+					_define(obj, transpileToOak(target.object, ctx))
+					_define(key, _memberKey(target, ctx))
+					if op {
+						'??=' -> _ifNull(current, update, current)
+						_ -> update
+					}
+				])
+			}
+		}
+		_ -> _unsupported('assignment to ' + string(target.type))
+	}
+}
+
+fn _updateOak(node, ctx) {
+	target := node.target
+	delta := if node.op {
+		'++' -> :plus
+		_ -> :minus
+	}
+	if target.type {
+		:voxelIdentifier -> {
+			name := _ident(_vxIdentToOak(target.val))
+			if node.prefix? {
+				true -> _rebind(name, _bin(delta, name, _num(1)))
+				_ -> {
+					old := freshTemp()
+					_block([_define(old, name), _rebind(name, _bin(delta, _ident(old), _num(1))), _ident(old)])
+				}
+			}
+		}
+		:voxelProperty, :voxelIndex -> {
+			obj := freshTemp()
+			key := freshTemp()
+			old := freshTemp()
+			_block([
+				_define(obj, transpileToOak(target.object, ctx))
+				_define(key, _memberKey(target, ctx))
+				_define(old, _call('__vxGet', [_ident(obj), _ident(key)]))
+				if node.prefix? {
+					true -> _call('__vxSet', [_ident(obj), _ident(key), _bin(delta, _ident(old), _num(1))])
+					_ -> _block([_call('__vxSet', [_ident(obj), _ident(key), _bin(delta, _ident(old), _num(1))]), _ident(old)])
+				}
+			])
+		}
+		_ -> _unsupported('update of ' + string(target.type))
+	}
+}
+
+// -- calls --
+fn _callOak(node, ctx) {
+	callee := node.callee
+	if callee.type {
+		:voxelProperty, :voxelIndex -> {
+			key := _memberKey(callee, ctx)
+			args := _argList(node.args, ctx)
+			lvalue? := contains?([:voxelIdentifier, :voxelProperty, :voxelIndex], callee.object.type)
+			shrinking? := callee.type = :voxelProperty & contains?(VoxelShrinkingMethods, callee.name)
+			if shrinking? & lvalue? {
+				true -> {
+					_diagnose('list.' + callee.name + '() rebinds its receiver; other references to the list are not updated')
+					res := freshTemp()
+					writeBack := _assignOak(
+						withTok(voxelAssignment('=', callee.object, voxelNull(), false), callee.tok)
+						ctx
+					)
+					// replace the placeholder value with the new receiver
+					writeBack := if writeBack.type {
+						:assignment -> writeBack.right := _member(_ident(res), 'receiver')
+						_ -> {
+							writeBack.args.2 := _member(_ident(res), 'receiver')
+							writeBack
+						}
+					}
+					_block([
+						_define(res, _call('__vxInvokeMut', [transpileToOak(callee.object, ctx), key, args]))
+						writeBack
+						_member(_ident(res), 'result')
+					])
+				}
+				_ -> _call('__vxInvoke', [transpileToOak(callee.object, ctx), key, args])
+			}
+		}
+		_ -> if _spread?(node.args) {
+			true -> _call('__vxApply', [transpileToOak(callee, ctx), _argList(node.args, ctx)])
+			_ -> _call(transpileToOak(callee, ctx), node.args |> map(fn(a) transpileToOak(a, ctx)))
+		}
+	}
+}
+
+// -- functions and classes --
+fn _functionOak(node, ctx) {
+	params := node.params |> map(_vxIdentToOak)
+	restArg := ''
+	args := params
+	if node.restIndex != ? -> if node.restIndex = len(params) - 1 {
+		true -> {
+			restArg <- params.(node.restIndex)
+			args <- slice(params, 0, node.restIndex)
+		}
+		_ -> _diagnose('rest parameter that is not last is passed positionally')
+	}
+	body := _lowerScope(node.body, node.params, ctx |> _extendCtx({ threaded?: false }), true)
+	fnNode := _fn(if node.statement? = true {
+		true -> ''
+		_ -> _vxIdentToOak(default(node.name, ''))
+	}, args, restArg, body)
+	if node.statement? = true & node.name != ? {
+		true -> _rebind(_ident(_vxIdentToOak(node.name)), fnNode)
+		_ -> fnNode
+	}
+}
+
+fn _classOak(node, ctx) {
+	self := freshTemp()
+	inner := ctx |> _extendCtx({ classRef: self })
+	members := node.members |> map(fn(m) {
+		kind := if {
+			m.kind = 'get' -> :get
+			m.kind = 'set' -> :set
+			m.val != ? & m.val.type = :voxelFunction & m.val.method? = true -> :method
+			_ -> :value
+		}
+		_object([['key', _str(m.key)], ['kind', _atom(string(kind))], ['val', transpileToOak(m.val, inner)]])
+	})
+	cls := _call('__vxClass', [
+		if node.name {
+			? -> _null()
+			_ -> _str(node.name)
+		}
+		_list(default(node.extends, []) |> map(fn(e) transpileToOak(e, ctx)))
+		_list(members)
+	])
+	value := _block([_define(self, _null()), _rebind(_ident(self), cls), _ident(self)])
+	if node.statement? = true & node.name != ? {
+		true -> _rebind(_ident(_vxIdentToOak(node.name)), value)
+		_ -> value
+	}
+}
+
+fn _unsupported(msg) {
+	_diagnose('unsupported: ' + msg)
+	if VoxelStrictTranspile {
+		true -> { type: :error, tok: _tok(), val: ?, msg: msg }
+		_ -> _null()
+	}
+}
+
+SupportedSyscalls := ['io_out', 'process_args', 'T', 'Ll']
+
+// transpileToOak(node, ctx?) converts a Voxel AST node into an Oak AST
+// node. A voxelModule becomes a block whose expressions are the module's
+// top-level Oak expressions (see voxelToOak for rendering).
+fn transpileToOak(node, ctx) if node {
+	? -> _null()
+	_ -> {
+		ctx := default(ctx, {})
+		if node.type {
+			:voxelNull -> _null()
+			:voxelBool -> _bool(node.val)
+			:voxelNumber -> _num(node.val)
+			:voxelString -> _str(node.val)
+			:voxelIdentifier -> _ident(_vxIdentToOak(node.val))
+			:voxelThis -> _call('__vxThis', [])
+			:voxelList -> _list(node.elems |> map(fn(e) transpileToOak(e, ctx)))
+			:voxelObject -> _call('__vxObject', [_list(node.entries |> map(fn(e) _list([_str(e.key), transpileToOak(e.val, ctx)])))])
+			:voxelByte -> {
+				_diagnose('Byte values are lowered to ints in 0..255')
+				_call('__vxByte', [transpileToOak(node.val, ctx)])
+			}
+			:voxelBuffer -> {
+				_diagnose('Buffer values are lowered to lists of ints')
+				_list(node.elems |> map(fn(e) _call('__vxByte', [transpileToOak(e, ctx)])))
+			}
+			:voxelFunction -> _functionOak(node, ctx)
+			:voxelClass -> _classOak(node, ctx)
+			:voxelNew -> _call('__vxNew', [transpileToOak(node.target, ctx), _argList(node.args, ctx)])
+			:voxelCall -> _callOak(node, ctx)
+			:voxelSpread -> transpileToOak(node.argument, ctx)
+			:voxelIndex, :voxelProperty -> _call('__vxGet', [transpileToOak(node.object, ctx), _memberKey(node, ctx)])
+			:voxelSuperCall -> if ctx.classRef {
+				? -> _unsupported('super() outside a class')
+				_ -> _call('__vxSuperCall', [_ident(ctx.classRef), _argList(node.args, ctx)])
+			}
+			:voxelSuperMethod -> if ctx.classRef {
+				? -> _unsupported('super.' + node.name + '() outside a class')
+				_ -> _call('__vxSuperInvoke', [_ident(ctx.classRef), _str(node.name), _argList(node.args, ctx)])
+			}
+			:voxelAssignment -> _assignOak(node, ctx)
+			:voxelUnary -> if node.op {
+				'-' -> { type: :unary, tok: _tok(), op: :minus, right: transpileToOak(node.right, ctx) }
+				'!' -> _not(_truthy(node.right, ctx))
+				'~' -> _call('__vxBnot', [transpileToOak(node.right, ctx)])
+				'&' -> _call('__vxCopy', [transpileToOak(node.right, ctx)])
+				_ -> _unsupported('unary operator ' + node.op)
+			}
+			:voxelUpdate -> _updateOak(node, ctx)
+			:voxelBinary -> _binaryOak(node.op, transpileToOak(node.left, ctx), transpileToOak(node.right, ctx), node.left, node.right)
+			:voxelIs -> _call('__vxIsType', [transpileToOak(node.left, ctx), _str(node.typeName)])
+			:voxelTernary -> _ifBool(_truthy(node.cond, ctx), transpileToOak(node.consequent, ctx), transpileToOak(node.alternate, ctx))
+			:voxelSyscall -> {
+				if !contains?(SupportedSyscalls, node.name) -> _diagnose('syscall ' + node.name + ' is not provided by voxel-runtime')
+				_call('__vxSyscall', [_str(node.name), _argList(node.args, ctx)])
+			}
+			:voxelMacro -> {
+				_diagnose(node.name + '() is evaluated at transpile time')
+				if node.name {
+					'#symbol', '#prop' -> _str(node.arg)
+					_ -> _bool(true)
+				}
+			}
+			:voxelEnumRef -> _num(node.val)
+
+			:voxelImport -> _rebind(_ident(_vxIdentToOak(node.alias)), if node.stdlib? {
+				true -> {
+					_diagnose('Voxel stdlib import `' + node.location + '` resolves through __vxStdlib')
+					_call('__vxStdlib', [_str(node.location)])
+				}
+				_ -> _call('import', [_str(if endsWith?(node.location, '.vxl') {
+					true -> slice(node.location, 0, len(node.location) - 4)
+					_ -> node.location
+				})])
+			})
+			:voxelReturn -> _signal('vxReturn', transpileToOak(node.val, ctx))
+			:voxelBreak -> _signal('vxBreak', _null())
+			:voxelContinue -> _signal('vxContinue', _null())
+			:voxelThrow -> _signal('vxThrow', transpileToOak(node.val, ctx))
+			:voxelIf -> _ifBool(
+				_truthy(node.cond, ctx)
+				_lowerStatements(node.consequent, ctx)
+				_lowerStatements(node.alternate, ctx)
+			)
+			:voxelWhile -> _call('__vxWhile', [
+				_thunk(_truthy(node.cond, ctx))
+				_thunk(_lowerStatements(node.body, ctx |> _extendCtx({ threaded?: true })))
+			])
+			:voxelFor -> {
+				loop := _call('__vxFor', [
+					_thunk(_truthy(node.cond, ctx))
+					_thunk(transpileToOak(node.step, ctx))
+					_thunk(_lowerStatements(node.body, ctx |> _extendCtx({ threaded?: true })))
+				])
+				if node.init {
+					? -> loop
+					_ -> _block([transpileToOak(node.init, ctx), loop])
+				}
+			}
+			:voxelTry -> _call('__vxTry', [
+				_thunk(_lowerStatements(node.body, ctx |> _extendCtx({ threaded?: true })))
+				if node.catchName {
+					? -> _null()
+					_ -> _fn('', [_vxIdentToOak(node.catchName)], '', _lowerStatements(node.catchBody, ctx))
+				}
+			])
+			:voxelEnum -> _rebind(_ident(_vxIdentToOak(node.name)), _object(node.entries |> map(fn(e) [e.name, _num(e.val)])))
+			:voxelDelete -> if node.target.type {
+				:voxelIdentifier -> _rebind(_ident(_vxIdentToOak(node.target.val)), _null())
+				_ -> _call('__vxDelete', [transpileToOak(node.target.object, ctx), _memberKey(node.target, ctx)])
+			}
+			:voxelModule -> _lowerScope(node.body, [], ctx, false)
+			_ -> _unsupported('Voxel node type ' + string(node.type))
+		}
+	}
+}
+
+// runtime helper names (__vxFoo, not __vx_ temps) referenced by an Oak AST
+fn _runtimeNames(node, acc) if type(node) {
+	:list -> node |> each(fn(n) _runtimeNames(n, acc))
+	:object -> {
+		if node.type = :identifier & type(node.val) = :string & startsWith?(node.val, '__vx') & !startsWith?(node.val, '__vx_') & !contains?(acc, node.val) -> acc << node.val
+		keys(node) |> each(fn(k) if k != 'tok' -> _runtimeNames(node.(k), acc))
+	}
+}
+
+// runtimeImport renders the destructuring import that links transpiled
+// code against lib/voxel-runtime
+fn runtimeImport(names) if len(names) {
+	0 -> ''
+	_ -> '{ ' + (names |> map(fn(n) n + ': ' + n) |> join(', ')) + ' } := import(\'voxel-runtime\')'
+}
+
+// voxelToOak(text, opts?) runs the whole Voxel -> Oak pipeline:
+// voxel-parse -> transpileToOak -> build-render-node.renderOakNode.
+// Returns { oak, diagnostics, errors, ok }; oak is the Oak source (with the
+// voxel-runtime import) or ? when parsing failed. opts are passed to
+// voxel-parse ({ moduleName, enumState }).
+fn voxelToOak(text, opts) {
+	// imported lazily: voxel-parse depends on this module
+	parsed := import('voxel-parse').parse(text, opts)
+	if parsed.ok {
+		false -> { oak: ?, diagnostics: [], errors: parsed.errors, ok: false }
+		_ -> {
+			clearDiagnostics()
+			moduleBlock := transpileToOak(parsed.ast)
+			exprs := if moduleBlock.type {
+				:block -> moduleBlock.exprs
+				_ -> [moduleBlock]
+			}
+			render := import('build-render-node').renderOakNode
+			names := []
+			_runtimeNames(exprs, names)
+			header := runtimeImport(names)
+			lines := exprs |> map(render)
+			source := (if header {
+				'' -> lines
+				_ -> [header] |> append(lines)
+			}) |> join('\n')
+			// pretty-print through the Oak printer when it accepts the text
+			pretty := import('syntax').print(source)
+			{
+				oak: if type(pretty) {
+					:string -> pretty
+					_ -> source
+				}
+				diagnostics: takeDiagnostics()
+				errors: []
+				ok: true
+			}
+		}
+	}
+}
