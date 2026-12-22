@@ -1,0 +1,507 @@
+// ast-voxel -- Voxel AST node constructors, Voxel-to-Oak transpilation and
+// Oak-to-Voxel emission
+//
+// Voxel (github.com/Voxellius/Voxel) is a small dynamically typed language
+// with C-like syntax, classes, enums and exceptions. This module follows the
+// ast-js / ast-lua layout:
+//
+//   voxel*(...)            node constructors ({type: :voxelX, tok, ...})
+//   transpileToOak(node)   Voxel AST -> Oak AST (render with
+//                          build-render-node.renderOakNode); transpiled code
+//                          calls the __vx* helpers from lib/voxel-runtime
+//   fromOak(node)          Oak AST (syntax-parse) -> Voxel AST
+//   walkVoxel(node, fn)    pre-order visit of every Voxel node
+//   renderVoxel(node)      Voxel AST -> Voxel source
+//
+// Source text enters through lib/voxel-parse (Voxel) or lib/syntax (Oak);
+// the convenience wrappers voxelToOak(text) and oakToVoxel(text) run the
+// whole pipeline. Constructs that cannot be modelled exactly are lowered to
+// the closest equivalent and recorded as diagnostics (takeDiagnostics);
+// setStrictTranspile(true) turns unsupported nodes into :error nodes.
+
+{
+	default: default
+	map: map
+	each: each
+	filter: filter
+	reduce: reduce
+	slice: slice
+	append: append
+	contains?: contains?
+	entries: entries
+} := import('std')
+{
+	join: join
+	replace: replace
+	startsWith?: startsWith?
+	endsWith?: endsWith?
+	digit?: digit?
+	letter?: letter?
+} := import('str')
+{
+	format: format
+} := import('fmt')
+
+// Voxel keywords plus the literal atoms and word operators; identifiers
+// coming from Oak that collide with these are renamed on emission
+VoxelReserved := [
+	'syscall', 'import', 'as', 'return', 'function', 'class', 'extends', 'get'
+	'set', 'this', 'super', 'new', 'var', 'if', 'else', 'while', 'for', 'retain'
+	'throw', 'try', 'catch', 'enum', 'break', 'continue', 'delete', 'null'
+	'true', 'false', 'infinity', 'nan', 'is', 'inherits', 'Boolean', 'Byte'
+	'Function', 'ClosureFunction', 'Number', 'Buffer', 'String', 'Object'
+	'List', 'WeakReference'
+]
+
+// Oak keywords that Voxel programs may use as plain identifiers
+OakReserved := ['if', 'fn', 'with', 'cs', '_', 'true', 'false']
+
+// Voxel builtin members that shrink a list; Oak lists cannot shrink in
+// place, so calls through an assignable receiver write the new list back
+VoxelShrinkingMethods := ['pop', 'shift', 'removeAt', 'remove', 'clear']
+
+fn _tok() { pos: [0, 1, 1], type: :identifier, val: ? }
+
+// -- diagnostics (same protocol as ast-js) --
+VoxelStrictTranspile := false
+VoxelDiagnostics := []
+VoxelTempCounter := 0
+
+// takeDiagnostics drains and returns the transpile diagnostics accumulated
+// so far. Each entry is an object with a `msg` field.
+fn takeDiagnostics() {
+	diags := VoxelDiagnostics
+	VoxelDiagnostics <- []
+	diags
+}
+
+fn clearDiagnostics() VoxelDiagnostics <- []
+
+fn setStrictTranspile(value) VoxelStrictTranspile <- value
+
+fn strictTranspile?() VoxelStrictTranspile
+
+fn _diagnose(msg) VoxelDiagnostics <- VoxelDiagnostics << { msg: msg }
+
+fn freshTemp() {
+	VoxelTempCounter <- VoxelTempCounter + 1
+	'__vx_t' + string(VoxelTempCounter)
+}
+
+// withTok attaches a source token (position) to a node; the parser uses it
+// so diagnostics and errors can point back into the Voxel source
+fn withTok(node, tok) if tok {
+	? -> node
+	_ -> node.tok := tok
+}
+
+// -- Voxel node constructors: literals and names --
+fn voxelNull() { type: :voxelNull, tok: _tok(), val: ? }
+fn voxelBool(val) { type: :voxelBool, tok: _tok(), val: val }
+// val is an int or float; float('inf') / float('nan') render as
+// infinity / nan
+fn voxelNumber(val) { type: :voxelNumber, tok: _tok(), val: val }
+fn voxelString(val) { type: :voxelString, tok: _tok(), val: val }
+fn voxelIdentifier(name) { type: :voxelIdentifier, tok: _tok(), val: name }
+fn voxelThis() { type: :voxelThis, tok: _tok() }
+fn voxelList(elems) { type: :voxelList, tok: _tok(), elems: elems }
+fn voxelObject(entries) { type: :voxelObject, tok: _tok(), entries: entries }
+fn voxelObjectEntry(key, val, retain?) {
+	type: :voxelObjectEntry
+	tok: _tok()
+	key: key
+	val: val
+	retain?: retain? = true
+}
+fn voxelByte(val) { type: :voxelByte, tok: _tok(), val: val }
+fn voxelBuffer(elems) { type: :voxelBuffer, tok: _tok(), elems: elems }
+
+// -- functions and classes --
+// params is a list of names; restIndex is the index of the `...rest`
+// parameter or ?; body is a statement list
+fn voxelFunction(name, params, restIndex, body) {
+	type: :voxelFunction
+	tok: _tok()
+	name: name
+	params: params
+	restIndex: restIndex
+	body: body
+}
+// members are voxelClassMember nodes; extends is a list of expressions
+fn voxelClass(name, extends, members) {
+	type: :voxelClass
+	tok: _tok()
+	name: name
+	extends: extends
+	members: members
+}
+// kind is ? (method or value), 'get' or 'set'
+fn voxelClassMember(key, kind, val, retain?) {
+	type: :voxelClassMember
+	tok: _tok()
+	key: key
+	kind: kind
+	val: val
+	retain?: retain? = true
+}
+
+// -- operators and access --
+fn voxelNew(target, args) { type: :voxelNew, tok: _tok(), target: target, args: args }
+fn voxelCall(callee, args) { type: :voxelCall, tok: _tok(), callee: callee, args: args }
+fn voxelSpread(argument) { type: :voxelSpread, tok: _tok(), argument: argument }
+fn voxelIndex(object, index) { type: :voxelIndex, tok: _tok(), object: object, index: index }
+fn voxelProperty(object, name) { type: :voxelProperty, tok: _tok(), object: object, name: name }
+fn voxelSuperCall(args) { type: :voxelSuperCall, tok: _tok(), args: args }
+fn voxelSuperMethod(name, args) { type: :voxelSuperMethod, tok: _tok(), name: name, args: args }
+// op is '=' or a compound operator ('+=', '??=', ...); local? marks `var`
+fn voxelAssignment(op, target, val, local?) {
+	type: :voxelAssignment
+	tok: _tok()
+	op: op
+	target: target
+	val: val
+	local?: local? = true
+}
+fn voxelUnary(op, right) { type: :voxelUnary, tok: _tok(), op: op, right: right }
+fn voxelUpdate(op, prefix?, target) {
+	type: :voxelUpdate
+	tok: _tok()
+	op: op
+	prefix?: prefix? = true
+	target: target
+}
+fn voxelBinary(op, left, right) { type: :voxelBinary, tok: _tok(), op: op, left: left, right: right }
+fn voxelIs(left, typeName) { type: :voxelIs, tok: _tok(), left: left, typeName: typeName }
+fn voxelTernary(cond, consequent, alternate) {
+	type: :voxelTernary
+	tok: _tok()
+	cond: cond
+	consequent: consequent
+	alternate: alternate
+}
+fn voxelSyscall(name, args) { type: :voxelSyscall, tok: _tok(), name: name, args: args }
+fn voxelMacro(name, arg) { type: :voxelMacro, tok: _tok(), name: name, arg: arg }
+// enum references are resolved at parse time (val), like VxBuild
+fn voxelEnumRef(enumName, entry, module, val) {
+	type: :voxelEnumRef
+	tok: _tok()
+	enumName: enumName
+	entry: entry
+	module: module
+	val: val
+}
+
+// -- statements (bodies are statement lists; expressions are statements) --
+fn voxelImport(location, alias, stdlib?) {
+	type: :voxelImport
+	tok: _tok()
+	location: location
+	alias: alias
+	stdlib?: stdlib? = true
+}
+fn voxelReturn(val) { type: :voxelReturn, tok: _tok(), val: val }
+fn voxelIf(cond, consequent, alternate) {
+	type: :voxelIf
+	tok: _tok()
+	cond: cond
+	consequent: consequent
+	alternate: alternate
+}
+fn voxelWhile(cond, body) { type: :voxelWhile, tok: _tok(), cond: cond, body: body }
+fn voxelFor(init, cond, step, body) {
+	type: :voxelFor
+	tok: _tok()
+	init: init
+	cond: cond
+	step: step
+	body: body
+}
+fn voxelThrow(val) { type: :voxelThrow, tok: _tok(), val: val }
+fn voxelTry(body, catchName, catchBody) {
+	type: :voxelTry
+	tok: _tok()
+	body: body
+	catchName: catchName
+	catchBody: catchBody
+}
+// entries are [{name, val}] with values already resolved
+fn voxelEnum(name, entries) { type: :voxelEnum, tok: _tok(), name: name, entries: entries }
+fn voxelBreak() { type: :voxelBreak, tok: _tok() }
+fn voxelContinue() { type: :voxelContinue, tok: _tok() }
+fn voxelDelete(target) { type: :voxelDelete, tok: _tok(), target: target }
+fn voxelModule(name, body, imports, enums) {
+	type: :voxelModule
+	tok: _tok()
+	name: name
+	body: body
+	imports: imports
+	enums: enums
+}
+
+// ===========================================================================
+// walkVoxel -- pre-order traversal
+// ===========================================================================
+
+fn _walkList(nodes, visitor) default(nodes, []) |> each(fn(n) walkVoxel(n, visitor))
+
+fn walkVoxel(node, visitor) if node {
+	? -> ?
+	_ -> {
+		visitor(node)
+		if node.type {
+			:voxelList, :voxelBuffer -> _walkList(node.elems, visitor)
+			:voxelObject -> _walkList(node.entries, visitor)
+			:voxelObjectEntry, :voxelClassMember -> walkVoxel(node.val, visitor)
+			:voxelFunction, :voxelWhile -> {
+				walkVoxel(node.cond, visitor)
+				_walkList(node.body, visitor)
+			}
+			:voxelClass -> {
+				_walkList(node.extends, visitor)
+				_walkList(node.members, visitor)
+			}
+			:voxelNew -> {
+				walkVoxel(node.target, visitor)
+				_walkList(node.args, visitor)
+			}
+			:voxelCall -> {
+				walkVoxel(node.callee, visitor)
+				_walkList(node.args, visitor)
+			}
+			:voxelSpread -> walkVoxel(node.argument, visitor)
+			:voxelIndex -> {
+				walkVoxel(node.object, visitor)
+				walkVoxel(node.index, visitor)
+			}
+			:voxelProperty -> walkVoxel(node.object, visitor)
+			:voxelSuperCall, :voxelSuperMethod, :voxelSyscall -> _walkList(node.args, visitor)
+			:voxelAssignment -> {
+				walkVoxel(node.target, visitor)
+				walkVoxel(node.val, visitor)
+			}
+			:voxelUnary -> walkVoxel(node.right, visitor)
+			:voxelUpdate -> walkVoxel(node.target, visitor)
+			:voxelBinary -> {
+				walkVoxel(node.left, visitor)
+				walkVoxel(node.right, visitor)
+			}
+			:voxelIs -> walkVoxel(node.left, visitor)
+			:voxelTernary -> {
+				walkVoxel(node.cond, visitor)
+				walkVoxel(node.consequent, visitor)
+				walkVoxel(node.alternate, visitor)
+			}
+			:voxelReturn, :voxelThrow -> walkVoxel(node.val, visitor)
+			:voxelIf -> {
+				walkVoxel(node.cond, visitor)
+				_walkList(node.consequent, visitor)
+				_walkList(node.alternate, visitor)
+			}
+			:voxelFor -> {
+				walkVoxel(node.init, visitor)
+				walkVoxel(node.cond, visitor)
+				walkVoxel(node.step, visitor)
+				_walkList(node.body, visitor)
+			}
+			:voxelTry -> {
+				_walkList(node.body, visitor)
+				_walkList(node.catchBody, visitor)
+			}
+			:voxelDelete -> walkVoxel(node.target, visitor)
+			:voxelModule -> _walkList(node.body, visitor)
+		}
+	}
+}
+
+// ===========================================================================
+// renderVoxel -- Voxel AST -> Voxel source
+// ===========================================================================
+
+fn _quoteVoxel(s) '"' + (s |>
+	replace('\\', '\\\\') |>
+	replace('"', '\\"') |>
+	replace('\n', '\\n') |>
+	replace('\r', '\\r')) + '"'
+
+fn _renderNumber(v) if {
+	v != v -> 'nan'
+	v = float('inf') -> 'infinity'
+	v = -float('inf') -> '-infinity'
+	_ -> string(v)
+}
+
+// identifiers that can be object keys / property names without quoting
+fn _plainKey?(s) len(s) > 0 & {
+	first := s.0
+	(letter?(first) | first = '_' | first = '$') & s |> reduce(true, fn(ok, c) ok & (letter?(c) | digit?(c) | c = '_' | c = '$'))
+}
+
+// operands that need parentheses when nested inside an operator expression
+fn _compound?(node) node != ? & contains?([:voxelBinary, :voxelTernary, :voxelAssignment, :voxelIs, :voxelUnary, :voxelUpdate, :voxelFunction, :voxelClass], node.type)
+
+fn _renderOperand(node, indent) if _compound?(node) {
+	true -> '(' + renderVoxel(node, indent) + ')'
+	_ -> renderVoxel(node, indent)
+}
+
+// callee/object positions bind tighter than every operator
+fn _renderTarget(node, indent) if node != ? & contains?([:voxelIdentifier, :voxelThis, :voxelCall, :voxelIndex, :voxelProperty, :voxelList, :voxelString, :voxelSuperCall, :voxelSuperMethod, :voxelSyscall], node.type) {
+	true -> renderVoxel(node, indent)
+	_ -> '(' + renderVoxel(node, indent) + ')'
+}
+
+fn _renderArgs(args, indent) '(' + (default(args, []) |> map(fn(a) renderVoxel(a, indent)) |> join(', ')) + ')'
+
+fn _renderParams(node) '(' + (node.params |> map(fn(p, i) if i = node.restIndex {
+	true -> '...' + p
+	_ -> p
+}) |> join(', ')) + ')'
+
+// statements that end in a block do not take a trailing semicolon
+fn _blockStatement?(node) node != ? & contains?([:voxelIf, :voxelWhile, :voxelFor, :voxelTry, :voxelEnum], node.type) | (node != ? & node.type = :voxelFunction & node.name != ?) | (node != ? & node.type = :voxelClass & node.name != ?)
+
+fn _renderBody(stmts, indent) {
+	inner := indent + '    '
+	if len(default(stmts, [])) {
+		0 -> '{}'
+		_ -> '{\n' + (stmts |> map(fn(s) inner + _renderStatement(s, inner)) |> join('\n')) + '\n' + indent + '}'
+	}
+}
+
+fn _renderStatement(node, indent) if _blockStatement?(node) {
+	true -> renderVoxel(node, indent)
+	_ -> renderVoxel(node, indent) + ';'
+}
+
+fn _renderEntryKey(key) if _plainKey?(key) & !contains?(VoxelReserved, key) {
+	true -> key
+	_ -> _quoteVoxel(key)
+}
+
+fn renderVoxel(node, indent) {
+	indent := default(indent, '')
+	if node {
+		? -> 'null'
+		_ -> if node.type {
+			:voxelNull -> 'null'
+			:voxelBool -> string(node.val)
+			:voxelNumber -> _renderNumber(node.val)
+			:voxelString -> _quoteVoxel(node.val)
+			:voxelIdentifier -> node.val
+			:voxelThis -> 'this'
+			:voxelList -> '[' + (node.elems |> map(fn(e) renderVoxel(e, indent)) |> join(', ')) + ']'
+			:voxelObject -> if len(node.entries) {
+				0 -> '{}'
+				_ -> '{' + (node.entries |> map(fn(e) renderVoxel(e, indent)) |> join(', ')) + '}'
+			}
+			:voxelObjectEntry -> if node.retain? {
+				true -> 'retain '
+				_ -> ''
+			} + _renderEntryKey(node.key) + ': ' + renderVoxel(node.val, indent)
+			:voxelByte -> 'Byte(' + renderVoxel(node.val, indent) + ')'
+			:voxelBuffer -> 'Buffer(' + (node.elems |> map(fn(e) renderVoxel(e, indent)) |> join(', ')) + ')'
+			:voxelFunction -> 'function ' + if node.name {
+				? -> ''
+				_ -> node.name + ' '
+			} + _renderParams(node) + ' ' + _renderBody(node.body, indent)
+			:voxelClass -> {
+				inner := indent + '    '
+				head := 'class' + if node.name {
+					? -> ''
+					_ -> ' ' + node.name
+				} + if len(default(node.extends, [])) {
+					0 -> ''
+					_ -> ' extends ' + (node.extends |> map(fn(e) renderVoxel(e, indent)) |> join(', '))
+				}
+				if len(node.members) {
+					0 -> head + ' {}'
+					_ -> head + ' {\n' + (node.members |> map(fn(m) inner + renderVoxel(m, inner)) |> join('\n')) + '\n' + indent + '}'
+				}
+			}
+			:voxelClassMember -> {
+				prefix := if node.retain? {
+					true -> 'retain '
+					_ -> ''
+				} + if node.kind {
+					? -> ''
+					_ -> node.kind + ' '
+				}
+				if node.val != ? & node.val.type = :voxelFunction & node.val.method? = true {
+					true -> prefix + node.key + _renderParams(node.val) + ' ' + _renderBody(node.val.body, indent)
+					_ -> prefix + node.key + ' = ' + renderVoxel(node.val, indent) + ';'
+				}
+			}
+			:voxelNew -> 'new ' + _renderTarget(node.target, indent) + _renderArgs(node.args, indent)
+			:voxelCall -> _renderTarget(node.callee, indent) + _renderArgs(node.args, indent)
+			:voxelSpread -> '...' + _renderOperand(node.argument, indent)
+			:voxelIndex -> _renderTarget(node.object, indent) + '[' + renderVoxel(node.index, indent) + ']'
+			:voxelProperty -> _renderTarget(node.object, indent) + '.' + node.name
+			:voxelSuperCall -> 'super' + _renderArgs(node.args, indent)
+			:voxelSuperMethod -> 'super.' + node.name + _renderArgs(node.args, indent)
+			:voxelAssignment -> if node.local? {
+				true -> 'var '
+				_ -> ''
+			} + renderVoxel(node.target, indent) + if node.val {
+				? -> ''
+				_ -> ' ' + node.op + ' ' + renderVoxel(node.val, indent)
+			}
+			:voxelUnary -> node.op + _renderOperand(node.right, indent)
+			:voxelUpdate -> if node.prefix? {
+				true -> node.op + _renderTarget(node.target, indent)
+				_ -> _renderTarget(node.target, indent) + node.op
+			}
+			:voxelBinary -> _renderOperand(node.left, indent) + ' ' + node.op + ' ' + _renderOperand(node.right, indent)
+			:voxelIs -> _renderOperand(node.left, indent) + ' is ' + node.typeName
+			:voxelTernary -> _renderOperand(node.cond, indent) + ' ? ' + _renderOperand(node.consequent, indent) + ' : ' + _renderOperand(node.alternate, indent)
+			:voxelSyscall -> 'syscall ' + node.name + _renderArgs(node.args, indent)
+			:voxelMacro -> node.name + '(' + node.arg + ')'
+			:voxelEnumRef -> node.enumName + '.' + node.entry
+			:voxelImport -> if node.stdlib? {
+				true -> 'import ' + node.location + if node.alias = node.location {
+					true -> ''
+					_ -> ' as ' + node.alias
+				}
+				_ -> 'import ' + _quoteVoxel(node.location) + ' as ' + node.alias
+			}
+			:voxelReturn -> if node.val {
+				? -> 'return'
+				_ -> 'return ' + renderVoxel(node.val, indent)
+			}
+			:voxelIf -> 'if (' + renderVoxel(node.cond, indent) + ') ' + _renderBody(node.consequent, indent) + if node.alternate {
+				? -> ''
+				_ -> if len(node.alternate) = 1 & node.alternate.0.type = :voxelIf {
+					true -> ' else ' + renderVoxel(node.alternate.0, indent)
+					_ -> ' else ' + _renderBody(node.alternate, indent)
+				}
+			}
+			:voxelWhile -> 'while (' + renderVoxel(node.cond, indent) + ') ' + _renderBody(node.body, indent)
+			:voxelFor -> 'for (' + if node.init {
+				? -> ''
+				_ -> renderVoxel(node.init, indent)
+			} + '; ' + if node.cond {
+				? -> ''
+				_ -> renderVoxel(node.cond, indent)
+			} + '; ' + if node.step {
+				? -> ''
+				_ -> renderVoxel(node.step, indent)
+			} + ') ' + _renderBody(node.body, indent)
+			:voxelThrow -> 'throw ' + renderVoxel(node.val, indent)
+			:voxelTry -> 'try ' + _renderBody(node.body, indent) + if node.catchName {
+				? -> ''
+				_ -> ' catch (' + node.catchName + ') ' + _renderBody(node.catchBody, indent)
+			}
+			:voxelEnum -> 'enum ' + node.name + ' {' + (node.entries |> map(fn(e) e.name + ' = ' + if type(e.val) {
+				:string -> _quoteVoxel(e.val)
+				_ -> _renderNumber(e.val)
+			}) |> join(', ')) + '}'
+			:voxelBreak -> 'break'
+			:voxelContinue -> 'continue'
+			:voxelDelete -> 'delete ' + renderVoxel(node.target, indent)
+			:voxelModule -> node.body |> map(fn(s) _renderStatement(s, indent)) |> join('\n')
+			_ -> {
+				_diagnose('renderVoxel: unknown node type ' + string(node.type))
+				'null'
+			}
+		}
+	}
+}
