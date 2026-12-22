@@ -134,7 +134,7 @@ fn scanPatterns(toks, n, minLen, maxLen) {
 	// build-lib style single-pass precompute: D.(m) = nesting depth BEFORE
 	// token m; sepAt.(m) = first interior-forbidden separator at/after m
 	// (newline or depth-0 comma; sentinel n). Windows never cross sepAt,
-	// so widths is bounded per start instead of scanning 21 lengths.
+	// so each start has at most one candidate window (scanUnit).
 	depths := []
 	d := 0
 	range(n) |> with each() fn(m) {
@@ -164,7 +164,7 @@ fn scanPatterns(toks, n, minLen, maxLen) {
 	fn inner(k) if k + minLen > n {
 		true -> ?
 		_ -> {
-			widths(k, minLen, sepAt.(k))
+			scanUnit(k, sepAt.(k))
 			inner(k + 1)
 		}
 	}
@@ -182,97 +182,44 @@ fn scanPatterns(toks, n, minLen, maxLen) {
 			startOk & prevOk
 		}
 	}
-	// widths — extends the kind sequence one token at a time
-	// (kindSeq-per-length was O(n*w^2) and crawled on huge files;
-	// incremental extension keeps it O(n*w)). hasColon rides along so the
-	// object-pair guard stays O(1).
-	fn widths(k, w, S) if w > maxLen | k + w > S {
-		true -> ?
-		_ -> {
-			// widthsExt only accumulates from the window's LAST token; an
-			// empty starting seq made the first minLen window skip its
-			// prefix in the guards. Precompute the first window's prefix
-			// state (tokens k..k+w-2; widthsExt appends the last one):
-			// colon presence, depth dip, import use.
-			pre := ''
-			pc := false
-			pd := false
-			pi := false
-			// pm: a comma at the window's START depth inside the window —
-			// the window spans several sibling units (list elements, args,
-			// statements). `'a', 'b', 'c'` on one list line abstracted
-			// into `fn p(v0, v2, v4) v0, v2, v4` and a 1-element call —
-			// silently changing the list. Only the trailing (synthetic
-			// statement-separator) comma may sit at the start depth.
-			pm := false
-			range(w - 1) |> with each() fn(j) {
-				tt := toks.(k + j)
-				if tt.type = :comma & depths.(k + j) = depths.(k) {
-					true -> pm <- true
-				}
-				ex := shapeTok(toks, k + j, n)
-				pre <- pre + ex
-				if tt.type = :colon -> pc <- true
-				if tt.val = 'import' {
-					// imports bind module identities; abstracting them
-					// rewrote `} := import('std')` into `} := rootPieceN()`
-					// (parse-legal, semantically fatal) — never piece an
-					// import-bearing window
-					true -> pi <- true
-				}
-				if depths.(k + j + 1) < depths.(k) {
-					// depth dip: the window left its enclosing context —
-					// never a repeatable unit
-					true -> pd <- true
-				}
-			}
-			widthsExt(k, w, S, pre, pc, pd, pi, pm)
-		}
-	}
-	fn widthsExt(k, w, S, seq, hasColon, dipped, hasImp, midComma) if w > maxLen | k + w > S {
-		true -> ?
-		_ -> {
-			t := toks.(k + w - 1)
-			ext := shapeTok(toks, k + w - 1, n)
-			seq2 := seq + ext
-			hc := hasColon | t.type = :colon
-			hi := hasImp | t.val = 'import'
-			e := k + w
-			// dipped: depth fell below the window's start depth at any
-			// interior point — the window left its enclosing call
-			// (balance alone misses `';') | f(` which ends at start depth)
-			d2 := dipped | depths.(e) < depths.(k)
-			// window must be bracket-balanced (depth at end = depth at
-			// start) and end at a unit boundary: the statement separator
-			// itself, or an argument-boundary comma at the start depth
+	// scanUnit — a window is only ever recorded when it ends exactly at the
+	// next statement separator S (endsUnit) and starts at a unit start
+	// (atStmt depends on k alone), so each k has at most ONE candidate
+	// width, W = S - k. Checking just that window (with the guards the old
+	// per-width widths/widthsExt walk applied) replaces growing every width
+	// minLen..maxLen from every token: identical sites, ~O(n * unit) instead of
+	// O(n * maxLen) string building (gui-3dmath: 4s -> well under 1s; this
+	// runs on every module at build time via transpile.hintFix).
+	fn scanUnit(k, S) {
+		W := S - k
+		if W >= minLen & W <= maxLen & atStmt(k, S) -> {
+			e := k + W
 			balanced := e < n & depths.(e) = depths.(k)
-			// statement separators only: argument-boundary commas are not
-			// unit ends — they let mid-call fragments like `line, '#'`
-			// abstract into pieces whose calls splice inside argument lists
-			endsUnit := e = S
-			// no dangling tail; no colons (object pairs/atoms don't render
-			// as fn bodies)
-			// a trailing comma is the tokenizer's synthetic statement
-			// separator (zero-width, no source text): windows ending at
-			// the statement newline include it — without this, every
-			// in-fn statement window was tail-rejected and pieces only
-			// ever fired at depth 0
 			tailOk := !contains?(DANGLERS, toks.(e - 1).type) | toks.(e - 1).type = :comma
-			if balanced & endsUnit & tailOk & !hc & !d2 & !hi & !midComma & atStmt(k, e) {
-				true -> {
-					sites := default(seen.(seq2), [])
-					// overlap gate: a new site must start at or after the
-					// end of the last recorded site for this shape
-					ok := len(sites) = 0 | k >= sites.(len(sites) - 1).(1)
-					if ok -> {
-						sites << [k, k + w]
-						seen.(seq2) <- sites
+			if balanced & tailOk -> {
+				seq := ''
+				bad := false
+				fn walk(j) if j < W & !bad -> {
+					tt := toks.(k + j)
+					if true {
+						tt.type = :colon, tt.val = 'import' -> bad <- true
+						// interior comma at the start depth: spans sibling units
+						j < W - 1 & tt.type = :comma & depths.(k + j) = depths.(k) -> bad <- true
+						// depth dip below the start depth (after token j)
+						depths.(k + j + 1) < depths.(k) -> bad <- true
+						_ -> seq <- seq + shapeTok(toks, k + j, n)
+					}
+					walk(j + 1)
+				}
+				walk(0)
+				if !bad -> {
+					sites := default(seen.(seq), [])
+					if len(sites) = 0 | k >= sites.(len(sites) - 1).(1) -> {
+						sites << [k, k + W]
+						seen.(seq) <- sites
 					}
 				}
 			}
-			// the token just appended becomes interior on the next extension
-			mc := midComma | (t.type = :comma & depths.(k + w - 1) = depths.(k))
-			widthsExt(k, w + 1, S, seq2, hc, d2, hi, mc)
 		}
 	}
 	inner(0)
