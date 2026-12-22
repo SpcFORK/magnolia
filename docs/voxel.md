@@ -1,0 +1,90 @@
+# Voxel tooling
+
+**Status: experimental and incomplete.** These libraries provide an Oak-native
+Voxel front end and two AST conversion paths. Successful parsing or source
+generation does **not** guarantee that the output executes or preserves
+Voxel/Oak semantics. In particular, the Voxel runtime and reverse conversion
+cover only subsets of their languages. Review the diagnostics and limitations
+below before using generated code.
+
+The libraries are opt-in; they are embedded but are not automatically loaded.
+
+| Library | Purpose |
+| --- | --- |
+| `voxel-tokenize` | Tokenize Voxel source into positioned tokens. |
+| `voxel-parse` | Parse Voxel source into `voxel*` nodes. |
+| `ast-voxel` | Construct, traverse and render Voxel ASTs; convert between Voxel and Oak ASTs. |
+| `voxel-runtime` | Partial runtime helpers for Voxel-to-Oak output. |
+
+## Tokenize and parse
+
+```oak
+lexer := import('voxel-tokenize')
+parser := import('voxel-parse')
+
+lexed := lexer.tokenize('var x = 1;')
+// { tokens, errors, ok }; each token has type, val and [offset, line, col].
+parsed := parser.parse('var x = 1;', { moduleName: 'main' })
+// { ast, errors, warnings, ok }; ast.type is :voxelModule on success.
+```
+
+For multiple related modules, pass a shared `enumState` created with
+`parser.newEnumState()`. Parse errors carry `error`, `line`, and `col` fields.
+The parser-check utility accepts one or more files:
+
+```sh
+magnolia tools/voxel/parse-check.oak path/to/main.vxl
+```
+
+## Convert source
+
+```oak
+voxel := import('ast-voxel')
+result := voxel.voxelToOak('var n = 1 + 2;')
+// { oak, diagnostics, errors, ok }; oak includes required runtime imports.
+
+back := voxel.oakToVoxel('x := 1')
+// { voxel, diagnostics, errors, ok }; unsupported Oak nodes fail closed.
+```
+
+`voxelToOak` reports lexical and parse failures through `errors`; an `ok`
+result does not mean that all referenced runtime helpers exist. Diagnostics
+are currently advisory and do not enumerate every semantic difference.
+`oakToVoxel` rejects some unsupported AST nodes, but supported constructs can
+still differ semantically. Neither direction is a lossless round trip.
+
+For AST-level work, use `transpileToOak`, `fromOak`, `walkVoxel`, and
+`renderVoxel`. `clearDiagnostics()` resets accumulated diagnostics and
+`takeDiagnostics()` returns and clears them. `setStrictTranspile(true)` makes
+some unsupported Voxel nodes into error nodes, but it is not a complete
+runtime or semantic validation mode. See [transpile middleware](transpile.md)
+for the opt-in module adapter; it does not insert runtime imports.
+
+## Current limitations
+
+- Classes, prototypes, getters/setters, `this`, `super`, many standard-library
+  methods, imports, syscalls and dynamic `is`/`inherits` lack runtime support.
+  A generated program that references a missing helper will fail at runtime.
+- Numbers currently use Oak's integer/float64 arithmetic instead of Voxel's
+  float32 arithmetic. Number stringification approximates Voxel's six-digit
+  output and can differ near rounding thresholds. Bitwise helpers use 32-bit
+  values; out-of-range shift counts return null.
+- Voxel `===` checks identity even for scalar values; Oak compares scalar
+  values, so generated equality and list `remove` can differ. Closures and
+  variable scoping also differ. Voxel byte and buffer types are not distinct
+  from the current Oak numeric/list representations.
+- Shrinking list calls (`pop`, `shift`, `removeAt`, `remove`, `clear`) rebind
+  an assignable receiver to a replacement list. Other aliases retain the old
+  list. A diagnostic is emitted for this case; complex receivers may be
+  evaluated more than once. Oak object key iteration does not preserve Voxel's
+  insertion order.
+- Signals implement part of Voxel's control flow. Throws in nested expressions
+  and across function boundaries are not reliably propagated. Exception and
+  early-return behavior requires further work.
+- Oak-to-Voxel output is limited to a subset of expressions and functions;
+  destructuring, classes, overloaded operators and other unsupported nodes
+  are rejected. Even accepted nodes may differ for identity, identifier
+  collisions, closures, imports and runtime-specific operations.
+
+The test suite can be run with `magnolia test/main.oak voxel` after rebuilding
+the binary, since Magnolia embeds `lib/` at build time.
