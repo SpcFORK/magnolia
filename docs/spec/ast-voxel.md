@@ -1736,6 +1736,130 @@ _Auto-generated from Magnolia source._
 
 ### `parse(text, opts)`
 
+## Module: `voxel-runtime`
+
+- `std` · `import(...)`
+- `str` · `import(...)`
+### `__vxTruthy(v)`
+
+> returns `:bool`
+
+### `__vxAnd(a, b)`
+
+> returns `:bool`
+
+### `__vxOr(a, b)`
+
+> returns `:bool`
+
+### `__vxSignal?(v)`
+
+> returns `:bool`
+
+### `__vxSignalTag(v)`
+
+### `__vxFunctionReturn(v)`
+
+### `__vxModuleResult(v)`
+
+### `__vxWhile(test, body)`
+
+### `__vxFor(test, update, body)`
+
+### `__vxTry(body, catcher)`
+
+> returns `?`
+
+### `_vxNumber?(v)`
+
+> returns `:bool`
+
+### `_vxInt32(v)`
+
+### `_vxShiftCount(v)`
+
+### `__vxBand(a, b)`
+
+### `__vxBor(a, b)`
+
+### `__vxBxor(a, b)`
+
+### `__vxBnot(a)`
+
+### `__vxShl(a, b)`
+
+> returns `?`
+
+### `__vxShr(a, b)`
+
+> returns `?`
+
+### `__vxUshr(a, b)`
+
+> returns `?`
+
+### `__vxConcat(segments...)`
+
+### `__vxApply(callee, arguments)`
+
+### `__vxCopy(value)`
+
+### `__vxObject(pairs)`
+
+### `_vxIndex(lenValue, key)`
+
+### `__vxIndex(value, key)`
+
+> returns `?`
+
+### `__vxGet(value, key)`
+
+### `__vxSet(value, key, item)`
+
+> returns `?`
+
+### `_vxNumberString(value)`
+
+> returns `:string`
+
+### `_vxQuote(s)`
+
+> returns `:string`
+
+### `_vxVxon(value)`
+
+### `__vxString(value)`
+
+> returns `:string`
+
+### `__vxAdd(a, b)`
+
+### `__vxType(value)`
+
+> returns `:string`
+
+### `__vxSyscall(name, arguments)`
+
+> returns `?`
+
+### `_vxListInvoke(receiver, name, arguments)`
+
+### `__vxInvoke(receiver, name, arguments)`
+
+### `_vxRemoveAt(receiver, index)`
+
+> returns `:object`
+
+### `_vxFind(receiver, value, equality?)`
+
+### `__vxInvokeMut(receiver, name, arguments)`
+
+### `__vxIsType(value, name)`
+
+### `__vxByte(value)`
+
+> returns `:bool`
+
 ## Module: `voxel-tokenize`
 
 - `Keywords` · `[25 items]`
