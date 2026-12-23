@@ -68,7 +68,9 @@ The current runtime handles `push`, `unshift`, `insert`, `pop`, `shift`,
 methods use the list length at the beginning of the call and propagate throw
 signals returned by transpiled callbacks. Identity-sensitive searches still
 approximate scalar identity, and shrinking methods have the alias limitation
-below. Calling methods through a stored property value is not yet supported.
+below. Non-shrinking list methods and implemented string methods can be stored
+as bound function values. Stored shrinking methods cannot write back to their
+receiver and are not supported; their use is diagnosed.
 
 ## Implemented string methods
 
