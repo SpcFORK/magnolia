@@ -187,7 +187,10 @@ fn __vxIndex(value, key) if type(value) {
 			std.slice(value, index, index + 1)
 		}
 	}
-	:object -> if type(key) = :string -> value.(key)
+	:object -> if type(key) = :string -> if found := _vxLookup(value, key, 32) {
+		? -> ?
+		_ -> found.value
+	}
 }
 
 // Bound builtin method values capture their receiver. Shrinking list methods
@@ -212,9 +215,14 @@ fn __vxGet(value, key) if type(value) {
 		'length', 'size' -> len(value)
 		_ -> if std.contains?(VoxelStringBoundMethods, key) -> _vxBoundMethod(value, key)
 	}
-	:object -> if key {
-		'length' -> len(value)
-		_ -> if type(key) = :string -> value.(key)
+	:object -> if type(key) = :string -> if getter := _vxDescriptor(value, key, 'get', 32) {
+		? -> if key {
+			'length' -> len(value)
+			'class' -> if meta := _vxMetadata(value) { ? -> ?, _ -> meta.parents.0 }
+			'prototypes' -> _vxEnsureMetadata(value).parents
+			_ -> if found := _vxLookup(value, key, 32) { ? -> ?, _ -> found.value }
+		}
+		_ -> _vxCallWithThis(getter, value, [])
 	}
 }
 
@@ -230,7 +238,13 @@ fn __vxSet(value, key, item) if type(value) {
 			_ -> { value.(i) := item, item }
 		}
 	}
-	:object -> if type(key) = :string -> { value.(key) := item, item }
+	:object -> if type(key) = :string -> if setter := _vxDescriptor(value, key, 'set', 32) {
+		? -> { value.(key) := item, item }
+		_ -> {
+			result := _vxCallWithThis(setter, value, [item])
+			if __vxSignal?(result) { true -> result, _ -> item }
+		}
+	}
 }
 
 // Approximate Voxel's six-digit number rendering. Voxel computes with float32;
@@ -473,7 +487,7 @@ fn __vxInvoke(receiver, name, arguments) if type(receiver) {
 		_ -> _vxListInvoke(receiver, name, arguments)
 	}
 	:string -> _vxStringInvoke(receiver, name, arguments)
-	:object -> __vxApply(__vxGet(receiver, name), arguments)
+	:object -> _vxCallWithThis(__vxGet(receiver, name), receiver, arguments)
 }
 
 fn _vxRemoveAt(receiver, index) if index >= 0 & index < len(receiver) {
@@ -540,9 +554,8 @@ fn __vxByte(value) if type(value) {
 }
 
 // Prototype metadata is kept outside user objects so hidden implementation
-// fields do not change object keys, equality, length or VxON output. These
-// helpers are groundwork for class support; they are not yet wired to object
-// access. Metadata currently retains registered objects for the process life.
+// fields do not change object keys, equality, length or VxON output.
+// Metadata currently retains registered objects for the process life.
 VoxelMetadata := []
 
 fn _vxMetadata(value) if type(value) = :object {
@@ -589,6 +602,85 @@ fn _vxLookup(value, key, depth) if type(value) = :object & type(key) = :string &
 				}
 				scan(len(meta.parents) - 1)
 			}
+		}
+	}
+}
+
+// The current receiver follows Voxel's dynamic method stack. It is saved and
+// restored for nested calls. Concurrent execution requires separate contexts
+// and is not yet supported by this representation.
+VoxelThisFrame := ?
+
+fn __vxThis() if VoxelThisFrame {
+	? -> ?
+	_ -> VoxelThisFrame.receiver
+}
+
+fn _vxCallWithThis(callee, receiver, arguments) if type(callee) = :function & type(arguments) = :list {
+	true -> {
+		previous := VoxelThisFrame
+		VoxelThisFrame <- { receiver: receiver }
+		result := callee(arguments...)
+		VoxelThisFrame <- previous
+		result
+	}
+}
+
+fn _vxEnsureMetadata(value) if meta := _vxMetadata(value) {
+	? -> _vxRegister(value, [], {})
+	_ -> meta
+}
+
+fn _vxDescriptor(value, key, kind, depth) if type(value) = :object & depth > 0 {
+	true -> if meta := _vxMetadata(value) {
+		? -> ?
+		_ -> {
+			entry := meta.descriptors.(key)
+			method := if entry = ? { true -> ?, _ -> entry.(kind) }
+			if method {
+				? -> {
+					fn scan(i) if i >= 0 {
+						true -> if found := _vxDescriptor(meta.parents.(i), key, kind, depth - 1) {
+							? -> scan(i - 1)
+							_ -> found
+						}
+					}
+					scan(len(meta.parents) - 1)
+				}
+				_ -> method
+			}
+		}
+	}
+}
+
+// Class values are ordinary Voxel objects. Methods and value members live on
+// the class; getter/setter descriptors and parent links stay in side metadata.
+fn __vxClass(name, parents, members) {
+	value := {}
+	descriptors := {}
+	members |> std.each(fn(member) if member.kind {
+		:get, :set -> {
+			key := member.key
+			if descriptors.(key) = ? -> descriptors.(key) := {}
+			descriptors.(key).(string(member.kind)) := member.val
+		}
+		_ -> value.(member.key) := member.val
+	})
+	_vxRegister(value, parents, descriptors)
+	value
+}
+
+fn __vxNew(class, arguments) if type(class) = :object & type(arguments) = :list {
+	true -> {
+		instance := {}
+		_vxRegister(instance, [class], {})
+		constructor := __vxGet(instance, 'constructor')
+		if type(constructor) = :function {
+			true -> {
+				result := _vxCallWithThis(constructor, instance, arguments)
+				if result { ? -> instance, _ -> result }
+			}
+			_ -> instance
 		}
 	}
 }

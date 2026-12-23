@@ -82,10 +82,20 @@ String indexing and these operations currently use byte-based behavior; they
 are not a complete implementation of Voxel's documented Unicode semantics.
 An empty split delimiter returns null rather than attempting an endless split.
 
+## Initial class support
+
+Class values, construction, instance methods, dynamic `this`, inherited value
+lookup, and getters/setters have initial runtime support. Prototype lookup is
+bounded to 32 levels. Prototype metadata is stored separately from object keys
+and currently retains registered objects for the process lifetime. Dynamic
+`this` is process-global and is not safe for concurrent Voxel executions.
+`super`, dynamic `is`/`inherits`, and full class/prototype semantics remain
+unfinished; unsupported runtime helpers are rejected by `voxelToOak`.
+
 ## Current limitations
 
-- Classes, prototypes, getters/setters, `this`, `super`, many standard-library
-  methods, imports, syscalls and dynamic `is`/`inherits` lack runtime support.
+- Some class/prototype behavior, `super`, many standard-library methods,
+  imports, syscalls and dynamic `is`/`inherits` lack runtime support.
   The source wrapper rejects missing helpers; AST-level conversion leaves
   linking and validation to the caller.
 - Numbers currently use Oak's integer/float64 arithmetic instead of Voxel's
