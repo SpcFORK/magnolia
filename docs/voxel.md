@@ -70,6 +70,16 @@ signals returned by transpiled callbacks. Identity-sensitive searches still
 approximate scalar identity, and shrinking methods have the alias limitation
 below. Calling methods through a stored property value is not yet supported.
 
+## Implemented string methods
+
+The runtime provides `toNumber`, `toBuffer`, `reverse`, `cutStart`, `cutEnd`,
+`padStart`, `padEnd`, `byteAt`, `substring`, `repeat`, `startsWith`,
+`endsWith`, and `split` for ordinary string values. Byte and buffer results
+are represented as Oak numbers and lists and are diagnosed by the lowering.
+String indexing and these operations currently use byte-based behavior; they
+are not a complete implementation of Voxel's documented Unicode semantics.
+An empty split delimiter returns null rather than attempting an endless split.
+
 ## Current limitations
 
 - Classes, prototypes, getters/setters, `this`, `super`, many standard-library
