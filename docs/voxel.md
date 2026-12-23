@@ -81,8 +81,9 @@ below. Calling methods through a stored property value is not yet supported.
   output and can differ near rounding thresholds. Bitwise helpers use 32-bit
   values; out-of-range shift counts return null.
 - Voxel `===` checks identity even for scalar values; Oak compares scalar
-  values, so generated equality and list `remove` can differ. Closures and
-  variable scoping also differ. Voxel byte and buffer types are not distinct
+  values, so generated equality and list `remove` can differ. Assignments can
+  target visible outer variables, but closures and variable scoping still
+  differ. Voxel byte and buffer types are not distinct
   from the current Oak numeric/list representations.
 - Shrinking list calls (`pop`, `shift`, `removeAt`, `remove`, `clear`) rebind
   an assignable receiver to a replacement list. Other aliases retain the old

@@ -529,9 +529,9 @@ fn renderVoxel(node, indent) {
 //     {__t: :vxReturn|:vxBreak|:vxContinue|:vxThrow, v} threaded through
 //     statement sequences (Oak has no exceptions or early return); loops and
 //     try/catch are runtime helpers that consume them.
-//   · `var` is function scoped: every name a function (or the module)
-//     declares or assigns is hoisted to `name := ?` at the top, and all
-//     assignments become `name <- value`.
+//   · `var` is function scoped: local declarations and assignments without
+//     an outer binding are hoisted; assignments to an existing outer binding
+//     are emitted as rebindings.
 // Known divergences (documented in docs/voxel.md): Oak numbers are int /
 // float64 rather than float32, closures capture by reference, list-
 // shrinking builtins rebind only the receiver expression, and a throw
@@ -648,6 +648,23 @@ fn _collectNames(node, acc) if type(node) {
 	}
 }
 
+// Explicit declarations shadow outer names. Assignments without var instead
+// refer to a visible outer binding when one exists.
+fn _collectExplicitNames(node, acc) if type(node) {
+	:list -> node |> each(fn(n) _collectExplicitNames(n, acc))
+	:object -> if node.type {
+		? -> ?
+		:voxelFunction, :voxelClass -> if node.name != ? & node.statement? = true -> acc << node.name
+		:voxelEnum, :voxelImport -> acc << default(node.alias, node.name)
+		:voxelAssignment -> {
+			if node.local? & node.target.type = :voxelIdentifier -> acc << node.target.val
+			_collectExplicitNames(node.target, acc)
+			_collectExplicitNames(node.val, acc)
+		}
+		_ -> keys(node) |> each(fn(k) if k != 'tok' -> _collectExplicitNames(node.(k), acc))
+	}
+}
+
 fn _unique(names) names |> reduce([], fn(acc, n) if contains?(acc, n) {
 	true -> acc
 	_ -> acc << n
@@ -713,9 +730,14 @@ fn _lowerScope(stmts, params, ctx, functionBody?) {
 	_markStatements(stmts)
 	declared := []
 	_collectNames(stmts, declared)
-	hoisted := _unique(declared) |> filter(fn(n) !contains?(params, n))
+	explicit := []
+	_collectExplicitNames(stmts, explicit)
+	outerNames := default(ctx.scopeNames, [])
+	hoisted := _unique(declared) |> filter(fn(n) !contains?(params, n) & (contains?(explicit, n) | !contains?(outerNames, n)))
+	// std.append mutates its first list; copy the parent list before extending.
+	visible := append(append(slice(outerNames), params), hoisted)
 	signals? := _hasSignals?(stmts)
-	inner := ctx |> _extendCtx({ threaded?: signals? })
+	inner := ctx |> _extendCtx({ threaded?: signals?, scopeNames: visible })
 	body := _lowerStatements(stmts, inner)
 	finished := if {
 		signals? & functionBody? -> [_define('__vx_r', body), _call('__vxFunctionReturn', [_ident('__vx_r')])]
