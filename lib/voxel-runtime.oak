@@ -203,9 +203,13 @@ VoxelStringBoundMethods := [
 	'toNumber', 'toBuffer', 'reverse', 'cutStart', 'cutEnd', 'padStart', 'padEnd'
 	'byteAt', 'substring', 'repeat', 'startsWith', 'endsWith', 'split'
 ]
-fn _vxBoundMethod(value, key) fn(arguments...) __vxInvoke(value, key, arguments)
+VoxelObjectBoundMethods := ['keyOf', 'forEach', 'map', 'filter', 'find', 'findKey', 'reduce']
+fn _vxBoundMethod(value, key) fn(arguments...) if type(value) {
+	:object -> _vxObjectInvoke(value, key, arguments)
+	_ -> __vxInvoke(value, key, arguments)
+}
 
-// Class prototypes, getters and setters are not yet represented.
+// Getter descriptors take precedence over builtins and inherited fields.
 fn __vxGet(value, key) if type(value) {
 	:list -> if key {
 		'length' -> len(value)
@@ -217,10 +221,16 @@ fn __vxGet(value, key) if type(value) {
 	}
 	:object -> if type(key) = :string -> if getter := _vxDescriptor(value, key, 'get', 32) {
 		? -> if key {
-			'length' -> len(value)
+			'length' -> len(_vxOwnKeys(value))
 			'class' -> if meta := _vxMetadata(value) { ? -> ?, _ -> meta.parents.0 }
 			'prototypes' -> _vxEnsureMetadata(value).parents
-			_ -> if found := _vxLookup(value, key, 32) { ? -> ?, _ -> found.value }
+			'keys' -> _vxObjectKeys(value)
+			'values' -> _vxObjectKeys(value) |> std.map(fn(k) __vxIndex(value, k))
+			'pairs' -> _vxObjectKeys(value) |> std.map(fn(k) { key: k, value: __vxIndex(value, k) })
+			_ -> if std.contains?(VoxelObjectBoundMethods, key) {
+				true -> _vxBoundMethod(value, key)
+				_ -> if found := _vxLookup(value, key, 32) { ? -> ?, _ -> found.value }
+			}
 		}
 		_ -> _vxCallWithThis(getter, value, [])
 	}
@@ -487,7 +497,10 @@ fn __vxInvoke(receiver, name, arguments) if type(receiver) {
 		_ -> _vxListInvoke(receiver, name, arguments)
 	}
 	:string -> _vxStringInvoke(receiver, name, arguments)
-	:object -> _vxCallWithThis(__vxGet(receiver, name), receiver, arguments)
+	:object -> if std.contains?(VoxelObjectBoundMethods, name) & _vxDescriptor(receiver, name, 'get', 32) = ? {
+		true -> _vxObjectInvoke(receiver, name, arguments)
+		_ -> _vxCallWithThis(__vxGet(receiver, name), receiver, arguments)
+	}
 }
 
 fn _vxRemoveAt(receiver, index) if index >= 0 & index < len(receiver) {
@@ -744,5 +757,88 @@ fn __vxSuperInvoke(class, name, arguments) if meta := _vxMetadata(class) {
 			}
 		}
 		scan(len(meta.parents) - 1)
+	}
+}
+
+// Enumerate each object and its prototypes once, deduplicating keys. Magnolia
+// does not preserve Voxel insertion order, so these lists have Oak key order.
+fn _vxOwnKeys(value) {
+	out := keys(value)
+	if meta := _vxMetadata(value) {
+		? -> ?
+		_ -> keys(meta.descriptors) |> std.each(fn(k) if !std.contains?(out, k) -> out << k)
+	}
+	out
+}
+
+fn _vxSeenObject?(seen, value) {
+	fn scan(i) if i >= len(seen) {
+		true -> false
+		_ -> if seen.(i) = value { true -> true, _ -> scan(i + 1) }
+	}
+	scan(0)
+}
+
+fn _vxObjectKeys(value) {
+	out := []
+	seen := []
+	fn walk(current, depth) if type(current) = :object & depth > 0 & !_vxSeenObject?(seen, current) -> {
+		seen << current
+		_vxOwnKeys(current) |> std.each(fn(k) if !std.contains?(out, k) -> out << k)
+		if meta := _vxMetadata(current) {
+			? -> ?
+			_ -> {
+				fn parents(i) if i >= 0 -> { walk(meta.parents.(i), depth - 1), parents(i - 1) }
+				parents(len(meta.parents) - 1)
+			}
+		}
+	}
+	walk(value, 32)
+	out
+}
+
+fn _vxObjectInvoke(receiver, name, arguments) {
+	objectKeys := _vxObjectKeys(receiver)
+	if name {
+		'keyOf' -> {
+			fn find(i) if i < len(objectKeys) {
+				true -> if __vxIndex(receiver, objectKeys.(i)) == arguments.0 {
+					true -> objectKeys.(i)
+					_ -> find(i + 1)
+				}
+			}
+			find(0)
+		}
+		_ -> if type(arguments.0) = :function -> {
+			callback := arguments.0
+			out := {}
+			fn loop(i, acc) if i >= len(objectKeys) {
+				true -> if name {
+					'map', 'filter' -> out
+					'reduce' -> acc
+					_ -> ?
+				}
+				_ -> {
+					key := objectKeys.(i)
+					item := __vxIndex(receiver, key)
+					result := if name {
+						'reduce' -> callback(acc, item, key)
+						_ -> callback(item, key)
+					}
+					if __vxSignal?(result) {
+						true -> result
+						_ -> if name {
+							'forEach' -> loop(i + 1, acc)
+							'map' -> { out.(key) := result, loop(i + 1, acc) }
+							'filter' -> { if __vxTruthy(result) -> out.(key) := __vxIndex(receiver, key), loop(i + 1, acc) }
+							'find' -> if __vxTruthy(result) { true -> __vxIndex(receiver, key), _ -> loop(i + 1, acc) }
+							'findKey' -> if __vxTruthy(result) { true -> key, _ -> loop(i + 1, acc) }
+							'reduce' -> loop(i + 1, result)
+						}
+					}
+				}
+			}
+			loop(0, arguments.1)
+		}
 	}
 }

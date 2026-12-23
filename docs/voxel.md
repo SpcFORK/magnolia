@@ -82,6 +82,18 @@ String indexing and these operations currently use byte-based behavior; they
 are not a complete implementation of Voxel's documented Unicode semantics.
 An empty split delimiter returns null rather than attempting an endless split.
 
+## Implemented object methods
+
+Object `length`, `keys`, `values`, `pairs`, `keyOf`, `forEach`, `map`,
+`filter`, `find`, `findKey`, and `reduce` have partial runtime support.
+Enumeration includes own and inherited keys with duplicates removed; callback
+methods take a snapshot of the keys. The order within an object follows Oak's
+arbitrary key order, not Voxel insertion order, so order-dependent results can
+differ. Prototype traversal is bounded, and only string object keys are
+currently supported. Unlike Voxel's immutable `keys` list, the returned Oak
+list is mutable; changing it does not change the object. Method values can be
+stored as bound functions.
+
 ## Initial class support
 
 Class values, construction, instance methods, dynamic `this`, inherited value
@@ -114,7 +126,7 @@ are rejected by `voxelToOak`.
   and are diagnosed. Oak object key iteration does not preserve Voxel's
   insertion order.
 - Signals implement part of Voxel's control flow. A thrown signal from a
-  standalone call can reach an enclosing `try`/`catch`, including from list
+  standalone call can reach an enclosing `try`/`catch`, including from list and object
   callbacks. Throws nested inside larger expressions are not reliably
   propagated; exception and early-return behavior still requires further work.
 - Oak-to-Voxel output is limited to a subset of expressions and functions;

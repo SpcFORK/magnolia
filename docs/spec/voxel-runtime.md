@@ -80,6 +80,13 @@ _Auto-generated from Magnolia source._
 
 > returns `?`
 
+- `VoxelListBoundMethods` · `[13 items]`
+- `VoxelStringBoundMethods` · `[13 items]`
+- `VoxelObjectBoundMethods` · `[7 items]`
+### `_vxBoundMethod(value, key)`
+
+> **thunk** returns `:function`
+
 ### `__vxGet(value, key)`
 
 ### `__vxSet(value, key, item)`
@@ -110,7 +117,13 @@ _Auto-generated from Magnolia source._
 
 > returns `?`
 
+### `_vxListInsert(receiver, index, value)`
+
+### `_vxListIterate(receiver, name, callback, initial)`
+
 ### `_vxListInvoke(receiver, name, arguments)`
+
+### `_vxStringInvoke(receiver, name, arguments)`
 
 ### `__vxInvoke(receiver, name, arguments)`
 
@@ -127,6 +140,54 @@ _Auto-generated from Magnolia source._
 ### `__vxByte(value)`
 
 > returns `:bool`
+
+- `VoxelMetadata` · `[]`
+### `_vxMetadata(value)`
+
+### `_vxRegister(value, parents, descriptors)`
+
+### `_vxLookup(value, key, depth)`
+
+> returns `:object`
+
+- `VoxelThisFrame` · `?`
+### `__vxThis()`
+
+> returns `?`
+
+### `_vxCallWithThis(callee, receiver, arguments)`
+
+### `_vxEnsureMetadata(value)`
+
+### `_vxDescriptor(value, key, kind, depth)`
+
+> returns `?`
+
+### `__vxClass(name, parents, members)`
+
+### `__vxNew(class, arguments)`
+
+### `_vxInherits(value, target, depth)`
+
+> returns `:bool`
+
+### `__vxIs(value, target, recursive?)`
+
+### `__vxSuperCall(class, arguments)`
+
+> returns `?`
+
+### `__vxSuperInvoke(class, name, arguments)`
+
+> returns `?`
+
+### `_vxOwnKeys(value)`
+
+### `_vxSeenObject?(seen, value)`
+
+### `_vxObjectKeys(value)`
+
+### `_vxObjectInvoke(receiver, name, arguments)`
 
 ## Module: `std`
 
