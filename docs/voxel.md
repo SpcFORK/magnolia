@@ -99,8 +99,9 @@ An empty split delimiter returns null rather than attempting an endless split.
   from the current Oak numeric/list representations.
 - Shrinking list calls (`pop`, `shift`, `removeAt`, `remove`, `clear`) rebind
   an assignable receiver to a replacement list. Other aliases retain the old
-  list. A diagnostic is emitted for this case; complex receivers may be
-  evaluated more than once. Oak object key iteration does not preserve Voxel's
+  list. A diagnostic is emitted for this case. Compound assignable receivers
+  and their keys are evaluated once; nonassignable receivers cannot be rebound
+  and are diagnosed. Oak object key iteration does not preserve Voxel's
   insertion order.
 - Signals implement part of Voxel's control flow. A thrown signal from a
   standalone call can reach an enclosing `try`/`catch`, including from list
