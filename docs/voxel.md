@@ -89,9 +89,10 @@ below. Calling methods through a stored property value is not yet supported.
   list. A diagnostic is emitted for this case; complex receivers may be
   evaluated more than once. Oak object key iteration does not preserve Voxel's
   insertion order.
-- Signals implement part of Voxel's control flow. Throws in nested expressions
-  and across function boundaries are not reliably propagated. Exception and
-  early-return behavior requires further work.
+- Signals implement part of Voxel's control flow. A thrown signal from a
+  standalone call can reach an enclosing `try`/`catch`, including from list
+  callbacks. Throws nested inside larger expressions are not reliably
+  propagated; exception and early-return behavior still requires further work.
 - Oak-to-Voxel output is limited to a subset of expressions and functions;
   destructuring, classes, overloaded operators and other unsupported nodes
   are rejected. Even accepted nodes may differ for identity, identifier
