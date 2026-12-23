@@ -60,6 +60,16 @@ some unsupported Voxel nodes into error nodes, but it is not a complete
 runtime or semantic validation mode. See [transpile middleware](transpile.md)
 for the opt-in module adapter; it does not insert runtime imports.
 
+## Implemented list methods
+
+The current runtime handles `push`, `unshift`, `insert`, `pop`, `shift`,
+`removeAt`, `remove`, `clear`, `indexOf`, `contains`, `join`, `concat`,
+`forEach`, `map`, `filter`, `find`, `findIndex`, and `reduce`. Callback
+methods use the list length at the beginning of the call and propagate throw
+signals returned by transpiled callbacks. Identity-sensitive searches still
+approximate scalar identity, and shrinking methods have the alias limitation
+below. Calling methods through a stored property value is not yet supported.
+
 ## Current limitations
 
 - Classes, prototypes, getters/setters, `this`, `super`, many standard-library
