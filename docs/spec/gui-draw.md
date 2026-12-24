@@ -4,11 +4,107 @@ _Auto-generated from Magnolia source._
 
 ---
 
+## Module: `lib/gui-draw.oak`
+
+- `windows` · `import(...)`
+- `linux` · `import(...)`
+- `guiFonts` · `import(...)`
+- `guiThread` · `import(...)`
+- `threadLib` · `import(...)`
+### `_fontKey(fontSpec)`
+
+### `_webFontString(fontSpec)`
+
+- `_OK` · `{1 entries}`
+### `_asBool(value)`
+
+> returns `:bool`
+
+### `_windowsDeleteCachedFont(window)`
+
+### `_ensureWindowsFont(window)`
+
+> returns `:int`
+
+### `_ensureLinuxFont(window, gcHandle)`
+
+> returns `:int`
+
+### `_windowsDeleteCachedPens(window)`
+
+> returns `:int`
+
+### `_windowsDeleteCachedBrushes(window)`
+
+> returns `:int`
+
+### `releaseResources(window)`
+
+> returns `:int`
+
+### `invalidateDrawCaches(window)`
+
+> returns `:int`
+
+### `drawText(window, x, y, text, color, defaultColor)`
+
+### `textWidth(window, text)`
+
+### `_estimateTextWidth(window, text)`
+
+### `fillRect(window, x, y, width, height, color, defaultColor, borderColor, exact?)`
+
+- `_maxCacheSize` · `256`
+### `_evictPenCache(window)`
+
+> returns `?`
+
+### `_evictBrushCache(window)`
+
+> returns `?`
+
+### `_getCachedPen(window, hdcValue, useColor)`
+
+### `_getCachedBrush(window, useColor)`
+
+- `_nullPenHandle` · `0`
+### `_getNullPen()`
+
+### `pushMask(window, x, y, w, h)`
+
+### `popMask(window)`
+
+### `drawLine(window, x1, y1, x2, y2, color, defaultColor)`
+
+### `_setupFillGDI(window, hdcValue, fillColor, borderColor)`
+
+> returns `:bool`
+
+### `fillEllipse(window, cx, cy, rx, ry, fillColor, borderColor)`
+
+### `fillRoundedRect(window, x, y, width, height, radius, fillColor, borderColor)`
+
+### `_writeI32(address, value)`
+
+### `_ensurePointBuf(window, n)`
+
+### `fillPolygon(window, pts, fillColor, borderColor)`
+
+### `drawPolylineNative(window, pts, color)`
+
+### `drawLinesBatch(window, segs, color, defaultColor)`
+
+### `cs DrawQueue()`
+
+> returns `:object`
+
+### `parallelFillRects(window, coords, computeFn, numWorkers)`
+
 ## Module: `gui-common`
 
 ### `_default(value, fallback)`
 
-### `_err(message, detail)`
+### `cs _err(message, detail)`
 
 > returns `:object`
 
@@ -29,6 +125,8 @@ _Auto-generated from Magnolia source._
 - `POSITION_BOTTOM_CENTER` · `:bottomCenter`
 - `POSITION_LEFT_CENTER` · `:leftCenter`
 - `POSITION_RIGHT_CENTER` · `:rightCenter`
+### `_readUtf16Str(addr)`
+
 ## Module: `gui-fonts`
 
 - `guiThread` · `import(...)`
@@ -95,29 +193,29 @@ _Auto-generated from Magnolia source._
 ## Module: `gui-thread`
 
 - `threadLib` · `import(...)`
-### `CommandQueue()`
+### `cs CommandQueue()`
 
 > returns `:object`
 
-### `FrameFence(workerCount)`
+### `cs FrameFence(workerCount)`
 
 > returns `:object`
 
-### `WorkerPool(numWorkers)`
+### `cs WorkerPool(numWorkers)`
 
 > returns `:object`
 
-### `StateGuard()`
+### `cs StateGuard()`
 
 > returns `:object`
 
 ### `parallelTransformVertices(vertices, transformFn, numWorkers)`
 
-### `AsyncLoader(cmdQueue)`
+### `cs AsyncLoader(cmdQueue)`
 
 > returns `:object`
 
-### `FrameScheduler(pool, cmdQueue)`
+### `cs FrameScheduler(pool, cmdQueue)`
 
 > returns `:object`
 
@@ -137,113 +235,13 @@ _Auto-generated from Magnolia source._
 
 ### `destroyWindowThreading(window)`
 
-> returns `?`
-
-## Module: `lib\gui-draw.oak`
-
-- `windows` · `import(...)`
-- `linux` · `import(...)`
-- `guiFonts` · `import(...)`
-- `guiThread` · `import(...)`
-- `threadLib` · `import(...)`
-- `_OK` · `{1 entries}`
-### `_asBool(value)`
-
-> returns `:bool`
-
-### `_fontKey(fontSpec)`
-
-### `_windowsDeleteCachedFont(window)`
-
-> returns `?`
-
-### `_ensureWindowsFont(window)`
-
-> returns `:int`
-
-### `_ensureLinuxFont(window, gcHandle)`
-
-> returns `:int`
-
-### `_webFontString(fontSpec)`
-
-### `_windowsDeleteCachedPens(window)`
-
-> returns `:int`
-
-### `_windowsDeleteCachedBrushes(window)`
-
-> returns `:int`
-
-### `releaseResources(window)`
-
-> returns `:int`
-
-### `invalidateDrawCaches(window)`
-
-> returns `:int`
-
-### `drawText(window, x, y, text, color, defaultColor)`
-
-### `textWidth(window, text)`
-
-### `_estimateTextWidth(window, text)`
-
-### `fillRect(window, x, y, width, height, color, defaultColor, borderColor)`
-
-- `_maxCacheSize` · `256`
-### `_evictPenCache(window)`
-
-> returns `?`
-
-### `_evictBrushCache(window)`
-
-> returns `?`
-
-### `_getCachedPen(window, hdcValue, useColor)`
-
-### `_getCachedBrush(window, useColor)`
-
-- `_nullPenHandle` · `0`
-### `_getNullPen()`
-
-### `pushMask(window, x, y, w, h)`
-
-### `popMask(window)`
-
-### `drawLine(window, x1, y1, x2, y2, color, defaultColor)`
-
-### `_setupFillGDI(window, hdcValue, fillColor, borderColor)`
-
-> returns `:bool`
-
-### `fillEllipse(window, cx, cy, rx, ry, fillColor, borderColor)`
-
-### `fillRoundedRect(window, x, y, width, height, radius, fillColor, borderColor)`
-
-### `_writeI32(address, value)`
-
-### `_ensurePointBuf(window, n)`
-
-### `fillPolygon(window, pts, fillColor, borderColor)`
-
-### `drawPolylineNative(window, pts, color)`
-
-### `drawLinesBatch(window, segs, color, defaultColor)`
-
-### `DrawQueue()`
-
-> returns `:object`
-
-### `parallelFillRects(window, coords, computeFn, numWorkers)`
-
 ## Module: `linux`
 
 - `sys` · `import(...)`
 ## Module: `linux-constants`
 
 - `LibC` · `[4 items]`
-- `LibDL` · `[4 items]`
+- `LibDL` · `[8 items]`
 - `LibX11` · `[4 items]`
 - `PROT_NONE` · `0`
 - `PROT_READ` · `1`
@@ -272,10 +270,17 @@ _Auto-generated from Magnolia source._
 - `RTLD_LOCAL` · `0`
 - `_SC_PAGESIZE` · `30`
 - `KeyPressMask` · `1`
+- `KeyReleaseMask` · `2`
 - `ButtonPressMask` · `4`
+- `ButtonReleaseMask` · `8`
+- `PointerMotionMask` · `64`
 - `ExposureMask` · `32768`
 - `StructureNotifyMask` · `131072`
 - `KeyPress` · `2`
+- `KeyRelease` · `3`
+- `ButtonPress` · `4`
+- `ButtonRelease` · `5`
+- `MotionNotify` · `6`
 - `Expose` · `12`
 - `DestroyNotify` · `17`
 - `ClientMessage` · `33`
@@ -288,7 +293,7 @@ _Auto-generated from Magnolia source._
 
 ### `_readCString(ptr, maxLen)`
 
-### `_platformError(apiName)`
+### `cs _platformError(apiName)`
 
 > returns `:object`
 
@@ -307,6 +312,77 @@ _Auto-generated from Magnolia source._
 ### `libc(symbol, args...)`
 
 ### `libdl(symbol, args...)`
+
+## Module: `linux-fonts`
+
+- `sys` · `import(...)`
+### `loadQueryFont(display, name)`
+
+> returns `:object`
+
+### `loadFont(display, name)`
+
+> returns `:object`
+
+### `setFont(display, gc, fontId)`
+
+### `freeFont(display, fontStruct)`
+
+### `unloadFont(display, fontId)`
+
+### `textWidth(fontStruct, text)`
+
+> returns `:object`
+
+- `XFONTSTRUCT_FID_OFF` · `8`
+- `XFONTSTRUCT_DIRECTION_OFF` · `16`
+- `XFONTSTRUCT_ASCENT_OFF` · `88`
+- `XFONTSTRUCT_DESCENT_OFF` · `92`
+### `fontStructAscent(fontStruct)`
+
+### `fontStructDescent(fontStruct)`
+
+### `fontStructHeight(fontStruct)`
+
+### `fontStructFid(fontStruct)`
+
+### `fontMetrics(display, name)`
+
+> returns `:object`
+
+### `measureText(display, fontName, text)`
+
+> returns `:object`
+
+- `_fontCacheMap` · `{}`
+### `_fontCacheKey(displayPtr, fontName)`
+
+### `cachedFont(display, fontName)`
+
+### `releaseCachedFonts(display)`
+
+> returns `:int`
+
+### `releaseAllCachedFonts()`
+
+> returns `:int`
+
+- `FONT_FIXED` · `'fixed'`
+- `FONT_CURSOR` · `'cursor'`
+- `FONT_6X13` · `'6x13'`
+- `FONT_7X13` · `'7x13'`
+- `FONT_8X13` · `'8x13'`
+- `FONT_9X15` · `'9x15'`
+- `FONT_10X20` · `'10x20'`
+- `FONT_COURIER_14` · `'-*-courier-medium-r-normal--14-*-*-*-*-*-iso8859-1'`
+- `FONT_COURIER_B14` · `'-*-courier-bold-r-normal--14-*-*-*-*-*-iso8859-1'`
+- `FONT_HELV_12` · `'-*-helvetica-medium-r-normal--12-*-*-*-*-*-iso8859-1'`
+- `FONT_HELV_B14` · `'-*-helvetica-bold-r-normal--14-*-*-*-*-*-iso8859-1'`
+- `FONT_TIMES_14` · `'-*-times-medium-r-normal--14-*-*-*-*-*-iso8859-1'`
+- `FONT_TIMES_B14` · `'-*-times-bold-r-normal--14-*-*-*-*-*-iso8859-1'`
+### `buildXLFD(spec)`
+
+> returns `:string`
 
 ## Module: `linux-libc`
 
@@ -381,7 +457,7 @@ _Auto-generated from Magnolia source._
 
 ### `virtualProtect(address, size, newProtect, oldProtectOutPtr)`
 
-### `_compatNotImplemented(apiName)`
+### `cs _compatNotImplemented(apiName)`
 
 > returns `:object`
 
@@ -438,6 +514,7 @@ _Auto-generated from Magnolia source._
 ## Module: `linux-windowing`
 
 - `sys` · `import(...)`
+- `std` · `import(...)`
 ### `_r1Positive?(res)`
 
 > returns `:bool`
@@ -445,8 +522,6 @@ _Auto-generated from Magnolia source._
 ### `callOk?(res)`
 
 > returns `:bool`
-
-### `_zeros(n, acc)`
 
 ### `xEventSize()`
 
@@ -528,6 +603,68 @@ _Auto-generated from Magnolia source._
 
 > returns `:int`
 
+## Module: `runtime`
+
+### `err(message)`
+
+> returns `:object`
+
+### `sysInfo()`
+
+### `goVersion()`
+
+### `jitCompile(unit)`
+
+### `jitCall(handle, args...)`
+
+### `jitCallMany(handle, argLists)`
+
+### `jitFree(handle)`
+
+### `gc()`
+
+### `mem()`
+
+### `proc()`
+
+### `runtimeLib()`
+
+### `wasmCompile(module)`
+
+### `wasmCall(inst, name, args...)`
+
+### `wasmFree(module)`
+
+### `wasmExports(module)`
+
+### `wasmExportsDetail(module)`
+
+### `wasmInstantiate(module, hosts)`
+
+### `wasmFreeInstance(inst)`
+
+### `wasmMemRead(inst, addr, n)`
+
+### `wasmMemWrite(inst, addr, bytes)`
+
+### `wasmGlobalRead(inst, name)`
+
+### `wasmState()`
+
+### `sockets()`
+
+### `websockets()`
+
+### `channels()`
+
+### `files()`
+
+### `wasmModules()`
+
+### `cs closeAll()`
+
+> returns `:object`
+
 ## Module: `std`
 
 ### `identity(x)`
@@ -562,6 +699,10 @@ _Auto-generated from Magnolia source._
 
 ### `slice(xs, min, max)`
 
+### `_oakSlice(xs, min, max)`
+
+### `zeros(n)`
+
 ### `clone(x)`
 
 > returns `:string`
@@ -576,11 +717,21 @@ _Auto-generated from Magnolia source._
 
 ### `each(xs, f)`
 
+### `_filterObject(obj, f, keep)`
+
 ### `filter(xs, f)`
+
+### `_filterSeq(xs, f)`
 
 ### `exclude(xs, f)`
 
+### `_excludeSeq(xs, f)`
+
 ### `separate(xs, f)`
+
+> returns `:list`
+
+### `_separateSeq(xs, f)`
 
 ### `reduce(xs, seed, f)`
 
@@ -632,6 +783,10 @@ _Auto-generated from Magnolia source._
 
 > returns `?`
 
+### `omit(obj, ks...)`
+
+### `pick(obj, ks...)`
+
 ### `once(f)`
 
 > **thunk** returns `:function`
@@ -659,75 +814,89 @@ _Auto-generated from Magnolia source._
 - `__std_builtin_len` — constant
 - `__std_builtin_char` — constant
 - `__std_builtin_codepoint` — constant
-- `__std_builtin_print` — constant
 - `__std_builtin_keys` — constant
-- `__std_builtin_atom` — constant
-- `__std_builtin_name` — constant
 - `__std_builtin_rand` — constant
-- `__std_builtin_srand` — constant
-- `__std_builtin_input` — constant
-- `__std_builtin_exit` — constant
-- `__std_builtin_args` — constant
-- `__std_builtin_addr` — constant
 - `__std_builtin_bits` — constant
-- `__std_builtin_memread` — constant
-- `__std_builtin_memwrite` — constant
-- `__std_builtin_utf16` — constant
-- `__std_builtin_go` — constant
 - `__std_builtin_wait` — constant
-- `__std_builtin_exec` — constant
-- `__std_builtin_env` — constant
-- `__std_builtin_write` — constant
-- `__std_builtin_read` — constant
-- `__std_builtin_interpreter` — constant
-- `__std_builtin_pointer` — constant
-- `__std_builtin_log` — constant
 - `__std_builtin_time` — constant
-- `__std_builtin_nanotime` — constant
 - `int` — constant
 - `float` — constant
 - `string` — constant
 - `type` — constant
 - `len` — constant
-- `print` — constant
-- `time` — constant
-- `nanotime` — constant
 - `char` — constant
 - `codepoint` — constant
 - `keys` — constant
-- `atom` — constant
-- `name` — constant
-- `rand` — constant
-- `srand` — constant
-- `input` — constant
-- `args` — constant
-- `addr` — constant
 - `bits` — constant
-- `memread` — constant
-- `memwrite` — constant
-- `utf16` — constant
-- `exec` — constant
-- `env` — constant
-- `write` — constant
-- `read` — constant
-- `interpreter` — constant
-- `pointer` — constant
-- `log` — constant
+- `rand` — constant
+- `time` — constant
 - `wait` — constant
 - `__std_builtin_sin` — constant
 - `__std_builtin_cos` — constant
-- `__std_builtin_tan` — constant
-- `__std_builtin_asin` — constant
-- `__std_builtin_acos` — constant
-- `__std_builtin_atan` — constant
-- `__std_builtin_pow` — constant
 - `sin` — constant
 - `cos` — constant
-- `tan` — constant
-- `asin` — constant
-- `acos` — constant
-- `atan` — constant
-- `pow` — constant
+### `error(message)`
+
+> returns `:object`
+
+### `flatMap(xs, f)`
+
+### `groupBy(xs, f)`
+
+### `distinct(xs)`
+
+### `sorted(xs, comparator)`
+
+### `drop(xs, n)`
+
+### `dropWhile(xs, pred)`
+
+### `takeWhile(xs, pred)`
+
+### `window(xs, size, step)`
+
+### `chunk(xs, size)`
+
+### `count(xs, pred)`
+
+### `anyMatch(xs, pred)`
+
+### `allMatch(xs, pred)`
+
+### `noneMatch(xs, pred)`
+
+> returns `:bool`
+
+### `_quickSort(xs, comparator, low, high)`
+
+### `naturalOrder()`
+
+> **thunk** returns `:function`
+
+### `reverseOrder()`
+
+> **thunk** returns `:function`
+
+### `comparing(keyFn)`
+
+> **thunk** returns `:function`
+
+### `comparingDesc(keyFn)`
+
+> **thunk** returns `:function`
+
+### `thenComparing(primary, secondary)`
+
+> **thunk** returns `:function`
+
+### `nullsFirst(comparator)`
+
+> **thunk** returns `:function`
+
+### `nullsLast(comparator)`
+
+> **thunk** returns `:function`
+
 ## Module: `sys`
 
 ### `_isObject?(v)`
@@ -764,7 +933,7 @@ _Auto-generated from Magnolia source._
 
 > returns `?`
 
-### `cs Mutex()`
+### `Mutex()`
 
 > returns `:object`
 
@@ -772,7 +941,7 @@ _Auto-generated from Magnolia source._
 
 > returns `:object`
 
-### `cs WaitGroup()`
+### `WaitGroup()`
 
 > returns `:object`
 
@@ -805,6 +974,100 @@ _Auto-generated from Magnolia source._
 ### `throttle(fnToRun, waitTime)`
 
 > **thunk** returns `:function`
+
+### `cs AtomicReference(initial)`
+
+> returns `:object`
+
+### `cs CountDownLatch(count)`
+
+> returns `:object`
+
+### `ReadWriteLock()`
+
+> returns `:object`
+
+### `cs CompletableFuture(fnToRun)`
+
+> returns `:object`
+
+### `CompletableFutureAllOf(cfs)`
+
+### `CompletableFutureAnyOf(cfs)`
+
+### `cs ThreadLocal(fnToInit)`
+
+> returns `:object`
+
+### `Exchanger()`
+
+> returns `:object`
+
+### `ScheduledExecutor()`
+
+> returns `:object`
+
+### `CompletionService()`
+
+> returns `:object`
+
+### `cs CyclicBarrier(parties)`
+
+> returns `:object`
+
+### `Phaser()`
+
+### `BlockingQueue(capacity)`
+
+### `ForkJoinPool(numWorkers)`
+
+### `ReentrantLock()`
+
+> returns `:object`
+
+### `ConcurrentHashMap()`
+
+### `CopyOnWrite()`
+
+> returns `:object`
+
+### `cs AtomicInteger(initial)`
+
+> returns `:object`
+
+### `cs AtomicLong(initial)`
+
+> returns `:object`
+
+### `cs AtomicBoolean(initial)`
+
+> returns `:object`
+
+### `DelayQueue()`
+
+> returns `:object`
+
+### `SynchronousQueue()`
+
+> returns `:object`
+
+### `cs TimeUnit(nanosPerUnit)`
+
+> returns `:object`
+
+### `TimeUnitNANOS()`
+
+### `TimeUnitMICROS()`
+
+### `TimeUnitMILLIS()`
+
+### `TimeUnitSECONDS()`
+
+### `TimeUnitMINUTES()`
+
+### `TimeUnitHOURS()`
+
+### `TimeUnitDAYS()`
 
 ## Module: `windows`
 
@@ -914,7 +1177,7 @@ _Auto-generated from Magnolia source._
 ## Module: `windows-core`
 
 - `sys` · `import(...)`
-### `_platformError(apiName)`
+### `cs platformError(apiName)`
 
 > returns `:object`
 
@@ -935,6 +1198,8 @@ _Auto-generated from Magnolia source._
 ### `ntNative(symbol, args...)`
 
 ### `psapi(symbol, args...)`
+
+### `_utf16leToString(buf)`
 
 ## Module: `windows-flags`
 
@@ -963,8 +1228,8 @@ _Auto-generated from Magnolia source._
 - `SOCK_DGRAM` · `2`
 - `IPPROTO_TCP` · `6`
 - `IPPROTO_UDP` · `17`
-- `SOCKET_ERROR` — constant
-- `INVALID_SOCKET` — constant
+- `SOCKET_ERROR` · `-1`
+- `INVALID_SOCKET` · `-1`
 - `SD_RECEIVE` · `0`
 - `SD_SEND` · `1`
 - `SD_BOTH` · `2`
@@ -1002,16 +1267,16 @@ _Auto-generated from Magnolia source._
 - `WS_CLIPSIBLINGS` · `67108864`
 - `WS_CLIPCHILDREN` · `33554432`
 - `WS_OVERLAPPEDWINDOW` · `13565952`
-- `CW_USEDEFAULT` — constant
+- `CW_USEDEFAULT` · `-2147483648`
 - `WS_POPUP` · `2147483648`
 - `WS_EX_APPWINDOW` · `262144`
-- `GWL_STYLE` — constant
-- `GWL_EXSTYLE` — constant
+- `GWL_STYLE` · `-16`
+- `GWL_EXSTYLE` · `-20`
 - `SM_CXSCREEN` · `0`
 - `SM_CYSCREEN` · `1`
 - `HWND_TOP` · `0`
-- `HWND_TOPMOST` — constant
-- `HWND_NOTOPMOST` — constant
+- `HWND_TOPMOST` · `-1`
+- `HWND_NOTOPMOST` · `-2`
 - `WM_CREATE` · `1`
 - `WM_DESTROY` · `2`
 - `WM_PAINT` · `15`
@@ -1030,13 +1295,140 @@ _Auto-generated from Magnolia source._
 - `MB_ICONINFORMATION` · `64`
 - `IDC_ARROW` · `32512`
 - `IDI_APPLICATION` · `32512`
-## Module: `windows-gdi`
+## Module: `windows-fonts`
 
 - `sys` · `import(...)`
-### `_platformError(apiName)`
+- `windowsCore` · `import(...)`
+### `isWindows?()`
+
+### `wstr(s)`
+
+### `gdi32(symbol, args...)`
+
+### `user32(symbol, args...)`
+
+- `FW_DONTCARE` · `0`
+- `FW_THIN` · `100`
+- `FW_EXTRALIGHT` · `200`
+- `FW_LIGHT` · `300`
+- `FW_NORMAL` · `400`
+- `FW_MEDIUM` · `500`
+- `FW_SEMIBOLD` · `600`
+- `FW_BOLD` · `700`
+- `FW_EXTRABOLD` · `800`
+- `FW_HEAVY` · `900`
+- `ANSI_CHARSET` · `0`
+- `DEFAULT_CHARSET` · `1`
+- `SYMBOL_CHARSET` · `2`
+- `SHIFTJIS_CHARSET` · `128`
+- `HANGUL_CHARSET` · `129`
+- `GB2312_CHARSET` · `134`
+- `CHINESEBIG5_CHARSET` · `136`
+- `OEM_CHARSET` · `255`
+- `JOHAB_CHARSET` · `130`
+- `HEBREW_CHARSET` · `177`
+- `ARABIC_CHARSET` · `178`
+- `GREEK_CHARSET` · `161`
+- `TURKISH_CHARSET` · `162`
+- `VIETNAMESE_CHARSET` · `163`
+- `THAI_CHARSET` · `222`
+- `EASTEUROPE_CHARSET` · `238`
+- `RUSSIAN_CHARSET` · `204`
+- `BALTIC_CHARSET` · `186`
+- `OUT_DEFAULT_PRECIS` · `0`
+- `OUT_STRING_PRECIS` · `1`
+- `OUT_STROKE_PRECIS` · `3`
+- `OUT_TT_PRECIS` · `4`
+- `OUT_DEVICE_PRECIS` · `5`
+- `OUT_TT_ONLY_PRECIS` · `7`
+- `OUT_OUTLINE_PRECIS` · `8`
+- `CLIP_DEFAULT_PRECIS` · `0`
+- `DEFAULT_QUALITY` · `0`
+- `DRAFT_QUALITY` · `1`
+- `PROOF_QUALITY` · `2`
+- `NONANTIALIASED_QUALITY` · `3`
+- `ANTIALIASED_QUALITY` · `4`
+- `CLEARTYPE_QUALITY` · `5`
+- `DEFAULT_PITCH` · `0`
+- `FIXED_PITCH` · `1`
+- `VARIABLE_PITCH` · `2`
+- `FF_DONTCARE` · `0`
+- `FF_ROMAN` · `16`
+- `FF_SWISS` · `32`
+- `FF_MODERN` · `48`
+- `FF_SCRIPT` · `64`
+- `FF_DECORATIVE` · `80`
+- `OEM_FIXED_FONT` · `10`
+- `ANSI_FIXED_FONT` · `11`
+- `ANSI_VAR_FONT` · `12`
+- `SYSTEM_FONT` · `13`
+- `DEVICE_DEFAULT_FONT` · `14`
+- `DEFAULT_GUI_FONT` · `17`
+- `TA_NOUPDATECP` · `0`
+- `TA_UPDATECP` · `1`
+- `TA_LEFT` · `0`
+- `TA_RIGHT` · `2`
+- `TA_CENTER` · `6`
+- `TA_TOP` · `0`
+- `TA_BOTTOM` · `8`
+- `TA_BASELINE` · `24`
+- `TM_HEIGHT_OFF` · `0`
+- `TM_ASCENT_OFF` · `4`
+- `TM_DESCENT_OFF` · `8`
+- `TM_INTERNAL_LEADING_OFF` · `12`
+- `TM_EXTERNAL_LEADING_OFF` · `16`
+- `TM_AVE_CHAR_WIDTH_OFF` · `20`
+- `TM_MAX_CHAR_WIDTH_OFF` · `24`
+- `TM_WEIGHT_OFF` · `28`
+### `createFontEx(spec)`
 
 > returns `:object`
 
+### `deleteFont(handle)`
+
+### `selectFont(hdc, fontHandle)`
+
+### `getStockFont(stockIndex)`
+
+> returns `:object`
+
+### `getDefaultGuiFont()`
+
+### `setTextAlign(hdc, flags)`
+
+### `getTextMetrics(hdc)`
+
+> returns `:object`
+
+### `getTextExtent(hdc, text)`
+
+> returns `:object`
+
+- `_fontCacheMap` · `{}`
+### `_fontCacheKey(spec)`
+
+### `cachedFont(spec)`
+
+### `releaseCachedFonts()`
+
+> returns `:int`
+
+### `removeCachedFont(spec)`
+
+> returns `:int`
+
+### `measureText(hwnd, spec, text)`
+
+> returns `:object`
+
+### `fontLineHeight(hdc)`
+
+> returns `:object`
+
+## Module: `windows-gdi`
+
+- `sys` · `import(...)`
+- `windowsCore` · `import(...)`
 - `_isWindowsPlatform` — constant
 - `_szBuf` · `bits(...)`
 ### `isWindows?()`
@@ -1088,13 +1480,9 @@ _Auto-generated from Magnolia source._
 ## Module: `windows-kernel`
 
 - `sys` · `import(...)`
-### `_platformError(apiName)`
-
-> returns `:object`
-
+- `std` · `import(...)`
+- `windowsCore` · `import(...)`
 ### `isWindows?()`
-
-### `_utf16leToString(buf)`
 
 ### `wstr(s)`
 
@@ -1163,11 +1551,8 @@ _Auto-generated from Magnolia source._
 ## Module: `windows-loader`
 
 - `sys` · `import(...)`
+- `windowsCore` · `import(...)`
 - `_loadedLibraries` · `{}`
-### `_platformError(apiName)`
-
-> returns `:object`
-
 - `_isWindowsPlatform` — constant
 ### `isWindows?()`
 
@@ -1407,17 +1792,13 @@ _Auto-generated from Magnolia source._
 ## Module: `windows-net`
 
 - `sys` · `import(...)`
-### `_platformError(apiName)`
-
-> returns `:object`
-
+- `windowsCore` · `import(...)`
+- `std` · `import(...)`
 ### `isWindows?()`
 
 ### `wstr(s)`
 
 ### `cstr(s)`
-
-### `_zeros(n, acc)`
 
 ### `callOk?(res)`
 
@@ -1484,25 +1865,19 @@ _Auto-generated from Magnolia source._
 ## Module: `windows-registry`
 
 - `sys` · `import(...)`
-### `_platformError(apiName)`
-
-> returns `:object`
-
+- `std` · `import(...)`
+- `windowsCore` · `import(...)`
 ### `isWindows?()`
 
 ### `ptrSize()`
 
 > returns `:int`
 
-### `_zeros(n, acc)`
-
 ### `_statusOk?(res)`
 
 > returns `:bool`
 
 ### `_ptrRead(address)`
-
-### `_utf16leToString(buf)`
 
 ### `wstr(s)`
 
@@ -1541,6 +1916,8 @@ _Auto-generated from Magnolia source._
 ## Module: `windows-windowing`
 
 - `sys` · `import(...)`
+- `windowsCore` · `import(...)`
+- `std` · `import(...)`
 ### `_toI32(u)`
 
 - `_cachedDefProcAddr` · `?`
@@ -1550,10 +1927,6 @@ _Auto-generated from Magnolia source._
 - `_regClassTimings` · `{}`
 - `_registeredClasses` · `{}`
 - `DefaultClassName` · `'MagnoliaGUIWindowClass'`
-### `_platformError(apiName)`
-
-> returns `:object`
-
 - `_isWindowsPlatform` — constant
 ### `isWindows?()`
 
@@ -1569,8 +1942,6 @@ _Auto-generated from Magnolia source._
 ### `ptrInt(ptrOrInt)`
 
 ### `callValueOrZero(res)`
-
-### `_zeros(n, acc)`
 
 ### `callOk?(res)`
 
@@ -1677,10 +2048,10 @@ _Auto-generated from Magnolia source._
 
 > returns `:object`
 
-- `DPI_AWARENESS_CONTEXT_UNAWARE` — constant
-- `DPI_AWARENESS_CONTEXT_SYSTEM_AWARE` — constant
-- `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE` — constant
-- `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` — constant
+- `DPI_AWARENESS_CONTEXT_UNAWARE` · `-1`
+- `DPI_AWARENESS_CONTEXT_SYSTEM_AWARE` · `-2`
+- `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE` · `-3`
+- `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` · `-4`
 - `MDT_EFFECTIVE_DPI` · `0`
 - `MDT_ANGULAR_DPI` · `1`
 - `MDT_RAW_DPI` · `2`

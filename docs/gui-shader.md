@@ -74,8 +74,8 @@ Constructs a new shader object and auto-registers it in the global registry.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `draw` | `fn(window, x, y, w, h, t, uniforms)` or `?` | `?` | Custom batch-draw function. When set, `render` calls this instead of the built-in line renderer. |
-| `resolution` | int | `4` | Pixel step size for the built-in renderers. Lower values = higher quality, slower. |
+| `draw` | `fn(window, x, y, w, h, t, uniforms)` or `?` | `?` | Custom batch-draw function. When set, `render` calls this instead of the built-in cell renderer. |
+| `resolution` | int | `4` | Pixel step size for the built-in renderers. Lower values = higher quality, slower. Non-positive or nonnumeric values become 1; fractional values are truncated. |
 | `uniforms` | object | `{}` | User-defined uniform values passed to fragment/draw functions. |
 
 **Returns:** A shader object with these fields:
@@ -173,10 +173,12 @@ Resets all shaders and empties the registry.
 
 ### `fn render(window, shader, x, y, w, h)`
 
-Primary render entry point. Computes `elapsed(shader)`, then:
-
-- If `shader.draw` is set, calls `shader.draw(window, x, y, w, h, t, uniforms)`.
-- Otherwise, falls back to `renderShaderLines`.
+Primary render entry point. For a web window with `glslSource`, it queues
+WebGL submission/draw commands. Otherwise it calls the custom `draw` callback,
+or renders the fragment over both axes using `renderShader`. A missing CPU
+fragment is a no-op. The browser WebGL path is experimental: it requires a
+host bridge, and does not yet guarantee automatic uniform upload, independent
+programs per window, or actual browser execution.
 
 ---
 
@@ -204,17 +206,19 @@ Renders an array of `ShaderPass` objects in order, calling `render` for each.
 
 Full per-pixel renderer. Iterates every `resolution`-sized cell, calls
 `shader.fragment(rx, ry, w, h, t, u)`, and draws a filled rectangle for each
-non-null result.
+non-null result. Edge cells are clipped to the requested rectangle; a null
+result leaves the previous pixels untouched.
 
 ### `fn renderShaderLines(window, shader, x, y, w, h)`
 
-Line-based renderer (faster). Samples the fragment at the horizontal midpoint of
-each row and draws a full-width horizontal line in that color.
+Optional approximation for vertical gradients: samples the horizontal midpoint
+of each row and fills a full-width band. It ignores horizontal variation.
 
 ### `fn renderGradientBands(window, gradientFn, x, y, w, h, time, bands?)`
 
 Renders a vertical gradient by dividing the height into `bands` (default 16)
-horizontal bands, sampling `gradientFn(bandMidY, h, time)` for each.
+horizontal bands, sampling `gradientFn(bandMidY, h, time)` for each. The band
+count is clamped to 1..height, and non-positive dimensions draw nothing.
 
 ### `fn renderGradient(window, gradientFn, x, y, w, h, time)`
 
@@ -258,12 +262,29 @@ Returns the color at `(x, y)`, or `0` if out of bounds or unset.
 
 ### `fn renderBuffer(window, buf, ox, oy)`
 
-Blits the pixel buffer to screen at offset `(ox, oy)` using 1×1 filled rects.
+Blits the pixel buffer at `(ox, oy)` using horizontal runs of equal colors.
+Black (`0`), including unset pixels, is drawn as an opaque color.
 
 ### `fn renderShaderToBuffer(buf, shader)`
 
-Evaluates `shader.fragment` for every cell in the buffer and writes results via
-`setPixel`.
+Evaluates `shader.fragment` once per resolution-sized cell and fills the whole
+cell, clipping at the buffer edge. Null fragments leave the prior pixels intact.
+
+### Parallel rendering
+
+`renderShaderToBufferParallel(buf, shader, numWorkers)` and
+`renderParallel(window, shader, x, y, w, h, numWorkers)` split on sample-row
+boundaries; buffer output matches serial rendering for a deterministic fragment
+that does not depend on elapsed time or mutable shared state. Fragments execute
+on worker goroutines and must be thread-safe; drawing and buffer writes are
+replayed on the caller. Worker counts below one are treated as one. This relies
+on the Oak thread runtime and is not a claim of browser worker support.
+
+For a complete headless example combining SDFs, noise, and `image-ppm`, run:
+
+```sh
+magnolia --no-hints samples/shader-to-ppm.oak /tmp/shader.ppm
+```
 
 ---
 

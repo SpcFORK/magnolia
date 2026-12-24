@@ -22,7 +22,8 @@ All symbols are also re-exported by `gui-shader` and through the `GUI` facade.
 | `hash3(a, b, c)` | Pseudo-random float from three inputs |
 
 The hash functions use a `fract(sin(…) * 43758.5453)` approach, matching the
-common GPU-shader hashing idiom.
+common GPU-shader hashing idiom, including floor-based fractional values for
+negative inputs. CPU and GPU floating-point implementations may differ.
 
 ## Noise
 
