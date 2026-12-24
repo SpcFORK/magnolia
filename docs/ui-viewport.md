@@ -52,3 +52,7 @@ projection, screen-reader semantics, retained layering or automatic input.
 Run `samples/ui-viewport-demo.oak` for a resizable graph and
 `samples/ui-viewport-bench.oak` for bounded headless timing. The latter measures
 command generation only; see [gui-performance.md](gui-performance.md).
+
+For the separate managed child-window tree and its current rendering limits,
+see [gui-window-nest.md](gui-window-nest.md). It is not automatically linked to
+viewport layout, input, clipping or lifetime.

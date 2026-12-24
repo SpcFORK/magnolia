@@ -81,6 +81,13 @@ returns a packed RGB integer that can be passed to the native drawing helpers.
 This is useful on native backends that currently draw with opaque packed colors
 instead of full RGBA surfaces.
 
+## Nested child trees
+
+The experimental managed child tree supports explicit hierarchy, hit tests and
+pointer routing, but does not yet render or composite child surfaces. Closing
+a parent does not automatically destroy its children. See
+[gui-window-nest.md](gui-window-nest.md) for the tested boundary.
+
 ## Window lifecycle
 
 ### `createWindow(title?, width?, height?, options?)`

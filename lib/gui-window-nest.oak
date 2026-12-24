@@ -1,33 +1,7 @@
-// gui-window-nest — Nested windows: windows inside windows.
-//
-// Builds on the proven canvas compositing mechanism (off-screen surface
-// composited onto the parent's back-buffer) but adds full window semantics:
-// own event bus, input hit-testing, event bubbling, recursive nesting,
-// parent-owned lifecycle, and cross-platform consistency.
-//
-// A child window is a managed object — not a native OS window. This keeps
-// it consistent across Windows (GDI), Linux (X11), and Web backends.
-//
-// Key concepts:
-//   ChildWindow(parent, options) — create a child window within a parent.
-//   The child has the same drawing fields as a top-level window (type,
-//   backend, width, height, frameHdc, etc.), so all existing drawing
-//   primitives (fillRect, drawText, drawLine, DrawRect2D, etc.) work on
-//   it without modification.
-//
-//   Nested windows form a tree. Destroying a parent cascades to all
-//   descendants. Input events hit-test children top-down and bubble to
-//   the parent when a child does not handle them.
-//
-//   Usage:
-//     parent := gui.createWindow('Parent', 800, 600)
-//     child := gui.createChildWindow(parent, {
-//       x: 100, y: 100, width: 300, height: 200, title: 'Panel'
-//     })
-//     gui.fillRect(child, 0, 0, 300, 200, gui.rgb(40, 40, 60))
-//     gui.on(child, 'click', fn(e) { ... })
-//     // child is clipped to parent, composited in parent's frame,
-//     // receives input, and is destroyed when parent is destroyed.
+// gui-window-nest — experimental managed child-window tree.
+// Tree structure and explicit pointer routing work without a native display.
+// Child surfaces, automatic event delivery, and platform compositing are not
+// yet integrated. See docs/gui-window-nest.md for the supported boundary.
 
 { _default: _default, _err: _err } := import('gui-common')
 guiCanvas := import('gui-canvas')
@@ -44,15 +18,19 @@ _OK := { type: :ok }
 _parentMap := {}
 _nextChildId := { n: 0 }
 
-fn _getParent(child) _parentMap.(string(child._childId))
+fn _getParent(child) if type(child) = :object & child._isChild = true {
+	true -> _parentMap.(string(child._childId))
+	_ -> ?
+}
 
 // ─── Child window creation ──────────────────────────────────────────────────
 
-fn ChildWindow(parentWindow, options) {
-	if !parentWindow.type {
-		true, _ -> _err('ChildWindow requires a valid parent window', parentWindow)
-	}
+fn ChildWindow(parentWindow, options) if type(parentWindow) != :object | parentWindow.type != :ok | parentWindow.closed = true {
+	true -> _err('ChildWindow requires a valid open parent window', parentWindow)
+	_ -> _createChild(parentWindow, options)
+}
 
+fn _createChild(parentWindow, options) {
 	opts := _default(options, {})
 	x := _default(opts.x, 0)
 	y := _default(opts.y, 0)
@@ -84,8 +62,6 @@ fn ChildWindow(parentWindow, options) {
 		clipped: clipped
 		bubbleInput: bubbleInput
 		closed: false
-		// Parent reference (registry avoids circular walk)
-		_parentRef: parentWindow
 		// Drawing surface handles (same fields as window/canvas)
 		frameHdc: 0
 		frameTargetHdc: 0
@@ -121,6 +97,7 @@ fn ChildWindow(parentWindow, options) {
 	// Register in parent registry and parent's children list.
 	_parentMap.(string(child._childId)) <- parentWindow
 	_nextChildId.n <- _nextChildId.n + 1
+	if parentWindow._children = ? -> parentWindow._children <- []
 	parentWindow._children << child
 
 	// Inherit threading config from parent if enabled.
@@ -135,7 +112,7 @@ fn ChildWindow(parentWindow, options) {
 
 // ─── Child window destruction ───────────────────────────────────────────────
 
-fn destroyChild(child) if child._isChild {
+fn destroyChild(child) if type(child) = :object & child._isChild = true {
 	true -> _destroyChildBody(child)
 	_ -> _err('destroyChild requires a child window', child)
 }
@@ -145,8 +122,8 @@ fn _destroyChildBody(child) if child.closed {
 	_ -> {
 		// Destroy all descendants recursively.
 		destroyChildren(child)
-		// Release drawing surface.
-		_releaseChildSurface(child)
+		// No child surface is allocated by this host-independent tree path.
+		// Compositing support has not yet been wired to gui-canvas's registry.
 		// Remove from parent's children list.
 		parent := _getParent(child)
 		if parent != ? -> _removeFromChildren(parent, child)
@@ -160,38 +137,14 @@ fn _destroyChildBody(child) if child.closed {
 }
 
 fn destroyChildren(parent) {
-	// Iterate in reverse so indices stay valid during removal.
-	_destroyReverse(parent, len(parent._children) - 1)
-}
-
-fn _destroyReverse(parent, i) if i >= 0 -> {
-	child := parent._children.(i)
-	destroyChild(child)
-	_destroyReverse(parent, i - 1)
-}
-
-cs _removeFromChildren(parent, child) {
-	_removeFromChildrenAt(parent, child, 0)
+	kids := std.clone(_default(parent._children, []))
+	kids |> each(fn(child) destroyChild(child))
 	{ type: :ok }
 }
 
-fn _removeFromChildrenAt(parent, child, i) if true {
-	i >= len(parent._children) -> ?
-	parent._children.(i) = child -> {
-		_shiftChildrenFrom(parent, i)
-		parent._children.pop()
-		{ type: :ok }
-	}
-	_ -> _removeFromChildrenAt(parent, child, i + 1)
-}
-
-fn _shiftChildrenFrom(parent, from) if from < len(parent._children) - 1 {
-	true -> {
-		std.range(from, len(parent._children) - 1) |>
-			std.each(fn(i) parent._children.(i) <- parent._children.(i + 1))
-		{ type: :ok }
-	}
-	_ -> { type: :ok }
+fn _removeFromChildren(parent, child) {
+	parent._children <- _default(parent._children, []) |> filter(fn(c) c._childId != child._childId)
+	{ type: :ok }
 }
 
 // ─── Child window queries ──────────────────────────────────────────────────
@@ -200,11 +153,11 @@ fn children(parent) _default(parent._children, [])
 
 fn childCount(parent) len(_default(parent._children, []))
 
-fn isChild?(obj) _default(obj._isChild, false)
+fn isChild?(obj) if type(obj) = :object { true -> _default(obj._isChild, false), _ -> false }
 
 fn findChild(parent, predicate) _findChildSearch(parent, predicate, 0)
 
-fn _findChildSearch(parent, predicate, i) if i >= len(parent._children) {
+fn _findChildSearch(parent, predicate, i) if i >= len(_default(parent._children, [])) {
 	true -> ?
 	_ -> {
 		child := parent._children.(i)
@@ -219,57 +172,55 @@ fn childDepth(child) _childDepthWalk(child, 0)
 
 fn _childDepthWalk(node, d) {
 	parent := _getParent(node)
-	if parent {
+	if parent != ? {
 		true -> _childDepthWalk(parent, d + 1)
 		_ -> d
 	}
 }
 
-fn childAt(parent, x, y) {
-	// Hit-test children top-most first (highest zIndex).
-	sorted := _sortedChildren(parent)
-	_childAtTest(sorted, x, y, 0)
+// Stable insertion order for equal z: the most recently inserted child is topmost.
+fn _insertZ(sorted, child, i) if i >= len(sorted) {
+	true -> sorted << child
+	_ -> if child.zIndex < sorted.(i).zIndex {
+		true -> std.append(std.slice(sorted, 0, i) << child, std.slice(sorted, i, len(sorted)))
+		_ -> _insertZ(sorted, child, i + 1)
+	}
 }
 
-fn _childAtTest(sorted, x, y, i) if i < len(sorted) {
-	child := sorted.(i)
-	if child.visible & _pointInChild(child, x, y) {
-		true -> child
-		_ -> _childAtTest(sorted, x, y, i + 1)
+fn _sortedChildren(parent) {
+	state := { value: [] }
+	_default(parent._children, []) |> each(fn(child) state.value <- _insertZ(state.value, child, 0))
+	state.value
+}
+
+fn childAt(parent, x, y) if (parent.width != ? & (x < 0 | x >= parent.width)) | (parent.height != ? & (y < 0 | y >= parent.height)) {
+	true -> ?
+	_ -> {
+		sorted := _sortedChildren(parent)
+		_childAtTest(sorted, x, y, len(sorted) - 1)
+	}
+}
+
+fn _childAtTest(sorted, x, y, i) if i >= 0 {
+	true -> {
+		child := sorted.(i)
+		if child.visible & !child.closed & _pointInChild(child, x, y) {
+			true -> child
+			_ -> _childAtTest(sorted, x, y, i - 1)
+		}
 	}
 	_ -> ?
 }
 
 fn _pointInChild(child, px, py) {
-	// Convert point to child coordinates and check bounds.
 	localX := px - child.x
 	localY := py - child.y
 	(localX >= 0) & (localY >= 0) & (localX < child.width) & (localY < child.height)
 }
 
-fn _sortedChildren(parent) {
-	kids := _default(parent._children, [])
-	_sortByZIndex(kids, 0, len(kids) - 1)
-	kids
-}
-
-fn _sortByZIndex(arr, lo, hi) if lo >= hi {
-	true -> arr
-	_ -> {
-		// Simple insertion sort by zIndex descending.
-		_sortInsert(arr, lo, hi, hi)
-		arr
-	}
-}
-
-fn _sortInsert(arr, lo, hi, i) if i > lo -> {
-	_sortByZIndex(arr, lo, i - 1)
-	_sortInsert(arr, lo, hi, i - 1)
-}
-
 // ─── Z-ordering ─────────────────────────────────────────────────────────────
 
-fn setChildZIndex(child, z) if child._isChild {
+fn setChildZIndex(child, z) if type(child) = :object & child._isChild = true {
 	true -> {
 		child.zIndex <- z
 		child._dirty <- true
@@ -278,7 +229,7 @@ fn setChildZIndex(child, z) if child._isChild {
 	_ -> _err('setChildZIndex requires a child window', child)
 }
 
-fn bringToFront(child) if child._isChild {
+fn bringToFront(child) if type(child) = :object & child._isChild = true {
 	true -> {
 		parent := _getParent(child)
 		if parent != ? -> {
@@ -291,12 +242,12 @@ fn bringToFront(child) if child._isChild {
 	_ -> _err('bringToFront requires a child window', child)
 }
 
-fn sendToBack(child) if child._isChild {
+fn sendToBack(child) if type(child) = :object & child._isChild = true {
 	true -> {
 		parent := _getParent(child)
 		if parent != ? -> {
 			minZ := _zMinSearch(parent, child, 0)
-			child.zIndex <- if minZ > 0 { true -> minZ - 1, _ -> -1 }
+			child.zIndex <- minZ - 1
 			child._dirty <- true
 		}
 		{ type: :ok }
@@ -306,26 +257,37 @@ fn sendToBack(child) if child._isChild {
 
 // ─── Reparenting ────────────────────────────────────────────────────────────
 
-fn reparent(child, newParent) if child._isChild {
-	true -> {
-		if !newParent.type {
-			true, _ -> _err('reparent requires a valid new parent', newParent)
-		}
-		oldParent := _getParent(child)
-		// Remove from old parent.
-		if oldParent != ? -> _removeFromChildren(oldParent, child)
-		// Add to new parent.
-		_parentMap.(string(child._childId)) <- newParent
-		newParent._children << child
-		child._dirty <- true
-		{ type: :ok }
+// Reject cycles and cross-backend moves before altering either tree.
+fn _isAncestor(candidate, node, depth) if node = ? | depth > 256 {
+	true -> depth > 256
+	_ -> if node._isChild = true & node._childId = candidate._childId {
+		true -> true
+		_ -> _isAncestor(candidate, _getParent(node), depth + 1)
 	}
-	_ -> _err('reparent requires a child window', child)
+}
+
+fn reparent(child, newParent) if type(child) != :object | child._isChild != true | child.closed = true {
+	true -> _err('reparent requires an open child window', child)
+	_ -> if type(newParent) != :object | newParent.type != :ok | newParent.closed = true | newParent.backend != child.backend {
+		true -> _err('reparent requires a valid open parent with the same backend', newParent)
+		_ -> if _isAncestor(child, newParent, 0) {
+			true -> _err('reparent would create a cycle', newParent)
+			_ -> {
+				oldParent := _getParent(child)
+				if oldParent != ? -> _removeFromChildren(oldParent, child)
+				if newParent._children = ? -> newParent._children <- []
+				_parentMap.(string(child._childId)) <- newParent
+				newParent._children << child
+				child._dirty <- true
+				{ type: :ok }
+			}
+		}
+	}
 }
 
 // ─── Bounds, position, size ─────────────────────────────────────────────────
 
-fn setChildBounds(child, x, y, w, h) if child._isChild {
+fn setChildBounds(child, x, y, w, h) if type(child) = :object & child._isChild = true {
 	true -> {
 		child.x <- x
 		child.y <- y
@@ -337,7 +299,7 @@ fn setChildBounds(child, x, y, w, h) if child._isChild {
 	_ -> _err('setChildBounds requires a child window', child)
 }
 
-fn setChildPos(child, x, y) if child._isChild {
+fn setChildPos(child, x, y) if type(child) = :object & child._isChild = true {
 	true -> {
 		child.x <- x
 		child.y <- y
@@ -347,7 +309,7 @@ fn setChildPos(child, x, y) if child._isChild {
 	_ -> _err('setChildPos requires a child window', child)
 }
 
-fn setChildSize(child, w, h) if child._isChild {
+fn setChildSize(child, w, h) if type(child) = :object & child._isChild = true {
 	true -> {
 		child.width <- w
 		child.height <- h
@@ -359,7 +321,7 @@ fn setChildSize(child, w, h) if child._isChild {
 
 // ─── Visibility ─────────────────────────────────────────────────────────────
 
-fn setChildVisible(child, vis) if child._isChild {
+fn setChildVisible(child, vis) if type(child) = :object & child._isChild = true {
 	true -> {
 		child.visible <- vis
 		child._dirty <- true
@@ -370,19 +332,18 @@ fn setChildVisible(child, vis) if child._isChild {
 
 // ─── Coordinate conversion ──────────────────────────────────────────────────
 
-fn toParentCoords(child, px, py) if child._isChild {
+fn toParentCoords(child, px, py) if type(child) = :object & child._isChild = true {
 	true -> { x: px + child.x, y: py + child.y }
 	_ -> _err('toParentCoords requires a child window', child)
 }
 
-fn toChildCoords(child, px, py) if child._isChild {
+fn toChildCoords(child, px, py) if type(child) = :object & child._isChild = true {
 	true -> { x: px - child.x, y: py - child.y }
 	_ -> _err('toChildCoords requires a child window', child)
 }
 
-// Convert a point from parent screen space to a specific descendant's
-// local space, walking up the tree.
-fn toLocalCoords(child, px, py) if child._isChild {
+// Convert a descendant-local point into the root window coordinate space.
+fn toLocalCoords(child, px, py) if type(child) = :object & child._isChild = true {
 	true -> _convertLocal(child, px, py)
 	_ -> _err('toLocalCoords requires a child window', child)
 }
@@ -397,35 +358,39 @@ fn _convertLocal(node, tx, ty) {
 
 // ─── Input event routing ────────────────────────────────────────────────────
 
-// routeInput converts a parent-coordinate event and dispatches it to the
-// top-most child at that position. If the child doesn't handle the event
-// (no listener or listener returns false), the event bubbles to the parent.
-//
-// eventType: 'click', 'mousedown', 'mouseup', 'mousemove', 'keydown', etc.
-// payload: the event payload object (with x, y, etc.).
-fn routeInput(parent, eventType, payload) {
-	target := childAt(parent, _default(payload.x, 0), _default(payload.y, 0))
-	if target {
-		true -> {
-			// Convert coordinates to child-local space.
-			localPayload := payload
-			localPayload.x <- payload.x - target.x
-			localPayload.y <- payload.y - target.y
-			localPayload.target <- target
-			localPayload.bubbles := true
+// Pointer events use parent-local coordinates. The synchronous event bus
+// returns a listener count, not handler return values. Bubble only when no
+// listener handled the event; each recipient gets a fresh local payload.
+fn routeInput(parent, eventType, payload) if type(payload) != :object | payload.x = ? | payload.y = ? {
+	true -> _err('routeInput requires pointer coordinates', payload)
+	_ -> _routeAt(parent, eventType, payload, { target: ? })
+}
 
-			// Try to dispatch to the child's event bus.
-			handled := guiEvents.emit(target, eventType, localPayload)
-			// If not handled and bubbling is enabled, dispatch to parent.
-			if !handled & target.bubbleInput -> {
-				bubblePayload := payload
-				bubblePayload.target <- target
-				bubblePayload.bubbles := true
-				guiEvents.emit(parent, eventType, bubblePayload)
+fn _routeAt(parent, eventType, payload, state) {
+	target := childAt(parent, payload.x, payload.y)
+	if target != ? {
+		true -> {
+			local := std.clone(payload)
+			local.x <- payload.x - target.x
+			local.y <- payload.y - target.y
+			count := _routeAt(target, eventType, local, state)
+			if count = 0 & target.bubbleInput {
+				true -> {
+					bubble := std.clone(payload)
+					bubble.target <- state.target
+					bubble.bubbles <- true
+					guiEvents.emit(parent, eventType, bubble)
+				}
+				_ -> count
 			}
-			handled
 		}
-		_ -> guiEvents.emit(parent, eventType, payload)
+		_ -> {
+			state.target <- parent
+			event := std.clone(payload)
+			event.target <- parent
+			event.bubbles <- true
+			guiEvents.emit(parent, eventType, event)
+		}
 	}
 }
 
@@ -450,61 +415,28 @@ fn _releaseChildSurface(child) if child.backend -> {
 
 // ─── Compositing ────────────────────────────────────────────────────────────
 
-// compositeChildren composites all visible child windows onto the parent's
-// back-buffer. Called during the parent's frame rendering, after the parent
-// has drawn its own content.
-//
-// Children are composited in z-order (lowest first, highest on top).
-// Each child is drawn at its (x, y) position on the parent, clipped to
-// the child's bounds.
-cs compositeChildren(parent) {
-	sorted := _sortedChildren(parent)
-	_compositeAt(sorted, parent, 0)
-	{ type: :ok }
-}
-
-fn _compositeAt(sorted, parent, i) if i >= len(sorted) {
+// Surface management is not yet integrated with gui-canvas's parent registry.
+// Refuse to report successful child composition until a backend is implemented.
+fn compositeChildren(parent) if childCount(parent) = 0 {
 	true -> { type: :ok }
-	_ -> {
-		child := sorted.(i)
-		if child.visible & child._dirty -> {
-			_ensureChildSurface(child)
-			guiCanvas._compositeCanvasWindows(parent, child)
-		}
-		_compositeAt(sorted, parent, i + 1)
-	}
+	_ -> _err('nested child compositing is not implemented', parent.backend)
 }
 
-// compositeAllRecursive composites a window and all its descendants.
-// Useful for off-screen rendering or screenshots.
-cs compositeAllRecursive(window) {
-	compositeChildren(window)
-	_recurseComposite(window, 0)
-	{ type: :ok }
-}
-
-fn _recurseComposite(window, i) if i >= len(window._children) {
-	true -> { type: :ok }
-	_ -> {
-		child := window._children.(i)
-		compositeAllRecursive(child)
-		_recurseComposite(window, i + 1)
-	}
-}
+fn compositeAllRecursive(window) compositeChildren(window)
 
 // ─── Event bus access ───────────────────────────────────────────────────────
 
-fn childEventBus(child) if child._isChild {
+fn childEventBus(child) if type(child) = :object & child._isChild = true {
 	true -> child._eventBus
 	_ -> _err('childEventBus requires a child window', child)
 }
 
-fn onChild(child, event, handler) if child._isChild {
+fn onChild(child, event, handler) if type(child) = :object & child._isChild = true {
 	true -> guiEvents.on(child, event, handler)
 	_ -> _err('onChild requires a child window', child)
 }
 
-fn offChild(child, event, tokenOrHandler) if child._isChild {
+fn offChild(child, event, tokenOrHandler) if type(child) = :object & child._isChild = true {
 	true -> guiEvents.off(child, event, tokenOrHandler)
 	_ -> _err('offChild requires a child window', child)
 }
@@ -513,45 +445,33 @@ fn offChild(child, event, tokenOrHandler) if child._isChild {
 
 // destroyWithParent destroys a child window and all descendants.
 // Called by GUI.oak's window close handler when a parent window closes.
-fn destroyWithParent(child) if child._isChild {
+fn destroyWithParent(child) if type(child) = :object & child._isChild = true {
 	true -> destroyChild(child)
 	_ -> { type: :ok }
 }
 
 // ─── Extracted helpers (top-level for parser compatibility) ────────────────
 
-fn _zMaxSearch(parent, child, i) if i >= len(parent._children) {
+fn _zMaxSearch(parent, child, i) if i >= len(_default(parent._children, [])) {
 	true -> 0
 	_ -> {
 		sibling := parent._children.(i)
-		if sibling != child & sibling.zIndex > 0 {
-			true -> {
-				max := _zMaxSearch(parent, child, i + 1)
-				if sibling.zIndex > max {
-					true -> sibling.zIndex
-					_ -> max
-				}
-			}
-			_ -> _zMaxSearch(parent, child, i + 1)
+		rest := _zMaxSearch(parent, child, i + 1)
+		if sibling._childId != child._childId & sibling.zIndex > rest {
+			true -> sibling.zIndex
+			_ -> rest
 		}
-		_zMaxSearch(parent, child, i + 1)
 	}
 }
 
-fn _zMinSearch(parent, child, i) if i >= len(parent._children) {
+fn _zMinSearch(parent, child, i) if i >= len(_default(parent._children, [])) {
 	true -> 0
 	_ -> {
 		sibling := parent._children.(i)
-		if sibling != child & sibling.zIndex < 0 {
-			true -> {
-				min := _zMinSearch(parent, child, i + 1)
-				if sibling.zIndex < min {
-					true -> sibling.zIndex
-					_ -> min
-				}
-			}
-			_ -> _zMinSearch(parent, child, i + 1)
+		rest := _zMinSearch(parent, child, i + 1)
+		if sibling._childId != child._childId & sibling.zIndex < rest {
+			true -> sibling.zIndex
+			_ -> rest
 		}
-		_zMinSearch(parent, child, i + 1)
 	}
 }

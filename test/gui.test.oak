@@ -10,6 +10,96 @@ fn run(t) {
 		_ -> (env().DISPLAY = ? | env().DISPLAY = '') & (env().WAYLAND_DISPLAY = ? |
 			env().WAYLAND_DISPLAY = '')
 	}
+	// Managed child trees and renderer queue behavior need no native window.
+	{
+		root := { type: :ok, backend: :web, width: 100, height: 100, messages: [] }
+		parent := gui.createChildWindow(root, { x: 10, y: 20, width: 60, height: 60 })
+		child := gui.createChildWindow(parent, { x: 3, y: 4, width: 20, height: 20 })
+		'nested windows attach and calculate depth' |> t.eq(
+			[gui.childWindowCount(root), gui.childWindowCount(parent), gui.childWindowDepth(parent), gui.childWindowDepth(child)]
+			[1, 1, 1, 2]
+		)
+		'nested coordinate conversion walks parents' |> t.eq(gui.childToWorldCoords(child, 2, 5), { x: 15, y: 29 })
+		'child tree avoids a parent back-reference' |> t.eq(parent._parentRef, ?)
+		'invalid parent is rejected' |> t.eq(gui.createChildWindow({ type: :error }, {}).type, :error)
+		'null child and parent are rejected' |> t.eq([gui.createChildWindow(?, {}).type, gui.reparentChild(?, root).type, gui.destroyChildWindow(?).type], [:error, :error, :error])
+		'cannot reparent a node under its descendant' |> t.eq(gui.reparentChild(parent, child).type, :error)
+		'failed reparent leaves tree intact' |> t.eq([gui.childWindowCount(root), gui.childWindowCount(parent)], [1, 1])
+		'unsupported nested compositing reports error' |> t.eq(gui.compositeChildWindows(root).type, :error)
+
+		second := gui.createChildWindow(root, { x: 10, y: 20, width: 60, height: 60, zIndex: 4 })
+		'nested hit test chooses highest z' |> t.eq(gui.childWindowAt(root, 15, 25)._childId, second._childId)
+		'child hit test rejects points outside parent bounds' |> t.eq(gui.childWindowAt(root, 105, 25), ?)
+		gui.bringChildToFront(parent)
+		'bring to front outranks existing positive z' |> t.eq(gui.childWindowAt(root, 15, 25)._childId, parent._childId)
+		gui.sendChildToBack(parent)
+		gui.sendChildToBack(second)
+		'send to back handles negative z values' |> t.eq(gui.childWindowAt(root, 15, 25)._childId, parent._childId)
+		gui.setChildZIndex(second, parent.zIndex)
+		'equal z uses insertion order' |> t.eq(gui.childWindowAt(root, 15, 25)._childId, second._childId)
+		gui.setChildVisible(second, false)
+		'hidden children do not receive hit tests' |> t.eq(gui.childWindowAt(root, 15, 25)._childId, parent._childId)
+
+		received := { values: [] }
+		gui.onChild(child, :click, fn(e) received.values <- [e.x, e.y, e.target._childId])
+		payload := { x: 15, y: 26 }
+		count := gui.routeChildInput(root, :click, payload)
+		'nested pointer reaches deepest child in local coordinates' |> t.eq([count, received.values], [1, [2, 2, child._childId]])
+		'routing does not mutate the caller payload' |> t.eq([payload.x, payload.y, payload.target], [15, 26, ?])
+		bubbled := { values: [] }
+		gui.onChild(parent, :hover, fn(e) bubbled.values <- [e.x, e.y, e.target._childId])
+		gui.routeChildInput(root, :hover, payload)
+		'pointer bubbles with recipient-local coordinates' |> t.eq(bubbled.values, [5, 6, child._childId])
+		'pointer event must have coordinates' |> t.eq(gui.routeChildInput(root, :click, {}).type, :error)
+		gui.destroyAllChildren(root)
+		'destroy cascades through child tree' |> t.eq([gui.childWindowCount(root), parent.closed, child.closed, second.closed], [0, true, true, true])
+		'closed child cannot be reparented' |> t.eq(gui.reparentChild(child, root).type, :error)
+		other := { type: :ok, backend: :web }
+		again := gui.createChildWindow(root, {})
+		'reparent moves child between parents' |> t.eq(
+			[gui.reparentChild(again, other).type, gui.childWindowCount(root), gui.childWindowCount(other), gui.childWindowDepth(again)]
+			[:ok, 0, 1, 1]
+		)
+		'cross-backend reparent is rejected without mutation' |> t.eq(
+			[gui.reparentChild(again, { type: :ok, backend: :linux }).type, gui.childWindowCount(other)]
+			[:error, 1]
+		)
+		gui.destroyAllChildren(other)
+	}
+
+	{
+		render := import('gui-render')
+		seen := { values: [] }
+		deps := {
+			rgb: fn(r, g, b) 0
+			drawMeshSolid: fn(window, mesh, transform, camera, color, light, border) seen.values <- seen.values << transform.tx
+			drawMeshWireframe: fn(window, mesh, transform, camera, color) seen.values <- seen.values << transform.tx
+		}
+		r := render.Renderer3D(deps, { width: 10, height: 10 }, { experimental: { instanceCache: true, maxInstanceCache: 0 } })
+		mesh := { vertices: [1, 2, 3] }
+		std.range(10) |> std.each(fn(i) r.enqueueMeshSolid(mesh, { tx: i }, 0))
+		result := r.flushQueueParallel(0)
+		'parallel queue safe fallback preserves order and handles zero workers' |> t.eq([result.type, seen.values], [:ok, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]])
+		seen.values <- []
+		transform := { tx: 1, _cachedHash: 42 }
+		r2 := render.Renderer3D(deps, { width: 10, height: 10 }, { experimental: { instanceCache: true, maxInstanceCache: 1 } })
+		r2.renderMeshSolid(mesh, transform, 0)
+		transform.tx <- 2
+		r2.renderMeshSolid(mesh, transform, 0)
+		r2.clearInstanceCache()
+		r2.renderMeshSolid(mesh, transform, 0)
+		'renderer observes mutable transforms without mutating cached hash' |> t.eq([seen.values, transform._cachedHash], [[1, 2, 2], 42])
+		future := r2.prepareMeshesAsync([
+			{ typeId: 1, param: 1, createFn: fn() { vertices: [1] }, kind: 'wire' }
+			{ typeId: 1, param: 1, createFn: fn() { vertices: [2] }, kind: 'solid' }
+		])
+		prepared := future.get()
+		'async mesh factories stay distinct instead of sharing marker keys' |> t.eq(
+			[prepared.0.mesh.vertices, prepared.1.mesh.vertices, prepared.0.kind, prepared.1.kind]
+			[[1], [2], 'wire', 'solid']
+		)
+	}
+
 	// color packing
 	'rgb packs channels as little-endian int' |> t.eq(
 		gui.rgb(255, 128, 64)

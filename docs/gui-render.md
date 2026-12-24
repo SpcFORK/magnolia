@@ -69,3 +69,13 @@ The 3D pipeline includes several automatic optimizations:
 - **Adaptive depth sort** — painter sort uses in-place insertion sort for small face batches (≤16 triangles), reducing allocation overhead
 - **Backface culling** — enabled by default (`camera.backfaceCulling`), skips triangles facing away from the camera
 - **Mesh caching** — all primitive meshes are cached by parameters to avoid repeated geometry construction
+
+## Queue and threading limitations
+
+`flushQueueParallel` currently uses the ordered caller-thread path; it does not
+perform parallel transform preparation. The experimental instance cache stores
+markers rather than transformed meshes and must not be treated as a measured
+optimization. Mutable transform keys are recalculated. `prepareMeshesAsync`
+runs factories in workers without using the renderer's shared mesh cache; the
+factories and captured data must be thread-safe. Renderer state and actual GUI
+drawing remain owned by the calling GUI thread.

@@ -302,13 +302,14 @@ and culling paths. They are distinct modules, not a `gui-performance` library.
 The current retained UI `layoutDirty?` flag can avoid redundant layout, but it
 does not provide dirty-region rendering or viewport image caching.
 
-The experimental `Renderer3D` instance-cache path should not be treated as a
-thread-safe or verified optimization: the parallel queue path can touch a
-shared mutable marker cache, and cached transform hashes do not automatically
-track in-place mutations. Keep it disabled for concurrent work until its
-synchronization and invalidation are corrected and tested. The benchmark sample
-includes an experimental mode; its results do not establish correctness or
-speedup.
+The experimental `Renderer3D` instance cache stores markers, not reusable
+transformed meshes, and does not establish a speedup. Transform hashes are
+recomputed for mutable transforms. `flushQueueParallel` currently falls back to
+ordered caller-thread drawing: it does not run work in parallel. Async mesh
+factories no longer access the renderer's shared mesh cache, but their own
+callbacks and captured data must be thread-safe. The renderer and GUI calls
+remain single-thread owned. The benchmark sample's experimental mode does not
+establish correctness or speedup.
 
 ## Future Optimization Opportunities
 
