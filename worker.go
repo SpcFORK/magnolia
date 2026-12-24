@@ -93,6 +93,19 @@ func (m *mailbox) take() (v any, ok bool) {
 	}
 }
 
+// tryTake removes one queued item without waiting for the producer.
+func (m *mailbox) tryTake() (any, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(m.items) == 0 {
+		return nil, false
+	}
+	v := m.items[0]
+	m.items[0] = nil
+	m.items = m.items[1:]
+	return v, true
+}
+
 func (m *mailbox) isClosed() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -130,6 +143,7 @@ type workerLink struct {
 	alive      atomic.Bool
 	terminated atomic.Bool
 	listening  atomic.Bool // parent-side listener installed
+	manual     atomic.Bool // parent drains messages on its owning context
 	selfListen atomic.Bool // worker-side listener installed
 }
 
@@ -393,7 +407,8 @@ func (c *Context) oakWorkerSend(args []Value) (Value, *runtimeError) {
 // oakWorkerListen implements ___worker_listen(worker, fn(evt)): deliver every
 // event of the worker -- {type: :message, data}, {type: :error, error} and the
 // final {type: :exit, code} -- to fn. Events that arrived before a listener
-// was installed are queued, not lost.
+// was installed are queued, not lost. With manual=true the caller instead
+// retrieves events through ___worker_poll and invokes its listener itself.
 func (c *Context) oakWorkerListen(args []Value) (Value, *runtimeError) {
 	if err := c.requireArgLen("___worker_listen", args, 2); err != nil {
 		return nil, err
@@ -408,6 +423,12 @@ func (c *Context) oakWorkerListen(args []Value) (Value, *runtimeError) {
 	}
 	if !link.listening.CompareAndSwap(false, true) {
 		return errObj("worker already has a listener"), nil
+	}
+	if len(args) > 2 {
+		if manual, ok := args[2].(BoolValue); ok && bool(manual) {
+			link.manual.Store(true)
+			return null, nil
+		}
 	}
 	c.eng.Add(1)
 	go func() {
@@ -425,6 +446,26 @@ func (c *Context) oakWorkerListen(args []Value) (Value, *runtimeError) {
 		}
 	}()
 	return null, nil
+}
+
+// oakWorkerPoll returns one event for an explicitly manual listener, or null
+// if none is ready. It never evaluates Oak on the producer's goroutine.
+func (c *Context) oakWorkerPoll(args []Value) (Value, *runtimeError) {
+	if err := c.requireArgLen("___worker_poll", args, 1); err != nil {
+		return nil, err
+	}
+	link, rerr := c.workerFromHandle(args[0], "___worker_poll")
+	if rerr != nil {
+		return nil, rerr
+	}
+	if !link.manual.Load() {
+		return errObj("worker listener is not manual"), nil
+	}
+	item, ok := link.toParent.tryTake()
+	if !ok {
+		return null, nil
+	}
+	return item.(workerEvent).object(), nil
 }
 
 // oakWorkerTerminate implements ___worker_terminate(worker) -> bool. The
@@ -803,6 +844,7 @@ func (c *Context) loadWorkerBuiltins() {
 	c.LoadFunc("___worker_spawn", c.oakWorkerSpawn)
 	c.LoadFunc("___worker_send", c.oakWorkerSend)
 	c.LoadFunc("___worker_listen", c.oakWorkerListen)
+	c.LoadFunc("___worker_poll", c.oakWorkerPoll)
 	c.LoadFunc("___worker_terminate", c.oakWorkerTerminate)
 	c.LoadFunc("___worker_list", c.oakWorkerList)
 	c.LoadFunc("___worker_self_post", c.oakWorkerSelfPost)

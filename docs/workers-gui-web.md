@@ -36,9 +36,10 @@ accepts any executor exposing `run(name, payload, callback)`; the executor
 must invoke its callback for every request. Callbacks may be synchronous.
 
 Closing a pool fails outstanding and subsequently issued requests rather
-than silently scheduling them locally. A pool with no spawned workers that
-has not been closed still uses the existing local asynchronous fallback; it
-is not parallel. Task send/serialization failures settle their callback, and
+than silently scheduling them locally. An automatic pool with no spawned
+workers that has not been closed uses the existing local asynchronous
+fallback; it is not parallel. A manual pool with no live workers returns an
+error instead, so it never falls back to a callback outside its pump. Task send/serialization failures settle their callback, and
 an unrepresentable task result is reported as an error when the error can be
 sent back. If the transport itself is broken, delivery cannot be guaranteed.
 
@@ -66,23 +67,72 @@ reports whether a request is active. A completion callback may run before
 calls back stalls the lane; there is no timeout or preemption. Keep calls and callbacks serialized
 on the owning host context; the scheduler is not a cross-thread lock.
 
+## GUI-thread handoff (opt-in)
+
+Create a worker or pool with `manual: true`, attach it to the window, and
+poll or run the window on its owning execution thread:
+
+```oak
+// Register :prepare at top level in all contexts before reaching this code.
+// window is an already-created GUI window; state is owned by its GUI loop.
+pool := worker.pool({ size: 2, manual: true })
+attachment := GUI.attachWorkerPump(window, pool)
+if type(attachment) = :error -> print(attachment.error)
+pool.run(:prepare, input, fn(result) {
+    // This callback executes inside GUI.poll on the polling caller.
+    // Check error results before replacing host-side presentation data.
+    if type(result) = :object & result.type = :error {
+        true -> state.error <- result.error
+        _ -> state.data <- result
+    }
+})
+// GUI.run calls GUI.poll. Render state.data from onFrame on the same owner.
+```
+
+`GUI.poll` pumps each attached manual source for at most 16 events before
+polling the platform. A pool distributes its event budget round-robin among
+workers. On native, this explicit synchronous handoff delivers worker results
+while top-level `GUI.run` is active, without evaluating their callbacks on a
+worker goroutine. Polling does not create an OS wakeup; latency depends on how
+often the loop polls. The bounded event count does not bound callback runtime.
+
+`handle.pump(limit)` and `pool.pump(limit)` can also be called directly by a
+custom host loop, returning the number of events handled. Limits must be
+integers from 1 through 256. Use one owner context; do not pump concurrently
+or attach both a pool and its member handles to separate loops. A source can
+be attached only once. `GUI.detachWorkerPump(window, attachment)` stops
+pumping without terminating the source. `GUI.close` detaches sources but
+**does not close** them. On shutdown, invalidate any latest lane, detach,
+and call `pool.close()` on the owner. Termination and local send failures can
+invoke pending callbacks synchronously, including from `close`, so do not
+make those calls from a different thread. Worker exit handlers also require a
+subsequent pump if the source remains in use.
+
+Manual queues are not bounded and are not drained automatically after
+entry evaluation returns. An unpumped or detached worker can accumulate
+messages and keep the process alive: close it explicitly. Regular non-manual
+workers retain their previous behavior: their native callbacks wait until
+top-level entry evaluation returns and then run asynchronously. Do not use
+those callbacks to mutate a running GUI.
+
 ## GUI and browser boundaries
 
-- Browser workers do not access the DOM, Canvas elements or WebGL contexts
-  owned by the page. Send data back, install it on the page, then render on
-  the owning context. The existing Magnolia web GUI command stream needs its
-  external host bridge; this module does not provide one or automatically
-  request a frame. Shared buffers require cross-origin isolation in browsers.
-- Native worker listener callbacks currently wait for top-level entry
-  evaluation to finish, then run asynchronously. Native `GUI.run` owns a
-  blocking loop, so these callbacks cannot deliver preview results during
-  that loop. They must not manipulate window or GUI state from their callback
-  goroutines. A GUI-thread polling/wakeup handoff is future work; the examples
-  above are **not** a working native live-preview integration.
-- Worker tasks should be independent and bounded, and error results should be
-  handled before installing data. Closing a window should invalidate pending
-  results and close owned workers. Neither API provides GPU execution,
-  automatic UI invalidation, progress reporting or task timeouts.
+- Browser workers cannot access page-owned DOM, Canvas or WebGL contexts.
+  Send data back and present it on the owning context. With manual workers,
+  the host must call `GUI.poll` or `GUI.run` on subsequent browser event-loop
+  turns; a tight synchronous loop prevents worker messages arriving. Web
+  `GUI.run` returns on idle without a frame-timing spin, so the host must
+  schedule the next call. The existing web GUI command stream still needs its
+  external host bridge.
+  Shared buffers require cross-origin isolation in browsers.
+- Task data must be independent and bounded; handle error results before
+  installing them. The handoff does not provide GPU execution, automatic UI
+  invalidation, progress reporting, per-task interruption, or task timeouts.
+- This path preserves caller-thread execution but does not itself establish
+  platform window ownership. Create, poll, draw and close a window on its
+  established owning thread. Explicitly synchronizing unrelated Oak
+  goroutines and other asynchronous operations remains the application's
+  responsibility.
 
 ## Verification and performance
 
@@ -96,8 +146,12 @@ magnolia build --entry test/fixtures/worker-scheduler.oak --output /tmp/worker-s
 node /tmp/worker-scheduler.js
 ```
 
-The existing `samples/web-workers` harness covers real browser worker
-contexts when Chromium and its dependencies are available. The scheduler
-fixture has not been verified in an actual browser or GUI window. Benchmark
+`test/fixtures/worker-gui-pump.oak` exercises actual native workers and the
+common GUI polling path during entry evaluation, using a headless window
+stand-in. `worker-gui-pump-js.oak` exercises Node workers and the web GUI
+loop; build and run it separately with the commands above, substituting its
+filename. These do not test a real native window or browser. The existing
+`samples/web-workers` harness covers real browser worker contexts when
+Chromium and its dependencies are available. Benchmark
 serialization, worker startup, computation, queue depth and presentation
 separately for a representative workload; no speedup is claimed here.

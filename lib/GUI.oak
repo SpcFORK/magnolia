@@ -1725,15 +1725,67 @@ fn Renderer3D(window, options) guiRenderCore.Renderer3D(window, {
 	drawText: drawText
 }, options)
 
+// Attach an explicitly manual worker handle or pool. Sources remain owned by
+// the application; close/detach does not terminate them. The returned ID is
+// specific to this window and can be passed to detachWorkerPump.
+fn attachWorkerPump(window, source) if true {
+	type(window) != :object | window.type != :ok | _default(window._nativeClosed, false) | _default(window.closed, false) -> _err('Worker pump requires an open window', window)
+	type(source) != :object | source.manual != true | type(source.pump) != :function -> _err('Worker pump requires a manual worker or pool', source)
+	_default(source._guiPumpAttached, false) -> _err('Worker source is already attached', source)
+	_ -> {
+		source._guiPumpAttached <- true
+		if window._workerPumps = ? -> window._workerPumps <- []
+		id := _default(window._workerPumpNext, 0) + 1
+		window._workerPumpNext <- id
+		window._workerPumps << { id: id, source: source, active: true }
+		id
+	}
+}
+
+fn detachWorkerPump(window, id) if type(window) != :object | window._workerPumps = ? {
+	true -> false
+	_ -> {
+		found := { value: false }
+		window._workerPumps |> std.each(fn(entry) if entry.id = id & entry.active -> {
+			entry.active <- false
+			entry.source._guiPumpAttached <- false
+			found.value <- true
+		})
+		window._workerPumps <- window._workerPumps |> std.filter(fn(entry) entry.active)
+		found.value
+	}
+}
+
+// At most 16 events per attached source per poll; callbacks run here on the
+// polling caller, never on the worker. A callback may detach or close window.
+fn _pumpWorkerSources(window) if !_default(window._workerPumping, false) & window._workerPumps != ? {
+	true -> {
+		window._workerPumping <- true
+		window._workerPumps |> std.each(fn(entry) {
+			fn drain(n) if n < 16 & entry.active & !_default(window._nativeClosed, false) & !_default(window.closed, false) -> {
+				if entry.source.pump(1) = 1 -> drain(n + 1)
+			}
+			drain(0)
+		})
+		window._workerPumping <- false
+	}
+}
+
 fn poll(window) if window.type {
-	:ok -> if window.backend {
-		:windows -> guiNativeWin.poll(window)
-		:linux -> guiNativeLinux.poll(window)
-		:web -> if window.closed {
+	:ok -> {
+		if !_default(window._nativeClosed, false) & !_default(window.closed, false) -> _pumpWorkerSources(window)
+		if _default(window._nativeClosed, false) | _default(window.closed, false) {
 			true -> { type: :closed }
-			_ -> { type: :idle }
+			_ -> if window.backend {
+				:windows -> guiNativeWin.poll(window)
+				:linux -> guiNativeLinux.poll(window)
+				:web -> if window.closed {
+					true -> { type: :closed }
+					_ -> { type: :idle }
+				}
+				_ -> _err('Unknown window backend', window)
+			}
 		}
-		_ -> _err('Unknown window backend', window)
 	}
 	_ -> window
 }
@@ -1830,6 +1882,13 @@ fn close(window) if window.type {
 				_ -> _err('Unknown window backend', window)
 			}
 			window._nativeClosed <- true
+			if window._workerPumps != ? -> {
+				window._workerPumps |> std.each(fn(entry) {
+					entry.active <- false
+					entry.source._guiPumpAttached <- false
+				})
+				window._workerPumps <- []
+			}
 			_publish(window, :closed, {
 				type: :closed
 			})

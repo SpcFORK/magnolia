@@ -355,3 +355,75 @@ if worker.main?() {
 		t.Fatalf("output = %q", out)
 	}
 }
+
+func TestWorkerManualGUIPumpDuringEntry(t *testing.T) {
+	src, err := os.ReadFile("test/fixtures/worker-gui-pump.oak")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := runWorkerProgram(t, string(src))
+	want := "during entry [[2, 4, 6, 8, 10], false, true]\ndetached true\n"
+	if out != want {
+		t.Fatalf("output = %q, want %q", out, want)
+	}
+}
+
+func TestMailboxTryTake(t *testing.T) {
+	m := newMailbox()
+	if _, ok := m.tryTake(); ok {
+		t.Fatal("empty mailbox returned an item")
+	}
+	m.put(1)
+	m.put(2)
+	m.close()
+	for _, want := range []int{1, 2} {
+		v, ok := m.tryTake()
+		if !ok || v != want {
+			t.Fatalf("tryTake = %v, %v; want %d, true", v, ok, want)
+		}
+	}
+	if _, ok := m.tryTake(); ok {
+		t.Fatal("closed drained mailbox returned an item")
+	}
+}
+
+func TestWorkerManualPumpOrderAndExit(t *testing.T) {
+	out := runWorkerProgram(t, `
+worker := import('worker')
+worker.task(:double, fn(n) n * 2)
+if worker.main?() {
+  true -> {
+    w := worker.spawn({manual: true})
+    state := { values: [], exit: ?, max: 0, inside: false, bad: false }
+    w.onExit(fn(code) {
+      if !state.inside -> state.bad <- true
+      state.exit <- code
+    })
+    w.run(:double, 1, fn(v) {
+      if !state.inside -> state.bad <- true
+      state.values <- state.values << v
+    })
+    w.run(:double, 2, fn(v) {
+      if !state.inside -> state.bad <- true
+      state.values <- state.values << v
+      w.terminate()
+    })
+    deadline := nanotime() + 5000000000
+    fn loop() if state.exit = ? & nanotime() < deadline -> {
+      state.inside <- true
+      n := w.pump(1)
+      state.inside <- false
+      if n > state.max -> state.max <- n
+      loop()
+    }
+    loop()
+    if state.exit = ? -> w.terminate()
+    print('manual ' + string([state.values, state.exit, state.max, state.bad, w.pump(1)]) + '\n')
+  }
+}
+`)
+	want := "manual [[2, 4], 0, 1, false, 0]\n"
+	if out != want {
+		t.Fatalf("output = %q, want %q", out, want)
+	}
+}

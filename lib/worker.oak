@@ -231,9 +231,10 @@ fn _errorResult(message) {
 }
 
 // _handle wraps a raw worker handle with messaging, events and task RPC.
-cs _handle(raw, kind) {
+cs _handle(raw, kind, manual) {
 	state := {
 		alive: true
+		exited: false
 		nextID: 1
 		pending: {}
 		order: []
@@ -259,7 +260,7 @@ cs _handle(raw, kind) {
 
 	fn failAll(err) state.order |> each(fn(id) settle(id, err))
 
-	___worker_listen(raw, fn(evt) if evt.type {
+	fn onEvent(evt) if evt.type {
 		:message -> {
 			m := evt.data
 			if _envelope?(m) {
@@ -276,14 +277,40 @@ cs _handle(raw, kind) {
 		}
 		:ready -> state.onReady |> each(fn(h) h(evt))
 		:exit -> {
+			state.exited := true
 			state.alive := false
 			failAll(_errorResult('worker exited before finishing the task'))
 			state.onExit |> each(fn(h) h(evt.code))
 		}
-	})
+	}
+	___worker_listen(raw, onEvent, manual = true)
+
+	// Remove one event at a time so a failing callback never discards later
+	// queued events. Manual callbacks execute in the caller of pump.
+	fn pump(limit) if manual != true {
+		true -> _errorResult('worker listener is not manual')
+		_ -> if type(limit) != :int | limit < 1 | limit > 256 {
+			true -> _errorResult('pump limit must be an integer from 1 to 256')
+			_ -> {
+				count := { n: 0 }
+				fn drain() if count.n < limit & !state.exited -> {
+					evt := ___worker_poll(raw)
+					if evt != ? -> {
+						count.n <- count.n + 1
+						onEvent(evt)
+						drain()
+					}
+				}
+				drain()
+				count.n
+			}
+		}
+	}
 
 	{
 		kind: kind
+		manual: manual = true
+		pump: pump
 		id: raw.id
 		raw: raw
 		alive?: fn() state.alive
@@ -325,14 +352,16 @@ cs _handle(raw, kind) {
 //   w.onMessage(fn(msg) println(msg))
 //   w.send({image: bytes})
 //   w.run(:resize, img, fn(result) ...)
-// opts: {file, name, data, module} -- module loads an ES-module bundle in
+// opts: {file, name, data, module, manual} -- manual delivery requires pump.
+// module loads an ES-module bundle in
 // browsers. Returns a handle, or an error object when this context cannot
 // spawn workers.
 fn spawn(opts) {
-	raw := ___worker_spawn(default(opts, {}))
+	o := default(opts, {})
+	raw := ___worker_spawn(o)
 	if raw.type {
 		:error -> raw
-		_ -> _handle(raw, :dedicated)
+		_ -> _handle(raw, :dedicated, o.manual)
 	}
 }
 
@@ -344,7 +373,7 @@ fn spawnShared(opts) {
 	raw := ___worker_spawn(o)
 	if raw.type {
 		:error -> raw
-		_ -> _handle(raw, :shared)
+		_ -> _handle(raw, :shared, o.manual)
 	}
 }
 
@@ -352,10 +381,11 @@ fn spawnShared(opts) {
 // returns a handle; onReady fires once it is active. opts: {file, scope,
 // module}. Messages and tasks work exactly as with spawn.
 fn serviceWorker(opts) {
-	raw := ___worker_register_service(default(opts, {}))
+	o := default(opts, {})
+	raw := ___worker_register_service(o)
 	if raw.type {
 		:error -> raw
-		_ -> _handle(raw, :service)
+		_ -> _handle(raw, :service, o.manual)
 	}
 }
 
@@ -460,11 +490,12 @@ cs latest(executor, taskName, onResult) if type(executor) != :object | type(exec
 }
 
 // pool spawns `size` workers on this program and balances tasks across
-// them (least busy first). opts: {size, file, name, data}. size defaults to
-// cores - 1 (at least 1). Where workers cannot be spawned the pool runs
-// tasks in the current context, so the same program still works.
+// them (least busy first). opts: {size, file, name, data, manual}. size defaults to
+// cores - 1 (at least 1). Automatic pools fall back to local asynchronous
+// execution without workers; manual pools report an error instead.
 cs pool(opts) {
 	o := default(opts, {})
+	manual := o.manual = true
 	size := if o.size {
 		? -> if _info.cores > 2 {
 			true -> _info.cores - 1
@@ -478,11 +509,12 @@ cs pool(opts) {
 			file: o.file
 			name: base + '-' + string(i)
 			data: o.data
+			manual: manual
 		})) |> filter(fn(w) w.type != :error)
 		_ -> []
 	}
 
-	poolState := { closed?: false }
+	poolState := { closed?: false, next: 0 }
 	fn pick {
 		live := workers |> filter(fn(w) w.alive?())
 		if len(live) {
@@ -501,13 +533,43 @@ cs pool(opts) {
 			err
 		}
 		_ -> if w := pick() {
-			? -> run(taskName, payload, cb)
+			? -> if manual {
+				true -> {
+					err := _errorResult('manual worker pool has no live workers')
+					if cb != ? -> cb(err)
+					err
+				}
+				_ -> run(taskName, payload, cb)
+			}
 			_ -> w.run(taskName, payload, cb)
+		}
+	}
+
+	// Round-robin one event per worker, with a total limit per call.
+	fn pump(limit) if !manual {
+		true -> _errorResult('worker pool is not manual')
+		_ -> if type(limit) != :int | limit < 1 | limit > 256 {
+			true -> _errorResult('pump limit must be an integer from 1 to 256')
+			_ -> {
+				counts := { n: 0, empty: 0 }
+				fn drain() if counts.n < limit & counts.empty < len(workers) -> {
+					w := workers.(poolState.next)
+					poolState.next <- (poolState.next + 1) % len(workers)
+					n := w.pump(1)
+					if n = 0 { true -> counts.empty <- counts.empty + 1, _ -> counts.empty <- 0 }
+					counts.n <- counts.n + n
+					drain()
+				}
+				drain()
+				counts.n
+			}
 		}
 	}
 
 	{
 		workers: workers
+		manual: manual
+		pump: pump
 		size: fn() len(workers |> filter(fn(w) w.alive?()))
 		busy: fn() workers |> reduce(0, fn(acc, w) acc + w.busy())
 		run: runTask

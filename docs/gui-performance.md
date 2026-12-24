@@ -337,7 +337,7 @@ Potential improvements for future work:
 The `worker` module provides bounded batch scheduling and a latest-only lane
 for potentially expensive graph, mesh or image preparation. These limit
 queued work, not computation time or all memory use. See
-[workers-gui-web.md](workers-gui-web.md) for API contracts and the important
-native `GUI.run` callback-delivery limitation. GUI state and presentation
+[workers-gui-web.md](workers-gui-web.md) for API contracts, including the
+opt-in caller-thread pump needed for native `GUI.run`. GUI state and presentation
 remain on the owning host. No GUI or browser rendering speedup has been
 measured for these schedulers.

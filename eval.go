@@ -985,10 +985,10 @@ type engine struct {
 	// self links a worker engine to its parent; nil for a top-level engine.
 	self *workerLink
 	// entryDone is closed once the entry program's top-level evaluation
-	// returns. Worker events wait for it: top-level code does not run under
-	// asyncEvalLock, so delivering earlier would race it (and JS hosts only
-	// dispatch events after the synchronous script finishes, too). nil when
-	// no entry program is being tracked (REPL, embedding).
+	// returns. Automatic worker callbacks wait for it because top-level code
+	// does not run under asyncEvalLock. Explicit manual listeners instead
+	// return queued data to the caller for synchronous delivery at a safe
+	// point in its own event loop. nil when no entry is tracked.
 	entryDone     chan struct{}
 	entryDoneOnce sync.Once
 	// workers spawned by this engine, keyed by handle id.
