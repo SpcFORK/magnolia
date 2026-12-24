@@ -324,3 +324,34 @@ if ___runtime_context().main {
 		}
 	}
 }
+
+func TestWorkerSchedulersAndSerializationFailures(t *testing.T) {
+	src, err := os.ReadFile("test/fixtures/worker-scheduler.oak")
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := runWorkerProgram(t, string(src))
+	want := "bad payload error\nbusy after rejection 0\nbad result error\nbounded [2, 4, 6, 8, 10]\nlatest [3, 60]\nclosed error\n"
+	if out != want {
+		t.Fatalf("output = %q, want %q", out, want)
+	}
+}
+
+func TestWorkerBoundedMapPoolClose(t *testing.T) {
+	out := runWorkerProgram(t, `
+worker := import('worker')
+worker.task(:double, fn(n) n * 2)
+if worker.main?() {
+  true -> {
+    p := worker.pool({size: 1})
+    p.mapBounded(:double, [1, 2, 3, 4], 1, fn(values) {
+      print('results ' + string([values.0.type, values.1.type, values.2.type, values.3.type]) + '\n')
+    })
+    p.close()
+  }
+}
+`)
+	if out != "results [:error, :error, :error, :error]\n" {
+		t.Fatalf("output = %q", out)
+	}
+}

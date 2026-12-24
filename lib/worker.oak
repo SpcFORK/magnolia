@@ -185,8 +185,10 @@ fn _onParent(evt) if evt.type {
 		reply := fn(x) ___worker_self_post({ mg: :msg, data: x }, port)
 		if _envelope?(m) {
 			true -> if m.mg {
-				:task -> _invoke(m.name, m.payload, fn(result) ___worker_self_post({ mg: :done, id: m.id
-					value: result }, port))
+				:task -> _invoke(m.name, m.payload, fn(result) {
+					sent := ___worker_self_post({ mg: :done, id: m.id, value: result }, port)
+					if type(sent) = :object & sent.type = :error -> ___worker_self_post({ mg: :done, id: m.id, value: sent }, port)
+				})
 				:msg -> _self.onMessage |> each(fn(h) h(m.data, reply))
 			}
 			// raw postMessage traffic from host JS
@@ -301,7 +303,9 @@ cs _handle(raw, kind) {
 				state.nextID := id + 1
 				state.pending.(string(id)) <- default(cb, fn(_) ?)
 				state.order << id
-				___worker_send(raw, { mg: :task, id: id, name: taskName, payload: payload })
+				sent := ___worker_send(raw, { mg: :task, id: id, name: taskName, payload: payload })
+				if sent = false -> settle(id, _errorResult('worker is not running'))
+				if type(sent) = :object & sent.type = :error -> settle(id, sent)
 				id
 			}
 			cb == ? -> ?
@@ -355,6 +359,106 @@ fn serviceWorker(opts) {
 	}
 }
 
+// mapBounded schedules at most `limit` tasks through an executor exposing
+// run(name, payload, callback). Results are returned in input order. A task
+// result may itself be an error. The executor must call its callback once for
+// every request, including dispatch failures. This bounds in-flight requests,
+// not the size of the caller's input or result lists.
+fn mapBounded(executor, taskName, payloads, limit, cb) {
+	if true {
+		type(cb) != :function -> _errorResult('mapBounded requires a callback')
+		type(executor) != :object | type(executor.run) != :function -> {
+			err := _errorResult('mapBounded requires an executor')
+			cb(err)
+			err
+		}
+		type(payloads) != :list | type(limit) != :int | limit < 1 -> {
+			err := _errorResult('mapBounded requires a list and a positive integer limit')
+			cb(err)
+			err
+		}
+		_ -> {
+			results := payloads |> map(fn(_) ?)
+			state := { next: 0, active: 0, left: len(payloads), pumping?: false, finished?: false }
+			fn complete() if state.left = 0 & !state.finished? -> {
+				state.finished? <- true
+				cb(results)
+			}
+			fn pump() if !state.pumping? & !state.finished? -> {
+				state.pumping? <- true
+				fn launch() if state.active < limit & state.next < len(payloads) & !state.finished? -> {
+					i := state.next
+					state.next <- i + 1
+					state.active <- state.active + 1
+					once := { done?: false }
+					executor.run(taskName, payloads.(i), fn(value) if !once.done? -> {
+						once.done? <- true
+						results.(i) <- value
+						state.active <- state.active - 1
+						state.left <- state.left - 1
+						complete()
+						pump()
+					})
+					launch()
+				}
+				launch()
+				state.pumping? <- false
+				complete()
+			}
+			pump()
+			{ type: :ok }
+		}
+	}
+}
+
+// latest serializes a stream of requests and keeps only the newest queued
+// payload. onResult(version, value) fires only if the completed request is
+// still current. cancel/close invalidate results but do not stop a running
+// task or terminate a shared executor.
+cs latest(executor, taskName, onResult) if type(executor) != :object | type(executor.run) != :function | type(onResult) != :function {
+	true -> _errorResult('latest requires an executor and a callback')
+	_ -> {
+		state := { version: 0, running?: false, pending: ?, closed?: false }
+		fn start(request) {
+			state.running? <- true
+			once := { done?: false }
+			executor.run(taskName, request.payload, fn(value) if !once.done? -> {
+				once.done? <- true
+				state.running? <- false
+				if !state.closed? & request.version = state.version -> onResult(request.version, value)
+				if !state.closed? & !state.running? & state.pending != ? -> {
+					next := state.pending
+					state.pending <- ?
+					start(next)
+				}
+			})
+		}
+		{
+			submit: fn(payload) if state.closed? {
+				true -> _errorResult('latest is closed')
+				_ -> {
+					state.version <- state.version + 1
+					request := { version: state.version, payload: payload }
+					if state.running? { true -> state.pending <- request, _ -> start(request) }
+					request.version
+				}
+			}
+			cancel: fn() {
+				state.version <- state.version + 1
+				state.pending <- ?
+				{ type: :ok }
+			}
+			close: fn() {
+				state.closed? <- true
+				state.pending <- ?
+				state.version <- state.version + 1
+				{ type: :ok }
+			}
+			busy?: fn() state.running?
+		}
+	}
+}
+
 // pool spawns `size` workers on this program and balances tasks across
 // them (least busy first). opts: {size, file, name, data}. size defaults to
 // cores - 1 (at least 1). Where workers cannot be spawned the pool runs
@@ -378,6 +482,7 @@ cs pool(opts) {
 		_ -> []
 	}
 
+	poolState := { closed?: false }
 	fn pick {
 		live := workers |> filter(fn(w) w.alive?())
 		if len(live) {
@@ -389,9 +494,16 @@ cs pool(opts) {
 		}
 	}
 
-	fn runTask(taskName, payload, cb) if w := pick() {
-		? -> run(taskName, payload, cb)
-		_ -> w.run(taskName, payload, cb)
+	fn runTask(taskName, payload, cb) if poolState.closed? {
+		true -> {
+			err := _errorResult('worker pool is closed')
+			if cb != ? -> cb(err)
+			err
+		}
+		_ -> if w := pick() {
+			? -> run(taskName, payload, cb)
+			_ -> w.run(taskName, payload, cb)
+		}
 	}
 
 	{
@@ -399,6 +511,8 @@ cs pool(opts) {
 		size: fn() len(workers |> filter(fn(w) w.alive?()))
 		busy: fn() workers |> reduce(0, fn(acc, w) acc + w.busy())
 		run: runTask
+		// A bounded alternative to map for large graphics/data batches.
+		mapBounded: fn(taskName, payloads, limit, cb) mapBounded({ run: runTask }, taskName, payloads, limit, cb)
 		// map runs taskName over every payload; cb(results) in input order
 		map: fn(taskName, payloads, cb) if len(payloads) {
 			0 -> cb([])
@@ -417,7 +531,10 @@ cs pool(opts) {
 		// broadcast sends msg to every worker
 		broadcast: fn(msg) workers |> each(fn(w) w.send(msg))
 		onMessage: fn(f) workers |> each(fn(w) w.onMessage(f))
-		close: fn() workers |> each(fn(w) w.terminate())
+		close: fn() {
+			poolState.closed? <- true
+			workers |> each(fn(w) w.terminate())
+		}
 	}
 }
 

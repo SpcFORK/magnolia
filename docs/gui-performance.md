@@ -331,3 +331,13 @@ Potential improvements for future work:
 - [gui-2d.oak](../lib/gui-2d.oak) — 2D drawing primitives
 - [gui-3dmath.oak](../lib/gui-3dmath.oak) — 3D math helpers
 - [gui-perf.oak](../samples/gui-perf.oak) — Benchmark sample
+
+### Background data preparation
+
+The `worker` module provides bounded batch scheduling and a latest-only lane
+for potentially expensive graph, mesh or image preparation. These limit
+queued work, not computation time or all memory use. See
+[workers-gui-web.md](workers-gui-web.md) for API contracts and the important
+native `GUI.run` callback-delivery limitation. GUI state and presentation
+remain on the owning host. No GUI or browser rendering speedup has been
+measured for these schedulers.

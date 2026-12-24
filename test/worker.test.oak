@@ -41,6 +41,61 @@ fn run(t) {
 		t.eq(worker.spawn({ file: 'no/such/file.oak' }).type, :error)
 	'list starts empty' |> t.eq(worker.list(), [])
 
+	// Scheduler tests use an explicit executor so completion order is controlled.
+	{
+		state := { callbacks: [], started: [], result: ? }
+		executor := { run: fn(name, payload, cb) {
+			state.started <- state.started << payload
+			state.callbacks <- state.callbacks << cb
+		} }
+		started := worker.mapBounded(executor, :job, [0, 1, 2, 3, 4], 2, fn(r) state.result <- r)
+		'bounded map starts at most limit tasks' |> t.eq([started.type, state.started], [:ok, [0, 1]])
+		state.callbacks.1('b')
+		'bounded map refills a free slot' |> t.eq(state.started, [0, 1, 2])
+		state.callbacks.0('a')
+		state.callbacks.2('c')
+		state.callbacks.4('e')
+		'bounded map waits for all tasks' |> t.eq(state.result, ?)
+		state.callbacks.3('d')
+		'bounded map keeps input order' |> t.eq(state.result, ['a', 'b', 'c', 'd', 'e'])
+		state.callbacks.3('duplicate')
+		'bounded map ignores duplicate completions' |> t.eq(state.result, ['a', 'b', 'c', 'd', 'e'])
+		immediate := { run: fn(name, payload, cb) cb(payload * 2) }
+		answer := { result: ? }
+		worker.mapBounded(immediate, :job, [1, 2, 3], 2, fn(r) answer.result <- r)
+		'bounded map supports synchronous executors' |> t.eq(answer.result, [2, 4, 6])
+		worker.mapBounded(immediate, :job, [], 2, fn(r) answer.result <- r)
+		'bounded map handles empty inputs' |> t.eq(answer.result, [])
+		worker.mapBounded(immediate, :job, [1], 0, fn(r) answer.result <- r)
+		'bounded map rejects zero concurrency' |> t.eq(answer.result.type, :error)
+	}
+
+	{
+		state := { callbacks: [], started: [], values: [] }
+		executor := { run: fn(name, payload, cb) {
+			state.started <- state.started << payload
+			state.callbacks <- state.callbacks << cb
+		} }
+		lane := worker.latest(executor, :render, fn(version, value) state.values <- state.values << [version, value])
+		lane.submit('one')
+		lane.submit('two')
+		lane.submit('three')
+		'latest lane limits work to one active request' |> t.eq(state.started, ['one'])
+		state.callbacks.0('old')
+		'latest lane replaces intermediate pending work' |> t.eq([state.started, state.values], [['one', 'three'], []])
+		state.callbacks.1('new')
+		'latest lane emits only newest result' |> t.eq(state.values, [[3, 'new']])
+		lane.submit('four')
+		lane.cancel()
+		state.callbacks.2('cancelled')
+		'latest cancellation invalidates running result' |> t.eq([state.values, lane.busy?()], [[[3, 'new']], false])
+		lane.submit('five')
+		lane.submit('six')
+		lane.close()
+		state.callbacks.3('closed')
+		'closed lane discards queued and running results' |> t.eq([state.started, state.values, lane.submit('seven').type], [['one', 'three', 'four', 'five'], [[3, 'new']], :error])
+	}
+
 	// shared memory and atomics (cross-worker behaviour: worker_test.go)
 	'shared memory is available natively' |> t.eq(worker.info().sharedMemory, true)
 	'sharedBuf is a zeroed buf' |> t.eq(
