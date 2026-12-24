@@ -365,7 +365,7 @@ _Auto-generated from Magnolia source._
 
 ### `clearFont(window)`
 
-### `fillRect(window, x, y, width, height, color, borderColor)`
+### `fillRect(window, x, y, width, height, color, borderColor, exact?)`
 
 ### `pushMask(window, x, y, w, h)`
 
@@ -2514,7 +2514,7 @@ _Auto-generated from Magnolia source._
 
 ### `clearFont(window)`
 
-### `fillRect(window, x, y, width, height, color, borderColor)`
+### `fillRect(window, x, y, width, height, color, borderColor, exact?)`
 
 ### `pushMask(window, x, y, w, h)`
 

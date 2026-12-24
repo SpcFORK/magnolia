@@ -223,6 +223,150 @@ fn run(t) {
 			true
 		)
 
+		// --- clipping and the GUI DrawList bridge ---
+		'overflow hidden emits balanced nested clips' |> t.eq(
+			{
+				core := uiCore.createCore({ width: 100, height: 100 })
+				a := uiCore.createNode(core, surface.NODE_TYPE.view)
+				b := uiCore.createNode(core, surface.NODE_TYPE.view)
+				uiCore.insertBefore(core, surface.ROOT_ID, a, 0)
+				uiCore.insertBefore(core, a, b, 0)
+				uiCore.setProp(core, a, 'overflow', surface.ENUMS.Overflow.Hidden)
+				uiCore.setProp(core, b, 'overflow', surface.ENUMS.Overflow.Hidden)
+				ops := { values: [] }
+				uiCore.draw(core) |> std.each(fn(op) if op.op = surface.DRAW_OP.scissor | op.op = surface.DRAW_OP.scissorPop -> ops.values <- ops.values << op.op)
+				ops.values
+			}
+			[surface.DRAW_OP.scissor, surface.DRAW_OP.scissor, surface.DRAW_OP.scissorPop, surface.DRAW_OP.scissorPop]
+		)
+
+		'hitTest respects ancestor overflow clip' |> t.eq(
+			{
+				core := uiCore.createCore({ width: 100, height: 100 })
+				a := uiCore.createNode(core, surface.NODE_TYPE.view)
+				b := uiCore.createNode(core, surface.NODE_TYPE.view)
+				uiCore.insertBefore(core, surface.ROOT_ID, a, 0)
+				uiCore.insertBefore(core, a, b, 0)
+				uiCore.setProp(core, a, 'overflow', surface.ENUMS.Overflow.Hidden)
+				uiCore.setProp(core, b, 'bgColor', surface.rgb(1, 2, 3))
+				uiCore.layout(core)
+				parent := core.nodes.(surface.unpackSlot(a))
+				child := core.nodes.(surface.unpackSlot(b))
+				parent.x <- 0
+				parent.y <- 0
+				parent.w <- 20
+				parent.h <- 20
+				child.x <- 0
+				child.y <- 0
+				child.w <- 50
+				child.h <- 50
+				[uiCore.hitTest(core, 10, 10), uiCore.hitTest(core, 30, 10)]
+			}
+			// b is allocated after root and a, with generation zero
+			[3, 0]
+		)
+
+		'drawlist validates clips before any draw' |> t.eq(
+			{
+				calls := { n: 0 }
+				deps := { fillRect: fn(w, x, y, width, height, color) calls.n <- calls.n + 1 }
+				result := drawlist.present(deps, {}, [
+					{ op: surface.DRAW_OP.clear, x: 0, y: 0, w: 5, h: 5, color: 0 }
+					{ op: surface.DRAW_OP.scissor, x: 0, y: 0, w: 5, h: 5 }
+					{ op: surface.DRAW_OP.scissorPop }
+				])
+				[result.type, calls.n]
+			}
+			[:error, 0]
+		)
+
+		'drawlist rejects unbalanced and unknown ops' |> t.eq(
+			{
+				deps := { pushClip: fn(w, x, y, width, height) ?, popClip: fn(w) ? }
+				[
+					drawlist.present(deps, {}, [{ op: surface.DRAW_OP.scissorPop }]).type
+					drawlist.present(deps, {}, [{ op: surface.DRAW_OP.scissor, x: 0, y: 0, w: 1, h: 1 }]).type
+					drawlist.present(deps, {}, [{ op: 999 }]).type
+				]
+			}
+			[:error, :error, :error]
+		)
+
+		'drawlist restores nested clips after backend failure' |> t.eq(
+			{
+				calls := { values: [] }
+				deps := {
+					pushClip: fn(w, x, y, width, height) { calls.values <- calls.values << :push
+						{ type: :ok } }
+					popClip: fn(w) { calls.values <- calls.values << :pop
+						{ type: :ok } }
+					fillRect: fn(w, x, y, width, height, color) { type: :error, error: 'draw failed' }
+				}
+				result := drawlist.present(deps, {}, [
+					{ op: surface.DRAW_OP.scissor, x: 0, y: 0, w: 10, h: 10 }
+					{ op: surface.DRAW_OP.scissor, x: 1, y: 1, w: 5, h: 5 }
+					{ op: surface.DRAW_OP.rect, x: 2, y: 2, w: 1, h: 1, color: 0 }
+					{ op: surface.DRAW_OP.scissorPop }
+					{ op: surface.DRAW_OP.scissorPop }
+				])
+				[result.error, calls.values]
+			}
+			['draw failed', [:push, :push, :pop, :pop]]
+		)
+
+		'GUI bridge translates nested web masks and strips alpha' |> t.eq(
+			{
+				gui := import('GUI')
+				window := { type: :ok, backend: :web, messages: [] }
+				result := drawlist.presentGUI(gui, window, [
+					{ op: surface.DRAW_OP.scissor, x: 10, y: 20, w: 50, h: 50 }
+					{ op: surface.DRAW_OP.scissor, x: 15, y: 27, w: 10, h: 10 }
+					{ op: surface.DRAW_OP.rect, x: 17, y: 30, w: 3, h: 4, color: surface.rgb(1, 2, 3) }
+					{ op: surface.DRAW_OP.scissorPop }
+					{ op: surface.DRAW_OP.scissorPop }
+				])
+				m := window.messages
+				[result.type, m.0.x, m.0.y, m.1.x, m.1.y, m.2.x, m.2.y, m.2.color, m.3.type, m.4.type]
+			}
+			[:ok, 10, 20, 5, 7, 2, 3, 197121, :popClip, :popClip]
+		)
+
+		'sdk overflow style reaches GUI web command queue' |> t.eq(
+			{
+				app := uiSdk.createApp({ width: 80, height: 60 })
+				box := uiSdk.View(app, surface.ROOT_ID, 'overflow-hidden bg-slate-50')
+				uiSdk.Text(app, box, 'clipped', 'text-base')
+				window := { type: :ok, backend: :web, messages: [] }
+				result := drawlist.presentGUI(import('GUI'), window, uiSdk.frame(app))
+				kinds := { values: [] }
+				window.messages |> std.each(fn(msg) kinds.values <- kinds.values << msg.type)
+				[result.type, kinds.values]
+			}
+			[:ok, [:rect, :rect, :pushClip, :text, :popClip]]
+		)
+
+		'GUI bridge rejects transparent colors before drawing' |> t.eq(
+			{
+				window := { type: :ok, backend: :web, messages: [] }
+				result := drawlist.presentGUI(import('GUI'), window, [
+					{ op: surface.DRAW_OP.rect, x: 0, y: 0, w: 5, h: 5, color: surface.abgr(1, 2, 3, 128) }
+				])
+				[result.error, len(window.messages)]
+			}
+			['GUI DrawList alpha is not supported', 0]
+		)
+
+		'GUI bridge rejects Linux clips before drawing' |> t.eq(
+			{
+				result := drawlist.presentGUI(import('GUI'), { type: :ok, backend: :linux }, [
+					{ op: surface.DRAW_OP.scissor, x: 0, y: 0, w: 10, h: 10 }
+					{ op: surface.DRAW_OP.scissorPop }
+				])
+				result.error
+			}
+			'clipping is not supported'
+		)
+
 		// --- drawlist hash helper ---
 		'gui-drawlist hash matches ui-core' |> t.eq(
 			{

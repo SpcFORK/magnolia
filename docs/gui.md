@@ -368,7 +368,10 @@ gui.drawText(window, 24, 32, 'Font-aware text', gui.rgb(248, 232, 242))
 
 Clears the custom font and returns to backend defaults.
 
-### `fillRect(window, x, y, width, height, color?)`
+### `fillRect(window, x, y, width, height, color, borderColor, exact?)`
+
+The optional `exact?` flag requests the specified bounds without the legacy
+one-pixel expansion. It defaults to false to preserve existing drawing behavior.
 
 Fills a rectangle.
 

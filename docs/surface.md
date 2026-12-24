@@ -84,8 +84,30 @@ trace := uiSim.runScenario({
 gui := import('GUI')
 drawlist := import('gui-drawlist')
 // window := gui.createWindow(...)
-// drawlist.presentGUI(gui, window, dl)
+// result := drawlist.presentGUI(gui, window, dl)
+// Check result.type; presentation can report unsupported features or backend errors.
 ```
+
+`overflow: surface.ENUMS.Overflow.Hidden` clips a node's text and descendants
+to its box and restricts descendant hit tests to that box. DrawLists contain
+balanced, absolute-coordinate `scissor` / `scissorPop` operations. Custom
+`drawlist.present` hosts can provide `pushClip(window, x, y, w, h)` and
+`popClip(window)` callbacks; each clip must intersect its parent. The presenter
+validates the whole list and required callbacks before drawing, propagates
+callback errors of the form `{ type: :error, error: ... }`, and attempts to
+restore any active clips after a callback failure.
+
+`presentGUI` adapts clips to the translating `pushMask`/`popMask` interface
+on Windows and the web command queue. Web rendering still needs a host that
+implements the queued clip and translation commands. Linux masks do not yet
+provide real clipping, so Linux lists with scissors return an error before any
+drawing. The GUI's RGB primitives do not composite alpha: non-opaque surface
+colors are rejected rather than silently rendered opaque. Rounded rectangles,
+rounded borders, font sizes, and opacity are not yet faithfully presented;
+borders use rectangular approximations. UI text measurement is approximate,
+and hit testing still selects painted nodes rather than interactive semantics.
+Native and browser clipping should be verified on actual hosts; the automated
+bridge tests check the web command stream, not browser pixels.
 
 ## Compatibility
 
