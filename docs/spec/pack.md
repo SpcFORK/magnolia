@@ -4,243 +4,75 @@ _Auto-generated from Magnolia source._
 
 ---
 
-## Module: `Virtual`
-
-- `builtinKeys` — constant
-- `syntax` · `import(...)`
-- `path` · `import(...)`
-- `fs` · `import(...)`
-- `syntax` · `import(...)`
-- `vbc` · `import(...)`
-### `cs VirtualMachine()`
-
-> returns `:object`
-
-### `createVM()`
-
-### `cs StandardVM()`
-
-### `createStandardVM()`
-
-### `cs VirtualContext(initialScope)`
-
-### `createVirtualContext(initialScope)`
-
-### `cs VirtualFS(initialFiles)`
-
-> returns `:object`
-
-### `createVirtualFS(initialFiles)`
-
-### `createVirtualFSWithFS(basePath, patterns)`
-
-## Module: `Virtual-Bytecode`
+## Module: `lib/pack.oak`
 
 - `std` · `import(...)`
-- `syntax` · `import(...)`
-- `wasmVM` · `import(...)`
 - `fmt` · `import(...)`
-- `printf` — constant
+- `fs` · `import(...)`
 - `str` · `import(...)`
+- `path` · `import(...)`
+- `packUtils` · `import(...)`
+- `transpile` · `import(...)`
+- `default` — constant
+- `append` — constant
+- `slice` — constant
+- `map` — constant
+- `each` — constant
+- `filter` — constant
+- `merge` — constant
+- `keys` — constant
+- `printf` — constant
+- `format` — constant
+- `readFile` — constant
+- `writeFile` — constant
+- `statFile` — constant
+- `listFiles` — constant
 - `join` — constant
-- `strSplit` — constant
-- `builtinKeys` — constant
-- `builtinValues` — constant
-- `__jsReflectApply` — constant
-- `__jsSetTimeout` — constant
-- `__jsTryCall` — constant
-### `vmDebugLog(msg)`
+- `split` — constant
+- `replace` — constant
+- `startsWith?` — constant
+- `trimStart` — constant
+- `trimEnd` — constant
+- `dir` — constant
+- `resolve` — constant
+- `base` — constant
+### `requireOpt(flag, value, abort)`
 
-- `MODE_WASM` · `:wasm`
-- `MODE_GO` · `:go`
-- `CONST_STRING` · `0`
-- `CONST_ATOM` · `1`
-- `CONST_FLOAT` · `2`
-- `I32_SIGN` · `2147483648`
-- `I32_WRAP` · `4294967296`
-- `_STACK_CAPACITY` · `2048`
-### `rangeN(n)`
+### `buildArgs(entry, output, includes)`
+
+### `windowsDrivePath?(part)`
+
+> returns `:bool`
+
+### `normalizeVFSTargetName(name)`
+
+### `parseVFSIncludeSpec(spec)`
 
 > returns `:list`
 
-### `bytesFromString(s)`
+### `joinVFSPath(basePath, relPath)`
 
-### `bytesFromAny(v)`
+### `collectVFSFiles(includeSpecs, log, onError)`
 
-### `readU16(bs, at)`
+- `Configured` · `?`
+### `configure(config)`
 
-> returns `:bool`
+### `pack()`
 
-### `readU32(bs, at)`
+> returns `:object`
 
-> returns `:bool`
-
-### `readI32(bs, at)`
-
-### `bytesToString(bs, start, count)`
+### `_vfsProblem(files)`
 
 > returns `:string`
 
-### `normalizeConstEntry(entry, mode)`
+### `_packStaged(config, staging, interpreter, vfsData, log)`
 
 > returns `:object`
 
-### `decodeConstantPoolBytes(raw)`
+### `run(config)`
 
-> returns `:list`
-
-### `decodeFunctionTableBytes(raw)`
-
-> returns `:list`
-
-### `decodeNameListBytes(raw)`
-
-> returns `:list`
-
-### `parseMBCBinary(raw)`
-
-> returns `?`
-
-### `detectMode(raw)`
-
-### `normalizeFunctions(rawFunctions)`
-
-### `normalizeChunk(raw)`
-
-> returns `:object`
-
-### `defaultOpcodes(mode)`
-
-> returns `:object`
-
-### `stackPush(vm, v)`
-
-### `stackPop(vm)`
-
-> returns `?`
-
-### `stackPeek(vm)`
-
-> returns `?`
-
-### `currentFrameIndex(vm)`
-
-### `currentFrame(vm)`
-
-### `findTopLocal(vm, name)`
-
-### `setCurrentFrame(vm, frame)`
-
-### `currentScope(vm)`
-
-### `scopeGetByName(scope, name)`
-
-> returns `?`
-
-### `scopeSetByName(scope, name, val)`
-
-> returns `:bool`
-
-### `scopeAtDepth(scope, depth)`
-
-### `scopeGetByDepthSlot(scope, depth, slot)`
-
-> returns `?`
-
-### `scopeSetByDepthSlot(scope, depth, slot, val)`
-
-> returns `:bool`
-
-### `fetchU8(vm)`
-
-> returns `:bool`
-
-### `fetchU16(vm)`
-
-### `fetchI32(vm)`
-
-### `constValueAt(vm, idx)`
-
-> returns `?`
-
-### `keyToString(k)`
-
-### `vmGetProp(obj, key)`
-
-> returns `?`
-
-### `vmSetProp(obj, key, val)`
-
-### `isTruthy(v)`
-
-### `deepEq(a, b)`
-
-> returns `:bool`
-
-### `vmAdd(a, b)`
-
-### `vmSub(a, b)`
-
-### `vmMul(a, b)`
-
-### `vmDiv(a, b)`
-
-> returns `?`
-
-### `vmMod(a, b)`
-
-> returns `?`
-
-### `vmPow(a, b)`
-
-> returns `?`
-
-### `vmCompare(op, a, b)`
-
-> returns `:bool`
-
-### `vmConcat(a, b)`
-
-### `builtinAppend(x, y)`
-
-### `callBuiltin(idx, args)`
-
-> returns `?`
-
-### `makeFrame(vm, closure, args, returnPC)`
-
-> returns `:object`
-
-### `invokeCallable(vm, callee, args)`
-
-### `wrapClosureArgs(vm, args)`
-
-### `popArgs(vm, arity)`
-
-> returns `:list`
-
-### `runChunk(rawChunk, opts)`
-
-> returns `?`
-
-### `compileAst(ast)`
-
-### `compileSource(source)`
-
-### `runSource(source, opts)`
-
-- `run` — constant
-- `_defaultImportModules` · `{5 entries}`
-### `makeDefaultImportFn()`
-
-> **thunk** returns `:function`
-
-- `defaultImportFn` · `makeDefaultImportFn(...)`
 ## Module: `ast-transform`
 
-- `std` · `import(...)`
-- `clone` — constant
-- `entries` — constant
 ### `wrapBlock(nodes)`
 
 > returns `:object`
@@ -256,6 +88,174 @@ _Auto-generated from Magnolia source._
 ### `formatIdentForOak(name)`
 
 > returns `:string`
+
+## Module: `bytes`
+
+- `std` · `import(...)`
+- `str` · `import(...)`
+- `fmt` · `import(...)`
+### `_byteStr(blist)`
+
+### `_u8(n)`
+
+> returns `:list`
+
+### `_u16LE(n)`
+
+> returns `:list`
+
+### `_u32LE(n)`
+
+> returns `:list`
+
+### `_i16LE(n)`
+
+### `_i32LE(n)`
+
+### `_u16BE(n)`
+
+> returns `:list`
+
+### `_u32BE(n)`
+
+> returns `:list`
+
+### `_i16BE(n)`
+
+### `_i32BE(n)`
+
+### `_readU8(s, off)`
+
+### `_readI8(s, off)`
+
+### `_readU16LE(s, off)`
+
+### `_readI16LE(s, off)`
+
+### `_readU32LE(s, off)`
+
+### `_readI32LE(s, off)`
+
+### `_readU16BE(s, off)`
+
+### `_readI16BE(s, off)`
+
+### `_readU32BE(s, off)`
+
+### `_readI32BE(s, off)`
+
+### `signed8(n)`
+
+### `signed16(n)`
+
+### `signed32(n)`
+
+### `cs Reader(raw)`
+
+> returns `:object`
+
+### `at(raw, pos)`
+
+> returns `:bool`
+
+### `atChecked(raw, pos)`
+
+> returns `:bool`
+
+### `u16(raw, pos)`
+
+### `u16Checked(raw, pos)`
+
+### `u32(raw, pos)`
+
+### `u32Checked(raw, pos)`
+
+### `u16be(raw, pos)`
+
+### `u16beChecked(raw, pos)`
+
+### `u32be(raw, pos)`
+
+### `u32beChecked(raw, pos)`
+
+### `u8(n)`
+
+### `le2(n)`
+
+### `le4(n)`
+
+### `be2(n)`
+
+### `be4(n)`
+
+### `cs primErr(message)`
+
+> returns `:object`
+
+### `byteStr(blist)`
+
+### `strBytes(s)`
+
+### `uvarint(n)`
+
+### `readUvarint(s, off)`
+
+### `zigzag(n)`
+
+> returns `:int`
+
+### `unzigzag(z)`
+
+### `ivarint(n)`
+
+### `readIvarint(s, off)`
+
+### `f32Bits(f)`
+
+> returns `:list`
+
+- `Infinity` · `+Inf`
+- `NegInfinity` — constant
+- `NaN` — constant
+### `f64Bits(f)`
+
+> returns `:list`
+
+### `f64FromBits(bytesIn)`
+
+## Module: `comptime`
+
+### `_keep(node, patch)`
+
+### `isLit(n)`
+
+### `litOf(v)`
+
+> returns `:object`
+
+### `foldBinary(node, box)`
+
+### `foldUnary(node, box)`
+
+### `foldNode(node, box)`
+
+> returns `?`
+
+### `fold(ast)`
+
+### `specializeNode(node, table, box)`
+
+> returns `?`
+
+### `specialize(ast, table)`
+
+### `countNodes(node, box)`
+
+> returns `?`
+
+### `cs foldStats(ast)`
+
+> returns `:object`
 
 ## Module: `fmt`
 
@@ -284,6 +284,14 @@ _Auto-generated from Magnolia source._
 
 ### `appendFile(path, file, withEnd)`
 
+### `makeDir(path)`
+
+> returns `?`
+
+### `renameFile(src, dst)`
+
+> returns `?`
+
 ### `statFileSync(path)`
 
 > returns `?`
@@ -308,63 +316,161 @@ _Auto-generated from Magnolia source._
 
 ### `statFiles(paths)`
 
-## Module: `lib\pack.oak`
+## Module: `hints`
 
-- `std` · `import(...)`
-- `default` — constant
-- `append` — constant
-- `slice` — constant
-- `map` — constant
-- `each` — constant
-- `merge` — constant
-- `keys` — constant
-- `fmt` · `import(...)`
-- `printf` — constant
-- `format` — constant
-- `fs` · `import(...)`
-- `readFile` — constant
-- `writeFile` — constant
-- `statFile` — constant
-- `listFiles` — constant
-- `str` · `import(...)`
-- `join` — constant
-- `split` — constant
-- `replace` — constant
-- `startsWith?` — constant
-- `trimStart` — constant
-- `trimEnd` — constant
-- `path` · `import(...)`
-- `dir` — constant
-- `resolve` — constant
-- `base` — constant
-- `Virtual` · `import(...)`
-- `shell` · `import(...)`
-- `packUtils` · `import(...)`
-- `transpile` · `import(...)`
-### `requireOpt(flag, value, abort)`
-
-### `buildArgs(entry, output, includes)`
-
-### `windowsDrivePath?(part)`
+- `syntax` · `import(...)`
+- `subr` · `import(...)`
+- `CANON` · `{13 entries}`
+- `DUNDER` · `{29 entries}`
+- `DEPTH_REPORT_CAP` · `5`
+### `openTok?(t)`
 
 > returns `:bool`
 
-### `normalizeVFSTargetName(name)`
+### `closeTok?(t)`
 
-### `parseVFSIncludeSpec(spec)`
+> returns `:bool`
 
-> returns `:list`
+### `exprTok?(t)`
 
-### `joinVFSPath(basePath, relPath)`
+> returns `:bool`
 
-### `collectVFSFiles(includeSpecs, log)`
+### `hint(rule, tok, message, replacement)`
 
-- `Configured` · `?`
-### `configure(config)`
+> returns `:object`
 
-### `pack()`
+### `srcSlice(source, fromOff, toOff)`
 
-### `run(config)`
+### `cs mkHint(rule, tok, message, replacement)`
+
+> returns `:object`
+
+### `mkHintSpan(rule, tok, endTok, endAdj, message, replacement)`
+
+### `matchOpen(toks, i)`
+
+### `matchClose(toks, i)`
+
+### `cs segments(toks, from, to)`
+
+> returns `:object`
+
+### `nextReal(toks, i, n)`
+
+### `backMatch(toks, i)`
+
+### `prevReal(toks, i)`
+
+### `stmtNl?(toks, k)`
+
+> returns `:bool`
+
+### `armHead?(toks, i, n)`
+
+### `blockHasArrow?(toks, i, to)`
+
+### `srcSlice(source, fromOff, toOff)`
+
+### `ruleFnBrace(toks, source, n, i)`
+
+### `ruleIf(toks, source, n, i)`
+
+### `ruleFlatMap(toks, source, n, i)`
+
+- `PIPE_CALLS` · `[12 items]`
+- `ALNUM_CHARS` · `'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ01234...'`
+### `rulePipeWith(toks, source, n, i, P)`
+
+### `depthIn(toks, from, k)`
+
+> returns `:int`
+
+### `lambdaEnd(toks, n, start)`
+
+### `lambdaLineEnd(toks, n, k, d)`
+
+### `ruleImportDestructure(toks, source, n, i)`
+
+### `ruleUnusedParams(toks, source, n, i, P)`
+
+### `ruleFnClass(toks, source, n, i, P)`
+
+### `rnext(toks, n, k)`
+
+> returns `:int`
+
+### `rprev(toks, k)`
+
+> returns `:int`
+
+### `wordy?(s, j)`
+
+> returns `:bool`
+
+### `ruleAtomCmp(toks, source, n, i)`
+
+### `ruleArmChain(toks, source, n, i, P)`
+
+### `lineIndent(source, off)`
+
+### `lineRest(source, off)`
+
+### `bindsSpan?(toks, from, to)`
+
+### `simpleSpan?(toks, from, to)`
+
+> returns `:bool`
+
+### `ifLevel(toks, source, n, i)`
+
+> returns `?`
+
+### `levelUses(lv, chainLast?)`
+
+### `foldTarget(lv, t, seen?)`
+
+### `chainable?(toks, source, n, lv)`
+
+### `ruleIfFold(toks, source, n, i)`
+
+> returns `?`
+
+- `CONT_OPS` · `[21 items]`
+- `OPLEN` · `{10 entries}`
+- `LINE_MAX` · `100`
+### `ruleLineLen(toks, source, n)`
+
+### `ruleDeclIntoIf(toks, source, n, i, P)`
+
+### `joinParts(parts)`
+
+### `joinInScope?(toks, n)`
+
+### `ruleJoinFold(toks, source, n, i)`
+
+### `checkTokens(toks, source, allowRaw, n, walk?)`
+
+### `widenArmDelete(source, h)`
+
+### `ruleNullArm(toks, offs, n, P)`
+
+### `pieceHints(toks, source, offs, n, existingHints)`
+
+### `collectDefs(toks)`
+
+### `ruleImportPosFor(toks, source)`
+
+### `ruleImportPos(toks, source, n)`
+
+### `checkFile(path, allowRaw, walk?)`
+
+> returns `:object`
+
+### `lineRule(ls, acc)`
+
+### `cs fixSource(source, hints)`
+
+> returns `:object`
 
 ## Module: `math`
 
@@ -393,6 +499,10 @@ _Auto-generated from Magnolia source._
 ### `stddev(xs)`
 
 ### `round(n, decimals)`
+
+### `floor(n)`
+
+### `ceil(n)`
 
 - `__math_builtin_sin` — constant
 - `__math_builtin_cos` — constant
@@ -466,31 +576,20 @@ _Auto-generated from Magnolia source._
 
 ## Module: `msgpack`
 
+- `_bytes` · `import(...)`
 ### `bytes(parts)`
 
 ### `packet(data)`
 
 ### `fromPacket(parts)`
 
-### `Binary(data)`
+### `cs Binary(data)`
 
 > returns `:object`
 
 ### `binary?(value)`
 
 > returns `:bool`
-
-### `_u8(n)`
-
-> returns `:list`
-
-### `_u16be(n)`
-
-> returns `:list`
-
-### `_u32be(n)`
-
-> returns `:list`
 
 ### `_encodeString(s)`
 
@@ -620,6 +719,8 @@ _Auto-generated from Magnolia source._
 
 ### `packBundleWithVFS(executable, oakBundle, vfsFiles)`
 
+### `packBundleWithVFSData(executable, oakBundle, vfsData)`
+
 ### `extractVFSFromPacked(packedData)`
 
 > returns `:object`
@@ -654,33 +755,77 @@ _Auto-generated from Magnolia source._
 
 ### `resolve(path, base)`
 
-## Module: `shell`
-
-- `path` · `import(...)`
-- `fs` · `import(...)`
-### `tokenizeLine(line)`
-
-### `splitPipeline(tokens)`
-
-### `parseRedirections(tokens)`
-
-### `globMatch?(pattern, name)`
-
-### `hasGlobChars?(s)`
+### `safeEntryName?(name)`
 
 > returns `:bool`
 
-### `normalizePath(currentDir, targetPath)`
+## Module: `runtime`
 
-### `cs Shell(vfs?)`
+### `err(message)`
 
 > returns `:object`
 
-### `createShell(vfs?)`
+### `sysInfo()`
+
+### `goVersion()`
+
+### `jitCompile(unit)`
+
+### `jitCall(handle, args...)`
+
+### `jitCallMany(handle, argLists)`
+
+### `jitFree(handle)`
+
+### `gc()`
+
+### `mem()`
+
+### `proc()`
+
+### `runtimeLib()`
+
+### `wasmCompile(module)`
+
+### `wasmCall(inst, name, args...)`
+
+### `wasmFree(module)`
+
+### `wasmExports(module)`
+
+### `wasmExportsDetail(module)`
+
+### `wasmInstantiate(module, hosts)`
+
+### `wasmFreeInstance(inst)`
+
+### `wasmMemRead(inst, addr, n)`
+
+### `wasmMemWrite(inst, addr, bytes)`
+
+### `wasmGlobalRead(inst, name)`
+
+### `wasmState()`
+
+### `sockets()`
+
+### `websockets()`
+
+### `channels()`
+
+### `files()`
+
+### `wasmModules()`
+
+### `cs closeAll()`
+
+> returns `:object`
 
 ## Module: `sort`
 
 ### `sort!(xs, pred)`
+
+### `_quicksort!(xs, vpred)`
 
 ### `sort(xs, pred)`
 
@@ -722,6 +867,10 @@ _Auto-generated from Magnolia source._
 
 ### `slice(xs, min, max)`
 
+### `_oakSlice(xs, min, max)`
+
+### `zeros(n)`
+
 ### `clone(x)`
 
 > returns `:string`
@@ -736,11 +885,21 @@ _Auto-generated from Magnolia source._
 
 ### `each(xs, f)`
 
+### `_filterObject(obj, f, keep)`
+
 ### `filter(xs, f)`
+
+### `_filterSeq(xs, f)`
 
 ### `exclude(xs, f)`
 
+### `_excludeSeq(xs, f)`
+
 ### `separate(xs, f)`
+
+> returns `:list`
+
+### `_separateSeq(xs, f)`
 
 ### `reduce(xs, seed, f)`
 
@@ -792,6 +951,10 @@ _Auto-generated from Magnolia source._
 
 > returns `?`
 
+### `omit(obj, ks...)`
+
+### `pick(obj, ks...)`
+
 ### `once(f)`
 
 > **thunk** returns `:function`
@@ -819,75 +982,89 @@ _Auto-generated from Magnolia source._
 - `__std_builtin_len` — constant
 - `__std_builtin_char` — constant
 - `__std_builtin_codepoint` — constant
-- `__std_builtin_print` — constant
 - `__std_builtin_keys` — constant
-- `__std_builtin_atom` — constant
-- `__std_builtin_name` — constant
 - `__std_builtin_rand` — constant
-- `__std_builtin_srand` — constant
-- `__std_builtin_input` — constant
-- `__std_builtin_exit` — constant
-- `__std_builtin_args` — constant
-- `__std_builtin_addr` — constant
 - `__std_builtin_bits` — constant
-- `__std_builtin_memread` — constant
-- `__std_builtin_memwrite` — constant
-- `__std_builtin_utf16` — constant
-- `__std_builtin_go` — constant
 - `__std_builtin_wait` — constant
-- `__std_builtin_exec` — constant
-- `__std_builtin_env` — constant
-- `__std_builtin_write` — constant
-- `__std_builtin_read` — constant
-- `__std_builtin_interpreter` — constant
-- `__std_builtin_pointer` — constant
-- `__std_builtin_log` — constant
 - `__std_builtin_time` — constant
-- `__std_builtin_nanotime` — constant
 - `int` — constant
 - `float` — constant
 - `string` — constant
 - `type` — constant
 - `len` — constant
-- `print` — constant
-- `time` — constant
-- `nanotime` — constant
 - `char` — constant
 - `codepoint` — constant
 - `keys` — constant
-- `atom` — constant
-- `name` — constant
-- `rand` — constant
-- `srand` — constant
-- `input` — constant
-- `args` — constant
-- `addr` — constant
 - `bits` — constant
-- `memread` — constant
-- `memwrite` — constant
-- `utf16` — constant
-- `exec` — constant
-- `env` — constant
-- `write` — constant
-- `read` — constant
-- `interpreter` — constant
-- `pointer` — constant
-- `log` — constant
+- `rand` — constant
+- `time` — constant
 - `wait` — constant
 - `__std_builtin_sin` — constant
 - `__std_builtin_cos` — constant
-- `__std_builtin_tan` — constant
-- `__std_builtin_asin` — constant
-- `__std_builtin_acos` — constant
-- `__std_builtin_atan` — constant
-- `__std_builtin_pow` — constant
 - `sin` — constant
 - `cos` — constant
-- `tan` — constant
-- `asin` — constant
-- `acos` — constant
-- `atan` — constant
-- `pow` — constant
+### `error(message)`
+
+> returns `:object`
+
+### `flatMap(xs, f)`
+
+### `groupBy(xs, f)`
+
+### `distinct(xs)`
+
+### `sorted(xs, comparator)`
+
+### `drop(xs, n)`
+
+### `dropWhile(xs, pred)`
+
+### `takeWhile(xs, pred)`
+
+### `window(xs, size, step)`
+
+### `chunk(xs, size)`
+
+### `count(xs, pred)`
+
+### `anyMatch(xs, pred)`
+
+### `allMatch(xs, pred)`
+
+### `noneMatch(xs, pred)`
+
+> returns `:bool`
+
+### `_quickSort(xs, comparator, low, high)`
+
+### `naturalOrder()`
+
+> **thunk** returns `:function`
+
+### `reverseOrder()`
+
+> **thunk** returns `:function`
+
+### `comparing(keyFn)`
+
+> **thunk** returns `:function`
+
+### `comparingDesc(keyFn)`
+
+> **thunk** returns `:function`
+
+### `thenComparing(primary, secondary)`
+
+> **thunk** returns `:function`
+
+### `nullsFirst(comparator)`
+
+> **thunk** returns `:function`
+
+### `nullsLast(comparator)`
+
+> **thunk** returns `:function`
+
 ## Module: `str`
 
 ### `checkRange(lo, hi)`
@@ -920,6 +1097,8 @@ _Auto-generated from Magnolia source._
 
 ### `join(strings, joiner)`
 
+### `_oakJoin(strings, joiner)`
+
 > returns `:string`
 
 ### `startsWith?(s, prefix)`
@@ -931,6 +1110,8 @@ _Auto-generated from Magnolia source._
 > returns `:bool`
 
 ### `indexOf(s, substr)`
+
+### `_oakIndexOf(s, substr)`
 
 ### `rindexOf(s, substr)`
 
@@ -948,9 +1129,13 @@ _Auto-generated from Magnolia source._
 
 ### `replace(s, old, new)`
 
+### `_oakReplace(s, old, new)`
+
 ### `_splitNonEmpty(s, sep)`
 
 ### `split(s, sep)`
+
+### `_oakSplit(s, sep)`
 
 ### `_extend(pad, n)`
 
@@ -972,14 +1157,26 @@ _Auto-generated from Magnolia source._
 
 ### `trim(s, part)`
 
+### `htmlEncode(s)`
+
+### `htmlDecode(s)`
+
 ## Module: `syntax`
 
 ## Module: `syntax-macros`
 
 - `std` · `import(...)`
+- `comptime` · `import(...)`
 - `default` — constant
 - `clone` — constant
 - `map` — constant
+- `filter` — constant
+- `slice` — constant
+- `string` — constant
+- `range` — constant
+- `each` — constant
+- `contains?` — constant
+- `keys` — constant
 ### `Macro(expand)`
 
 > returns `:object`
@@ -990,11 +1187,36 @@ _Auto-generated from Magnolia source._
 
 ### `expandMacros(ast, macros)`
 
+### `collectIdents(node, acc)`
+
+### `collectBindings(node, acc)`
+
+- `gensymCounter` · `0`
+### `hygienize(expanded, callNode)`
+
+### `renameIdents(node, renames)`
+
+> returns `?`
+
+### `anyParamMapped(params, renames)`
+
 ### `parseWithMacros(text, macros)`
+
+### `macroDefs(ast)`
+
+### `quote(src)`
+
+### `quasiSubst(node, bindings)`
+
+> returns `?`
+
+### `quasi(template, bindings)`
 
 ## Module: `syntax-parse`
 
 - `std` · `import(...)`
+- `str` · `import(...)`
+- `fmt` · `import(...)`
 - `fromHex` — constant
 - `slice` — constant
 - `append` — constant
@@ -1002,9 +1224,7 @@ _Auto-generated from Magnolia source._
 - `filter` — constant
 - `map` — constant
 - `each` — constant
-- `str` · `import(...)`
 - `strContains?` — constant
-- `fmt` · `import(...)`
 - `format` — constant
 ### `cloneNameSet(set)`
 
@@ -1020,53 +1240,139 @@ _Auto-generated from Magnolia source._
 
 > returns `:list`
 
-### `wrapBodyWithSelfVar(body, reservedNames)`
+### `cs wrapBodyWithSelfVar(body, reservedNames)`
 
 > returns `:object`
 
-### `Parser(tokens)`
+### `cs Parser(tokens)`
 
 > returns `:object`
 
 ### `parse(text)`
 
+### `parseTokens(tokens)`
+
 ## Module: `syntax-print`
 
 - `std` · `import(...)`
+- `str` · `import(...)`
+- `math` · `import(...)`
+- `fmt` · `import(...)`
 - `default` — constant
 - `range` — constant
 - `take` — constant
 - `first` — constant
 - `each` — constant
 - `map` — constant
-- `str` · `import(...)`
 - `cut` — constant
 - `join` — constant
 - `trimStart` — constant
 - `trim` — constant
-- `math` · `import(...)`
 - `min` — constant
 - `max` — constant
-- `fmt` · `import(...)`
 - `printf` — constant
-### `Printer(tokens)`
+### `cs Printer(tokens)`
 
 > returns `:object`
 
 ### `print(text)`
 
+## Module: `syntax-subrtopti`
+
+- `syntax` · `import(...)`
+- `EBUILTINS` · `{}`
+### `calleeKnown?(cv, known, pieces)`
+
+> returns `:bool`
+
+### `_pieceName?(cv, pieces)`
+
+> returns `:bool`
+
+### `kindSeq(toks, from, to, k, out)`
+
+### `shapeTok(toks, m, n)`
+
+> returns `:string`
+
+### `tKindHasValue?(t)`
+
+> returns `:bool`
+
+### `scanPatterns(toks, n, minLen, maxLen)`
+
+- `UNSAFE` · `[4 items]`
+- `MAX_SITES` · `48`
+### `stmtNl?(toks, k)`
+
+> returns `:bool`
+
+- `DANGLERS` · `[26 items]`
+- `UNIT_STARTS` · `[8 items]`
+### `openTok?(t)`
+
+> returns `:bool`
+
+### `closeTok?(t)`
+
+> returns `:bool`
+
+### `topScopes(toks, n)`
+
+### `scopeFor(scopes, k)`
+
+### `nameTaken?(nm, scopes, pieces)`
+
+### `importHeaderEnd(toks, n)`
+
+### `lambdaParams(toks, from, to)`
+
+### `windowUnsafe(toks, from, to, k)`
+
+> returns `:bool`
+
+### `endOffs(toks, source, n)`
+
+### `srcOf(source, toks, offs, k)`
+
+### `differingSlots(toks, source, offs, siteA, siteB, win, k, out)`
+
+### `renderBody(toks, source, offs, site, win, slots, k, out)`
+
+### `renderCalls(toks, source, offs, p, slots, name)`
+
+### `rewrite(source, toks, offs, n, pieces)`
+
+### `prevTok(toks, base, rel)`
+
+> returns `?`
+
+### `scanUseful(toks, base, win, paramRels, known, localFns, rel)`
+
+> returns `:bool`
+
+### `cs planToksCore(toks, source, offs, doRewrite)`
+
+> returns `:object`
+
+### `planToks(toks, source, offs)`
+
+### `planToksReport(toks, source, offs)`
+
+### `plan(source)`
+
 ## Module: `syntax-tokenize`
 
 - `std` · `import(...)`
-- `contains?` — constant
 - `str` · `import(...)`
+- `fmt` · `import(...)`
+- `contains?` — constant
 - `digit?` — constant
 - `word?` — constant
 - `space?` — constant
 - `startsWith?` — constant
 - `trimEnd` — constant
 - `trim` — constant
-- `fmt` · `import(...)`
 - `format` — constant
 ### `shebang?(text)`
 
@@ -1076,7 +1382,7 @@ _Auto-generated from Magnolia source._
 
 ### `renderToken(token)`
 
-### `Tokenizer(source)`
+### `cs Tokenizer(source)`
 
 > returns `:object`
 
@@ -1096,7 +1402,7 @@ _Auto-generated from Magnolia source._
 
 > returns `?`
 
-### `cs Mutex()`
+### `Mutex()`
 
 > returns `:object`
 
@@ -1104,7 +1410,7 @@ _Auto-generated from Magnolia source._
 
 > returns `:object`
 
-### `cs WaitGroup()`
+### `WaitGroup()`
 
 > returns `:object`
 
@@ -1138,19 +1444,116 @@ _Auto-generated from Magnolia source._
 
 > **thunk** returns `:function`
 
+### `cs AtomicReference(initial)`
+
+> returns `:object`
+
+### `cs CountDownLatch(count)`
+
+> returns `:object`
+
+### `ReadWriteLock()`
+
+> returns `:object`
+
+### `cs CompletableFuture(fnToRun)`
+
+> returns `:object`
+
+### `CompletableFutureAllOf(cfs)`
+
+### `CompletableFutureAnyOf(cfs)`
+
+### `cs ThreadLocal(fnToInit)`
+
+> returns `:object`
+
+### `Exchanger()`
+
+> returns `:object`
+
+### `ScheduledExecutor()`
+
+> returns `:object`
+
+### `CompletionService()`
+
+> returns `:object`
+
+### `cs CyclicBarrier(parties)`
+
+> returns `:object`
+
+### `Phaser()`
+
+### `BlockingQueue(capacity)`
+
+### `ForkJoinPool(numWorkers)`
+
+### `ReentrantLock()`
+
+> returns `:object`
+
+### `ConcurrentHashMap()`
+
+### `CopyOnWrite()`
+
+> returns `:object`
+
+### `cs AtomicInteger(initial)`
+
+> returns `:object`
+
+### `cs AtomicLong(initial)`
+
+> returns `:object`
+
+### `cs AtomicBoolean(initial)`
+
+> returns `:object`
+
+### `DelayQueue()`
+
+> returns `:object`
+
+### `SynchronousQueue()`
+
+> returns `:object`
+
+### `cs TimeUnit(nanosPerUnit)`
+
+> returns `:object`
+
+### `TimeUnitNANOS()`
+
+### `TimeUnitMICROS()`
+
+### `TimeUnitMILLIS()`
+
+### `TimeUnitSECONDS()`
+
+### `TimeUnitMINUTES()`
+
+### `TimeUnitHOURS()`
+
+### `TimeUnitDAYS()`
+
 ## Module: `transpile`
 
 - `std` · `import(...)`
+- `fmt` · `import(...)`
+- `transform` · `import(...)`
+- `subr` · `import(...)`
+- `hints` · `import(...)`
+- `syntax` · `import(...)`
 - `map` — constant
 - `each` — constant
 - `clone` — constant
 - `merge` — constant
 - `filter` — constant
 - `reduce` — constant
-- `fmt` · `import(...)`
 - `printf` — constant
 - `format` — constant
-- `transform` · `import(...)`
 - `TranspileRegistry` · `[]`
 - `TranspileConfig` · `{3 entries}`
 ### `configure(config)`
@@ -1201,155 +1604,11 @@ _Auto-generated from Magnolia source._
 
 > **thunk** returns `:function`
 
-## Module: `wasm-vm`
-
-- `std` · `import(...)`
-- `map` — constant
-- `each` — constant
-- `reduce` — constant
-- `append` — constant
-- `indexOf` — constant
-- `len` — constant
-- `clone` — constant
-- `slice` — constant
-- `str` · `import(...)`
-- `join` — constant
-- `fmt` · `import(...)`
-- `format` — constant
-- `OP_HALT` · `0`
-- `OP_NOP` · `1`
-- `OP_CONST_NULL` · `2`
-- `OP_CONST_EMPTY` · `3`
-- `OP_CONST_TRUE` · `4`
-- `OP_CONST_FALSE` · `5`
-- `OP_CONST_INT` · `6`
-- `OP_CONST_FLOAT` · `7`
-- `OP_CONST_STRING` · `8`
-- `OP_CONST_ATOM` · `9`
-- `OP_POP` · `10`
-- `OP_DUP` · `11`
-- `OP_LOAD_LOCAL` · `12`
-- `OP_STORE_LOCAL` · `13`
-- `OP_LOAD_UPVAL` · `14`
-- `OP_STORE_UPVAL` · `15`
-- `OP_ADD` · `16`
-- `OP_SUB` · `17`
-- `OP_MUL` · `18`
-- `OP_DIV` · `19`
-- `OP_MOD` · `20`
-- `OP_POW` · `21`
-- `OP_NEG` · `22`
-- `OP_BAND` · `23`
-- `OP_BOR` · `24`
-- `OP_BXOR` · `25`
-- `OP_BRSHIFT` · `26`
-- `OP_EQ` · `27`
-- `OP_NEQ` · `28`
-- `OP_GT` · `29`
-- `OP_LT` · `30`
-- `OP_GEQ` · `31`
-- `OP_LEQ` · `32`
-- `OP_NOT` · `33`
-- `OP_CONCAT` · `34`
-- `OP_MAKE_LIST` · `35`
-- `OP_MAKE_OBJECT` · `36`
-- `OP_GET_PROP` · `37`
-- `OP_SET_PROP` · `38`
-- `OP_JUMP` · `39`
-- `OP_JUMP_FALSE` · `40`
-- `OP_CLOSURE` · `41`
-- `OP_CALL` · `42`
-- `OP_RETURN` · `43`
-- `OP_TAIL_CALL` · `44`
-- `OP_BUILTIN` · `45`
-- `OP_IMPORT` · `46`
-- `OP_IMPORT_DYN` · `47`
-- `OP_DEEP_EQ` · `48`
-- `OP_SWAP` · `49`
-- `OP_MATCH_JUMP` · `50`
-- `OP_SCOPE_PUSH` · `51`
-- `OP_SCOPE_POP` · `52`
-- `OP_CALL_SPREAD` · `53`
-- `NUM_OPCODES` · `54`
-- `OpcodeName` · `[54 items]`
-- `BUILTIN_PRINT` · `0`
-- `BUILTIN_LEN` · `1`
-- `BUILTIN_TYPE` · `2`
-- `BUILTIN_STRING` · `3`
-- `BUILTIN_INT` · `4`
-- `BUILTIN_FLOAT` · `5`
-- `BUILTIN_CODEPOINT` · `6`
-- `BUILTIN_CHAR` · `7`
-- `BUILTIN_KEYS` · `8`
-- `BUILTIN_VALUES` · `9`
-- `BUILTIN_SLICE` · `10`
-- `BUILTIN_APPEND` · `11`
-- `BUILTIN_WAIT` · `12`
-- `BUILTIN_EXIT` · `13`
-- `BuiltinName` · `[14 items]`
-- `TAG_NULL` · `0`
-- `TAG_EMPTY` · `1`
-- `TAG_INT` · `2`
-- `TAG_FLOAT` · `3`
-- `TAG_BOOL` · `4`
-- `TAG_STRING` · `5`
-- `TAG_ATOM` · `6`
-- `TAG_LIST` · `7`
-- `TAG_OBJECT` · `8`
-- `TAG_FUNCTION` · `9`
-### `createCompiler()`
+### `hintFixParse(text)`
 
 > returns `:object`
 
-### `emitByte(c, b)`
+### `hintFixParseEnabled(text)`
 
-### `emitU16(c, v)`
-
-### `emitI32(c, v)`
-
-### `patchI32(c, offset, v)`
-
-> returns `:bool`
-
-### `currentOffset(c)`
-
-### `addConstant(c, entry)`
-
-### `addString(c, s)`
-
-### `addAtom(c, name)`
-
-### `addFloat(c, v)`
-
-### `resolveLocal(c, name)`
-
-### `declareLocal(c, name)`
-
-### `resolveUpvalue(c, name)`
-
-### `resolveBuiltin(name)`
-
-### `compileNode(c, node)`
-
-### `compileAssignment(c, node)`
-
-### `compileIfExpr(c, node)`
-
-### `compileFunction(c, node)`
-
-### `compileGenericCall(c, node)`
-
-### `compileFnCall(c, node)`
-
-### `compileProgram(node)`
-
-### `serializeBytecodeToString(c)`
-
-### `serializeConstantPool(c)`
-
-### `serializeFunctionTable(c)`
-
-### `serializeTopLevelNames(c)`
-
-### `disassemble(c)`
+### `hintFix(text)`
 

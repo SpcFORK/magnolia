@@ -202,6 +202,7 @@ func (c *Context) LoadBuiltins() {
 	c.LoadFunc("___runtime_selfexe", c.rtSelfExe)
 	c.LoadFunc("___runtime_move", c.rtMove)
 	c.LoadFunc("___runtime_chmod", c.rtChmod)
+	c.LoadFunc("___runtime_tempdir", c.rtTempDir)
 	c.LoadFunc("___runtime_sockets", c.rtSockets)
 	c.LoadFunc("___runtime_close_all", c.rtCloseAll)
 	c.LoadFunc("___runtime_chans", c.rtChans)
@@ -4163,6 +4164,23 @@ func (c *Context) rtMove(args []Value) (Value, *runtimeError) {
 		return BoolValue(false), nil
 	}
 	return BoolValue(true), nil
+}
+
+// rtTempDir creates a unique private staging directory on the destination's
+// filesystem. Callers own it and must remove it when finished.
+func (c *Context) rtTempDir(args []Value) (Value, *runtimeError) {
+	if err := c.requireArgLen("___runtime_tempdir", args, 1); err != nil {
+		return nil, err
+	}
+	parent, ok := args[0].(*StringValue)
+	if !ok {
+		return nil, &runtimeError{reason: "___runtime_tempdir expects a string"}
+	}
+	dir, err := os.MkdirTemp(parent.stringContent(), ".magnolia-pack-*")
+	if err != nil {
+		return null, nil
+	}
+	return MakeString(dir), nil
 }
 
 // rtChmod sets the file mode so self-update can keep the target executable:

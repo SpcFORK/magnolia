@@ -210,6 +210,13 @@ configure({
 
 ### Go, C, native and graph
 
+> **Native machine-code target is experimental:** `--native` is not yet a
+> general Oak compiler or a reliable Windows EXE workflow. For example, a
+> simple `print('hello')` probe on Linux did not preserve its output, and the
+> output may require execute permissions. Use [`pack`](pack.md) for the tested
+> interpreter-based standalone path; it is not native compilation.
+
+
 ```oak
 configure({ entry: 'main.oak', output: 'main.go', go?: true })      // Go source
 configure({ entry: 'main.oak', output: 'main.c', c?: true })        // C11 source

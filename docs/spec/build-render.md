@@ -4,19 +4,80 @@ _Auto-generated from Magnolia source._
 
 ---
 
+## Module: `lib/build-render.oak`
+
+- `std` · `import(...)`
+- `str` · `import(...)`
+- `sort` · `import(...)`
+- `fmt` · `import(...)`
+- `hex` · `import(...)`
+- `buildRenderNode` · `import(...)`
+- `jsshake` · `import(...)`
+- `map` — constant
+- `reduce` — constant
+- `append` — constant
+- `keys` — constant
+- `len` — constant
+- `join` — constant
+- `replace` — constant
+- `sort!` — constant
+- `format` — constant
+### `_oakBytes(value)`
+
+> returns `:string`
+
+### `renderVfsOak(vfsFiles, encodeJSON)`
+
+> returns `:string`
+
+### `renderVfsJs(vfsFiles, encodeJSON)`
+
+> returns `:string`
+
+### `renderOakBundle(bundleNode, vfsFiles, encodeJSON, oakNativeRuntime, formatIdent, abort)`
+
+> returns `:string`
+
+### `renderJSBundle(bundleNode, vfsFiles, encodeJSON, oakJSRuntime, formatIdent, clone)`
+
+> returns `:string`
+
+### `renderBundle(bundleNode, target, renderOak, renderJS, renderWasm, renderAst, renderBin, renderDoc, renderTs, renderLua, renderJava, renderGo, renderNative, renderGraph, renderC)`
+
+## Module: `build-jsshake`
+
+- `DeclPrefixes` · `[6 items]`
+### `_identStart?(c)`
+
+> returns `:bool`
+
+### `declName(line)`
+
+> returns `?`
+
+### `slice(s, a, b)`
+
+### `splitChunks(runtime)`
+
+### `shake(runtime, program)`
+
+### `cs stats(runtime, program)`
+
+> returns `:object`
+
 ## Module: `build-render-node`
 
 - `std` · `import(...)`
+- `str` · `import(...)`
+- `sort` · `import(...)`
+- `fmt` · `import(...)`
 - `map` — constant
 - `append` — constant
 - `keys` — constant
 - `len` — constant
-- `str` · `import(...)`
 - `join` — constant
 - `replace` — constant
-- `sort` · `import(...)`
 - `sort!` — constant
-- `fmt` · `import(...)`
 - `format` — constant
 ### `createRenderer(formatIdent, abort)`
 
@@ -34,43 +95,97 @@ _Auto-generated from Magnolia source._
 
 ### `printf(raw, values...)`
 
-## Module: `lib\build-render.oak`
+## Module: `hex`
 
-- `std` · `import(...)`
-- `map` — constant
-- `reduce` — constant
-- `append` — constant
-- `keys` — constant
-- `len` — constant
-- `str` · `import(...)`
-- `join` — constant
-- `replace` — constant
-- `sort` · `import(...)`
-- `sort!` — constant
-- `fmt` · `import(...)`
-- `format` — constant
-- `buildRenderNode` · `import(...)`
-### `renderVfsOak(vfsFiles, encodeJSON)`
+- `_digits` · `'0123456789abcdef'`
+- `_hexToNibble` · `{22 entries}`
+### `hexEncodeNibble(n)`
 
-> returns `:string`
+### `hexDecodeNibble(c)`
 
-### `renderVfsJs(vfsFiles, encodeJSON)`
+### `hexDecodePair(s, i)`
 
-> returns `:string`
+> returns `?`
 
-### `renderOakBundle(bundleNode, vfsFiles, encodeJSON, oakNativeRuntime, formatIdent, abort)`
+### `hexEncodeByte(b)`
 
-> returns `:string`
+### `hexToBytes(s)`
 
-### `renderJSBundle(bundleNode, vfsFiles, encodeJSON, oakJSRuntime, formatIdent, clone)`
+> returns `?`
 
-> returns `:string`
+### `bytesToHex(bytes)`
 
-### `renderBundle(bundleNode, target, renderOak, renderJS, renderWasm, renderAst, renderBin, renderDoc, renderTs, renderLua, renderJava, renderGo, renderNative, renderGraph)`
+### `toHex(n)`
+
+### `fromHex(s)`
+
+## Module: `runtime`
+
+### `err(message)`
+
+> returns `:object`
+
+### `sysInfo()`
+
+### `goVersion()`
+
+### `jitCompile(unit)`
+
+### `jitCall(handle, args...)`
+
+### `jitCallMany(handle, argLists)`
+
+### `jitFree(handle)`
+
+### `gc()`
+
+### `mem()`
+
+### `proc()`
+
+### `runtimeLib()`
+
+### `wasmCompile(module)`
+
+### `wasmCall(inst, name, args...)`
+
+### `wasmFree(module)`
+
+### `wasmExports(module)`
+
+### `wasmExportsDetail(module)`
+
+### `wasmInstantiate(module, hosts)`
+
+### `wasmFreeInstance(inst)`
+
+### `wasmMemRead(inst, addr, n)`
+
+### `wasmMemWrite(inst, addr, bytes)`
+
+### `wasmGlobalRead(inst, name)`
+
+### `wasmState()`
+
+### `sockets()`
+
+### `websockets()`
+
+### `channels()`
+
+### `files()`
+
+### `wasmModules()`
+
+### `cs closeAll()`
+
+> returns `:object`
 
 ## Module: `sort`
 
 ### `sort!(xs, pred)`
+
+### `_quicksort!(xs, vpred)`
 
 ### `sort(xs, pred)`
 
@@ -112,6 +227,10 @@ _Auto-generated from Magnolia source._
 
 ### `slice(xs, min, max)`
 
+### `_oakSlice(xs, min, max)`
+
+### `zeros(n)`
+
 ### `clone(x)`
 
 > returns `:string`
@@ -126,11 +245,21 @@ _Auto-generated from Magnolia source._
 
 ### `each(xs, f)`
 
+### `_filterObject(obj, f, keep)`
+
 ### `filter(xs, f)`
+
+### `_filterSeq(xs, f)`
 
 ### `exclude(xs, f)`
 
+### `_excludeSeq(xs, f)`
+
 ### `separate(xs, f)`
+
+> returns `:list`
+
+### `_separateSeq(xs, f)`
 
 ### `reduce(xs, seed, f)`
 
@@ -182,6 +311,10 @@ _Auto-generated from Magnolia source._
 
 > returns `?`
 
+### `omit(obj, ks...)`
+
+### `pick(obj, ks...)`
+
 ### `once(f)`
 
 > **thunk** returns `:function`
@@ -209,75 +342,89 @@ _Auto-generated from Magnolia source._
 - `__std_builtin_len` — constant
 - `__std_builtin_char` — constant
 - `__std_builtin_codepoint` — constant
-- `__std_builtin_print` — constant
 - `__std_builtin_keys` — constant
-- `__std_builtin_atom` — constant
-- `__std_builtin_name` — constant
 - `__std_builtin_rand` — constant
-- `__std_builtin_srand` — constant
-- `__std_builtin_input` — constant
-- `__std_builtin_exit` — constant
-- `__std_builtin_args` — constant
-- `__std_builtin_addr` — constant
 - `__std_builtin_bits` — constant
-- `__std_builtin_memread` — constant
-- `__std_builtin_memwrite` — constant
-- `__std_builtin_utf16` — constant
-- `__std_builtin_go` — constant
 - `__std_builtin_wait` — constant
-- `__std_builtin_exec` — constant
-- `__std_builtin_env` — constant
-- `__std_builtin_write` — constant
-- `__std_builtin_read` — constant
-- `__std_builtin_interpreter` — constant
-- `__std_builtin_pointer` — constant
-- `__std_builtin_log` — constant
 - `__std_builtin_time` — constant
-- `__std_builtin_nanotime` — constant
 - `int` — constant
 - `float` — constant
 - `string` — constant
 - `type` — constant
 - `len` — constant
-- `print` — constant
-- `time` — constant
-- `nanotime` — constant
 - `char` — constant
 - `codepoint` — constant
 - `keys` — constant
-- `atom` — constant
-- `name` — constant
-- `rand` — constant
-- `srand` — constant
-- `input` — constant
-- `args` — constant
-- `addr` — constant
 - `bits` — constant
-- `memread` — constant
-- `memwrite` — constant
-- `utf16` — constant
-- `exec` — constant
-- `env` — constant
-- `write` — constant
-- `read` — constant
-- `interpreter` — constant
-- `pointer` — constant
-- `log` — constant
+- `rand` — constant
+- `time` — constant
 - `wait` — constant
 - `__std_builtin_sin` — constant
 - `__std_builtin_cos` — constant
-- `__std_builtin_tan` — constant
-- `__std_builtin_asin` — constant
-- `__std_builtin_acos` — constant
-- `__std_builtin_atan` — constant
-- `__std_builtin_pow` — constant
 - `sin` — constant
 - `cos` — constant
-- `tan` — constant
-- `asin` — constant
-- `acos` — constant
-- `atan` — constant
-- `pow` — constant
+### `error(message)`
+
+> returns `:object`
+
+### `flatMap(xs, f)`
+
+### `groupBy(xs, f)`
+
+### `distinct(xs)`
+
+### `sorted(xs, comparator)`
+
+### `drop(xs, n)`
+
+### `dropWhile(xs, pred)`
+
+### `takeWhile(xs, pred)`
+
+### `window(xs, size, step)`
+
+### `chunk(xs, size)`
+
+### `count(xs, pred)`
+
+### `anyMatch(xs, pred)`
+
+### `allMatch(xs, pred)`
+
+### `noneMatch(xs, pred)`
+
+> returns `:bool`
+
+### `_quickSort(xs, comparator, low, high)`
+
+### `naturalOrder()`
+
+> **thunk** returns `:function`
+
+### `reverseOrder()`
+
+> **thunk** returns `:function`
+
+### `comparing(keyFn)`
+
+> **thunk** returns `:function`
+
+### `comparingDesc(keyFn)`
+
+> **thunk** returns `:function`
+
+### `thenComparing(primary, secondary)`
+
+> **thunk** returns `:function`
+
+### `nullsFirst(comparator)`
+
+> **thunk** returns `:function`
+
+### `nullsLast(comparator)`
+
+> **thunk** returns `:function`
+
 ## Module: `str`
 
 ### `checkRange(lo, hi)`
@@ -310,6 +457,8 @@ _Auto-generated from Magnolia source._
 
 ### `join(strings, joiner)`
 
+### `_oakJoin(strings, joiner)`
+
 > returns `:string`
 
 ### `startsWith?(s, prefix)`
@@ -321,6 +470,8 @@ _Auto-generated from Magnolia source._
 > returns `:bool`
 
 ### `indexOf(s, substr)`
+
+### `_oakIndexOf(s, substr)`
 
 ### `rindexOf(s, substr)`
 
@@ -338,9 +489,13 @@ _Auto-generated from Magnolia source._
 
 ### `replace(s, old, new)`
 
+### `_oakReplace(s, old, new)`
+
 ### `_splitNonEmpty(s, sep)`
 
 ### `split(s, sep)`
+
+### `_oakSplit(s, sep)`
 
 ### `_extend(pad, n)`
 
@@ -362,6 +517,10 @@ _Auto-generated from Magnolia source._
 
 ### `trim(s, part)`
 
+### `htmlEncode(s)`
+
+### `htmlDecode(s)`
+
 ## Module: `thread`
 
 ### `spawn(fnToRun, args...)`
@@ -376,7 +535,7 @@ _Auto-generated from Magnolia source._
 
 > returns `?`
 
-### `cs Mutex()`
+### `Mutex()`
 
 > returns `:object`
 
@@ -384,7 +543,7 @@ _Auto-generated from Magnolia source._
 
 > returns `:object`
 
-### `cs WaitGroup()`
+### `WaitGroup()`
 
 > returns `:object`
 
@@ -417,4 +576,98 @@ _Auto-generated from Magnolia source._
 ### `throttle(fnToRun, waitTime)`
 
 > **thunk** returns `:function`
+
+### `cs AtomicReference(initial)`
+
+> returns `:object`
+
+### `cs CountDownLatch(count)`
+
+> returns `:object`
+
+### `ReadWriteLock()`
+
+> returns `:object`
+
+### `cs CompletableFuture(fnToRun)`
+
+> returns `:object`
+
+### `CompletableFutureAllOf(cfs)`
+
+### `CompletableFutureAnyOf(cfs)`
+
+### `cs ThreadLocal(fnToInit)`
+
+> returns `:object`
+
+### `Exchanger()`
+
+> returns `:object`
+
+### `ScheduledExecutor()`
+
+> returns `:object`
+
+### `CompletionService()`
+
+> returns `:object`
+
+### `cs CyclicBarrier(parties)`
+
+> returns `:object`
+
+### `Phaser()`
+
+### `BlockingQueue(capacity)`
+
+### `ForkJoinPool(numWorkers)`
+
+### `ReentrantLock()`
+
+> returns `:object`
+
+### `ConcurrentHashMap()`
+
+### `CopyOnWrite()`
+
+> returns `:object`
+
+### `cs AtomicInteger(initial)`
+
+> returns `:object`
+
+### `cs AtomicLong(initial)`
+
+> returns `:object`
+
+### `cs AtomicBoolean(initial)`
+
+> returns `:object`
+
+### `DelayQueue()`
+
+> returns `:object`
+
+### `SynchronousQueue()`
+
+> returns `:object`
+
+### `cs TimeUnit(nanosPerUnit)`
+
+> returns `:object`
+
+### `TimeUnitNANOS()`
+
+### `TimeUnitMICROS()`
+
+### `TimeUnitMILLIS()`
+
+### `TimeUnitSECONDS()`
+
+### `TimeUnitMINUTES()`
+
+### `TimeUnitHOURS()`
+
+### `TimeUnitDAYS()`
 

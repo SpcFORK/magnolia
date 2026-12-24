@@ -4,9 +4,9 @@ _Auto-generated from Magnolia source._
 
 ---
 
-## Module: `lib\runtime-native.oak`
+## Module: `lib/runtime-native.oak`
 
 - `OakNativeRuntime` · `'
 __Oak_Modules := {}
 __Oak_Import_Aliases := ?
-fn ___p...'`
+fn ___pack...'`
