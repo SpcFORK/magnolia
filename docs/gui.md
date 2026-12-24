@@ -31,13 +31,11 @@ JavaScript.
 
 The GUI renderer includes several performance optimizations for 2D and 3D rendering. See **gui-performance.md** for:
 
-- Projection parameter caching (40–50% reduction in vertex overhead)
-- Deferred lighting for culled faces (20–30% faster backface culling)
-- Renderer mesh caching (100% bypass of repeated allocations)
-- Circle outline trig optimization (95% reduction in per-segment trigonometry)
-- Benchmarking guide and best practices
+- Projection parameter caching and deferred lighting for culled faces
+- Renderer mesh caching and circle outline trig optimization
+- Benchmarking guidance and the limits of headless measurements
 
-Expected overall improvement: **5–15% FPS gain** on typical hardware.
+Performance gains depend on the workload and backend; benchmark on the target host.
 
 ## Import
 

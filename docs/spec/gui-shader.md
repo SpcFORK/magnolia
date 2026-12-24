@@ -389,6 +389,8 @@ _Auto-generated from Magnolia source._
 
 ### `_fillBufferCell(buf, x, y, step, color)`
 
+### `renderShaderToBufferAtTime(buf, shader, time)`
+
 ### `renderShaderToBuffer(buf, shader)`
 
 ### `_parallelSamples(shader, w, h, numWorkers)`
@@ -428,6 +430,7 @@ _Auto-generated from Magnolia source._
 - `guiForm` · `import(...)`
 - `guiLoop` · `import(...)`
 - `guiShader` · `import(...)`
+- `guiShaderRaster` · `import(...)`
 - `guiFonts` · `import(...)`
 - `guiVideo` · `import(...)`
 - `guiResolution` · `import(...)`
@@ -760,7 +763,7 @@ _Auto-generated from Magnolia source._
 
 ### `clearFont(window)`
 
-### `fillRect(window, x, y, width, height, color, borderColor)`
+### `fillRect(window, x, y, width, height, color, borderColor, exact?)`
 
 ### `pushMask(window, x, y, w, h)`
 
@@ -2253,6 +2256,12 @@ _Auto-generated from Magnolia source._
 ### `shaderRenderBuffer(window, buf, ox, oy)`
 
 ### `shaderRenderShaderToBuffer(buf, shader)`
+
+### `shaderRenderShaderToBufferAtTime(buf, shader, time)`
+
+### `shaderBakeRaster(shader, width, height, time)`
+
+### `shaderDrawRaster(window, x, y, raster)`
 
 ### `shaderRenderShaderToBufferParallel(buf, shader, numWorkers)`
 
@@ -6823,6 +6832,8 @@ _Auto-generated from Magnolia source._
 
 ### `_fillBufferCell(buf, x, y, step, color)`
 
+### `renderShaderToBufferAtTime(buf, shader, time)`
+
 ### `renderShaderToBuffer(buf, shader)`
 
 ### `_parallelSamples(shader, w, h, numWorkers)`
@@ -7159,6 +7170,16 @@ _Auto-generated from Magnolia source._
 ### `noiseGrid2DParallel(w, h, scaleFn, numWorkers)`
 
 ### `fbmGrid2DParallel(w, h, scaleFn, octaves, numWorkers)`
+
+## Module: `gui-shader-raster`
+
+- `std` · `import(...)`
+- `sh` · `import(...)`
+- `MAX_DIMENSION` · `4096`
+- `MAX_PIXELS` · `81920`
+### `cs bake(shader, width, height, time)`
+
+### `draw(drawPackedImageData, window, x, y, raster)`
 
 ## Module: `gui-shader-sdf`
 

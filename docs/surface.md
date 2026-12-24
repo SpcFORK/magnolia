@@ -114,6 +114,10 @@ time and `GUI.shaderDrawRaster` can submit the result through the bounded
 packed-image path. This is not yet a retained UI node or a replacement for
 DrawList clipping; see [gui-shader.md](gui-shader.md).
 
+A first host-side 2D viewport can derive bounds and clips from a UI node and
+render a graph as a clipped overlay. See [ui-viewport.md](ui-viewport.md) for
+its input, backend, and paint-order limitations.
+
 ## Compatibility
 
 Legacy `GUI` / `gui-form` immediate-mode drawing is unchanged. New apps opt into the retained surface stack. Do not merge both ontologies into one giant API.

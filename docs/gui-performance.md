@@ -2,7 +2,10 @@
 
 ## Overview
 
-This document describes the performance improvements implemented in the Magnolia GUI renderer (2D and 3D paths) to reduce per-frame overhead and improve frame rates during heavy rendering workloads.
+This document describes optimization techniques used in Magnolia's 2D and 3D
+GUI renderer. The historical numeric estimates below are illustrative, not
+reproducible benchmark results or performance guarantees. Measure the actual
+backend and workload before claiming improvement.
 
 ## Optimizations Applied
 
@@ -163,12 +166,12 @@ _drawCircleOutlineSub(deps, window, cx, cy, r, 0, cos(step), sin(step), segs, 0,
 
 ## Performance Benchmarking
 
-A performance benchmark sample is included at [samples/perf-gui-renderer.oak](../samples/perf-gui-renderer.oak).
+A performance benchmark sample is included at [samples/gui-perf.oak](../samples/gui-perf.oak).
 
 ### Running the benchmark:
 
 ```bash
-./build/magnolia ./samples/perf-gui-renderer.oak
+./magnolia --no-hints samples/gui-perf.oak
 ```
 
 The benchmark renders:
@@ -180,7 +183,7 @@ The benchmark renders:
 
 1. **Before optimization:** Run with original libraries and note steady-state FPS
 2. **After optimization:** Run with optimized libraries and compare FPS
-3. **Expected improvement:** 5–15% FPS gain on typical hardware with moderate mesh/circle density
+3. Compare timings on the same machine and backend; no particular FPS gain is guaranteed.
 
 ### Profiling guidance:
 
@@ -273,25 +276,39 @@ renderer := gui.Renderer3D(window, { camera: camera, ... })
 
 ---
 
-## Expected Performance Improvements
+## Performance expectations
 
-On typical modern hardware, the combined optimizations provide:
-
-| Metric | Improvement |
-|--------|-------------|
-| Vertex projection overhead | ~40–50% reduction |
-| Backface culling efficiency | ~20–30% faster (due to deferred shading) |
-| Repeated mesh allocations | 100% bypass (via caching) |
-| Circle outline rendering | ~95% trig reduction (per-segment) |
-| **Overall FPS gain** | **5–15% typical** |
-
-Results vary based on:
-- Mesh complexity (vertex count, face count)
-- Shape type mix (circles, grids, meshes)
-- Hardware (CPU/GPU memory bandwidth)
-- Window resolution and draw batching efficiency
+There are no verified cross-platform speedup figures for the current renderer.
+Results depend on scene complexity, allocation patterns, backend, hardware and
+presentation cost. Measure the same workload on the same host before and after
+a change; frame-time percentiles and memory use are more informative than an
+estimated FPS gain.
 
 ---
+
+## UI viewport command-generation benchmark
+
+Run `./magnolia --no-hints samples/ui-viewport-bench.oak 30` to exercise a
+retained UI frame and graph viewport through the web command queue. It reports
+mean UI frame/metrics time, GUI command-generation time, and commands per frame
+after five warmup frames. Layout is mostly clean after warmup. This is a small,
+CPU-side measurement, **not** browser execution, native rendering, GPU timing,
+present latency, FPS, or a before/after speedup. Use actual-host frame-time
+percentiles, allocation counts and equivalent workloads for end-to-end claims.
+
+`gui-form.formFrameTimerState` / `formFrameTimerTick` provide existing live
+frame samples; `gui-render` has mesh caches, and `gui-raster` has projection
+and culling paths. They are distinct modules, not a `gui-performance` library.
+The current retained UI `layoutDirty?` flag can avoid redundant layout, but it
+does not provide dirty-region rendering or viewport image caching.
+
+The experimental `Renderer3D` instance-cache path should not be treated as a
+thread-safe or verified optimization: the parallel queue path can touch a
+shared mutable marker cache, and cached transform hashes do not automatically
+track in-place mutations. Keep it disabled for concurrent work until its
+synchronization and invalidation are corrected and tested. The benchmark sample
+includes an experimental mode; its results do not establish correctness or
+speedup.
 
 ## Future Optimization Opportunities
 
@@ -312,4 +329,4 @@ Potential improvements for future work:
 - [gui-render.oak](../lib/gui-render.oak) — High-level 3D renderer API
 - [gui-2d.oak](../lib/gui-2d.oak) — 2D drawing primitives
 - [gui-3dmath.oak](../lib/gui-3dmath.oak) — 3D math helpers
-- [perf-gui-renderer.oak](../samples/perf-gui-renderer.oak) — Benchmark sample
+- [gui-perf.oak](../samples/gui-perf.oak) — Benchmark sample
