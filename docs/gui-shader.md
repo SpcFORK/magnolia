@@ -352,3 +352,65 @@ available directly on the `gui-shader` import.
 **WebGL:** `submitWebGL`, `drawWebGL`, `renderWebGL`
 
 **Compilation:** `compileGLSL`, `compileHLSL`, `compileDXC`
+
+## Deterministic shader rasters and GUI images
+
+`gui-shader-raster.bake(shader, width, height, time)` evaluates a CPU fragment
+at a caller-supplied time and returns `{ type: :ok, width, height, pixels }`,
+with row-major opaque ARGB words. It starts from black, so null fragment results
+leave their cells black. Width and height must be positive integers at most
+4096, with at most 81,920 total pixels. A fragment must return a packed shader
+RGB integer (`packRGB`, red in the low byte) or null. Invalid inputs and colors
+return `{ type: :error, message }`.
+
+```oak
+sh := import('gui-shader')
+raster := import('gui-shader-raster')
+gui := import('GUI')
+
+shader := sh.Shader(fn(x, y, w, h, time, uniforms) {
+    sh.packRGB(x * 4, y * 4, 80)
+}, { resolution: 2 })
+image := raster.bake(shader, 32, 32, 0.0)
+// In an existing GUI frame, with the entire image inside the window:
+// result := gui.shaderDrawRaster(window, 10, 10, image)
+sh.unregisterShader(shader)
+```
+
+`gui.shaderBakeRaster` is the corresponding GUI facade. The lower-level
+`gui-shader.renderShaderToBufferAtTime(buffer, shader, time)` renders into an
+existing buffer and preserves prior pixels for null samples; the existing
+`renderShaderToBuffer` continues to use the shader's elapsed clock. Bake does
+not modify the clock. Determinism assumes the fragment and its uniforms are
+pure and unchanged; caller callbacks can still use randomness or wall time.
+
+`gui.shaderDrawRaster` uses `drawPackedImageData`: on web it emits one
+`:image_data` / `:argb32` command for a host bridge to implement; native X11 and
+Windows use bounded row-run fallbacks. The complete image must fit inside the
+window. This is opaque RGB presentation, not alpha compositing, a GPU upload,
+or a retained UI image node; clipping/transforms are not guaranteed by every
+host. Native drawing and browser pixels still require real-host verification.
+See `samples/shader-raster-demo.oak` for the same raster queued to the web GUI
+and exported to PPM. Shader raster work is proportional to image size and should
+be cached by applications when its inputs are unchanged.
+
+### Where shaders can help next
+
+- **UI and themes:** procedural gradients, SDF icons and focus effects, with
+  retained-node clipping, accessibility and reduced-motion fallbacks.
+- **GUI data views:** heat maps, color scales and waveform/spectrogram textures,
+  using bounded dirty-region updates rather than one command per pixel.
+- **Assets and packaging:** bake deterministic textures, icons and previews for
+  the VFS or image encoders, so packaged and native runtimes share resources.
+- **Simulation and testing:** use fixed simulation time and explicit uniforms
+  for reproducible visual fixtures and CPU-versus-GPU comparisons.
+- **Image and media pipelines:** reusable color transforms and compositing
+  passes, once color spaces, transparency and buffer ownership are specified.
+
+These are proposed integrations, not current guarantees of GPU acceleration or
+cross-backend parity. A retained image resource contract, lifecycle/caching,
+alpha handling, and a tested browser host bridge are prerequisites.
+
+See [shader-integration-roadmap.md](shader-integration-roadmap.md) for how UI
+state, virtual time, profiling, scheduling, images and packaging can advance
+shaders and each other.

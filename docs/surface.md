@@ -109,6 +109,11 @@ and hit testing still selects painted nodes rather than interactive semantics.
 Native and browser clipping should be verified on actual hosts; the automated
 bridge tests check the web command stream, not browser pixels.
 
+For procedural imagery, `gui-shader-raster` can bake a CPU shader at a fixed
+time and `GUI.shaderDrawRaster` can submit the result through the bounded
+packed-image path. This is not yet a retained UI node or a replacement for
+DrawList clipping; see [gui-shader.md](gui-shader.md).
+
 ## Compatibility
 
 Legacy `GUI` / `gui-form` immediate-mode drawing is unchanged. New apps opt into the retained surface stack. Do not merge both ontologies into one giant API.
