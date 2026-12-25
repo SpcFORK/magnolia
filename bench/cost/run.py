@@ -186,6 +186,31 @@ def write_report(report, output):
     (output / "report.md").write_text("\n".join(lines) + "\n")
 
 
+def valid_benchtime(value):
+    """Validate Go's supported positive benchtime forms in linear time.
+
+    Keep the historical CLI grammar: ASCII digits, no leading zero on a
+    nonzero integer part, a nonempty fractional part, and a known unit.
+    """
+    unit = next((unit for unit in ("ns", "us", "ms", "s", "m", "x")
+                 if value.endswith(unit)), None)
+    if unit is None:
+        return False
+    number = value[:-len(unit)]
+    parts = number.split(".")
+    if len(parts) > 2 or not parts[0] or any(c < "0" or c > "9" for c in parts[0]):
+        return False
+    integer = parts[0]
+    if integer != "0" and integer[0] == "0":
+        return False
+    if len(parts) == 1:
+        return integer != "0"
+    fraction = parts[1]
+    if not fraction or any(c < "0" or c > "9" for c in fraction):
+        return False
+    return integer != "0" or any(c != "0" for c in fraction)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True, help="new artifact directory (never overwritten)")
@@ -202,7 +227,7 @@ def main():
     args = parser.parse_args()
     if args.fail_on_regression and not args.baseline:
         parser.error("--fail-on-regression requires --baseline")
-    if args.count < 1 or not re.fullmatch(r"(?:[1-9][0-9]*(?:\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*)(?:ns|us|ms|s|m|x)", args.benchtime):
+    if args.count < 1 or not valid_benchtime(args.benchtime):
         parser.error("positive --count and --benchtime duration/iteration count required")
     if not math.isfinite(args.regression_threshold) or args.regression_threshold < 0:
         parser.error("--regression-threshold must be finite and nonnegative")

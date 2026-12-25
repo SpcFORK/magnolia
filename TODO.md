@@ -7,12 +7,12 @@ acceptance criteria are demonstrated on the current revision. See
 
 ## Release and security
 
-- [ ] **Publish the missing prerelease assets.** Build Windows x64 and Linux
-  x64 installers from the exact release commit on a trusted runner, run the
-  available host checks, upload the installers and checksums, and update the
-  source-only release notice. Do not replace existing assets silently. The
-  initial upload failed because this environment cannot reach GitHub's asset
-  upload host.
+- [x] **Publish the missing prerelease assets.** An Ubuntu Actions runner built
+  the Windows x64 and Linux x64 installers from the exact release commit,
+  smoke-tested the Linux package, and uploaded both installers and checksums.
+  The release notes now describe the assets and the remaining Windows limits.
+  The initial sandbox upload failed because its network cannot reach GitHub's
+  asset upload host. Signing and native Windows validation remain open below.
 - [ ] **Triage all 60 CodeQL findings.** The release-commit check reported
   22 marked critical and 38 high. Its annotations include 22 uncontrolled
   command-line, 36 uncontrolled-path and 2 polynomial-regex findings. Trace
@@ -20,10 +20,15 @@ acceptance criteria are demonstrated on the current revision. See
   from exposed inputs, fix exploitable cases, add regressions, and document
   defensible dispositions. Counts are scanner reports, not verified flaws.
   No finding should be dismissed merely because it is in a test or benchmark.
+  **Started:** both polynomial-regex sites have follow-up fixes and regression
+  tests; they still need a fresh CodeQL scan and review. See
+  `docs/codeql-prerelease-triage.md`. The remaining findings are not triaged.
 - [ ] **Repair and re-run hosted CI.** The Ubuntu and Windows short-Go-test
   jobs failed on the release commit; macOS and the integration job were still
-  pending at publication. Obtain actionable logs, reproduce failures, fix
-  root causes, and require green current-head results across all platforms.
+  pending at publication. Integration has since failed too. The follow-up
+  CI reporter now emits bounded failure annotations when raw Actions logs are
+  unavailable; verify it on hosted runners, reproduce failures, fix root
+  causes, and require green current-head results across all platforms.
 - [ ] **Audit unsafe-pointer APIs.** Review the `env.go` raw-memory and Unix
   JIT address conversions, bounds, lifetimes, W^X transitions and callers.
   Remove or explicitly justify `go vet` unsafeptr warnings; current CI
