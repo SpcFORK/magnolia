@@ -22,10 +22,12 @@ GUI internals are split into focused modules that can also be imported directly:
 - [gui-form](gui-form.md)
 - [gui-loop](gui-loop.md)
 
-Because Magnolia does not currently expose direct DOM built-ins, the web backend
-uses a command queue model. You can optionally pass `options.webBridge` to
-`createWindow(...)` to forward recorded Canvas/WebGL operations to host-side
-JavaScript.
+The web backend uses a command queue model; a host must interpret the
+commands to actually present them. `options.webBridge` receives operations
+recorded by `gui-web` individually, but immediate-mode drawing also writes
+straight to `window.messages` and is not forwarded through that callback.
+For complete frame batches, pass `options.webFrameBridge`; see the frame
+helpers below and [the browser worker graph](../samples/web-worker-graph/).
 
 ## Performance
 
@@ -183,7 +185,15 @@ Optional frame batching helpers.
         - `options.layer3D`: `auto` (default), `d3d9`, `cpu`, `none`
     Selected capabilities are exposed on `window.layers` when using the Windows backend.
     Vulkan selection currently bootstraps Vulkan instance/surface state but still uses a stable fallback presenter for frame display.
-- On Linux/Web they are safe no-ops for API consistency.
+- On Linux they are safe no-ops for API consistency.
+- On Web, `beginFrame` clears the command list and records `:frame_begin`.
+  `endFrame` records `:frame_end`, then synchronously calls the optional
+  `webFrameBridge(commands)` with a shallow copy of `window.messages`,
+  including immediate-mode draw commands. The list is copied; the command
+  objects are not, so the host should not mutate them. Copying the list takes
+  time and memory proportional to its length. Bridge exceptions are not caught. `webBridge` still receives its individual `gui-web` records,
+  including the frame markers. Hosts using both callbacks must avoid drawing
+  the same operation twice. No browser drawing occurs without a host bridge.
 
 ### `close(window)`
 

@@ -1,0 +1,82 @@
+// Browser graph preview: a dedicated worker prepares data; a frame bridge
+// presents GUI commands on the page's Canvas, never in a worker.
+worker := import('worker')
+gui := import('GUI')
+
+worker.task(:series, fn(base) {
+	context: worker.context()
+	values: [base, base + 8, base - 5, base + 11, base + 3]
+})
+
+if worker.main?() {
+	true -> {
+		window := gui.createWindow('Worker graph', 320, 180, { frameMs: 16, webFrameBridge: globalThis.__workerGraphPresent })
+		pool := worker.pool({ size: 2, manual: true })
+		state := { insidePoll: false, outsidePoll: false, result: ?, error: ?, version: 0, completions: 0, presented: false }
+		attachment := gui.attachWorkerPump(window, pool)
+		if type(attachment) = :object & attachment.type = :error -> state.error <- attachment.error
+		lane := worker.latest(pool, :series, fn(version, result) {
+			if !state.insidePoll -> state.outsidePoll <- true
+			state.completions <- state.completions + 1
+			if type(result) = :object & result.type = :error {
+				true -> state.error <- result.error
+				_ -> {
+					state.version <- version
+					state.result <- result
+				}
+			}
+		})
+
+		// Simulate rapid successive viewport requests. Only the newest result
+		// should become presentation data; the middle request is replaced.
+		if state.error = ? -> {
+			lane.submit(10)
+			lane.submit(20)
+			lane.submit(30)
+		}
+
+		fn frame(win, dt) if state.result != ? & !state.presented -> {
+			gui.beginFrame(win)
+			gui.fillRect(win, 0, 0, 320, 180, gui.rgb(6, 10, 18), ?, true)
+			gui.drawLineGraph(win, 20, 20, 280, 140, state.result.values, {
+				lineColor: gui.rgb(31, 220, 129)
+				showPoints: false
+				showLabels: false
+				axis: { showGrid: false, backgroundColor: gui.rgb(10, 18, 28), axisColor: gui.rgb(90, 105, 120) }
+			})
+			gui.endFrame(win)
+			state.presented <- true
+		}
+
+		fn cleanup() {
+			lane.close()
+			gui.detachWorkerPump(window, attachment)
+			pool.close()
+			gui.close(window)
+		}
+		deadline := nanotime() + 10000000000
+		fn tick() {
+			if state.error = ? & !state.presented -> {
+				state.insidePoll <- true
+				gui.run(window, ?, frame)
+				state.insidePoll <- false
+			}
+			if true {
+				state.presented -> {
+					cleanup()
+					globalThis.__workerGraphDone(state.version, state.outsidePoll, state.result.context, state.result.values, state.completions)
+				}
+				state.error != ? -> {
+					cleanup()
+					globalThis.__workerGraphFail(state.error)
+				}
+				nanotime() >= deadline -> {
+					cleanup()
+					globalThis.__workerGraphFail('Timed out waiting for a worker result')
+				}
+				_ -> globalThis.__workerGraphSchedule(tick)
+			}
+		}
+		globalThis.__workerGraphSchedule(tick)
+	}
+}

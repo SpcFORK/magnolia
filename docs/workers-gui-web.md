@@ -39,8 +39,8 @@ Closing a pool fails outstanding and subsequently issued requests rather
 than silently scheduling them locally. An automatic pool with no spawned
 workers that has not been closed uses the existing local asynchronous
 fallback; it is not parallel. A manual pool with no live workers returns an
-error instead, so it never falls back to a callback outside its pump. Task send/serialization failures settle their callback, and
-an unrepresentable task result is reported as an error when the error can be
+error instead, so it never falls back to a callback outside its pump. Task
+send/serialization failures settle their callback, and an unrepresentable task result is reported as an error when the error can be
 sent back. If the transport itself is broken, delivery cannot be guaranteed.
 
 ## Latest-only preview preparation
@@ -64,8 +64,8 @@ payload. It delivers a result only when its version is still current.
 do **not** interrupt active computation or terminate the executor. `busy?()`
 reports whether a request is active. A completion callback may run before
 `submit` returns when the executor completes synchronously. A task that never
-calls back stalls the lane; there is no timeout or preemption. Keep calls and callbacks serialized
-on the owning host context; the scheduler is not a cross-thread lock.
+calls back stalls the lane; there is no timeout or preemption. Keep calls and
+callbacks serialized on the owning host context; the scheduler is not a cross-thread lock.
 
 ## GUI-thread handoff (opt-in)
 
@@ -122,8 +122,8 @@ those callbacks to mutate a running GUI.
   the host must call `GUI.poll` or `GUI.run` on subsequent browser event-loop
   turns; a tight synchronous loop prevents worker messages arriving. Web
   `GUI.run` returns on idle without a frame-timing spin, so the host must
-  schedule the next call. The existing web GUI command stream still needs its
-  external host bridge.
+  schedule the next call. `webFrameBridge` can deliver a completed command
+  list to an external host renderer; it does not implement that renderer.
   Shared buffers require cross-origin isolation in browsers.
 - Task data must be independent and bounded; handle error results before
   installing them. The handoff does not provide GPU execution, automatic UI
@@ -150,8 +150,12 @@ node /tmp/worker-scheduler.js
 common GUI polling path during entry evaluation, using a headless window
 stand-in. `worker-gui-pump-js.oak` exercises Node workers and the web GUI
 loop; build and run it separately with the commands above, substituting its
-filename. These do not test a real native window or browser. The existing
-`samples/web-workers` harness covers real browser worker contexts when
-Chromium and its dependencies are available. Benchmark
-serialization, worker startup, computation, queue depth and presentation
-separately for a representative workload; no speedup is claimed here.
+filename. These do not test a real native window.
+
+`samples/web-worker-graph` exercises the latest-only lane, a real dedicated
+browser worker, GUI pumping, the frame bridge and Canvas pixels in headless
+Chromium. It implements only the few command types used by the sample; it is
+not a complete renderer or a retained UI viewport. Windows and X11 windows
+remain unverified for this handoff. Benchmark serialization, worker startup,
+computation, queue depth and presentation separately for a representative
+workload; no speedup is claimed here.
