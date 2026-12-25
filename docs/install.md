@@ -1,5 +1,9 @@
 # Installing Magnolia from source
 
+For the Oak-based Windows graphical installer and portable terminal packages,
+see [Oak installer](oak-installer.md). The source installer below is a separate
+Go-based fallback.
+
 From a Magnolia source checkout, with Go 1.26 or newer already installed, run
 on Linux, macOS, Windows, or another Go-supported host:
 

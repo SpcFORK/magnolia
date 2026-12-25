@@ -2603,6 +2603,9 @@ func (c *Context) oakOpen(args []Value) (Value, *runtimeError) {
 		flags = os.O_RDWR | os.O_CREATE | os.O_APPEND
 	case "truncate":
 		flags = os.O_RDWR | os.O_CREATE | os.O_TRUNC
+	case "exclusive":
+		// Atomic create-new: never truncate an existing file or follow a final symlink.
+		flags = os.O_RDWR | os.O_CREATE | os.O_EXCL
 	default:
 		return nil, &runtimeError{
 			reason: fmt.Sprintf("Invalid flag for open(): %s", flagsAtom),

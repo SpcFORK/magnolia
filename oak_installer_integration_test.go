@@ -1,0 +1,127 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"debug/pe"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+)
+
+// Exercise the pinned Oak entry, the real packed VFS, and the real target
+// payload. On Windows, also run the installation path on the native OS.
+func TestOakInstallerPackedIntegration(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds two interpreters")
+	}
+	goTool, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("Go unavailable")
+	}
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		python, err = exec.LookPath("python")
+	}
+	if err != nil {
+		t.Skip("Python unavailable")
+	}
+	dir := t.TempDir()
+	run := func(env []string, name string, args ...string) ([]byte, error) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, name, args...)
+		if env != nil {
+			cmd.Env = append(os.Environ(), env...)
+		}
+		out, err := cmd.CombinedOutput()
+		if ctx.Err() != nil {
+			t.Fatalf("%s timed out: %s", name, out)
+		}
+		return out, err
+	}
+	host := filepath.Join(dir, "host")
+	if runtime.GOOS == "windows" {
+		host += ".exe"
+	}
+	if out, err := run(nil, goTool, "build", "-o", host, "."); err != nil {
+		t.Fatalf("host build: %v: %s", err, out)
+	}
+	target := filepath.Join(dir, "target.exe")
+	if out, err := run([]string{"GOOS=windows", "GOARCH=amd64", "CGO_ENABLED=0"}, goTool, "build", "-o", target, "."); err != nil {
+		t.Fatalf("target build: %v: %s", err, out)
+	}
+	setup := filepath.Join(dir, "setup.exe")
+	if out, err := run(nil, python, "tools/package-oak-installer.py", "--interp", target, "--output", setup); err != nil {
+		t.Fatalf("package: %v: %s", err, out)
+	}
+	f, err := pe.Open(setup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.Machine != pe.IMAGE_FILE_MACHINE_AMD64 {
+		t.Errorf("unexpected target machine: %x", f.Machine)
+	}
+	f.Close()
+	packed, err := os.ReadFile(setup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	targetData, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostData, err := os.ReadFile(host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.HasPrefix(packed, targetData) {
+		t.Fatal("packed image does not start with target runtime")
+	}
+	hostPacked := filepath.Join(dir, "host-packed")
+	if runtime.GOOS == "windows" {
+		hostPacked += ".exe"
+	}
+	if err := os.WriteFile(hostPacked, append(hostData, packed[len(targetData):]...), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := run(nil, hostPacked, "--check-gui"); err != nil || strings.TrimSpace(string(out)) != "true" {
+		t.Fatalf("GUI imports: %v: %s", err, out)
+	}
+	platform := runtime.GOOS + "-" + runtime.GOARCH
+	switch platform {
+	case "windows-amd64", "linux-amd64", "linux-arm64", "darwin-amd64", "darwin-arm64":
+	default:
+		t.Skipf("unsupported host package %s", platform)
+	}
+	hostSetup := filepath.Join(dir, "host-setup")
+	if runtime.GOOS == "windows" {
+		hostSetup += ".exe"
+	}
+	if out, err := run(nil, python, "tools/package-oak-installer.py", "--interp", host, "--target", platform, "--output", hostSetup); err != nil {
+		t.Fatalf("host package: %v: %s", err, out)
+	}
+	if out, err := run(nil, hostSetup, "--inspect-payload"); err != nil || !strings.Contains(string(out), ":ok") {
+		t.Fatalf("payload inspection: %v: %s", err, out)
+	}
+	dest := filepath.Join(dir, "install directory")
+	if out, err := run(nil, hostSetup, "--install-to", dest); err != nil {
+		t.Fatalf("installation: %v: %s", err, out)
+	}
+	name := "magnolia"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	actual, err := os.ReadFile(filepath.Join(dest, name))
+	if err != nil || !bytes.Equal(actual, hostData) {
+		t.Fatalf("installed bytes mismatch: %v", err)
+	}
+	if out, err := run(nil, hostSetup, "--install-to", dest); err == nil {
+		t.Fatalf("existing installation overwritten: %s", out)
+	}
+}
