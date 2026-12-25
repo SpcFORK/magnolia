@@ -23,8 +23,10 @@ second; it does not demonstrate native frame rate or input responsiveness.
 
 The installer asks Win32 to account for the title bar and border when sizing
 its client area, and uses a separately built GUI-subsystem launcher so Explorer
-does not open a console. Neither behavior has been verified on a real Windows
-desktop; scaling, clipping, fonts, input and native rendering remain untested.
+does not open a console. A Windows hosted runner created and drew a window and confirmed its requested
+client dimensions, but no one has visually inspected or interacted with it on
+a Windows desktop. Scaling at different DPIs, clipping, fonts and input remain
+untested.
 Folder-creation failures now show the full path and underlying error in a dialog
 instead of only a truncated status line. The cause of the reported failure is
 not established; choose a writable directory and report the full error if it

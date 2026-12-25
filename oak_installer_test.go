@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -144,6 +145,9 @@ p := import('installer-path')
 }
 
 func TestInstallerPathShellQuoting(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("MSYS sh rewrites PATH; POSIX shell quoting is tested on Unix")
+	}
 	sh, err := exec.LookPath("sh")
 	if err != nil {
 		t.Skip("POSIX shell not available")
