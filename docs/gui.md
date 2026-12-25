@@ -31,9 +31,10 @@ helpers below and [the browser worker graph](../samples/web-worker-graph/).
 
 ## Sound controls
 
-`GUI.soundControl(backend)` provides per-player transport, volume and mute
-with explicit backend events. No playback backend is included for this
-controller; the application must supply one. See
+`GUI.soundPlayer(options)` provides Oak-controlled per-player native playback
+through SDL2 on Windows and Linux; call `GUI.attachSoundPlayer` to pump it with
+the window, and close the player yourself. `GUI.soundControl(backend)` also
+accepts an application-provided backend. See
 [gui-audio.md](gui-audio.md) for the API, host contract and platform limits.
 
 ## Performance

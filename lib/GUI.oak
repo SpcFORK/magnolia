@@ -46,6 +46,7 @@ guiClipboard := import('gui-clipboard')
 guiFiledrop := import('gui-filedrop')
 guiAudio := import('gui-audio')
 guiSound := import('gui-sound')
+guiSoundSDL := import('gui-sound-sdl')
 guiGamepad := import('gui-gamepad')
 guiAA := import('gui-aa')
 guiDrawOps := import('gui-draw-ops')
@@ -1772,9 +1773,53 @@ fn _pumpWorkerSources(window) if !_default(window._workerPumping, false) & windo
 	}
 }
 
+// Attached sound players remain application-owned. GUI.poll pumps each once.
+fn attachSoundPlayer(window, player) if true {
+	type(window) != :object | window.type != :ok | _default(window._nativeClosed, false) | _default(window.closed, false) -> _err('Sound player requires an open window', window)
+	type(player) != :object | type(player.poll) != :function | type(player.state) != :function -> _err('Sound player requires poll and state methods', player)
+	_default(player._guiSoundAttached, false) -> _err('Sound player is already attached', player)
+	player.state().closed -> _err('Sound player is closed', player)
+	_ -> {
+		player._guiSoundAttached <- true
+		if window._soundPlayers = ? -> window._soundPlayers <- []
+		id := _default(window._soundPlayerNext, 0) + 1
+		window._soundPlayerNext <- id
+		window._soundPlayers << { id: id, player: player, active: true }
+		id
+	}
+}
+
+fn detachSoundPlayer(window, id) if type(window) != :object | window._soundPlayers = ? {
+	true -> false
+	_ -> {
+		found := { value: false }
+		window._soundPlayers |> std.each(fn(entry) if entry.id = id & entry.active -> {
+			entry.active <- false
+			entry.player._guiSoundAttached <- false
+			found.value <- true
+		})
+		window._soundPlayers <- window._soundPlayers |> std.filter(fn(entry) entry.active)
+		found.value
+	}
+}
+
+fn _pumpSoundPlayers(window) if !_default(window._soundPumping, false) & window._soundPlayers != ? {
+	true -> {
+		window._soundPumping <- true
+		std.slice(window._soundPlayers) |> std.each(fn(entry) if entry.active & !_default(window._nativeClosed, false) & !_default(window.closed, false) -> {
+			if entry.player.state().closed {
+				true -> detachSoundPlayer(window, entry.id)
+				_ -> entry.player.poll()
+			}
+		})
+		window._soundPumping <- false
+	}
+}
+
 fn poll(window) if window.type {
 	:ok -> {
 		if !_default(window._nativeClosed, false) & !_default(window.closed, false) -> _pumpWorkerSources(window)
+		if !_default(window._nativeClosed, false) & !_default(window.closed, false) -> _pumpSoundPlayers(window)
 		if _default(window._nativeClosed, false) | _default(window.closed, false) {
 			true -> { type: :closed }
 			_ -> if window.backend {
@@ -1889,6 +1934,13 @@ fn close(window) if window.type {
 					entry.source._guiPumpAttached <- false
 				})
 				window._workerPumps <- []
+			}
+			if window._soundPlayers != ? -> {
+				window._soundPlayers |> std.each(fn(entry) {
+					entry.active <- false
+					entry.player._guiSoundAttached <- false
+				})
+				window._soundPlayers <- []
 			}
 			_publish(window, :closed, {
 				type: :closed
@@ -2292,6 +2344,23 @@ fn spatialMixSources(sources, lx, ly, vw, vh, maxDist, bufLen) guiAudio.spatialM
 
 // App-level sound control with an injected host playback backend.
 fn soundControl(backend) guiSound.create(backend)
+
+// Oak native sound player; poll on the GUI thread to refill and deliver events.
+// options.library may specify the SDL2 shared library path.
+fn soundPlayer(options) {
+	backend := guiSoundSDL.create(options)
+	if backend.type = :error {
+		true -> backend
+		_ -> {
+			player := guiSound.create(backend)
+			if player.type = :error {
+				true -> { backend.command(:close, ?), player }
+				_ -> { player.poll <- backend.poll, player }
+			}
+		}
+	}
+}
+
 
 // ─── System volume mixer ───────────────────────────────────────────────────
 fn setAppVolumeName(displayName) guiAudio.setAppVolumeName(displayName)

@@ -1,29 +1,36 @@
 # GUI sound controls
 
-`GUI.soundControl(backend)` provides app-level playback controls with one
-backend-owned player. The same Oak API can be used on Windows, Linux or the
-web **when a playback backend for that host is supplied**. The Oak controller
-does not itself produce audio, and this repository does not currently include
-a playback backend for this controller on Windows, Linux or the web. Missing
-or rejected backends return errors rather than reporting simulated playback.
+`GUI.soundPlayer(options)` creates an Oak-controlled native player using SDL2
+queued audio. The same layer targets 64-bit Windows and Linux; SDL2 must be
+installed separately. Linux uses `libSDL2-2.0.so.0`; Windows uses `SDL2.dll`.
+The Linux implementation has been exercised with SDL's dummy driver, not a
+physical device; Windows playback remains unverified. Web playback is not
+implemented by this native layer. `GUI.soundControl(backend)` remains available
+for applications supplying another backend. Neither API changes system volume.
 
 ## Player API
 
 ```oak
 gui := import('GUI')
-// backend is provided by the host (see below).
-player := gui.soundControl(backend)
+player := gui.soundPlayer(?)
 if player.type != :error -> {
     player.onChange(fn(state) print(string(state.status) + '\n'))
     player.setVolume(0.4)  // per player, not the system master volume
     player.setMuted(false)
-    player.load('sound.wav')  // source format depends on the supplied backend
+    player.load('sound.wav')
     player.play()
+    // In a GUI application, attach once and let GUI.poll drive playback.
+    // gui.attachSoundPlayer(window, player)
+    // Otherwise call player.poll() regularly on this same thread.
+    // Call player.close() when finished.
 }
 ```
 
-- `load(source)` accepts a nonempty string interpreted by the backend. The
-  controller does not accept raw Oak sample arrays or buffers.
+- `load(source)` accepts a local WAV path for the native player. The supported
+  format is uncompressed signed 16-bit little-endian PCM, mono or stereo,
+  8–48 kHz, with a maximum file size of 32 MiB. Compressed audio, URLs and
+  direct sample buffers are not supported. Custom backends interpret sources
+  themselves.
 - `play()`, `pause()`, `stop()` and `seek(seconds)` submit commands.
   `seek` accepts finite nonnegative seconds; media may reject a seek.
 - `setVolume(level)` accepts a number in `[0, 1]`. `setMuted(bool)` is
@@ -41,12 +48,44 @@ if player.type != :error -> {
   reports `:loading` until the backend reports readiness. Position reflects
   backend events, not a local clock.
 
+The native player must be polled often enough to keep its bounded audio queue
+filled. `GUI.attachSoundPlayer(window, player)` calls `player.poll()` once per
+`GUI.poll(window)`; `GUI.detachSoundPlayer(window, id)` removes it. Attaching
+and detaching do not transfer ownership: close the player yourself, including
+when the window closes. A closed player is detached on the next poll. The
+player may instead be polled explicitly from the owning GUI thread. If polling
+stops, queued audio drains and playback can underrun. Sample scaling runs on
+the GUI thread and can also cause underruns under load; real-time performance
+is not guaranteed. Time and completion are
+estimated from SDL's queue, not the hardware output clock; already-buffered
+hardware audio can lag pause, seek, volume or mute changes.
+
+Volume and mute are applied to this player's PCM in Oak, without changing the
+OS mixer. No resampling, device selection or general media decoding is provided
+by this layer. SDL may use its own native device and driver facilities. Loading
+is synchronous and the whole WAV is held in memory. For the example GUI see
+[`samples/gui-sound-player.oak`](../samples/gui-sound-player.oak).
+
 Call the player and deliver backend events on the GUI's owning context.
 `onChange` runs synchronously when a change is delivered, including for
 commands whose backends emit events synchronously. It is not a thread-safe
 queue. A native adapter receiving events on another thread needs an explicit
-GUI-thread handoff. There is no automatic attachment to a window, mixing,
-streaming samples, device selection, or OS media-key integration here.
+GUI-thread handoff. There is no raw-sample streaming, application mixing,
+OS media-key integration, or automatic player cleanup on window close.
+
+## Native setup and verification
+
+Use the native Oak runtime with SDL2 available to the system loader. On Linux
+this requires the cgo-enabled Magnolia build; on Windows use a trusted matching
+64-bit `SDL2.dll`. `gui.soundPlayer({library: path})` can select an explicit,
+trusted library path. A missing SDL library or audio device returns an error.
+This does not bundle SDL2 or implement device drivers in Oak. The standalone
+packaged runtime still requires the external library; the experimental native
+compiler and generated Go target have not been verified with this player.
+
+The Oak integration fixture `test/gui-sound-sdl.integration.oak` takes a
+one-second, 16 kHz, mono PCM16 WAV path. With `SDL_AUDIODRIVER=dummy`, it checks
+real SDL queue behavior without audible output or a physical device.
 
 ## Host backend contract
 
