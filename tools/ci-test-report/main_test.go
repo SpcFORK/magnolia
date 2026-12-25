@@ -52,3 +52,17 @@ func TestStderrTailIsBoundedAndSanitized(t *testing.T) {
 		t.Fatalf("unsafe output: %q", out.String())
 	}
 }
+
+func TestModes(t *testing.T) {
+	short, err := testArgs("short")
+	if err != nil || !strings.Contains(strings.Join(short, " "), "-short") {
+		t.Fatalf("short mode: %v %v", short, err)
+	}
+	full, err := testArgs("full")
+	if err != nil || strings.Contains(strings.Join(full, " "), "-short") || !strings.Contains(strings.Join(full, " "), "-timeout 35m") {
+		t.Fatalf("full mode: %v %v", full, err)
+	}
+	if _, err := testArgs("anything else"); err == nil {
+		t.Fatal("invalid mode accepted")
+	}
+}

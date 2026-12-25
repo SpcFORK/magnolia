@@ -91,8 +91,23 @@ func (w *stderrTail) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func execute(out io.Writer, stderr io.Writer) error {
-	cmd := exec.Command("go", "test", "-short", "-json", "./...")
+func testArgs(mode string) ([]string, error) {
+	switch mode {
+	case "short":
+		return []string{"test", "-short", "-json", "./..."}, nil
+	case "full":
+		return []string{"test", "-json", "./...", "-timeout", "35m"}, nil
+	default:
+		return nil, fmt.Errorf("unknown test mode %q", mode)
+	}
+}
+
+func execute(out io.Writer, stderr io.Writer, mode string) error {
+	args, err := testArgs(mode)
+	if err != nil {
+		return err
+	}
+	cmd := exec.Command("go", args...)
 	diagnostics := &stderrTail{out: stderr}
 	cmd.Stderr = diagnostics
 	stream, err := cmd.StdoutPipe()
@@ -130,7 +145,15 @@ func execute(out io.Writer, stderr io.Writer) error {
 }
 
 func main() {
-	if err := execute(os.Stdout, os.Stderr); err != nil {
+	mode := "short"
+	if len(os.Args) > 2 {
+		fmt.Fprintln(os.Stderr, "usage: ci-test-report [short|full]")
+		os.Exit(2)
+	}
+	if len(os.Args) == 2 {
+		mode = os.Args[1]
+	}
+	if err := execute(os.Stdout, os.Stderr, mode); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
