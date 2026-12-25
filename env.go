@@ -26,7 +26,7 @@ import (
 	utf16pkg "unicode/utf16"
 	"unsafe"
 
-	"github.com/gorilla/websocket"
+	"github.com/spcfork/magnolia/internal/websocket"
 )
 
 func (c *Context) requireArgLen(fnName string, args []Value, count int) *runtimeError {

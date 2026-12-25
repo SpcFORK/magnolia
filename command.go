@@ -11,7 +11,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/chzyer/readline"
+	"github.com/spcfork/magnolia/internal/readline"
 )
 
 const PackFileMagicBytes = "oak \x19\x98\x10\x15"

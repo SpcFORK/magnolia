@@ -55,6 +55,7 @@ cs VirtualMachine {
 	stdlibs := ___stdlibs()
 	callStack := []
 	macros := {}
+	declarations := []
 
 	fn evalBinaryOp(op, left, right) if op {
 		// host `+` = native semantics; `<<`/append on the left operand
@@ -68,9 +69,12 @@ cs VirtualMachine {
 		:and -> left & right
 		:or -> left | right
 		:xor -> left ^ right
+		:rshift -> left >> right
+		:pushArrow -> left << right
 		:greater -> left > right
 		:less -> left < right
 		:eq -> left = right
+		:deepEq -> left == right
 		:deepEq -> left == right
 		:geq -> left >= right
 		:leq -> left <= right
@@ -112,21 +116,25 @@ cs VirtualMachine {
 			})
 			vbc.objectFromPairs(ks, vs)
 		}
-		:function -> {
-			fv := {
-				type: :function
-				params: node.args
-				restArg: node.restArg
-				body: node.body
-				closure: clone(sc)
+		:function, :class -> if node.type = :class & (len(node.parents) > 0 | len(node.staticExprs) > 0) {
+			true -> std.error('Virtual tree-walk does not support class parents or static members')
+			_ -> {
+				// Plain classes use the same constructor closure representation as
+				// the Virtual bytecode compiler. This is not full class support.
+				fv := {
+					type: :function
+					params: node.args
+					restArg: node.restArg
+					body: node.body
+					closure: clone(sc)
+				}
+				// Named closures bind in both the defining and captured scope.
+				if node.name != ? & node.name != '' -> {
+					sc.(node.name) <- fv
+					fv.closure.(node.name) <- fv
+				}
+				fv
 			}
-			// `fn name(..)` binds name in the defining scope and in its own
-			// closure (closures are scope copies, so self-recursion needs it)
-			if node.name != ? & node.name != '' -> {
-				sc.(node.name) <- fv
-				fv.closure.(node.name) <- fv
-			}
-			fv
 		}
 		:fnCall -> if node.function.type = :identifier & node.function.val = 'import' {
 			true -> {
@@ -140,10 +148,7 @@ cs VirtualMachine {
 				if true {
 					___runtime_lib?(name) -> import(name)
 					source = ? -> std.error('Module not found: ' + name)
-					_ -> {
-						parsed := parseSource(source)
-						evalAst(parsed, {})
-					}
+					_ -> runModule(source, {})
 				}
 			}
 			_ -> {
@@ -163,8 +168,13 @@ cs VirtualMachine {
 		}
 		:binary -> {
 			left := evalExpr(node.left, sc)
-			right := evalExpr(node.right, sc)
-			evalBinaryOp(node.op, left, right)
+			// Boolean &/* and |/+ short-circuit, but integer/byte-string
+			// bitwise and arithmetic operands must still evaluate both sides.
+			short := type(left) = :bool & ((left = false & (node.op = :and | node.op = :times)) | (left = true & (node.op = :or | node.op = :plus)))
+			if short {
+				true -> left
+				_ -> evalBinaryOp(node.op, left, evalExpr(node.right, sc))
+			}
 		}
 		:unary -> {
 			right := evalExpr(node.right, sc)
@@ -253,10 +263,25 @@ cs VirtualMachine {
 	// macro(callNode, expandNode) contract) is gone; registerMacro now
 	// stores syntax-macros wrappers with the (args, callNode, macros)
 	// contract.
-	fn expand(ast) sm.expandMacros(ast, macros)
+	fn expand(ast) if len(sm.macroDefs(ast)) > 0 | len(declarations) > 0 | (type(ast) = :object & ast.type = :macroDef) {
+		true -> {
+			isList := type(ast) = :list
+			nodes := if isList { true -> ast, _ -> [ast] }
+			result := import('macro-runtime').expandState(nodes, '(Virtual)', declarations, macros)
+			if result.type = :error {
+				true -> result
+				_ -> {
+					declarations <- result.declarations
+					if isList { true -> result.ast, _ -> result.ast.(0) }
+				}
+			}
+		}
+		_ -> import('build-imports').expandModuleMacros('(Virtual)', ast, fn(_) ?, syntax, format, macros)
+	}
 
 	fn evalAst(ast, sc) if type(ast) {
 		:list -> evalNodes(ast, sc)
+		:object -> if ast.type = :error { true -> ast, _ -> evalExpr(ast, sc) }
 		_ -> evalExpr(ast, sc)
 	}
 
@@ -287,6 +312,20 @@ cs VirtualMachine {
 		evalAst(expand(ast), scope)
 	}
 
+	// Imports are separate source modules, not REPL evaluations in the
+	// caller's macro namespace. Restore its declarations after execution.
+	fn runModule(source, scope) {
+		saved := declarations
+		declarations <- []
+		parsed := parseSource(source)
+		result := if type(parsed) = :object & parsed.type = :error {
+			true -> parsed
+			_ -> runAst(parsed, scope)
+		}
+		declarations <- saved
+		result
+	}
+
 	{
 		globalScope: globalScope
 		callStack: callStack
@@ -296,7 +335,7 @@ cs VirtualMachine {
 		registerBuiltin: fn(name, f) globalScope.(name) <- f
 
 		// registers a macro expander by the callee identifier it rewrites.
-		// Contract (syntax-macros): expand(args, callNode, macros) -> node|list
+		// Contract (syntax-macros): expand(args, callNode, macros) -> one node or error
 		registerMacro: fn(name, f) macros.(name) <- sm.Macro(f)
 
 		// parses Oak source code and returns AST
@@ -326,11 +365,17 @@ cs VirtualMachine {
 			}
 		}
 
+		// Execute an isolated module source with its own mc declarations.
+		runModule: runModule
+
 		// compile source code to a bytecode chunk
-		compileToBytecode: fn(source) vbc.compileSource(source)
+		compileToBytecode: fn(source) {
+			parsed := parseSource(source)
+			if type(parsed) = :object & parsed.type = :error { true -> parsed, _ -> vbc.compileAst(expand(parsed)) }
+		}
 
 		// compile an AST to a bytecode chunk
-		compileAstToBytecode: fn(ast) vbc.compileAst(ast)
+		compileAstToBytecode: fn(ast) vbc.compileAst(expand(ast))
 
 		// run a pre-compiled bytecode chunk
 		runChunk: fn(chunk, opts) {
@@ -351,7 +396,21 @@ cs VirtualMachine {
 		runBytecode: fn(source, opts) {
 			opts := opts |> default({})
 			opts.globals := merge(clone(globalScope), opts.globals |> default({}))
-			vbc.run(source, opts)
+			if opts.importFn = ? -> opts.importFn <- vbc.defaultImportFn
+			parsed := parseSource(source)
+			if type(parsed) = :object & parsed.type = :error {
+				true -> parsed
+				_ -> {
+					ast := expand(parsed)
+					if type(ast) = :object & ast.type = :error {
+						true -> ast
+						_ -> {
+							chunk := vbc.compileAst(ast)
+							if type(chunk) = :object & chunk.type = :error { true -> chunk, _ -> vbc.runChunk(chunk, opts) }
+						}
+					}
+				}
+			}
 		}
 	}
 }
@@ -538,7 +597,7 @@ cs VirtualContext(initialScope) {
 		// import and execute an Oak file
 		importOak: fn(path) if (source := fs.readFile(path)) = ? {
 			true -> std.error('Could not read Oak source file: ' + path)
-			_ -> vm.run(source, clone(scope))
+			_ -> vm.runModule(source, clone(scope))
 		}
 	}
 

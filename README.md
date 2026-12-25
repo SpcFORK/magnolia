@@ -109,29 +109,21 @@ server.start(9999)
 
 ### Install
 
-Magnolia is installed from source. You need [Go](https://go.dev/) 1.26+.
+From a source checkout with [Go](https://go.dev/) 1.26+ installed, run on
+Linux, macOS, or Windows:
 
-**Unix / macOS:**
 ```sh
-make install
+go run ./cmd/install
 ```
 
-**Windows:**
-```bat
-build.bat
-```
+The installer builds locally without downloading Go modules and installs to a
+per-user directory. It does not change PATH or install GUI dependencies. Use
+`-bin-dir` for a custom directory and `-force` to replace an existing install.
+See the [installation guide](docs/install.md) and
+[platform and GUI dependency review](docs/platform-dependencies.md).
 
-**Any platform (direct):**
-```sh
-go build .
-```
-
-**Run without installing:**
-```sh
-go run . <file-or-command>
-```
-
-> **Note:** `go build .` produces `magnolia` (or `magnolia.exe`). `make install` installs as `oak`. Use whichever name matches your setup.
+To run without installing, use `go run . <file-or-command>`. The legacy
+`build.bat` is a separate optional packaging workflow, not the installer.
 
 ### Quick Start
 
@@ -910,7 +902,7 @@ magnolia/
 | `make build` | Cross-platform release builds |
 | `make build-linux` / `make build-darwin` / `make build-windows` | OS-specific builds |
 | `make fmt` / `make f` | Format files with unstaged changes |
-| `make install` | Install as `oak` + Vim syntax file |
+| `make install` | Install `magnolia` for the current user |
 | `make site` | Build website bundle |
 | `make site-gen` | Rebuild static site docs |
 

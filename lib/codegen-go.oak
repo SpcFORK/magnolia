@@ -391,12 +391,12 @@ func __oak_acc(obj OakValue, key OakValue) OakValue {
 		switch k := key.(type) {
 		case int:
 			if k >= 0 && k < len(o) {
-				return string(o[k])
+				return o[k:k+1]
 			}
 		case float64:
 			i := int(k)
 			if i >= 0 && i < len(o) {
-				return string(o[i])
+				return o[i:i+1]
 			}
 		}
 		return nil
@@ -801,17 +801,18 @@ var codepoint OakValue = OakFn(func(__oak_args ...OakValue) OakValue {
 	if len(__oak_args) < 1 {
 		return nil
 	}
-	s := __as_oak_string(__oak_args[0])
-	if len(s) == 0 { return nil }
+	s, ok := __oak_args[0].(string)
+	if !ok || len(s) != 1 { return nil }
 	return int(s[0])
 })
 
-// Oak builtin: char()
+// Oak strings are byte strings, not UTF-8 code-point strings.
 var char OakValue = OakFn(func(__oak_args ...OakValue) OakValue {
-	if len(__oak_args) < 1 {
-		return ""
-	}
-	return string(rune(int(__oak_to_float(__oak_args[0]))))
+	if len(__oak_args) < 1 { return nil }
+	n, ok := __oak_args[0].(int)
+	if !ok { return nil }
+	if n < 0 { n = 0 }; if n > 255 { n = 255 }
+	return string([]byte{byte(n)})
 })
 
 // Oak builtin: args()
@@ -4784,11 +4785,22 @@ fn renderGoBundle(bundleNode) {
 					_ -> scanIdents(n2.body, acc)
 				}
 			}
+			// A static import can occur inside a call, closure or other expression
+			// (including macro-generated code). It has no top-level binding whose
+			// liveness can be tested, so conservatively retain that module.
+			fn nestedImports(n, imp) if type(n) {
+				:list -> n |> each(fn(child) nestedImports(child, imp))
+				:object -> {
+					if n.type = :fnCall & n.function.type = :identifier & n.function.val = 'import' & len(n.args) = 1 & n.args.(0).type = :string -> imp << { var: '', name: n.args.(0).val, idx: -1 }
+					n |> keys() |> each(fn(k) if k != 'tok' -> nestedImports(n.(k), imp))
+				}
+			}
 			// moduleImports: the `x := import('name')` statements of one module body
 			fn moduleImports(bodyExprs) {
 				imp := []
-				bodyExprs |> each(fn(stmt, si) if stmt.type = :assignment & stmt.right.type = :fnCall & stmt.right.function.type = :identifier & stmt.right.function.val = 'import' & len(stmt.right.args) > 0 & stmt.right.args.0.type = :string {
+				bodyExprs |> each(fn(stmt, si) if stmt.type = :assignment & stmt.right.type = :fnCall & stmt.right.function.type = :identifier & stmt.right.function.val = 'import' & len(stmt.right.args) = 1 & stmt.right.args.0.type = :string {
 					true -> imp << { var: if stmt.left.type = :identifier { true -> stmt.left.val, _ -> '' }, name: stmt.right.args.0.val, idx: si }
+					_ -> nestedImports(stmt, imp)
 				})
 				imp
 			}
@@ -5075,12 +5087,9 @@ fn renderGoBundle(bundleNode) {
 		}
 		:g19Push -> node.g19p + 'push([' + string(node.g19width) + ']OakValue{' + (node.g19values |> map(renderNode) |> join(', ')) + '})'
 		:binary -> if node.op {
-			:pushArrow -> if node.left.type = :identifier {
-				true -> goIdent(node.left.val) + ' = __oak_push(' + goIdent(node.left.val) + ', ' + renderNode(node.right) + ')'
-				_ -> if r := pushRoot(node) {
-					? -> '_ = ' + renderNode(node)
-					_ -> goIdent(r) + ' = ' + renderNode(node)
-				}
+			:pushArrow -> if r := pushRoot(node) {
+				? -> '_ = ' + renderNode(node)
+				_ -> '_ = func() OakValue { __oak_old := ' + goIdent(r) + '; __oak_result := ' + renderNode(node) + '; if _, __oak_is_int := __oak_old.(int); !__oak_is_int { ' + goIdent(r) + ' = __oak_result }; return __oak_result }()'
 			}
 			// arithmetic/comparison binaries render as parenthesized
 			// Go expressions — invalid as bare statements
@@ -5642,6 +5651,9 @@ fn renderGoBundle(bundleNode) {
 		node.type == :fnCall -> if g15Fuse(node, mgTypedNames) {
 			? -> {
 				fnStr := renderNode(node.function)
+				// Anonymous function literals are already concrete OakFn values;
+				// convert to OakValue before the common interface assertion.
+				if node.function.type = :function & (node.function.name = ? | node.function.name = '') -> fnStr <- 'OakValue(' + fnStr + ')'
 				argsStr := node.args |> map(renderArg) |> join(', ')
 				if true {
 					node.__goTail = true -> 'OakValue(&__oakTailCall{args: []OakValue{' + argsStr + '}})'
@@ -5713,11 +5725,11 @@ fn renderGoBundle(bundleNode) {
 		// Regular assignments: assign then return the left-hand side
 		node.type = :assignment & !(node.left.type = :propertyAccess) ->
 			renderNode(node) + '; return OakValue(' + renderNode(node.left) + ')'
-		// `xs << v` tail: rebind xs (append may reallocate) then return it
-		node.type = :binary & node.op = :pushArrow & node.left.type = :identifier ->
-			goIdent(node.left.val) + ' = __oak_push(' + goIdent(node.left.val) + ', ' + renderNode(node.right) + '); return OakValue(' + goIdent(node.left.val) + ')'
-		pushRoot(node) != ? ->
-			goIdent(pushRoot(node)) + ' = ' + renderNode(node) + '; return OakValue(' + goIdent(pushRoot(node)) + ')'
+		// Numeric << is a pure shift. Only strings/lists write back the root.
+		pushRoot(node) != ? -> {
+			r := goIdent(pushRoot(node))
+			'__oak_old := ' + r + '; __oak_result := ' + renderNode(node) + '; if _, __oak_is_int := __oak_old.(int); !__oak_is_int { ' + r + ' = __oak_result }; return OakValue(__oak_result)'
+		}
 		_ -> 'return OakValue(' + renderNode(node) + ')'
 	}
 

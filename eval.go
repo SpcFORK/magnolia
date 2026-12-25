@@ -14,7 +14,7 @@ import (
 	"sync/atomic"
 	"unsafe"
 
-	"github.com/gorilla/websocket"
+	"github.com/spcfork/magnolia/internal/websocket"
 
 	"github.com/spcfork/magnolia/internal/wasm"
 )
@@ -1007,6 +1007,8 @@ type Context struct {
 	currentFile string
 	// top level ("global") scope of this context
 	scope
+	// Macro declarations persist across evaluations in this context (e.g. REPL).
+	macroDeclarations Value
 	// cached Oak VM for evaluation
 	vm Value
 }
@@ -1155,11 +1157,22 @@ func (c *Context) evalGo(programReader io.Reader) (Value, error) {
 	}
 	tokenizer := newTokenizer(string(program), fileName)
 	tokens := tokenizer.tokenize()
+	expanded, declarations, expandErr := c.preprocessMacros(string(program), tokens, fileName)
+	if expandErr != nil {
+		return nil, expandErr
+	}
+	if expanded != string(program) {
+		tokenizer = newTokenizer(expanded, fileName)
+		tokens = tokenizer.tokenize()
+	}
 
 	parser := newParser(tokens)
 	nodes, err := parser.parse()
 	if err != nil {
 		return nil, err
+	}
+	if declarations != nil {
+		c.macroDeclarations = declarations
 	}
 
 	nodes = optimizeAST(nodes)
@@ -1195,11 +1208,22 @@ func (c *Context) EvalBytecode(programReader io.Reader) (Value, error) {
 	}
 	tokenizer := newTokenizer(string(program), fileName)
 	tokens := tokenizer.tokenize()
+	expanded, declarations, expandErr := c.preprocessMacros(string(program), tokens, fileName)
+	if expandErr != nil {
+		return nil, expandErr
+	}
+	if expanded != string(program) {
+		tokenizer = newTokenizer(expanded, fileName)
+		tokens = tokenizer.tokenize()
+	}
 
 	parser := newParser(tokens)
 	nodes, parseErr := parser.parse()
 	if parseErr != nil {
 		return nil, parseErr
+	}
+	if declarations != nil {
+		c.macroDeclarations = declarations
 	}
 
 	nodes = optimizeAST(nodes)
@@ -2538,14 +2562,14 @@ func (c *Context) evalExprWithOpt(node astNode, sc scope, thunkable bool) (Value
 			switch n.op {
 			case plus, or:
 				if left || right {
-			return oakTrue, nil
-		}
-		return oakFalse, nil
+					return oakTrue, nil
+				}
+				return oakFalse, nil
 			case times, and:
 				if left && right {
-			return oakTrue, nil
-		}
-		return oakFalse, nil
+					return oakTrue, nil
+				}
+				return oakFalse, nil
 			case xor:
 				return makeBoolValue(left != right), nil
 			}

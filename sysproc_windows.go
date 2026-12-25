@@ -5,14 +5,13 @@ package main
 import (
 	"fmt"
 	"sync"
-
-	"golang.org/x/sys/windows"
+	"syscall"
 )
 
 var (
 	sysProcMu    sync.Mutex
 	sysProcCache = map[string]uintptr{}
-	dllCache     = map[string]*windows.LazyDLL{}
+	dllCache     = map[string]*syscall.LazyDLL{}
 )
 
 func lookupSysProc(library, name string) (uintptr, error) {
@@ -26,7 +25,7 @@ func lookupSysProc(library, name string) (uintptr, error) {
 
 	dll, ok := dllCache[library]
 	if !ok {
-		dll = windows.NewLazyDLL(library)
+		dll = syscall.NewLazyDLL(library)
 		dllCache[library] = dll
 	}
 	sysProcMu.Unlock()
