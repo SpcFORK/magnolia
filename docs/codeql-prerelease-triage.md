@@ -26,6 +26,19 @@ These fixes are on the follow-up branch, not in the published prerelease. A
 fresh CodeQL run and independent review are still required before marking the
 two reports resolved.
 
+## Started: benchmark fixture metadata
+
+The AOT benchmark runner reads a manifest produced by its own Go test exporter,
+then uses fields in output paths and generated Go code. It is a developer tool:
+anyone able to modify the exporter already controls repository code executed by
+this runner. Still, the manifest is a separate file boundary and need not be
+trusted blindly. The follow-up validates ASCII fixture identifiers, integer
+values and counts, duplicate names, and resolved source paths within the export
+directory before producing a driver or invoking the compiler. This is
+defense-in-depth, not a sandbox against a malicious local operator or concurrent
+filesystem mutation. Hostile-fixture tests and a real AOT benchmark smoke run
+cover the change; rescan and review remain necessary.
+
 ## Still open
 
 The command and path findings include developer-facing benchmark scripts,

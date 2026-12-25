@@ -21,14 +21,16 @@ acceptance criteria are demonstrated on the current revision. See
   defensible dispositions. Counts are scanner reports, not verified flaws.
   No finding should be dismissed merely because it is in a test or benchmark.
   **Started:** both polynomial-regex sites have follow-up fixes and regression
-  tests; they still need a fresh CodeQL scan and review. See
-  `docs/codeql-prerelease-triage.md`. The remaining findings are not triaged.
+  tests; benchmark fixture metadata also has defense-in-depth validation.
+  These need fresh CodeQL results and review. See
+  `docs/codeql-prerelease-triage.md`; most findings remain untriaged.
 - [ ] **Repair and re-run hosted CI.** The Ubuntu and Windows short-Go-test
   jobs failed on the release commit; macOS and the integration job were still
   pending at publication. Integration has since failed too. The follow-up
-  CI reporter now emits bounded failure annotations when raw Actions logs are
-  unavailable; verify it on hosted runners, reproduce failures, fix root
-  causes, and require green current-head results across all platforms.
+  CI reporter emitted actionable annotations: Ubuntu and Windows proxy tests
+  used an invalid CONNECT stub; Windows codegen tests omitted the `.exe` suffix.
+  Fixes are in progress; verify current-head results across all platforms and
+  investigate the integration failure independently.
 - [ ] **Audit unsafe-pointer APIs.** Review the `env.go` raw-memory and Unix
   JIT address conversions, bounds, lifetimes, W^X transitions and callers.
   Remove or explicitly justify `go vet` unsafeptr warnings; current CI

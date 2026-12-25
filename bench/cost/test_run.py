@@ -1,4 +1,6 @@
 import copy
+from pathlib import Path
+import tempfile
 import unittest
 
 import run
@@ -95,6 +97,40 @@ class CostReportTests(unittest.TestCase):
         self.assertFalse(run.valid_benchtime("0." + "0" * 200000 + "s"))
         self.assertFalse(run.valid_benchtime("1" * 200000 + "!s"))
         self.assertTrue(run.valid_benchtime("0." + "0" * 200000 + "1s"))
+
+    def test_rejects_generated_code_and_path_injection(self):
+        valid = {"name": "field_read", "expected": 42, "entities_per_batch": 128}
+        for change in ({"name": "../escape"}, {"name": 'x"; panic("bad")'},
+                       {"expected": "0); panic(1)"}, {"expected": True},
+                       {"entities_per_batch": 0}, {"entities_per_batch": "1;panic(1)"}):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                run.aot_driver(dict(valid, **change), 128)
+        with self.assertRaises(ValueError):
+            run.aot_driver(valid, "128); panic(1)")
+
+    def test_inventory_confines_sources_and_rejects_duplicates(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            fixtures = root / "fixtures"
+            fixtures.mkdir()
+            source = fixtures / "field_read.oak"
+            source.write_text("fixture")
+            row = {"name": "field_read", "expected": 42, "entities_per_batch": 128, "source": str(source)}
+            inventory = {"schema": 1, "n": 128, "fixtures": [row]}
+            run.validate_inventory(inventory, fixtures)
+            outside = root / "field_read.oak"
+            outside.write_text("not a fixture")
+            with self.assertRaises(ValueError):
+                run.validate_inventory(dict(inventory, fixtures=[dict(row, source=str(outside))]), fixtures)
+            with self.assertRaises(ValueError):
+                run.validate_inventory(dict(inventory, fixtures=[row, row]), fixtures)
+            link = fixtures / "alias.oak"
+            try:
+                link.symlink_to(outside)
+            except OSError:
+                return  # Symlink creation can require special Windows privileges.
+            with self.assertRaises(ValueError):
+                run.validate_inventory(dict(inventory, fixtures=[dict(row, name="alias", source=str(link))]), fixtures)
 
     def test_generated_driver_uses_oracle(self):
         text = run.aot_driver({"name": "x", "expected": 42, "entities_per_batch": 128}, 128)

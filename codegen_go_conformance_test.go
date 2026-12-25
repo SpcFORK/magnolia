@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -19,11 +20,11 @@ func TestGoCodegenConformance(t *testing.T) {
 	if err != nil {
 		t.Skip("Go compiler not on PATH")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
-	defer cancel()
 	dir := t.TempDir()
 	run := func(t *testing.T, cmd string, args ...string) string {
 		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+		defer cancel()
 		c := exec.CommandContext(ctx, cmd, args...)
 		var stdout, stderr bytes.Buffer
 		c.Stdout = &stdout
@@ -37,6 +38,9 @@ func TestGoCodegenConformance(t *testing.T) {
 		return stdout.String()
 	}
 	bin := filepath.Join(dir, "magnolia")
+	if runtime.GOOS == "windows" {
+		bin += ".exe"
+	}
 	run(t, goCmd, "build", "-o", bin, ".")
 	tests := []struct{ name, source, want string }{
 		{"local-shadow", `x := 1; fn f() { x := 8; x }; print(string(f()) + ':' + string(x))`, "8:1"},
