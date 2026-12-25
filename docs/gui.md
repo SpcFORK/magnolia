@@ -32,8 +32,8 @@ helpers below and [the browser worker graph](../samples/web-worker-graph/).
 ## Sound controls
 
 `GUI.soundControl(backend)` provides per-player transport, volume and mute
-with explicit backend events. A browser audio backend is included; native
-Windows and Linux playback backends are not yet included. See
+with explicit backend events. No playback backend is included for this
+controller; the application must supply one. See
 [gui-audio.md](gui-audio.md) for the API, host contract and platform limits.
 
 ## Performance

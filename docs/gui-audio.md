@@ -2,10 +2,10 @@
 
 `GUI.soundControl(backend)` provides app-level playback controls with one
 backend-owned player. The same Oak API can be used on Windows, Linux or the
-web **when a playback backend for that host is supplied**. This repository
-includes a browser `HTMLAudioElement` backend; it does **not** yet provide a
-native Windows or Linux playback backend for this controller. Missing or
-rejected backends return errors rather than reporting simulated playback.
+web **when a playback backend for that host is supplied**. The Oak controller
+does not itself produce audio, and this repository does not currently include
+a playback backend for this controller on Windows, Linux or the web. Missing
+or rejected backends return errors rather than reporting simulated playback.
 
 ## Player API
 
@@ -17,15 +17,13 @@ if player.type != :error -> {
     player.onChange(fn(state) print(string(state.status) + '\n'))
     player.setVolume(0.4)  // per player, not the system master volume
     player.setMuted(false)
-    player.load('https://example.com/sound.wav')
-    // On the web, call play from a user gesture if the browser requires it.
+    player.load('sound.wav')  // source format depends on the supplied backend
     player.play()
 }
 ```
 
 - `load(source)` accepts a nonempty string interpreted by the backend. The
-  browser accepts an ASCII or percent-encoded media URL, including caller-owned
-  `blob:` URLs. It does not accept raw Oak sample arrays or buffers.
+  controller does not accept raw Oak sample arrays or buffers.
 - `play()`, `pause()`, `stop()` and `seek(seconds)` submit commands.
   `seek` accepts finite nonnegative seconds; media may reject a seek.
 - `setVolume(level)` accepts a number in `[0, 1]`. `setMuted(bool)` is
@@ -38,8 +36,8 @@ if player.type != :error -> {
   idempotent and ignores late events.
 - Commands return `{type: :ok}` when accepted or `{type: :error, error: ...}`.
   Acceptance does not mean playback started: status becomes `:playing` only
-  after the backend confirms it. Decode errors, device failures and rejected
-  browser play promises arrive as `:error` state changes. Source loading
+  after the backend confirms it. Backends should report asynchronous decode
+  and device failures as `:error` state changes. Source loading
   reports `:loading` until the backend reports readiness. Position reflects
   backend events, not a local clock.
 
@@ -49,28 +47,6 @@ commands whose backends emit events synchronously. It is not a thread-safe
 queue. A native adapter receiving events on another thread needs an explicit
 GUI-thread handoff. There is no automatic attachment to a window, mixing,
 streaming samples, device selection, or OS media-key integration here.
-
-## Browser backend
-
-Serve [`lib/gui-sound-browser.js`](../lib/gui-sound-browser.js) as a page
-script **before** the compiled Oak bundle. In the Oak page context:
-
-```oak
-backend := globalThis.MagnoliaSound.createBrowserBackend()
-player := gui.soundControl(backend)
-```
-
-It owns one `HTMLAudioElement`, reports metadata, playback, seek/time,
-completion and media errors, and disposes listeners on close. Browser codec
-support, cross-origin policy and autoplay rules apply. `play()` may be
-accepted and later rejected, for example without a user gesture. Replaced
-sources and superseded play-promise rejections do not update the new player
-state. The caller owns and must revoke any blob URL it creates.
-
-[`samples/web-sound-control`](../samples/web-sound-control/) includes a
-browser-hosted player and an automated Chromium test using a locally generated
-WAV. The test verifies real HTML media state transitions with browser audio
-output muted; it does not verify audible output or a physical sound device.
 
 ## Host backend contract
 
