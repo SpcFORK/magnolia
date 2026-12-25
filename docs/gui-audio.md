@@ -1,12 +1,13 @@
 # GUI sound controls
 
-`GUI.soundPlayer(options)` creates an Oak-controlled native player using SDL2
-queued audio. The same layer targets 64-bit Windows and Linux; SDL2 must be
-installed separately. Linux uses `libSDL2-2.0.so.0`; Windows uses `SDL2.dll`.
-The Linux implementation has been exercised with SDL's dummy driver, not a
-physical device; Windows playback remains unverified. Web playback is not
-implemented by this native layer. `GUI.soundControl(backend)` remains available
-for applications supplying another backend. Neither API changes system volume.
+`GUI.soundPlayer(options)` creates a per-player Oak sound controller. The web
+target uses a browser audio element directly from Oak; no separate JavaScript
+adapter is needed. Native 64-bit Windows and Linux targets use SDL2 queued
+audio, which must be installed separately. Linux uses `libSDL2-2.0.so.0`;
+Windows uses `SDL2.dll`. The Linux implementation has been exercised with SDL's
+dummy driver, not a physical device; Windows playback remains unverified.
+`GUI.soundControl(backend)` remains available for application-provided backends.
+Neither API changes system volume.
 
 ## Player API
 
@@ -30,7 +31,9 @@ if player.type != :error -> {
   format is uncompressed signed 16-bit little-endian PCM, mono or stereo,
   8–48 kHz, with a maximum file size of 32 MiB. Compressed audio, URLs and
   direct sample buffers are not supported. Custom backends interpret sources
-  themselves.
+  themselves. On the web, the source is a media URL (ASCII or percent-encoded,
+  including caller-owned `blob:` URLs); format and codec support depend on the
+  browser. The caller is responsible for revoking its own blob URLs.
 - `play()`, `pause()`, `stop()` and `seek(seconds)` submit commands.
   `seek` accepts finite nonnegative seconds; media may reject a seek.
 - `setVolume(level)` accepts a number in `[0, 1]`. `setMuted(bool)` is
@@ -48,6 +51,29 @@ if player.type != :error -> {
   reports `:loading` until the backend reports readiness. Position reflects
   backend events, not a local clock.
 
+### Web playback
+
+Compile the Oak program with `magnolia build --web` and serve the resulting
+bundle from a browser page. [`samples/gui-web-sound.oak`](../samples/gui-web-sound.oak)
+creates a small URL player entirely in Oak. The host page needs a body and a
+script tag loading the bundle; serve a compatible audio file or enter a URL.
+Call `play()` from a user gesture when required by browser autoplay policy.
+Loading and playback are asynchronous: `:playing` requires a browser event,
+and denied play promises and media errors produce `:error` snapshots. Browser
+codec, CORS, network and autoplay restrictions apply. Browser events update
+state without polling; `player.poll()` is a no-op on web, so attaching it to a
+GUI window is optional. Playback volume and mute affect this player only.
+
+The Oak-only lifecycle fixture can be run without a browser or audio device:
+
+```sh
+./magnolia build --web --entry test/gui-sound-web-fake.oak --output build/gui-sound-web-fake.js
+node build/gui-sound-web-fake.js
+```
+
+
+### Native playback
+
 The native player must be polled often enough to keep its bounded audio queue
 filled. `GUI.attachSoundPlayer(window, player)` calls `player.poll()` once per
 `GUI.poll(window)`; `GUI.detachSoundPlayer(window, id)` removes it. Attaching
@@ -56,13 +82,12 @@ when the window closes. A closed player is detached on the next poll. The
 player may instead be polled explicitly from the owning GUI thread. If polling
 stops, queued audio drains and playback can underrun. Sample scaling runs on
 the GUI thread and can also cause underruns under load; real-time performance
-is not guaranteed. Time and completion are
-estimated from SDL's queue, not the hardware output clock; already-buffered
+is not guaranteed. Time and completion are estimated from SDL's queue, not the hardware output clock; already-buffered
 hardware audio can lag pause, seek, volume or mute changes.
 
-Volume and mute are applied to this player's PCM in Oak, without changing the
-OS mixer. No resampling, device selection or general media decoding is provided
-by this layer. SDL may use its own native device and driver facilities. Loading
+On native hosts, volume and mute are applied to this player's PCM in Oak,
+without changing the OS mixer. No resampling, device selection or general
+media decoding is provided by this layer. SDL may use its own native device and driver facilities. Loading
 is synchronous and the whole WAV is held in memory. For the example GUI see
 [`samples/gui-sound-player.oak`](../samples/gui-sound-player.oak).
 

@@ -1,0 +1,88 @@
+// Web-target test with an Oak-defined fake DOM media element. Run the compiled
+// bundle in Node; no audio device or companion adapter is needed.
+t := import('test').new('Oak web audio lifecycle')
+sound := import('gui-sound')
+web := import('gui-sound-web')
+env := { last: ?, failLoad: false, failPlay: false }
+
+fn element() {
+	e := { currentTime: 0, duration: 3, paused: true, volume: 1, muted: false, reject: ? }
+	e.load <- fn() if env.failLoad -> call(globalThis.JSON, :parse, '{')
+	e.pause <- fn() e.paused <- true
+	e.removeAttribute <- fn(_) ?
+	e.play <- fn() {
+		if env.failPlay -> call(globalThis.JSON, :parse, '{')
+		e.paused <- false
+		__oak_js_new(globalThis.Promise, fn(_, reject) e.reject <- reject)
+	}
+	env.last <- e
+	e
+}
+globalThis.document <- { createElement: fn(_) element() }
+backend := web.create(?)
+player := sound.create(backend)
+'load accepted' |> t.eq(player.load('/first.wav').type, :ok)
+first := env.last
+first.onloadedmetadata(?)
+'metadata reported' |> t.eq([player.state().status, player.state().duration], [:ready, 3])
+'non ASCII path rejected' |> t.eq(player.load('é.wav').type, :error)
+'control characters rejected' |> t.eq(player.load('bad\nurl').type, :error)
+'source kept on rejected load' |> t.eq(player.state().source, '/first.wav')
+'volume set' |> t.eq(player.setVolume(0.25).type, :ok)
+'mute set' |> t.eq(player.setMuted(true).type, :ok)
+'element volume and mute' |> t.eq([first.volume, first.muted], [0.25, true])
+env.failPlay <- true
+'synchronous play failure reported' |> t.eq(player.play().type, :error)
+'failed play keeps prior status' |> t.eq(player.state().status, :ready)
+env.failPlay <- false
+'play accepted' |> t.eq(player.play().type, :ok)
+first.reject('blocked')
+call(call(globalThis.Promise, :resolve, ?), :then, fn(_) {
+	'rejected play reported' |> t.eq(player.state().status, :error)
+	player.play()
+	stale := first.reject
+	player.pause()
+	stale('cancelled')
+	call(call(globalThis.Promise, :resolve, ?), :then, fn(_) {
+		'stale rejection ignored after pause' |> t.eq(player.state().status, :paused)
+		env.failLoad <- true
+		'failed candidate load rejected' |> t.eq(player.load('/broken.wav').type, :error)
+		'failed candidate preserves old source' |> t.eq(player.state().source, '/first.wav')
+		env.failLoad <- false
+		player.play()
+		stale2 := first.reject
+		oldEnded := first.onended
+		player.load('/second.wav')
+		second := env.last
+		oldEnded(?)
+		stale2('old source')
+		call(call(globalThis.Promise, :resolve, ?), :then, fn(_) {
+			'old source events ignored' |> t.eq(player.state().status, :loading)
+			second.onloadedmetadata(?)
+			player.play()
+			second.onplaying(?)
+			'playing confirmed by event' |> t.eq(player.state().status, :playing)
+			player.seek(1.5)
+			second.onseeked(?)
+			'seek reported' |> t.eq(player.state().position, 1.5)
+			second.onended(?)
+			'ended reported' |> t.eq(player.state().status, :ended)
+			player.stop()
+			'stop resets position' |> t.eq([player.state().status, player.state().position], [:stopped, 0])
+			player.close()
+			'close detaches handlers' |> t.eq([second.onended, second.onerror], [?, ?])
+			'closed player refuses play' |> t.eq(player.play().type, :error)
+			// Closing from inside a browser callback must suppress stale events.
+			p2 := sound.create(web.create(?))
+			p2.onChange(fn(s) if s.status = :ready -> p2.close())
+			p2.load('/third.wav')
+			third := env.last
+			oldError := third.onerror
+			third.onloadedmetadata(?)
+			oldError(?)
+			'close during callback ignores later events' |> t.eq([p2.state().status, p2.state().closed], [:closed, true])
+			t.reportFailed()
+			t.exit()
+		})
+	})
+})

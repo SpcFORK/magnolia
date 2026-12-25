@@ -31,9 +31,9 @@ helpers below and [the browser worker graph](../samples/web-worker-graph/).
 
 ## Sound controls
 
-`GUI.soundPlayer(options)` provides Oak-controlled per-player native playback
-through SDL2 on Windows and Linux; call `GUI.attachSoundPlayer` to pump it with
-the window, and close the player yourself. `GUI.soundControl(backend)` also
+`GUI.soundPlayer(options)` provides Oak-controlled per-player playback in the
+browser and through SDL2 on Windows and Linux. Native players can use
+`GUI.attachSoundPlayer` to pump with a window; close every player yourself. `GUI.soundControl(backend)` also
 accepts an application-provided backend. See
 [gui-audio.md](gui-audio.md) for the API, host contract and platform limits.
 
