@@ -167,7 +167,7 @@ readFile('./path', fn(file) {
 })
 ```
 
-For a more detailed description of the language, see the [work-in-progress language spec](docs/spec.md).
+For a more detailed description of the language, see the [work-in-progress language spec](spec.md).
 
 ### Builds and deployment
 

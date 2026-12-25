@@ -44,9 +44,10 @@ Build the target runtime from this exact tree, then pack the Oak source and
 payload with the standard-library-only packaging helper. Example from Linux:
 
 ```sh
+mkdir -p build
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -o /tmp/magnolia.exe .
 python3 tools/package-oak-installer.py --target windows-amd64 \
-  --interp /tmp/magnolia.exe --output Magnolia-Setup-Windows-x64.exe
+  --interp /tmp/magnolia.exe --output build/Magnolia-Setup-Windows-x64.exe
 ```
 
 Available targets are `windows-amd64`, `linux-amd64`, `linux-arm64`,

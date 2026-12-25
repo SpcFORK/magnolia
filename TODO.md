@@ -5,6 +5,22 @@ The `daily-14` prerelease is based on merge commit
 acceptance criteria are demonstrated on the current revision. See
 `docs/pre-merge-review.md` and the linked subsystem documents for context.
 
+## Installer redesign and PATH
+
+- [ ] Implement an explicitly approved, per-user PATH update on Windows and
+  Linux, with safe, idempotent persistence, no system-wide changes and clear
+  partial-failure reporting. Pure candidate planners have tests but do not yet
+  modify the environment. Avoid overwriting profile files or registry values
+  without preserving their contents and types.
+- [ ] Complete and validate a distinct shader-based installer UI on Windows
+  and Linux, including keyboard access, folder selection, headless fallback,
+  long/Unicode paths, real native screenshots and reproducible native ablation.
+  A shared Windows scene and offline visualization are started; Linux's current
+  GUI event handling/folder picker and cgo packaging are not yet sufficient.
+  See `docs/installer-redesign.md`.
+- [ ] Publish a new prerelease from an identified tested commit after these
+  installer changes are ready; do not silently replace `daily-14` assets.
+
 ## Release and security
 
 - [x] **Publish the missing prerelease assets.** An Ubuntu Actions runner built

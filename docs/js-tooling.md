@@ -69,7 +69,7 @@ The two front-ends share one backend, so the ablation is a true A/B: same corpus
 - G3. Oak-native JS tokenizer + parser (Acorn-subset) written in Oak, producing the **same JS AST** as the Acorn front-end, so backend improvements benefit both and the A/B is meaningful.
 - G4. Harden the Oak → JS direction (the other half of "↔"): fix `renderJS`, wire a JS-AST → JS emit path, keep `make test-js` green.
 - G5. Diagnostics instead of silent corruption: every unsupported construct in the JS→Oak path must be a loud error or an explicit, printed skip-list — never a silent `?`.
-- G6. Docs: this document, `docs/js-tooling.md` (the consolidated plan + results), plus updates to `docs/transpile.md`, `docs/build.md`, `OAK-README.md`/`README.md` tooling sections.
+- G6. Docs: this document, `docs/js-tooling.md` (the consolidated plan + results), plus updates to `docs/transpile.md`, `docs/build.md`, `docs/upstream-oak-readme.md`/`README.md` tooling sections.
 
 **Non-goals (for this iteration)**
 - Not making transpiled jQuery/three.js *feature-complete* against the DOM. Browser APIs are out of scope; the transpiler must not polyfill them.

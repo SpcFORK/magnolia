@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -114,6 +115,68 @@ common._readUtf16Str(int(addr(b))) = 'C:/Users/Élodie/東京/😀'
 `
 	for _, bc := range []bool{false, true} {
 		if got := evalInstaller(t, source, bc); !got.Eq(BoolValue(true)) {
+			t.Fatalf("bytecode=%v: %s", bc, got)
+		}
+	}
+}
+
+func TestInstallerPathPlanning(t *testing.T) {
+	const script = `
+p := import('installer-path')
+[
+ p.posixBlock('/tmp/a\'b $(touch nope)').type,
+ p.posixBlock('relative').type,
+ p.posixBlock('/bad:path').type,
+ p.posixBlock('/bad\npath').type,
+ p.windowsValue('C:\\Tools;C:\\Other', 'c:/tools/').changed,
+ p.windowsValue('C:\\Tools', 'D:\\Apps').value,
+ p.windowsValue('', 'relative').type,
+ p.windowsValue('', 'C:\\Bad;Inject').type,
+ p.windowsValue('', 'C:\\%USERPROFILE%').type
+]`
+	for _, bc := range []bool{false, true} {
+		got := evalInstaller(t, script, bc).String()
+		want := "[:ok, :error, :error, :error, false, 'C:\\Tools;D:\\Apps', :error, :error, :error]"
+		if got != want {
+			t.Fatalf("bytecode=%v: got %s, want %s", bc, got, want)
+		}
+	}
+}
+
+func TestInstallerPathShellQuoting(t *testing.T) {
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("POSIX shell not available")
+	}
+	dir := "/tmp/a'b $(touch injected)"
+	source := "import('installer-path').posixBlock(" + oakQuote(dir) + ").value"
+	for _, bc := range []bool{false, true} {
+		v := evalInstaller(t, source, bc)
+		block, ok := v.(*StringValue)
+		if !ok {
+			t.Fatalf("not a string: %v", v)
+		}
+		cmd := exec.Command(sh, "-c", block.stringContent()+"\nprintf '%s' \"$PATH\"")
+		cmd.Dir = t.TempDir()
+		cmd.Env = []string{"PATH=/usr/bin"}
+		out, err := cmd.Output()
+		if err != nil || string(out) != "/usr/bin:"+dir {
+			t.Fatalf("bytecode=%v: %q %v", bc, out, err)
+		}
+		if _, err := os.Stat(filepath.Join(cmd.Dir, "injected")); !os.IsNotExist(err) {
+			t.Fatal("shell syntax was executed")
+		}
+	}
+}
+
+func TestInstallerSceneAblation(t *testing.T) {
+	const src = `
+v := import('installer-view')
+flat := v.scene('/tmp/bin', 'Ready.', false)
+shaded := v.scene('/tmp/bin', 'Ready.', true)
+[v.WIDTH, v.HEIGHT, len(flat), len(shaded), flat.0.shape, shaded.0.shape]`
+	for _, bc := range []bool{false, true} {
+		if got := evalInstaller(t, src, bc).String(); got != "[820, 510, 26, 49, :rect, :rect]" {
 			t.Fatalf("bytecode=%v: %s", bc, got)
 		}
 	}
