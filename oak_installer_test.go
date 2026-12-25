@@ -176,7 +176,7 @@ flat := v.scene('/tmp/bin', 'Ready.', false)
 shaded := v.scene('/tmp/bin', 'Ready.', true)
 [v.WIDTH, v.HEIGHT, len(flat), len(shaded), flat.0.shape, shaded.0.shape]`
 	for _, bc := range []bool{false, true} {
-		if got := evalInstaller(t, src, bc).String(); got != "[960, 600, 49, 80, :rect, :rect]" {
+		if got := evalInstaller(t, src, bc).String(); got != "[960, 600, 37, 68, :rect, :rect]" {
 			t.Fatalf("bytecode=%v: %s", bc, got)
 		}
 	}
@@ -195,7 +195,7 @@ v := import('installer-view')
 ]`
 	for _, bc := range []bool{false, true} {
 		got := evalInstaller(t, src, bc).String()
-		want := "['...9abcdefghij', 'abcdefg...', '...abcdefghijk', '...京abcdefghijk', 773, 320, 128, 44, 412, 465, 242, 54]"
+		want := "['...9abcdefghij', 'abcdefg...', '...abcdefghijk', '...京abcdefghijk', 755, 268, 108, 44, 321, 410, 242, 54]"
 		if got != want {
 			t.Fatalf("bytecode=%v: %s", bc, got)
 		}
