@@ -40,7 +40,7 @@ def render_svg(scene, width, height):
     return "\n".join(out + ["</svg>", ""])
 
 
-def render_png(scene, width, height, path):
+def render_png(scene, width, height, path=None):
     # Optional, for offline previews; actual native font rendering varies.
     from PIL import Image, ImageDraw, ImageFont
     image = Image.new("RGB", (width, height))
@@ -71,13 +71,16 @@ def render_png(scene, width, height, path):
             draw.text((op["x"], op["y"]), op["text"], fill=color, font=fonts[key])
         else:
             raise ValueError(f'unsupported shape {op["shape"]!r}')
-    image.save(path)
+    if path is not None:
+        image.save(path)
+    return image
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True, help="new output directory")
     parser.add_argument("--png", action="store_true", help="also write PNGs (requires Pillow and DejaVu Sans)")
+    parser.add_argument("--gif", action="store_true", help="also write a looping animation (requires Pillow)")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=False)
     with tempfile.TemporaryDirectory() as td:
@@ -85,11 +88,18 @@ def main():
         subprocess.run(["go", "build", "-o", str(exe), "."], cwd=ROOT, check=True)
         raw = subprocess.check_output([str(exe), "--no-hints", "-b", "tools/installer/preview.oak"], cwd=ROOT, text=True)
     result = json.loads(raw)
+    frames = result.pop("frames")
     for name in ("flat", "shader"):
         (args.output / f"{name}.svg").write_text(render_svg(result[name]["scene"], result["width"], result["height"]))
         if args.png:
             render_png(result[name]["scene"], result["width"], result["height"], args.output / f"{name}.png")
         result[name]["operations"] = len(result[name].pop("scene"))
+    if args.png:
+        for index in (0, 12, 24, 36):
+            render_png(frames[index], result["width"], result["height"], args.output / f"phase-{index // 4:02d}.png")
+    if args.gif:
+        images = [render_png(frame, result["width"], result["height"]) for frame in frames]
+        images[0].save(args.output / "animation.gif", save_all=True, append_images=images[1:], duration=250, loop=0, optimize=False)
     (args.output / "ablation.json").write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps(result, indent=2))
     print("Timing includes scene construction only, not native drawing or installer startup.")

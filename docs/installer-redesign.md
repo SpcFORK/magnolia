@@ -7,31 +7,42 @@ from the same Oak scene operations, not hand-drawn screenshots:
 - [Shaded scene](images/installer-preview.png)
 - [Flat ablation](images/installer-preview-flat.png)
 
-These are **offline renderings**, not screenshots from Windows or Linux. Font
-metrics, scaling, clipping, interaction, accessibility and native rendering
-have not been validated. The full-window abstract botanical field and muted
-gradient are drawn with bounded vector primitives and CPU `gui-shader` color
-functions; the shader is deliberately static. The native window uses logical
-coordinates and scales to its client area; the preview does not prove native
-scaling or mouse behavior.
-The current installer still changes no PATH and Linux remains terminal-only.
+These are **offline renderings**, not screenshots from Windows or Linux:
 
-Reference research and proposed next direction: [installer design research](installer-design-research.md).
+- [Twelve-second looping animation](images/installer-animation.gif) (48 sampled frames)
+- [Shaded frame](images/installer-preview.png)
+- [Flat ablation](images/installer-preview-flat.png)
+
+The new scene uses three original, shader-colored ribbons on a dark background.
+The shape and colors are procedural, inspired by the motion and restraint of
+[Flurry](https://www.youtube.com/watch?v=JWzBK87t19U); no Flurry code or artwork
+was imported. The native scene requests a frame every 50 ms and loops every
+12 seconds. The flat ablation removes the nine ribbon polygons while keeping
+all controls at identical positions. The offline GIF samples at 4 frames per
+second; it does not demonstrate native frame rate or input responsiveness.
+
+The installer asks Win32 to account for the title bar and border when sizing
+its client area, and uses a separately built GUI-subsystem launcher so Explorer
+does not open a console. Neither behavior has been verified on a real Windows
+desktop; scaling, clipping, fonts, input and native rendering remain untested.
+Folder-creation failures now show the full path and underlying error in a dialog
+instead of only a truncated status line. The cause of the reported failure is
+not established; choose a writable directory and report the full error if it
+recurs. Linux remains terminal-only, and PATH is unchanged.
 
 ## Reproduce the visualization and ablation
 
 ```sh
-# Requires Go and Python; output directory must not already exist.
-python3 tools/installer/preview.py --output build/installer-preview
-# Optional PNGs: install Pillow separately and add --png. DejaVu Sans is used
-# for the offline preview, not as a promise about native system fonts.
+# Requires Go, Python, Pillow and DejaVu Sans; output must not already exist.
+python3 tools/installer/preview.py --output build/installer-preview --png --gif
 ```
 
-This exports two SVGs and `ablation.json`. The flat and shaded scenes
-contain 37 and 68 operations respectively. The recorded construction timings
-in the JSON are single unisolated measurements, not native-render, startup,
-memory, or user-experience benchmarks. Collect repeated timings on real target
-systems before making performance claims.
+The tool exports the actual scene as SVG, flat/shader PNGs, four sampled phase
+PNGs, the looping GIF, and `ablation.json`. Flat and shaded scenes contain 17
+and 26 drawing operations respectively. Construction timings in the JSON are
+single unisolated measurements, not native-render, startup, memory, or user
+experience benchmarks. The shaded scene also constructs its polygon points;
+operation count alone is not a performance measure.
 
 ## Required before shipping
 
@@ -53,4 +64,4 @@ systems before making performance claims.
 - Benchmark real render and startup costs with and without the shader; verify
   native pixels and interactions. Build release binaries from an identified
   commit, test them on both platforms, and publish a new version with checksums
-  and accurate limitations. Do not silently replace the `daily-14` assets.
+  and accurate limitations. Do not silently replace published prerelease assets.

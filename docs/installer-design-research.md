@@ -60,3 +60,14 @@ Prototype an original effect at a bounded resolution or as cached vector bands,
 provide a static/reduced-motion fallback, and compare rendering cost and actual
 native screenshots on target systems before shipping. This is a proposal, not
 a claim that the reference effect, PATH behavior or Linux GUI is implemented.
+
+## Flurry direction (2026-11-26)
+
+The requested [video](https://www.youtube.com/watch?v=JWzBK87t19U) records
+the Mac OS X Flurry screensaver. An [independent design retrospective](https://christowski.medium.com/the-last-screensaver-9ebe0211381b)
+describes its gently moving colored light streams against black. The revised
+installer uses its own small set of looping ribbon shapes and mixed colors,
+not Flurry source code or images. This is a CPU polygon approximation rather
+than a GPU particle simulation; its cost and appearance on Windows remain to
+be measured. A static no-ribbon ablation and sampled animation are linked in
+[the redesign notes](installer-redesign.md).

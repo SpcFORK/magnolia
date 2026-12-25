@@ -176,8 +176,49 @@ flat := v.scene('/tmp/bin', 'Ready.', false)
 shaded := v.scene('/tmp/bin', 'Ready.', true)
 [v.WIDTH, v.HEIGHT, len(flat), len(shaded), flat.0.shape, shaded.0.shape]`
 	for _, bc := range []bool{false, true} {
-		if got := evalInstaller(t, src, bc).String(); got != "[960, 600, 37, 68, :rect, :rect]" {
+		if got := evalInstaller(t, src, bc).String(); got != "[860, 500, 17, 26, :rect, :rect]" {
 			t.Fatalf("bytecode=%v: %s", bc, got)
+		}
+	}
+}
+
+func TestInstallerMotionLoopsAndAblates(t *testing.T) {
+	const src = `
+v := import('installer-view')
+s := import('std')
+a := v.sceneAt('/tmp/bin', 'Ready.', true, 0.0)
+b := v.sceneAt('/tmp/bin', 'Ready.', true, 3.0)
+c := v.sceneAt('/tmp/bin', 'Ready.', true, 12.0)
+f0 := v.sceneAt('/tmp/bin', 'Ready.', false, 0.0)
+f1 := v.sceneAt('/tmp/bin', 'Ready.', false, 3.0)
+loop := s.every(s.range(9), fn(i) s.every(s.range(50), fn(j) a.(i + 1).points.(j).y = c.(i + 1).points.(j).y))
+[a.1.points.10.y != b.1.points.10.y, loop, len(f0) = len(f1) & f0.1.x = f1.1.x & f0.1.color = f1.1.color]`
+	for _, bc := range []bool{false, true} {
+		if got := evalInstaller(t, src, bc).String(); got != "[true, true, true]" {
+			t.Fatalf("bytecode=%v: %s", bc, got)
+		}
+	}
+}
+
+func TestOakInstallerNestedDirectoryAndError(t *testing.T) {
+	for _, bc := range []bool{false, true} {
+		root := t.TempDir()
+		dest := filepath.Join(root, "spaces and 東京", "missing", "bin")
+		block := filepath.Join(root, "not-a-directory")
+		if err := os.WriteFile(block, []byte("keep"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		bad := filepath.Join(block, "bin")
+		src := installerPE + fmt.Sprintf(`
+result := s.install(pe, 'license', %s, 'windows', 'amd64')
+failure := s.install(pe, 'license', %s, 'windows', 'amd64')
+[result.type, failure.type, failure.error]`, oakQuote(filepath.ToSlash(dest)), oakQuote(filepath.ToSlash(bad)))
+		got := evalInstaller(t, src, bc).String()
+		if !strings.Contains(got, "[:ok, :error,") || !strings.Contains(got, "Cannot create directory:") || !strings.Contains(got, "not-a-directory") {
+			t.Fatalf("bytecode=%v: %s", bc, got)
+		}
+		if _, err := os.Stat(filepath.Join(dest, "magnolia.exe")); err != nil {
+			t.Fatal(err)
 		}
 	}
 }
@@ -195,7 +236,7 @@ v := import('installer-view')
 ]`
 	for _, bc := range []bool{false, true} {
 		got := evalInstaller(t, src, bc).String()
-		want := "['...9abcdefghij', 'abcdefg...', '...abcdefghijk', '...京abcdefghijk', 755, 268, 108, 44, 321, 410, 242, 54]"
+		want := "['...9abcdefghij', 'abcdefg...', '...abcdefghijk', '...京abcdefghijk', 304, 258, 92, 42, 48, 352, 348, 52]"
 		if got != want {
 			t.Fatalf("bytecode=%v: %s", bc, got)
 		}

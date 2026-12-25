@@ -13,6 +13,12 @@ change the registry, or install graphics/audio dependencies. Add the chosen
 folder to PATH manually. To uninstall, remove those two files and your PATH
 entry.
 
+The Windows installer uses a GUI-subsystem launcher, so Explorer does not
+create a console window. It embeds a separate console-subsystem Magnolia
+runtime for installation; neither executable is modified by the packer.
+The GUI-subsystem launcher may not behave like a console program when launched
+from a shell, so use the installed Magnolia executable for command-line work.
+
 The Windows GUI and folder picker require real Windows validation; building a
 PE executable and executing a host-side packed test do **not** establish that
 the GUI works on Windows. Installer files are unsigned. The installed program
@@ -46,8 +52,10 @@ payload with the standard-library-only packaging helper. Example from Linux:
 ```sh
 mkdir -p build
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -o /tmp/magnolia.exe .
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -ldflags=-H=windowsgui -o /tmp/magnolia-gui.exe .
 python3 tools/package-oak-installer.py --target windows-amd64 \
-  --interp /tmp/magnolia.exe --output build/Magnolia-Setup-Windows-x64.exe
+  --interp /tmp/magnolia.exe --launcher /tmp/magnolia-gui.exe \
+  --output build/Magnolia-Setup-Windows-x64.exe
 ```
 
 Available targets are `windows-amd64`, `linux-amd64`, `linux-arm64`,
@@ -57,8 +65,10 @@ runtime's cgo build and host libraries. Cross-building and header inspection
 are not a substitute for testing on the destination. The packaging helper
 refuses to overwrite its output and checks the target binary header, but cannot
 prove that the interpreter was built from the same tree or that it is trusted.
-The generated executable contains the runtime twice: once as the launcher and
-once as the install payload. It uses the existing bounded packed-source VFS.
+The Windows GUI launcher and console runtime must come from the same source
+tree. The packer checks their PE subsystem types, but cannot verify matching
+source provenance. Other targets use their runtime as both launcher and
+payload. Packaging uses the existing bounded packed-source VFS.
 
 `--inspect-payload` performs a diagnostic format/architecture check;
 `--check-gui` checks that GUI/Windows library entrypoints load without opening a
