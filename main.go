@@ -10,13 +10,35 @@ func cutArg(index int) {
 }
 
 func main() {
+	defer magAllocProfileAtExit()
+
 	if runPackFile() {
 		return
+	}
+
+	// --no-hints (anywhere in argv): skip the pre-run hints pass.
+	for i := 1; i < len(os.Args); i++ {
+		if os.Args[i] == "--no-hints" {
+			runHintsEnabled = false
+			os.Args = append(os.Args[:i], os.Args[i+1:]...)
+			break
+		}
 	}
 
 	if len(os.Args) > 1 {
 		arg := os.Args[1]
 		argsLen := len(os.Args)
+		if arg == "--repl-html" {
+			addr := "0.0.0.0:8099"
+			if argsLen > 2 && strings.Contains(os.Args[2], ":") {
+				addr = os.Args[2]
+			}
+			os.Exit(runReplHTML(addr))
+		}
+
+		if arg == "wasm" {
+			os.Exit(runWasmCLI(os.Args[2:], os.Stdout, os.Stderr))
+		}
 
 		if argsLen > 2 {
 			switch arg {
@@ -26,6 +48,16 @@ func main() {
 				return
 			case "--bytecode", "-b":
 				cutArg(1)
+				// TODO-28a (§19.3): --trace-dispatch enables the per-opcode
+				// dispatch counter (dumped to stderr at VM exit) so the
+				// superinstruction work is spent on measured hotspots.
+				for i := 1; i < len(os.Args); i++ {
+					if os.Args[i] == "--trace-dispatch" {
+						traceDispatchEnabled = true
+						os.Args = append(os.Args[:i], os.Args[i+1:]...)
+						break
+					}
+				}
 				runFileBytecode(os.Args[1])
 				return
 			case "--executable", "-x":
@@ -37,6 +69,8 @@ func main() {
 
 		if isCommand := performCommandIfExists(arg); !isCommand {
 			switch {
+			case strings.HasSuffix(arg, ".wasm"):
+				os.Exit(runWasmCLI(os.Args[1:], os.Stdout, os.Stderr))
 			case strings.HasSuffix(arg, ".mb"), strings.HasSuffix(arg, ".mgb"), strings.HasSuffix(arg, ".magb"):
 				runFileBinary(arg)
 			default:

@@ -37,13 +37,53 @@ fn run(t) {
 	}
 
 	{
+		'macroDefs extracts only mc top-level declarations' |> t.assert(
+			{
+				ast := syntax.parse('mc square(v) v + v\nfn macro_old(y) y\nz := 1')
+				defs := syntax.macroDefs(ast)
+				len(defs) = 1 & defs.(0).name = 'square' & defs.(0).node.type = :macroDef
+			}
+		)
+
+		'mc keyword tokenizes and parses a named declaration' |> t.assert(
+			{
+				tokens := syntax.tokenize('mc square(v) v + v')
+				node := syntax.parse('mc square(v) v + v').(0)
+				tokens.(0).type = :mcKeyword & node.type = :macroDef & node.name = 'square' & node.args.(0) = 'v'
+			}
+		)
+		'mc declarations need a name and parameter list' |> t.assert(
+			syntax.parse('mc (v) v').type = :error & syntax.parse('mc square v').type = :error
+		)
+		'nested mc declarations are rejected' |> t.assert(
+			syntax.parse('fn f() { mc m() 1 }').error = 'mc declarations must be top-level' &
+				syntax.parse('mc outer() { mc inner() 1 }').error = 'mc declarations must be top-level'
+		)
+		'mc keyword is supported as an atom and formatted' |> t.assert(
+			syntax.parse(':mc').(0).val = 'mc' & syntax.print('mc double(v) v * 2') = 'mc double(v) v * 2'
+		)
+		'macroDefs returns empty for macro-free modules' |> t.assert(
+			{
+				ast := syntax.parse('fn id(y) y\nz := 1')
+				len(syntax.macroDefs(ast)) = 0
+			}
+		)
+	}
+
+	{
 		if ___runtime_go_version() = 'js' {
-			true -> 'virtual context macros rewrite expression before eval (skipped in js runtime)' |> t.eq(true, true)
+			true -> 'virtual context macros rewrite expression before eval (skipped in js runtime)' |>
+				t.eq(true, true)
 			_ -> {
+				// ONE macro walker is shared between the interpreter and the
+				// compiler's bundle-time pass: registerMacro/defineMacro store
+				// syntax-macros wrappers with the (args, callNode, macros)
+				// contract — args contains raw AST nodes, and the expander
+				// returns a single node or an error.
 				ctx := Virtual.createVirtualContext()
 
-				ctx.defineMacro('twice', fn(call, expand) {
-					value := expand(call.args.(0))
+				ctx.defineMacro('twice', fn(args, callNode) {
+					value := callNode.args.(0)
 					{
 						type: :binary
 						op: :plus
@@ -56,7 +96,196 @@ fn run(t) {
 					ctx.evalExpr('twice(4 + 1)')
 					10
 				)
+
+				vm := Virtual.createVM()
+				vm.registerMacro('tw', fn(args, callNode) {
+					a := callNode.args.(0)
+					{
+						type: :binary
+						op: :plus
+						left: a
+						right: a
+					}
+				})
+				'interpreter and compiler share one macro walker' |> t.eq(
+					vm.run('tw(21) * 2')
+					84
+				)
 			}
 		}
+		'hygienize renames macro-introduced bindings that collide with call-site names' |> t.assert(
+			{
+				introducer := syntax.Macro(fn(args) {
+					type: :block
+					tok: args.(0).tok
+					exprs: [
+						{
+							type: :assignment
+							isLocal: true
+							left: { type: :identifier, val: 'tmp' }
+							right: { type: :int, val: 5 }
+						}
+						{ type: :identifier, val: 'tmp' }
+					]
+				})
+				introducer.hygienic <- true
+				// call site uses tmp too: the macro's own tmp must NOT capture it
+				expanded := syntax.parseWithMacros('tmp := 9\nstepped(tmp)', {
+					stepped: introducer
+				})
+				inner := expanded.(1).exprs
+				renamed := inner.(0).left.val
+				renamed != 'tmp' & inner.(1).val = renamed & expanded.(0).left.val = 'tmp'
+			}
+		)
+		'hygienic expansion preserves caller identifiers and binary metadata' |> t.assert(
+			{
+				m := syntax.Macro(fn(args) {
+					type: :block
+					exprs: [
+						{ type: :assignment, local?: true, left: { type: :identifier, val: 'tmp' }, right: { type: :int, val: 5 } }
+						{ type: :binary, op: :plus, marker: 'keep', left: { type: :identifier, val: 'tmp' }, right: args.(0) }
+					]
+				})
+				m.hygienic <- true
+				x := syntax.parseWithMacros('m(tmp)', { m: m })
+				body := x.(0).exprs
+				body.(0).local? = true & body.(0).left.val != 'tmp' & body.(1).left.val = body.(0).left.val &
+					body.(1).right.val = 'tmp' & body.(1).op = :plus & body.(1).marker = 'keep'
+			}
+		)
+		'hygiene preserves literal property and object keys' |> t.assert(
+			{
+				m := syntax.Macro(fn(args) {
+					type: :block
+					exprs: [
+						{ type: :assignment, local?: true, left: { type: :identifier, val: 'tmp' }, right: { type: :int, val: 1 } }
+						{ type: :propertyAccess, left: { type: :identifier, val: 'tmp' }, right: { type: :identifier, val: 'tmp' } }
+						{ type: :object, entries: [{ key: { type: :identifier, val: 'tmp' }, val: { type: :identifier, val: 'tmp' } }] }
+						args.(0)
+					]
+				})
+				m.hygienic <- true
+				x := syntax.parseWithMacros('m(tmp)', { m: m }).(0).exprs
+				rename := x.(0).left.val
+				x.(1).left.val = rename & x.(1).right.val = 'tmp' & x.(2).entries.(0).key.val = 'tmp' & x.(2).entries.(0).val.val = rename & x.(3).val = 'tmp'
+			}
+		)
+		'macro expansion descends into class methods' |> t.eq(
+			{
+				x := syntax.parseWithMacros('cs Thing() { fn get() m(21) }', {
+					m: syntax.Macro(fn(args) { type: :binary, op: :plus, left: args.(0), right: args.(0) })
+				})
+				x.(0).body.exprs.(0).body.type
+			}
+			:binary
+		)
+		'direct ifBranch expansion preserves metadata' |> t.assert(
+			{
+				branch := { type: :ifBranch, marker: 'kept', target: { type: :bool, val: true }, body: syntax.parse('m(1)').(0) }
+				x := syntax.expandMacros(branch, { m: syntax.Macro(fn(args) args.(0)) })
+				x.marker = 'kept' & x.body.type = :int & x.body.val = 1
+			}
+		)
+		'macro expansion rejects recursive rewrites' |> t.eq(
+			syntax.parseWithMacros('loop(1)', { loop: syntax.Macro(fn(_, node) node) }).error
+			'macro expansion limit exceeded'
+		)
+		'macro expansion bounds the total number of rewrites' |> t.eq(
+			{
+				std := import('std')
+				calls := std.range(4097) |> std.map(fn(_) { type: :fnCall, function: { type: :identifier, val: 'm' }, args: [] })
+				syntax.expandMacros(calls, { m: syntax.Macro(fn(_) { type: :int, val: 1 }) }).error
+			}
+			'macro expansion limit exceeded'
+		)
+		'macro expansion rejects an unknown AST node kind' |> t.eq(
+			syntax.parseWithMacros('bad(1)', { bad: syntax.Macro(fn(_) { type: :notAnAst }) }).error
+			'macro must return one AST node'
+		)
+		'macro expansion rejects invalid return values' |> t.eq(
+			syntax.parseWithMacros('bad(1)', { bad: syntax.Macro(fn(_) 5) }).error
+			'macro must return one AST node'
+		)
+		if ___runtime_go_version() != 'js' -> {
+			ctx2 := Virtual.createVirtualContext()
+			ctx2.define('tmp', 9)
+			ctx2.defineMacro('m', fn(args) {
+				type: :block
+				exprs: [
+					{ type: :assignment, local?: true, left: { type: :identifier, val: 'tmp' }, right: { type: :int, val: 5 } }
+					{ type: :binary, op: :plus, left: { type: :identifier, val: 'tmp' }, right: args.(0) }
+				]
+			})
+			ctx2.vm.macros.m.hygienic <- true
+			'hygienic macro evaluates generated and caller bindings separately' |> t.eq(ctx2.evalExpr('m(tmp)'), 14)
+			vm2 := Virtual.createVM()
+			'Virtual persists mc declarations across evaluations' |> t.eq(
+				{ vm2.run('mc twice(n) string(n * 2)'), vm2.run('twice(6)') }
+				12
+			)
+			'Virtual-Bytecode expands mc declarations from source' |> t.eq(
+				import('Virtual-Bytecode').run('mc twice(n) string(n * 2)\ntwice(6)', { sync: true })
+				12
+			)
+			'standalone bytecode rejects a bare macro declaration node' |> t.eq(
+				import('Virtual-Bytecode').compileAst(syntax.parse('mc twice(n) string(n * 2)').(0)).error
+				'mc declarations require a top-level node list'
+			)
+			'Virtual bytecode shares persisted mc declarations' |> t.eq(vm2.runBytecode('twice(7)', { sync: true }), 14)
+			'Virtual module expands its own declarations' |> t.eq(vm2.runModule('mc local(n) string(n * 2)\nlocal(5)'), 10)
+			'Virtual module declarations do not leak' |> t.eq(vm2.run('local(5)'), ?)
+			'Virtual module leaves caller declarations intact' |> t.eq(vm2.run('twice(5)'), 10)
+			vm2.registerMacro('external', fn(_) syntax.parse('twice(9)').(0))
+			'registered and declared macros expand together' |> t.eq(vm2.run('external()'), 18)
+			'Virtual preserves declarations after failed redefinition' |> t.eq(
+				{ vm2.run('mc twice(n) \'fn (\'\ntwice(1)'), vm2.run('twice(4)') }
+				8
+			)
+			ctx2.defineMacro('loop', fn(_, node) node)
+			'Virtual reports expansion limit' |> t.eq(ctx2.evalExpr('loop(1)').error, 'macro expansion limit exceeded')
+		}
+		'non-hygienic macros keep their bindings (anaphoric capture allowed)' |> t.assert(
+			{
+				introducer := syntax.Macro(fn(args) {
+					type: :block
+					tok: args.(0).tok
+					exprs: [
+						{
+							type: :assignment
+							isLocal: true
+							left: { type: :identifier, val: 'tmp' }
+							right: { type: :int, val: 5 }
+						}
+						{ type: :identifier, val: 'tmp' }
+					]
+				})
+				expanded := syntax.parseWithMacros('stepped(1)', {
+					stepped: introducer
+				})
+				expanded.(0).exprs.(0).left.val = 'tmp'
+			}
+		)
+		'quote parses written form without evaluating it' |> t.assert(
+			{
+				ast := syntax.quote('x + 1')
+				ast.(0).type = :binary & ast.(0).op = :plus
+			}
+		)
+		'quasi substitutes unquote holes with literal values' |> t.assert(
+			{
+				tmpl := syntax.quote('fn area(w, h) {\n\tw * h + unquote(pad)\n}')
+				filled := syntax.quasi(tmpl, { pad: 7 })
+				bodyExpr := filled.(0).body.exprs.(0).right
+				bodyExpr.type = :int & bodyExpr.val = 7
+			}
+		)
+		'unbound unquote holes stay inert' |> t.assert(
+			{
+				tmpl := syntax.quote('pad + 1')
+				kept := syntax.quasi(tmpl, {})
+				kept.(0).type = :binary
+			}
+		)
 	}
 }

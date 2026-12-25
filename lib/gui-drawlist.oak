@@ -1,75 +1,132 @@
 // gui-drawlist — present a UI core DrawList through existing GUI backends.
-//
-// DrawList ops (from ui-surface.DRAW_OP) are interpreted using a deps object
-// that supplies fillRect / drawText / etc. Compatible with GUI.oak windows.
+// Clip callbacks use absolute DrawList coordinates and must intersect with the
+// current clip. Callback errors ({ type: :error }) are propagated.
 
 std := import('std')
+surface := import('ui-surface')
 default := std.default
 each := std.each
-surface := import('ui-surface')
 
-// present(deps, window, drawList) walks the list and draws.
-// deps: { fillRect, drawText, rgb? } — typically from GUI facade methods
-//   bound as fn(window, ...).
-//
-// Convenience: if deps has window-first methods matching gui-draw, pass them.
-fn present(deps, window, drawList) {
-	d := default(deps, {})
-	list := default(drawList, [])
-	list |> each(fn(op) {
+// Validate before drawing so unsupported or unbalanced clips cannot leak state.
+fn _validate(d, list) {
+	state := { depth: 0, error: ? }
+	list |> each(fn(op) if state.error = ? -> {
 		code := default(op.op, 0)
-		if code = surface.DRAW_OP.clear {
-			true -> {
-				if d.fillRect != ? {
-					true -> d.fillRect(window, op.x, op.y, op.w, op.h, op.color)
+		if true {
+			code = surface.DRAW_OP.clear | code = surface.DRAW_OP.rect ->
+				if d.fillRect = ? -> state.error <- 'fillRect is not supported'
+			code = surface.DRAW_OP.glyphRun ->
+				if d.drawText = ? -> state.error <- 'drawText is not supported'
+			code = surface.DRAW_OP.scissor -> {
+				if d.pushClip = ? | d.popClip = ? {
+					true -> state.error <- 'clipping is not supported'
+					_ -> state.depth <- state.depth + 1
 				}
 			}
-			_ -> if code = surface.DRAW_OP.rect {
-				true -> {
-					if op.borderOnly? {
-						true -> {
-							// simple border as four thin rects
-							bw := default(op.borderWidth, 1)
-							c := op.color
-							if d.fillRect != ? {
-								true -> {
-									d.fillRect(window, op.x, op.y, op.w, bw, c)
-									d.fillRect(window, op.x, op.y + op.h - bw, op.w, bw, c)
-									d.fillRect(window, op.x, op.y, bw, op.h, c)
-									d.fillRect(window, op.x + op.w - bw, op.y, bw, op.h, c)
-								}
-							}
-						}
-						_ -> {
-							if d.fillRect != ? {
-								true -> d.fillRect(window, op.x, op.y, op.w, op.h, op.color)
-							}
-						}
-					}
-				}
-				_ -> if code = surface.DRAW_OP.glyphRun {
-					true -> {
-						if d.drawText != ? {
-							true -> d.drawText(window, op.x, op.y, op.text, op.color)
-						}
-					}
-					_ -> if code = surface.DRAW_OP.scissor | code = surface.DRAW_OP.scissorPop {
-						true -> ? // host optional; software path ignores for now
-						_ -> ?
-					}
-				}
+			code = surface.DRAW_OP.scissorPop -> if state.depth = 0 {
+				true -> state.error <- 'unmatched scissorPop'
+				_ -> state.depth <- state.depth - 1
 			}
+			_ -> state.error <- 'unknown DrawList operation'
 		}
 	})
-	{ type: :ok }
+	if state.error = ? & state.depth != 0 -> state.error <- 'unclosed scissor'
+	if state.error != ? { true -> { type: :error, error: state.error }, _ -> { type: :ok } }
 }
 
-// presentGUI(gui, window, drawList) uses the GUI module's draw helpers.
+// present(deps, window, drawList): fillRect/drawText use window-first GUI
+// signatures. Optional pushClip(window,x,y,w,h) and popClip(window) use
+// absolute coordinates. Validation failures occur before any callback.
+cs present(deps, window, drawList) {
+	d := default(deps, {})
+	list := default(drawList, [])
+	valid := _validate(d, list)
+	if valid.type = :error {
+		true -> valid
+		_ -> {
+			state := { depth: 0, error: ? }
+			// Keep the first backend error and stop issuing draw calls.
+			fn checked(result) if result != ? & result.type = :error -> state.error <- result
+			list |> each(fn(op) if state.error = ? -> {
+				code := op.op
+				if true {
+					code = surface.DRAW_OP.clear -> checked(d.fillRect(window, op.x, op.y, op.w, op.h, op.color))
+					code = surface.DRAW_OP.rect -> if op.borderOnly? {
+						true -> {
+							bw := default(op.borderWidth, 1)
+							checked(d.fillRect(window, op.x, op.y, op.w, bw, op.color))
+							if state.error = ? -> checked(d.fillRect(window, op.x, op.y + op.h - bw, op.w, bw, op.color))
+							if state.error = ? -> checked(d.fillRect(window, op.x, op.y, bw, op.h, op.color))
+							if state.error = ? -> checked(d.fillRect(window, op.x + op.w - bw, op.y, bw, op.h, op.color))
+						}
+						_ -> checked(d.fillRect(window, op.x, op.y, op.w, op.h, op.color))
+					}
+					code = surface.DRAW_OP.glyphRun -> checked(d.drawText(window, op.x, op.y, op.text, op.color))
+					code = surface.DRAW_OP.scissor -> {
+						checked(d.pushClip(window, op.x, op.y, op.w, op.h))
+						if state.error = ? -> state.depth <- state.depth + 1
+					}
+					code = surface.DRAW_OP.scissorPop -> {
+						checked(d.popClip(window))
+						if state.error = ? -> state.depth <- state.depth - 1
+					}
+				}
+			})
+			// Best-effort restore after a failed draw or pop, even on nested clips.
+			fn restore() if state.depth > 0 -> {
+				state.depth <- state.depth - 1
+				d.popClip(window)
+				restore()
+			}
+			if state.error != ? -> restore()
+			if state.error != ? { true -> state.error, _ -> { type: :ok } }
+		}
+	}
+}
+
+// GUI pushMask translates its origin, unlike DrawList scissors. Adjust all
+// coordinates relative to the current mask. Linux pushMask is not a real clip.
 fn presentGUI(gui, window, drawList) {
-	present({
-		fillRect: fn(w, x, y, width, height, color) gui.fillRect(w, x, y, width, height, color)
-		drawText: fn(w, x, y, text, color) gui.drawText(w, x, y, text, color)
-	}, window, drawList)
+	// GUI's packed RGB primitives do not composite the surface alpha channel.
+	// Reject non-opaque colors rather than silently painting them opaque.
+	colors := { error: ? }
+	default(drawList, []) |> each(fn(op) if op.op = surface.DRAW_OP.clear | op.op = surface.DRAW_OP.rect | op.op = surface.DRAW_OP.glyphRun -> {
+		if op.color != ? & int(op.color / 16777216) % 256 != 255 -> colors.error <- 'GUI DrawList alpha is not supported'
+	})
+	if colors.error != ? {
+		true -> { type: :error, error: colors.error }
+		_ -> _presentGUI(gui, window, drawList)
+	}
+}
+
+fn _presentGUI(gui, window, drawList) {
+	state := { x: 0, y: 0, stack: [] }
+	d := {
+		fillRect: fn(w, x, y, width, height, color) gui.fillRect(w, x - state.x, y - state.y, width, height, color % 16777216, ?, true)
+		drawText: fn(w, x, y, text, color) gui.drawText(w, x - state.x, y - state.y, text, color % 16777216)
+	}
+	if window.backend = :windows | window.backend = :web -> {
+		d.pushClip <- fn(w, x, y, width, height) {
+			result := gui.pushMask(w, x - state.x, y - state.y, width, height)
+			if result != ? & result.type != :error -> {
+				state.stack <- state.stack << { x: state.x, y: state.y }
+				state.x <- x
+				state.y <- y
+			}
+			result
+		}
+		d.popClip <- fn(w) {
+			result := gui.popMask(w)
+			if result != ? & result.type != :error -> {
+				prev := state.stack.(len(state.stack) - 1)
+				state.stack <- std.slice(state.stack, 0, len(state.stack) - 1)
+				state.x <- prev.x
+				state.y <- prev.y
+			}
+			result
+		}
+	}
+	present(d, window, drawList)
 }
 
 // hash is re-exported convenience for tests.

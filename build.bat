@@ -71,9 +71,9 @@ if exist "%SYSO_FILE%" del "%SYSO_FILE%"
 
 where rsrc >nul 2>&1
 if errorlevel 1 (
-    echo Installing rsrc tool...
-    go install github.com/akavel/rsrc@latest
-    if errorlevel 1 exit /b 1
+    echo The optional legacy packaging script needs a separately installed rsrc tool for the icon.
+    echo For the normal dependency-free source installer, run: go run ./cmd/install
+    exit /b 1
 )
 
 echo Embedding icon resource...

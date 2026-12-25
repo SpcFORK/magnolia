@@ -1,0 +1,241 @@
+// Native sound backend: SDL2 queued audio; all control and sample scaling is Oak.
+// The caller must pump on the owning GUI thread. No native callback enters Oak.
+std := import('std')
+bytes := import('bytes')
+sys := import('sys')
+
+fn _error(message) { type: :error, error: message }
+fn _ok() { type: :ok }
+fn _value(result) if type(result) = :object & type(result.r1) = :int { true -> result.r1, _ -> ? }
+fn _signed32(n) if n >= 2147483648 & n <= 4294967295 { true -> n - 4294967296, _ -> n }
+fn _tag(data, off) std.slice(data, off, off + 4)
+
+// Scale signed little-endian samples in software, never system mixer state.
+fn scalePcm(chunk, gain) if gain = 1.0 { true -> chunk, _ -> {
+	buf := bits(chunk)
+	fn scale(i) if i < len(buf) -> {
+		n := buf.(i) + buf.(i + 1) * 256
+		if n >= 32768 -> n <- n - 65536
+		v := int(float(n) * gain)
+		if v < 0 -> v <- v + 65536
+		buf.(i) <- v % 256
+		buf.(i + 1) <- int(v / 256) % 256
+		scale(i + 2)
+	}
+	scale(0)
+	bits(buf)
+} }
+
+// Strict bounded PCM16 RIFF parser, including unknown and padded chunks.
+cs parseWav(data) if type(data) != :string | len(data) < 12 | len(data) > 33554432 {
+	true -> _error('WAV must be between 12 bytes and 32 MiB')
+	_ -> if _tag(data, 0) != 'RIFF' | _tag(data, 8) != 'WAVE' | bytes._readU32LE(data, 4) + 8 != len(data) {
+		true -> _error('invalid RIFF WAV header or size')
+		_ -> {
+			found := { fmt: ?, data: ?, size: 0 }
+			fn chunks(off, count) if true {
+				off = len(data) -> _ok()
+				count >= 4096 | off + 8 > len(data) -> _error('invalid WAV chunks')
+				_ -> {
+					size := bytes._readU32LE(data, off + 4)
+					end := off + 8 + size
+					next := end + size % 2
+					if next > len(data) {
+						true -> _error('truncated WAV chunk')
+						_ -> {
+							tag := _tag(data, off)
+							if tag = 'fmt ' -> if found.fmt != ? | size < 16 {
+								true -> found.fmt <- :invalid
+								_ -> found.fmt <- off + 8
+							}
+							if tag = 'data' -> if found.data != ? {
+								true -> found.data <- :invalid
+								_ -> { found.data <- off + 8, found.size <- size }
+							}
+							chunks(next, count + 1)
+						}
+					}
+				}
+			}
+			r := chunks(12, 0)
+			if r.type != :ok | type(found.fmt) != :int | type(found.data) != :int {
+				true -> _error('WAV requires one fmt and one data chunk')
+				_ -> {
+					off := found.fmt
+					format := bytes._readU16LE(data, off)
+					channels := bytes._readU16LE(data, off + 2)
+					rate := bytes._readU32LE(data, off + 4)
+					byteRate := bytes._readU32LE(data, off + 8)
+					align := bytes._readU16LE(data, off + 12)
+					depth := bytes._readU16LE(data, off + 14)
+					if format != 1 | (channels != 1 & channels != 2) | depth != 16 | rate < 8000 | rate > 48000 | align != channels * 2 | byteRate != rate * align | found.size = 0 | found.size % align != 0 {
+						true -> _error('WAV must be PCM16 mono/stereo at 8–48 kHz with complete frames')
+						_ -> { type: :ok, rate: rate, channels: channels, align: align, frames: int(found.size / align), pcm: std.slice(data, found.data, found.data + found.size) }
+					}
+				}
+			}
+		}
+	}
+}
+
+// File read is capped before allocating unbounded content.
+fn readWav(path) {
+	opened := open(path, :readonly)
+	if opened.type = :error {
+		true -> _error('could not open WAV file')
+		_ -> {
+			fd := opened.fd
+			fn readParts(offset, acc) {
+				r := read(fd, offset, 1048576)
+				if r.type = :error {
+					true -> { close(fd), _error('could not read WAV file') }
+					_ -> if offset + len(r.data) > 33554432 {
+						true -> { close(fd), _error('WAV exceeds 32 MiB') }
+						_ -> {
+							acc << r.data
+							if len(r.data) < 1048576 { true -> { close(fd), parseWav(acc) }, _ -> readParts(offset + len(r.data), acc) }
+						}
+					}
+				}
+			}
+			readParts(0, '')
+		}
+	}
+}
+
+// Resolve SDL2 explicitly; the library remains owned by the runtime loader.
+cs create(options) {
+	info := ___runtime_sys_info()
+	if ___runtime_go_version() = 'js' | (info.os != 'linux' & info.os != 'windows') | (info.arch != 'amd64' & info.arch != 'arm64') {
+		true -> _error('native SDL sound requires 64-bit Linux or Windows Oak runtime')
+		_ -> {
+			library := if type(options) = :object & type(options.library) = :string & len(options.library) > 0 {
+				true -> options.library
+				_ -> if info.os = 'windows' { true -> 'SDL2.dll', _ -> 'libSDL2-2.0.so.0' }
+			}
+			names := ['SDL_InitSubSystem', 'SDL_QuitSubSystem', 'SDL_OpenAudioDevice', 'SDL_CloseAudioDevice', 'SDL_PauseAudioDevice', 'SDL_GetAudioDeviceStatus', 'SDL_QueueAudio', 'SDL_GetQueuedAudioSize', 'SDL_ClearQueuedAudio']
+			procs := {}
+			fn resolve(i) if i = len(names) {
+				true -> _ok()
+				_ -> {
+					name := names.(i)
+					r := sys.resolve(library, name)
+					if r.type != :ok { true -> _error('SDL2 audio unavailable: ' + name), _ -> { procs.(name) <- r.proc, resolve(i + 1) } }
+				}
+			}
+			r := resolve(0)
+			if r.type != :ok {
+				true -> r
+				_ -> {
+					fn call(name, args...) _value(sys.call(procs.(name), args...))
+					init := call('SDL_InitSubSystem', 16)
+					if init = ? | _signed32(init) != 0 {
+						true -> _error('SDL2 audio initialization failed')
+						_ -> {
+							state := { listener: ?, closed: false, device: 0, wav: ?, cursor: 0, playing: false, volume: 1.0, muted: false }
+							fn emit(kind, position) if type(state.listener) = :function -> state.listener({ type: kind, position: position, duration: if state.wav = ? { true -> ?, _ -> float(state.wav.frames) / float(state.wav.rate) }, error: if kind = :error { true -> 'SDL2 audio device or queue failure', _ -> ? } })
+							fn queued() if state.device = 0 { true -> 0, _ -> call('SDL_GetQueuedAudioSize', state.device) }
+							fn positionFrame() if state.wav = ? { true -> 0, _ -> {
+								q := queued()
+								if type(q) != :int | q < 0 | q > state.cursor * state.wav.align { true -> state.cursor, _ -> state.cursor - int(q / state.wav.align) }
+							} }
+							fn seconds(frame) float(frame) / float(state.wav.rate)
+							fn clear() if state.device != 0 -> {
+								call('SDL_PauseAudioDevice', state.device, 1)
+								state.cursor <- positionFrame()
+								call('SDL_ClearQueuedAudio', state.device)
+							}
+							fn openDevice() if state.device != 0 { true -> _ok(), _ -> {
+								// SDL_AudioSpec: 32 bytes on supported 64-bit ABIs.
+								spec := string(bits([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]))
+								memwrite(addr(spec), bits(bytes._u32LE(state.wav.rate)))
+								memwrite(addr(spec) + 4, bits([16, 128, state.wav.channels, 0, 0, 4]))
+								dev := call('SDL_OpenAudioDevice', 0, 0, spec, 0, 0)
+								if dev = ? | dev = 0 { true -> _error('SDL2 could not open audio device'), _ -> { state.device <- dev, _ok() } }
+							} }
+							fn fill() {
+								q := queued()
+								if type(q) != :int | q < 0 { true -> _error('SDL2 queue query failed'), _ -> {
+									want := 4096 - int(q / state.wav.align)
+									remain := state.wav.frames - state.cursor
+									count := if want < remain { true -> want, _ -> remain }
+									if count <= 0 { true -> _ok(), _ -> {
+										start := state.cursor * state.wav.align
+										chunk := std.slice(state.wav.pcm, start, start + count * state.wav.align)
+										gain := if state.muted { true -> 0.0, _ -> state.volume }
+										chunk <- scalePcm(chunk, gain)
+										r := call('SDL_QueueAudio', state.device, chunk, len(chunk))
+										if r = ? | _signed32(r) != 0 { true -> _error('SDL2 audio queue failed'), _ -> { state.cursor <- state.cursor + count, _ok() } }
+									} }
+								} }
+							}
+							fn pump() if state.closed { true -> _error('sound backend is closed'), _ -> if !state.playing { true -> _ok(), _ -> {
+								status := call('SDL_GetAudioDeviceStatus', state.device)
+								if status != 1 { true -> { state.playing <- false, emit(:error, seconds(positionFrame())), _error('SDL2 audio device stopped') }, _ -> {
+									pos := positionFrame()
+									if pos >= state.wav.frames { true -> { state.playing <- false, emit(:ended, seconds(pos)), _ok() }, _ -> {
+										r := fill()
+										if r.type != :ok { true -> { state.playing <- false, emit(:error, seconds(pos)), r }, _ -> { emit(:time, seconds(pos)), _ok() } }
+									} }
+								} }
+							} } }
+							// Discard old scaled samples even while paused, preserving the
+							// estimated position so the next fill uses the new gain.
+							fn refresh() if state.device != 0 -> {
+								clear()
+								if state.playing -> call('SDL_PauseAudioDevice', state.device, 0)
+							}
+							{
+								listen: fn(f) if type(f) != :function | state.listener != ? | state.closed { true -> _error('invalid or duplicate listener'), _ -> { state.listener <- f, _ok() } }
+								poll: pump
+								command: fn(op, value) if state.closed { true -> _error('sound backend is closed'), _ -> if op {
+									:load -> {
+										w := readWav(value)
+										if w.type != :ok { true -> w, _ -> {
+											if state.device != 0 -> { call('SDL_CloseAudioDevice', state.device), state.device <- 0 }
+											state.wav <- w
+											state.cursor <- 0
+											state.playing <- false
+											emit(:ready, 0)
+											_ok()
+										} }
+									}
+									:volume -> { refresh(), state.volume <- value, _ok() }
+									:mute -> { refresh(), state.muted <- value, _ok() }
+									:close -> { state.closed <- true, state.listener <- ?, if state.device != 0 -> call('SDL_CloseAudioDevice', state.device), state.device <- 0, call('SDL_QuitSubSystem', 16), _ok() }
+									_ -> if state.wav = ? { true -> _error('load a WAV first'), _ -> if op {
+										:play -> {
+											opened := openDevice()
+											if opened.type != :ok { true -> opened, _ -> {
+												if positionFrame() >= state.wav.frames -> state.cursor <- 0
+												r := fill()
+												if r.type != :ok { true -> r, _ -> {
+													call('SDL_PauseAudioDevice', state.device, 0)
+													if call('SDL_GetAudioDeviceStatus', state.device) != 1 {
+														true -> _error('SDL2 audio device did not start')
+														_ -> { state.playing <- true, emit(:playing, seconds(positionFrame())), _ok() }
+													}
+												} }
+											} }
+										}
+										:pause -> { if state.device != 0 -> call('SDL_PauseAudioDevice', state.device, 1), state.playing <- false, emit(:paused, seconds(positionFrame())), _ok() }
+										:stop -> { clear(), state.cursor <- 0, state.playing <- false, emit(:stopped, 0), _ok() }
+										:seek -> {
+											clear()
+											target := int(value * float(state.wav.rate))
+											state.cursor <- if target > state.wav.frames { true -> state.wav.frames, _ -> target }
+											if state.playing -> call('SDL_PauseAudioDevice', state.device, 0)
+											emit(:time, seconds(state.cursor))
+											_ok()
+										}
+										_ -> _error('unsupported sound command')
+									} }
+								} }
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}

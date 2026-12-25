@@ -1,0 +1,107 @@
+// ui-viewport — host-side bridge from a retained UI node to bounded GUI drawing.
+// It does not add callbacks, handles or operations to the ui-surface ABI.
+std := import('std')
+surface := import('ui-surface')
+coreLib := import('ui-core')
+
+fn _max(a, b) if a > b { true -> a, _ -> b }
+fn _min(a, b) if a < b { true -> a, _ -> b }
+
+// Rectangles are integer logical pixels with half-open right/bottom edges.
+cs _rect(node) { x: int(node.x), y: int(node.y), w: int(node.w), h: int(node.h) }
+cs _intersect(a, b) {
+	x := _max(a.x, b.x)
+	y := _max(a.y, b.y)
+	right := _min(a.x + _max(a.w, 0), b.x + _max(b.w, 0))
+	bottom := _min(a.y + _max(a.h, 0), b.y + _max(b.h, 0))
+	{ x: x, y: y, w: _max(0, right - x), h: _max(0, bottom - y) }
+}
+
+// Walk ancestor visibility and overflow. A viewport must be attached to root.
+fn _ancestors(core, node, clip, depth, visible?) if node = ? | depth > surface.MAX_TREE_DEPTH {
+	true -> std.error('viewport node is detached or has invalid ancestry')
+	_ -> {
+		props := coreLib._resolveProps(core, node)
+		visible := visible? & props.display != surface.ENUMS.Display.None
+		nextClip := if props.overflow = surface.ENUMS.Overflow.Hidden {
+			true -> _intersect(clip, _rect(node))
+			_ -> clip
+		}
+		if node.id = surface.ROOT_ID {
+			true -> { type: :ok, clip: nextClip, visible?: visible }
+			_ -> if node.parent = 0 {
+				true -> std.error('viewport node is detached or has invalid ancestry')
+				_ -> _ancestors(core, coreLib._node(core, node.parent), nextClip, depth + 1, visible)
+			}
+		}
+	}
+}
+
+// metrics(core, id) resolves current layout, window intersection, ancestor
+// clips and hidden state. Stale generation IDs and detached nodes are errors.
+cs metrics(core, id) if type(core) != :object | type(id) != :int {
+	true -> std.error('viewport requires a UI core and node id')
+	_ -> {
+		if core.layoutDirty? -> coreLib.layout(core)
+		node := coreLib._node(core, id)
+		if node = ? {
+			true -> std.error('invalid viewport node')
+			_ -> {
+				bounds := _rect(node)
+				windowRect := { x: 0, y: 0, w: int(core.width), h: int(core.height) }
+				clip := _intersect(bounds, windowRect)
+				result := _ancestors(core, node, clip, 0, true)
+				if result.type = :error {
+					true -> result
+					_ -> {
+						r := result.clip
+						{ type: :ok, x: bounds.x, y: bounds.y, w: bounds.w, h: bounds.h
+							clip: r, visible?: result.visible? & r.w > 0 & r.h > 0 }
+					}
+				}
+			}
+		}
+	}
+}
+
+// pointer converts already-logical GUI coordinates into viewport coordinates.
+// It does not perform event dispatch, occlusion by siblings, or pointer capture.
+cs pointer(view, x, y) if type(view) != :object | view.type != :ok {
+	true -> std.error('invalid viewport metrics')
+	_ -> {
+		clip := view.clip
+		{ type: :ok, x: x - view.x, y: y - view.y
+			inside?: view.visible? & x >= clip.x & y >= clip.y & x < clip.x + clip.w & y < clip.y + clip.h }
+	}
+}
+
+// Draw as a host overlay after the UI DrawList. Callback coordinates are
+// relative to GUI.pushMask's translated origin, not screen coordinates. It is
+// called as draw(window, viewportX, viewportY, width, height). It may return
+// null or {type: :ok}; an error is propagated after attempting mask restore.
+// It is intentionally not a retained paint-order integration.
+fn drawGUI(gui, window, view, draw) if type(view) != :object | view.type != :ok | type(draw) != :function {
+	true -> std.error('viewport drawing requires metrics and a callback')
+	_ -> if !view.visible? {
+		true -> { type: :ok, skipped?: true }
+		_ -> if window.backend != :windows & window.backend != :web {
+			true -> std.error('viewport clipping is unsupported on this backend')
+			_ -> {
+				clip := view.clip
+				pushed := gui.pushMask(window, clip.x, clip.y, clip.w, clip.h)
+				if pushed != ? & pushed.type = :error {
+					true -> pushed
+					_ -> {
+						drawn := draw(window, view.x - clip.x, view.y - clip.y, view.w, view.h)
+						popped := gui.popMask(window)
+						if true {
+							drawn != ? & drawn.type = :error -> drawn
+							popped != ? & popped.type = :error -> popped
+							_ -> { type: :ok, skipped?: false }
+						}
+					}
+				}
+			}
+		}
+	}
+}

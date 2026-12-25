@@ -6,11 +6,12 @@ vm := import('wasm-vm')
 vmRuntime := import('wasm-vm-runtime')
 
 std := import('std')
-map := std.map
-toHex := std.toHex
-
 str := import('str')
 hex := import('hex')
+map := std.map
+slice := std.slice
+toHex := std.toHex
+
 join := str.join
 padStart := str.padStart
 lower := str.lower
@@ -21,7 +22,7 @@ lower := str.lower
 // Returns { escaped, byteLen } where:
 //   escaped  - the string with control/non-ASCII chars as \xx UTF-8 hex sequences
 //   byteLen  - total UTF-8 byte length (used for accurate WASM memory sizing)
-fn encodeWATString(s) {
+cs encodeWATString(s) {
 	escaped := ''
 	byteLen := len(s)
 
@@ -37,7 +38,7 @@ fn encodeWATString(s) {
 				cp = 13 -> escaped <- escaped << '\\r'
 				cp = 12 -> escaped <- escaped << '\\f'
 				cp >= 32 & cp <= 126 -> escaped <- escaped << c
-				_ -> escaped <- escaped << '\\' << hex.hexEncodeByte(cp & 0xFF)
+				_ -> escaped <- escaped << '\\' + hex.hexEncodeByte(cp & 0xFF)
 			}
 			sub(i + 1)
 		}
@@ -49,8 +50,10 @@ fn encodeWATString(s) {
 
 // renderWasmBundle renders Oak AST nodes to WebAssembly text format.
 // It embeds the bundled Oak source in linear memory and expects a host
-// runtime import (`oak.run`) to execute the source.
-fn renderWasmBundle(bundleNode, renderOakBundle) {
+// runtime import (`oak.run`) to execute the source. Statically int-typed
+// functions (typedWat, from lib/ast-wat.oak) are additionally compiled to
+// real wasm functions and exported as direct fast paths.
+fn renderWasmBundle(bundleNode, renderOakBundle, typedWat) {
 	bundleSource := renderOakBundle(bundleNode)
 	encoded := encodeWATString(bundleSource)
 	bundleSourceWAT := encoded.escaped
@@ -62,15 +65,16 @@ fn renderWasmBundle(bundleNode, renderOakBundle) {
 	if bytesRequired % pageBytes > 0 -> memoryPages <- memoryPages + 1
 	if memoryPages < 1 -> memoryPages <- 1
 
-	';; oak build --wasm
+	wat := ';; oak build --wasm
 (module
   (import "oak" "run" (func $__oak_run (param i32 i32) (result i32)))
-	(memory (export "memory") ' << string(memoryPages) << ')
+	(memory (export "memory") ' + string(memoryPages) << ')
 
-	(global $__oak_bundle_ptr (export "__oak_bundle_ptr") i32 (i32.const ' << string(bundlePtr) << '))
-	(global $__oak_bundle_len (export "__oak_bundle_len") i32 (i32.const ' << string(bundleSourceLen) << '))
+	(global $__oak_bundle_ptr (export "__oak_bundle_ptr") i32 (i32.const ' + string(bundlePtr) << '))
+	(global $__oak_bundle_len (export "__oak_bundle_len") i32 (i32.const ' + string(bundleSourceLen) <<
+		'))
 
-	(data (i32.const ' << string(bundlePtr) << ') "' << bundleSourceWAT << '")
+	(data (i32.const ' + string(bundlePtr) << ') "' + bundleSourceWAT << '")
 
 	(func $__oak_run_bundle (export "run") (result i32)
 		(call $__oak_run
@@ -92,6 +96,15 @@ fn renderWasmBundle(bundleNode, renderOakBundle) {
   )
 )
 '
+	if typedWat != ? & len(typedWat.names) > 0 {
+		true -> {
+			// splice the typed fast-path functions in before the module's
+			// closing paren (last two chars are ")\n")
+			idx := len(wat) - 2
+			wat <- (wat |> slice(0, idx)) << typedWat.wat << (wat |> slice(idx, len(wat)))
+		}
+	}
+	wat
 }
 
 // renderWasmVMBundle compiles Oak AST to bytecodes and generates a
@@ -103,9 +116,9 @@ fn renderWasmVMBundle(bundleNode) {
 	compiler := vm.compileProgram(bundleNode)
 
 	// Serialize compiler output to binary strings
-	bytecodeStr  := vm.serializeBytecodeToString(compiler)
+	bytecodeStr := vm.serializeBytecodeToString(compiler)
 	constpoolStr := vm.serializeConstantPool(compiler)
-	fntableStr   := vm.serializeFunctionTable(compiler)
+	fntableStr := vm.serializeFunctionTable(compiler)
 
 	// Encode binary data as WAT hex escape strings
 	bcEncoded := encodeWATString(bytecodeStr)
@@ -119,36 +132,6 @@ fn renderWasmVMBundle(bundleNode) {
 		ftEncoded.escaped, ftEncoded.byteLen
 	)
 
-	// Inject the $set_local_at helper function before the closing ')' of the module
-	helperWat := vmRuntime.generateSetLocalAtHelper()
-	// Insert helper before the last line (the closing parenthesis of the module)
-	// by replacing the final ')' with helper + ')'
-	idx := len(watSource) - 2
-	fn findClose(i) if i >= 0 {
-		true -> if watSource.(i) = ')' {
-			true -> i
-			_ -> findClose(i - 1)
-		}
-		_ -> idx
-	}
-	closeIdx := findClose(idx)
-	// Rebuild: everything before the closing ')' + helper + closing ')\n'
-	prefix := ''
-	fn buildPrefix(i) if i < closeIdx {
-		true -> {
-			prefix <- prefix << watSource.(i)
-			buildPrefix(i + 1)
-		}
-	}
-	buildPrefix(0)
-	suffix := ''
-	fn buildSuffix(i) if i < len(watSource) {
-		true -> {
-			suffix <- suffix << watSource.(i)
-			buildSuffix(i + 1)
-		}
-	}
-	buildSuffix(closeIdx)
-
-	prefix << helperWat << suffix
+	// $set_local_at is defined inline in the generated module
+	watSource
 }

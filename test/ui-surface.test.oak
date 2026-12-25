@@ -9,6 +9,7 @@ uiSdk := import('ui-sdk')
 uiSim := import('ui-sim')
 transpileUi := import('transpile-ui')
 drawlist := import('gui-drawlist')
+viewport := import('ui-viewport')
 
 fn run(t) {
 	{
@@ -96,9 +97,7 @@ fn run(t) {
 				dl := uiCore.draw(core)
 				// find glyphRun
 				found := { v: false }
-				dl |> std.each(fn(op) {
-					if op.op = surface.DRAW_OP.glyphRun & op.text = 'Hi' -> found.v := true
-				})
+				dl |> std.each(fn(op) if op.op = surface.DRAW_OP.glyphRun & op.text = 'Hi' -> found.v := true)
 				found.v
 			}
 			true
@@ -133,9 +132,9 @@ fn run(t) {
 				dl := uiCore.draw(core)
 				// last rect emitted for the node carries the new color
 				found := { v: 0 }
-				dl |> std.each(fn(op) {
-					if op.op = surface.DRAW_OP.rect & op.color = surface.rgb(4, 5, 6) -> found.v := found.v + 1
-				})
+				dl |>
+					std.each(fn(op) if op.op = surface.DRAW_OP.rect & op.color = surface.rgb(4, 5, 6) -> found.v :=
+					found.v + 1)
 				found.v > 0
 			}
 			true
@@ -154,7 +153,8 @@ fn run(t) {
 				dl := uiCore.draw(core)
 				found := { v: 0 }
 				dl |> std.each(fn(op) {
-					if op.op = surface.DRAW_OP.rect & op.w = 60 & op.color = surface.rgb(9, 9, 9) -> found.v := found.v + 1
+					if op.op = surface.DRAW_OP.rect & op.w = 60 & op.color = surface.rgb(9, 9, 9) -> found.v :=
+						found.v + 1
 				})
 				found.v > 0
 			}
@@ -176,7 +176,7 @@ fn run(t) {
 		// --- ui-sim determinism ---
 		'sim same scenario same hashes' |> t.eq(
 			{
-				setup := fn(app, sim) {
+				setup := fn(app) {
 					box := uiSdk.View(app, surface.ROOT_ID, 'flex flex-col gap-2 p-4 bg-slate-50')
 					uiSdk.Text(app, box, 'Sim', 'text-base text-slate-900')
 				}
@@ -195,11 +195,7 @@ fn run(t) {
 					height: 100
 					hz: 10
 					seconds: 1.0
-					setup: fn(app, sim) {
-						uiSim.after(sim, 0.5, fn() {
-							fired.n := fired.n + 1
-						})
-					}
+					setup: fn(app, sim) uiSim.after(sim, 0.5, fn() fired.n := fired.n + 1)
 				})
 				fired.n = 1
 			}
@@ -226,6 +222,283 @@ fn run(t) {
 				b.w > a.w
 			}
 			true
+		)
+
+		// --- clipping and the GUI DrawList bridge ---
+		'overflow hidden emits balanced nested clips' |> t.eq(
+			{
+				core := uiCore.createCore({ width: 100, height: 100 })
+				a := uiCore.createNode(core, surface.NODE_TYPE.view)
+				b := uiCore.createNode(core, surface.NODE_TYPE.view)
+				uiCore.insertBefore(core, surface.ROOT_ID, a, 0)
+				uiCore.insertBefore(core, a, b, 0)
+				uiCore.setProp(core, a, 'overflow', surface.ENUMS.Overflow.Hidden)
+				uiCore.setProp(core, b, 'overflow', surface.ENUMS.Overflow.Hidden)
+				ops := { values: [] }
+				uiCore.draw(core) |> std.each(fn(op) if op.op = surface.DRAW_OP.scissor | op.op = surface.DRAW_OP.scissorPop -> ops.values <- ops.values << op.op)
+				ops.values
+			}
+			[surface.DRAW_OP.scissor, surface.DRAW_OP.scissor, surface.DRAW_OP.scissorPop, surface.DRAW_OP.scissorPop]
+		)
+
+		'hitTest respects ancestor overflow clip' |> t.eq(
+			{
+				core := uiCore.createCore({ width: 100, height: 100 })
+				a := uiCore.createNode(core, surface.NODE_TYPE.view)
+				b := uiCore.createNode(core, surface.NODE_TYPE.view)
+				uiCore.insertBefore(core, surface.ROOT_ID, a, 0)
+				uiCore.insertBefore(core, a, b, 0)
+				uiCore.setProp(core, a, 'overflow', surface.ENUMS.Overflow.Hidden)
+				uiCore.setProp(core, b, 'bgColor', surface.rgb(1, 2, 3))
+				uiCore.layout(core)
+				parent := core.nodes.(surface.unpackSlot(a))
+				child := core.nodes.(surface.unpackSlot(b))
+				parent.x <- 0
+				parent.y <- 0
+				parent.w <- 20
+				parent.h <- 20
+				child.x <- 0
+				child.y <- 0
+				child.w <- 50
+				child.h <- 50
+				[uiCore.hitTest(core, 10, 10), uiCore.hitTest(core, 30, 10)]
+			}
+			// b is allocated after root and a, with generation zero
+			[3, 0]
+		)
+
+		'drawlist validates clips before any draw' |> t.eq(
+			{
+				calls := { n: 0 }
+				deps := { fillRect: fn(w, x, y, width, height, color) calls.n <- calls.n + 1 }
+				result := drawlist.present(deps, {}, [
+					{ op: surface.DRAW_OP.clear, x: 0, y: 0, w: 5, h: 5, color: 0 }
+					{ op: surface.DRAW_OP.scissor, x: 0, y: 0, w: 5, h: 5 }
+					{ op: surface.DRAW_OP.scissorPop }
+				])
+				[result.type, calls.n]
+			}
+			[:error, 0]
+		)
+
+		'drawlist rejects unbalanced and unknown ops' |> t.eq(
+			{
+				deps := { pushClip: fn(w, x, y, width, height) ?, popClip: fn(w) ? }
+				[
+					drawlist.present(deps, {}, [{ op: surface.DRAW_OP.scissorPop }]).type
+					drawlist.present(deps, {}, [{ op: surface.DRAW_OP.scissor, x: 0, y: 0, w: 1, h: 1 }]).type
+					drawlist.present(deps, {}, [{ op: 999 }]).type
+				]
+			}
+			[:error, :error, :error]
+		)
+
+		'drawlist restores nested clips after backend failure' |> t.eq(
+			{
+				calls := { values: [] }
+				deps := {
+					pushClip: fn(w, x, y, width, height) { calls.values <- calls.values << :push
+						{ type: :ok } }
+					popClip: fn(w) { calls.values <- calls.values << :pop
+						{ type: :ok } }
+					fillRect: fn(w, x, y, width, height, color) { type: :error, error: 'draw failed' }
+				}
+				result := drawlist.present(deps, {}, [
+					{ op: surface.DRAW_OP.scissor, x: 0, y: 0, w: 10, h: 10 }
+					{ op: surface.DRAW_OP.scissor, x: 1, y: 1, w: 5, h: 5 }
+					{ op: surface.DRAW_OP.rect, x: 2, y: 2, w: 1, h: 1, color: 0 }
+					{ op: surface.DRAW_OP.scissorPop }
+					{ op: surface.DRAW_OP.scissorPop }
+				])
+				[result.error, calls.values]
+			}
+			['draw failed', [:push, :push, :pop, :pop]]
+		)
+
+		'GUI bridge translates nested web masks and strips alpha' |> t.eq(
+			{
+				gui := import('GUI')
+				window := { type: :ok, backend: :web, messages: [] }
+				result := drawlist.presentGUI(gui, window, [
+					{ op: surface.DRAW_OP.scissor, x: 10, y: 20, w: 50, h: 50 }
+					{ op: surface.DRAW_OP.scissor, x: 15, y: 27, w: 10, h: 10 }
+					{ op: surface.DRAW_OP.rect, x: 17, y: 30, w: 3, h: 4, color: surface.rgb(1, 2, 3) }
+					{ op: surface.DRAW_OP.scissorPop }
+					{ op: surface.DRAW_OP.scissorPop }
+				])
+				m := window.messages
+				[result.type, m.0.x, m.0.y, m.1.x, m.1.y, m.2.x, m.2.y, m.2.color, m.3.type, m.4.type]
+			}
+			[:ok, 10, 20, 5, 7, 2, 3, 197121, :popClip, :popClip]
+		)
+
+		'sdk overflow style reaches GUI web command queue' |> t.eq(
+			{
+				app := uiSdk.createApp({ width: 80, height: 60 })
+				box := uiSdk.View(app, surface.ROOT_ID, 'overflow-hidden bg-slate-50')
+				uiSdk.Text(app, box, 'clipped', 'text-base')
+				window := { type: :ok, backend: :web, messages: [] }
+				result := drawlist.presentGUI(import('GUI'), window, uiSdk.frame(app))
+				kinds := { values: [] }
+				window.messages |> std.each(fn(msg) kinds.values <- kinds.values << msg.type)
+				[result.type, kinds.values]
+			}
+			[:ok, [:rect, :rect, :pushClip, :text, :popClip]]
+		)
+
+		'GUI bridge rejects transparent colors before drawing' |> t.eq(
+			{
+				window := { type: :ok, backend: :web, messages: [] }
+				result := drawlist.presentGUI(import('GUI'), window, [
+					{ op: surface.DRAW_OP.rect, x: 0, y: 0, w: 5, h: 5, color: surface.abgr(1, 2, 3, 128) }
+				])
+				[result.error, len(window.messages)]
+			}
+			['GUI DrawList alpha is not supported', 0]
+		)
+
+		'GUI bridge rejects Linux clips before drawing' |> t.eq(
+			{
+				result := drawlist.presentGUI(import('GUI'), { type: :ok, backend: :linux }, [
+					{ op: surface.DRAW_OP.scissor, x: 0, y: 0, w: 10, h: 10 }
+					{ op: surface.DRAW_OP.scissorPop }
+				])
+				result.error
+			}
+			'clipping is not supported'
+		)
+
+		// --- host-side 2D viewport ---
+		'viewport bounds follow retained layout updates' |> t.eq(
+			{
+				app := uiSdk.createApp({ width: 100, height: 80 })
+				id := uiSdk.View(app, surface.ROOT_ID, '', { style: { width: 30, height: 20 } })
+				a := viewport.metrics(app.core, id)
+				uiCore.setProp(app.core, id, 'width', 45)
+				b := viewport.metrics(app.core, id)
+				[a.w, a.h, b.w, b.h, b.visible?]
+			}
+			[30, 20, 45, 20, true]
+		)
+
+		'viewport intersects ancestors and maps logical pointer' |> t.eq(
+			{
+				core := uiCore.createCore({ width: 100, height: 100 })
+				p := uiCore.createNode(core, surface.NODE_TYPE.view)
+				v := uiCore.createNode(core, surface.NODE_TYPE.view)
+				uiCore.insertBefore(core, surface.ROOT_ID, p, 0)
+				uiCore.insertBefore(core, p, v, 0)
+				uiCore.setProp(core, p, 'overflow', surface.ENUMS.Overflow.Hidden)
+				uiCore.layout(core)
+				parent := core.nodes.(surface.unpackSlot(p))
+				child := core.nodes.(surface.unpackSlot(v))
+				parent.x := 20
+				parent.y := 10
+				parent.w := 30
+				parent.h := 20
+				child.x := 10
+				child.y := 5
+				child.w := 60
+				child.h := 40
+				m := viewport.metrics(core, v)
+				inside := viewport.pointer(m, 25, 12)
+				outside := viewport.pointer(m, 15, 12)
+				[m.clip.x, m.clip.y, m.clip.w, m.clip.h, inside.x, inside.y, inside.inside?, outside.inside?]
+			}
+			[20, 10, 30, 20, 15, 7, true, false]
+		)
+
+		'viewport rejects detached and stale ids' |> t.eq(
+			{
+				core := uiCore.createCore({ width: 20, height: 20 })
+				id := uiCore.createNode(core, surface.NODE_TYPE.view)
+				detached := viewport.metrics(core, id).type
+				uiCore.insertBefore(core, surface.ROOT_ID, id, 0)
+				uiCore.destroyNode(core, id)
+				newId := uiCore.createNode(core, surface.NODE_TYPE.view)
+				[detached, viewport.metrics(core, id).type, newId != id]
+			}
+			[:error, :error, true]
+		)
+
+		'viewport skips hidden ancestors' |> t.eq(
+			{
+				app := uiSdk.createApp({ width: 40, height: 40 })
+				p := uiSdk.View(app, surface.ROOT_ID, '', { style: { display: surface.ENUMS.Display.None } })
+				v := uiSdk.View(app, p, '', { style: { width: 10, height: 10 } })
+				metrics := viewport.metrics(app.core, v)
+				window := { type: :ok, backend: :web, messages: [] }
+				result := viewport.drawGUI(import('GUI'), window, metrics, fn(w, x, y, width, height) ?)
+				[metrics.visible?, result.skipped?, len(window.messages)]
+			}
+			[false, true, 0]
+		)
+
+		'viewport draws graph into a translated web clip' |> t.eq(
+			{
+				gui := import('GUI')
+				window := { type: :ok, backend: :web, width: 100, height: 100, messages: [] }
+				m := { type: :ok, x: 10, y: 5, w: 60, h: 40
+					clip: { x: 20, y: 10, w: 30, h: 20 }, visible?: true }
+				result := viewport.drawGUI(gui, window, m, fn(w, x, y, width, height) gui.drawLineGraph(w, x, y, width, height, [1, 3, 2], { showPoints: false, showLabels: false }))
+				messages := window.messages
+				[result.type, messages.0.type, messages.0.x, messages.0.y, messages.(len(messages) - 1).type, len(messages) > 2]
+			}
+			[:ok, :pushClip, 20, 10, :popClip, true]
+		)
+
+		'viewport restores masks after callback error' |> t.eq(
+			{
+				gui := import('GUI')
+				window := { type: :ok, backend: :web, messages: [] }
+				m := { type: :ok, x: 10, y: 5, w: 60, h: 40
+					clip: { x: 20, y: 10, w: 30, h: 20 }, visible?: true }
+				coords := { values: [] }
+				result := viewport.drawGUI(gui, window, m, fn(w, x, y, width, height) {
+					coords.values <- [x, y, width, height]
+					{ type: :error, message: 'failure' }
+				})
+				[result.message, coords.values, window.messages.1.type]
+			}
+			['failure', [-10, -5, 60, 40], :popClip]
+		)
+
+		'viewport accepts gui-resolution logical pointer coordinates' |> t.eq(
+			{
+				resolution := import('gui-resolution')
+				window := { width: 200, height: 200 }
+				resolution.setDesignResolution(window, 100, 100, { scaleMode: 'stretch' })
+				p := resolution.physicalToLogical(window, 60, 80)
+				m := { type: :ok, x: 20, y: 30, w: 20, h: 20
+					clip: { x: 20, y: 30, w: 20, h: 20 }, visible?: true }
+				mapped := viewport.pointer(m, p.x, p.y)
+				[mapped.x, mapped.y, mapped.inside?]
+			}
+			[10, 10, true]
+		)
+
+		'viewport does not draw after mask setup fails' |> t.eq(
+			{
+				calls := { n: 0 }
+				gui := { pushMask: fn(w, x, y, width, height) { type: :error, message: 'mask failure' }
+					popMask: fn(w) calls.n <- calls.n + 1 }
+				m := { type: :ok, x: 0, y: 0, w: 10, h: 10
+					clip: { x: 0, y: 0, w: 10, h: 10 }, visible?: true }
+				result := viewport.drawGUI(gui, { backend: :web }, m, fn(w, x, y, width, height) calls.n <- calls.n + 1)
+				[result.message, calls.n]
+			}
+			['mask failure', 0]
+		)
+
+		'viewport rejects Linux clipping without calling draw' |> t.eq(
+			{
+				m := { type: :ok, x: 0, y: 0, w: 10, h: 10
+					clip: { x: 0, y: 0, w: 10, h: 10 }, visible?: true }
+				calls := { n: 0 }
+				result := viewport.drawGUI(import('GUI'), { type: :ok, backend: :linux }, m, fn(w, x, y, width, height) calls.n <- calls.n + 1)
+				[result.type, calls.n]
+			}
+			[:error, 0]
 		)
 
 		// --- drawlist hash helper ---

@@ -1,0 +1,84 @@
+// Runtime file reads, deliberately bounded before parsing. Paths are relative
+// to the process/VFS working directory; no file access happens during expansion.
+std := import('std')
+str := import('str')
+MAX_BYTES := 1048576
+fn _error(message) { type: :error, kind: :foreign, error: message, message: message }
+fn readBounded(path) if type(path) != :string | path = '' | str.contains?(path, char(0)) {
+	true -> _error('foreign file requires a nonempty path without NUL')
+	_ -> {
+		info := stat(path)
+		if info.type = :error | info.data = ? | info.data.dir = true {
+			true -> _error('cannot stat foreign file: ' + path)
+			_ -> {
+				opened := open(path, :readonly)
+				if opened.type != :file {
+					true -> _error('cannot open foreign file: ' + path)
+					_ -> {
+						fd := opened.fd
+						// Use stat only as a read-size hint, never as a bound or EOF
+						// decision: files may change after stat. Read at most the
+						// remaining limit plus one byte to detect overflow.
+						sizeHint := info.data.len
+						fn chunk(data, offset) {
+							remaining := MAX_BYTES - offset + 1
+							request := if remaining < 65536 { true -> remaining, _ -> 65536 }
+							if type(sizeHint) = :int -> if sizeHint >= offset -> if sizeHint - offset < request ->
+								request <- sizeHint - offset + 1
+							evt := read(fd, offset, request)
+							if true {
+								evt.type != :data | type(evt.data) != :string -> _error('cannot read foreign file: ' + path)
+								offset + len(evt.data) > MAX_BYTES -> _error('foreign file exceeds 1 MiB')
+								len(evt.data) = 0 -> { type: :ok, value: data }
+								_ -> chunk(data << evt.data, offset + len(evt.data))
+							}
+						}
+						result := chunk('', 0)
+						closed := close(fd)
+						if closed.type = :error & result.type = :ok {
+							true -> _error('cannot close foreign file: ' + path)
+							_ -> result
+						}
+					}
+				}
+			}
+		}
+	}
+}
+// An explicit Virtual.VirtualFS or compatible object; the VFS supplies the
+// complete value, so its own reader is responsible for allocation bounds.
+fn invalidVFS() _error('foreign VFS requires an object with readFile')
+fn vfsReader(vfs) if type(vfs) = :object -> vfs.readFile
+fn readVFSFn(reader, path) if true {
+	type(path) != :string | path = '' | str.contains?(path, char(0)) -> _error('foreign VFS requires a nonempty path without NUL')
+	type(reader) != :function -> invalidVFS()
+	_ -> {
+		data := reader(path)
+		if true {
+			type(data) != :string -> _error('cannot read foreign VFS file: ' + path)
+			len(data) > MAX_BYTES -> _error('foreign file exceeds 1 MiB')
+			_ -> { type: :ok, value: data }
+		}
+	}
+}
+// The individual existing format parsers define their own accepted subsets.
+fn decode(result, parser, format) if result.type = :error {
+	true -> result
+	_ -> {
+		value := parser(result.value)
+		if value = :error { true -> _error('foreign ' + string(format) + ' parser rejected file')
+			_ -> { type: :ok, value: value } }
+	}
+}
+
+// Some existing decoders return structured success/error results themselves.
+fn decodeResult(result, parser) if result.type = :error {
+	true -> result
+	_ -> {
+		decoded := parser(result.value)
+		if type(decoded) != :object { true -> _error('foreign decoder returned an invalid result')
+			_ -> if decoded.type = :error { true -> decoded
+				_ -> if decoded.type = :ok { true -> { type: :ok, value: decoded }
+					_ -> _error('foreign decoder returned an invalid result') } } }
+	}
+}

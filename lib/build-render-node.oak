@@ -10,27 +10,27 @@
 //   brn.renderOakVal(value)
 
 std := import('std')
+str := import('str')
+sort := import('sort')
+fmt := import('fmt')
 map := std.map
 append := std.append
 keys := std.keys
 len := std.len
 
-str := import('str')
 join := str.join
 replace := str.replace
 
-sort := import('sort')
 sort! := sort.sort!
 
-fmt := import('fmt')
 format := fmt.format
 
 // createRenderer returns a renderNode function bound to the given
 // formatIdent and abort callbacks, matching the Oak bundle renderer.
 fn createRenderer(formatIdent, abort) {
 	// Oak binary-operator precedence, mirroring infixOpPrecedence in parse.go.
-	// Unary operands are full sub-expressions in Oak (they take everything to
-	// their right), so they are never parenthesized as operands of binaries;
+	// Unary operands are parenthesized when rendered so expanded binary
+	// expressions remain inside the unary expression;
 	// dot-access and call are postfix and bind tighter than everything, so
 	// their left sides need parens for anything loose.
 	fn _oakPrec(op) if op {
@@ -38,7 +38,7 @@ fn createRenderer(formatIdent, abort) {
 		:power -> 75
 		:times, :divide -> 50
 		:plus, :minus -> 40
-		:eq, :neq, :greater, :less, :geq, :leq -> 30
+		:eq, :deepEq, :neq, :greater, :less, :geq, :leq -> 30
 		:and -> 20
 		:xor -> 15
 		:or -> 10
@@ -46,14 +46,12 @@ fn createRenderer(formatIdent, abort) {
 		_ -> 100
 	}
 
-	fn _childPrec(child) if child {
-		? -> 100
-		_ -> if child.type {
-			:binary -> _oakPrec(child.op)
-			:assignment, :ifExpr -> 0
-			:unary -> 90
-			_ -> 100
-		}
+	fn _childPrec(child) if true {
+		child == ? -> 100
+		child.type == :binary -> _oakPrec(child.op)
+		child.type == :assignment, child.type == :ifExpr -> 0
+		child.type == :unary -> 90
+		_ -> 100
 	}
 
 	// should `child` be parenthesized as `side` (:left/:right) operand of a
@@ -61,97 +59,112 @@ fn createRenderer(formatIdent, abort) {
 	// left-associative, so an equal-precedence child is only legal on the left)
 	fn _needBinP(parentPrec, side, child) {
 		cp := _childPrec(child)
-		if cp < parentPrec {
-			true -> true
-			_ -> if side = :right & cp = parentPrec {
-				true -> true
-				_ -> false
-			}
+		if true {
+			cp < parentPrec, side = :right & cp = parentPrec -> true
+			_ -> false
 		}
 	}
 
 	// must `child` be parenthesized in postfix positions (property access
 	// object, call callee)? Anything that does not self-delimit or bind at
 	// postfix tightness needs parens there.
-	fn _needTightP(child) if child {
-		? -> false
-		_ -> if child.type {
-			:binary, :assignment, :ifExpr, :unary, :function, :class -> true
-			_ -> false
-		}
+	fn _needTightP(child) if true {
+		child == ? -> false
+		child.type == :binary, child.type == :assignment, child.type == :ifExpr, child.type == :unary
+		child.type == :function, child.type == :class -> true
+		_ -> false
 	}
 
-	fn renderNode(node) '' << if node.type {
+	fn renderNode(node) '' + if node.type {
 		:null -> '?'
 		:empty -> '_'
-		:string -> '\'' << node.val |> replace('\\', '\\\\') |> replace('\'', '\\\'') << '\''
-		:int, :float -> if node.tok.val {
-			? -> string(node.val)
-			_ -> node.tok.val
+		:string -> '\'' + node.val |> replace('\\', '\\\\') |> replace('\'', '\\\'') << '\''
+		// comptime.litOf folds produce literal nodes WITHOUT a tok (they
+		// replace the whole expression); negative folds are parenthesized so
+		// `a - (-1)` can never render as `a--1`
+		:int, :float -> if src := if type(node.tok) {
+			:object -> node.tok.val
+		} {
+			// non-finite folds (1e308 * 10.0) have no literal spelling;
+			// division by zero is an error, so use the overflow idiom
+			? -> if s := string(node.val) {
+				'+Inf' -> '(1e308*10.0)'
+				'-Inf' -> '(0.0-1e308*10.0)'
+				'NaN' -> '(1e308*10.0-1e308*10.0)'
+				_ -> if node.val < 0 {
+					true -> '(' + s << ')'
+					_ -> s
+				}
+			}
+			_ -> src
 		}
 		:bool -> string(node.val)
 		:identifier -> formatIdent(node.val)
-		:atom -> ':' << node.val
-		:list -> '[' << node.elems |> map(renderNode) |> join(',') << ']'
-		:object -> '{' << node.entries |> map(fn(entry) {
-			renderNode(entry.key) << ':' << renderNode(entry.val)
-		}) |> join(',') << '}'
+		:atom -> ':' + node.val
+		:list -> '[' + node.elems |> map(renderNode) |> join(',') << ']'
+		:object -> '{' + node.entries |>
+			map(fn(entry) renderNode(entry.key) << ':' + renderNode(entry.val)) |> join(',') << '}'
 		:unary -> if node.op {
-			:minus -> '-' << renderNode(node.right)
-			:exclam -> '!' << renderNode(node.right)
+			:minus -> '-(' + renderNode(node.right) + ')'
+			:exclam -> '!(' + renderNode(node.right) + ')'
+			:tilde -> '~(' + renderNode(node.right) + ')'
+			_ -> abort('[magnolia build] Unexpected unary op ' + string(node.op))
 		}
 		:binary -> {
 			pp := _oakPrec(node.op)
-			lp := if _needBinP(pp, :left, node.left) { true -> '(' << renderNode(node.left) << ')', _ -> renderNode(node.left) }
-			rp := if _needBinP(pp, :right, node.right) { true -> '(' << renderNode(node.right) << ')', _ -> renderNode(node.right) }
+			lp := if _needBinP(pp, :left, node.left) { true -> '(' + renderNode(node.left) << ')'
+				_ -> renderNode(node.left) }
+			rp := if _needBinP(pp, :right, node.right) { true -> '(' + renderNode(node.right) << ')'
+				_ -> renderNode(node.right) }
 			lp << if node.op {
-			:plus -> '+'
-			:minus -> '-'
-			:times -> '*'
-			:divide -> '/'
-			:modulus -> '%'
-			:and -> '&'
-			:xor -> '^'
-			:or -> '|'
-			:rshift -> '>>'
-			:eq -> '='
-			:neq -> ' !='
-			:greater -> '>'
-			:less -> '<'
-			:geq -> '>='
-			:leq -> '<='
-			:pushArrow -> '<<'
-			_ -> abort('[oak build] Unexpected binary op ' << string(node.op))
-		} << rp
+				:plus -> '+'
+				:minus -> '-'
+				:times -> '*'
+				:power -> '**'
+				:divide -> '/'
+				:modulus -> '%'
+				:and -> '&'
+				:xor -> '^'
+				:or -> '|'
+				:rshift -> '>>'
+				:eq -> '='
+				:deepEq -> '=='
+				:neq -> ' !='
+				:greater -> '>'
+				:less -> '<'
+				:geq -> '>='
+				:leq -> '<='
+				:pushArrow -> '<<'
+				_ -> abort('[magnolia build] Unexpected binary op ' + string(node.op))
+			} << rp
 		}
 		:assignment -> renderNode(node.left) << if node.local? {
 			true -> ':='
 			_ -> '<-'
 		} << renderNode(node.right)
 		:propertyAccess -> if _needTightP(node.left) {
-			true -> '(' << renderNode(node.left) << ')'
+			true -> '(' + renderNode(node.left) << ')'
 			_ -> renderNode(node.left)
-		} << '.' << renderNode(node.right)
-		:ifExpr -> 'if ' << renderNode(node.cond) << '{' << node.branches |> map(fn(br) {
-			renderNode(br.target) << '->' << renderNode(br.body)
-		}) |> join(',') << '}'
-		:block -> '(' << if len(node.exprs) {
+		} << '.' + renderNode(node.right)
+		:ifExpr -> 'if ' + renderNode(node.cond) << '{' + node.branches |>
+			map(fn(br) renderNode(br.target) << '->' + renderNode(br.body)) |> join(',') << '}'
+		:block -> '(' + if len(node.exprs) {
 			0 -> '?'
 			_ -> node.exprs |> map(renderNode) |> join(',')
 		} << ')'
 		:function -> {
-			args := '(' << if node.restArg {
+			args := '(' + if node.restArg {
 				'' -> node.args |> map(formatIdent) |> join(',')
 				_ -> node.args |> map(formatIdent) |> append([node.restArg + '...']) |> join(',')
 			} << ')'
 			if node.name {
-				'' -> 'fn' << args << renderNode(node.body)
-				_ -> 'fn ' << formatIdent(node.name) << args << renderNode(node.body)
+				'' -> 'fn' + args << renderNode(node.body)
+				_ -> 'fn ' + formatIdent(node.name) << args << renderNode(node.body)
 			}
 		}
 		:fnCall -> '{{0}}({{1}})' |> format(
 			if _needTightP(node.function) {
-				true -> '(' << renderNode(node.function) << ')'
+				true -> '(' + renderNode(node.function) << ')'
 				_ -> renderNode(node.function)
 			}
 			if node.restArg {
@@ -160,21 +173,22 @@ fn createRenderer(formatIdent, abort) {
 			}
 		)
 		:class -> {
-			args := '(' << if node.restArg {
+			args := '(' + if node.restArg {
 				'' -> node.args |> map(formatIdent) |> join(',')
 				_ -> node.args |> map(formatIdent) |> append([node.restArg + '...']) |> join(',')
 			} << ')'
-			head := 'cs ' << formatIdent(node.name) << args
+			head := 'cs ' + formatIdent(node.name) << args
 			if len(node.parents) = 0 & len(node.staticExprs) = 0 {
-				true -> head << ' ' << renderNode(node.body)
+				true -> head << ' ' + renderNode(node.body)
 				_ -> {
 					staticParts := node.staticExprs |> map(renderNode)
-					parentsPart := '(' << node.parents |> map(renderNode) |> join(',') << ')->' << renderNode(node.body)
-					head << '{' << append(staticParts, [parentsPart]) |> join(',') << '}'
+					parentsPart := '(' + node.parents |> map(renderNode) |>
+						join(',') << ')->' + renderNode(node.body)
+					head << '{' + append(staticParts, [parentsPart]) |> join(',') << '}'
 				}
 			}
 		}
-		_ -> abort('[oak build] Unexpected AST node type ' << string(node.type))
+		_ -> abort('[magnolia build] Unexpected AST node type ' + string(node.type))
 	}
 	renderNode
 }

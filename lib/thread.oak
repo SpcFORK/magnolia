@@ -12,8 +12,10 @@
 	slice: slice
 	append: append
 	reduce: reduce
-	sort: sort
+	clone: clone
+	filter: filter
 } := import('std')
+{ channels: channels } := import('runtime')
 
 // spawn executes a function in a new goroutine with the given arguments.
 // This is a convenience wrapper around the built-in `go` function.
@@ -66,7 +68,7 @@ fn close(_ch) ?
 //   m.lock()
 //   // critical section
 //   m.unlock()
-cs Mutex {
+fn Mutex {
 	ch := make_chan(1)
 	chan_send(ch, true) // initially unlocked
 
@@ -119,7 +121,7 @@ cs Semaphore(n) {
 //   spawn(fn() { doWork(), wg.done() })
 //   spawn(fn() { doWork(), wg.done() })
 //   wg.wait()
-cs WaitGroup {
+fn WaitGroup {
 	countCh := make_chan()
 	waiters := []
 
@@ -210,7 +212,6 @@ cs Future(fnToRun) {
 			result := chan_recv(resultCh).data
 			if result.type {
 				:success -> result.value
-				_ -> ?
 			}
 		}
 
@@ -229,7 +230,8 @@ cs Future(fnToRun) {
 //   pool.wait()
 cs Pool(numWorkers) {
 	taskCh := make_chan(numWorkers * 2)
-	doneCh := make_chan()
+	// buffered: workers report exit without blocking on a reader
+	doneCh := make_chan(numWorkers)
 
 	// Spawn worker goroutines
 	range(numWorkers) |> each(fn(_) go(fn() {
@@ -296,7 +298,7 @@ fn parallel(fns) {
 	results := range(len(fns)) |> map(fn(_) ?)
 	range(len(fns)) |> each(fn(_) {
 		item := chan_recv(resultCh)
-		results.(item.data.index) := item.data.value
+		results.(item.data.index) <- item.data.value
 	})
 
 	results
@@ -329,7 +331,7 @@ fn pmapConcurrent(list, fnToRun, maxConcurrent) {
 	results := range(len(list)) |> map(fn(_) ?)
 	range(len(list)) |> each(fn(_) {
 		item := chan_recv(resultCh)
-		results.(item.data.index) := item.data.value
+		results.(item.data.index) <- item.data.value
 	})
 
 	pool.wait()
@@ -368,7 +370,7 @@ fn pmapWithPool(list, fnToRun, pool) {
 	results := range(len(list)) |> map(fn(_) ?)
 	range(len(list)) |> each(fn(_) {
 		item := chan_recv(resultCh)
-		results.(item.data.index) := item.data.value
+		results.(item.data.index) <- item.data.value
 	})
 
 	results
@@ -402,52 +404,47 @@ fn race(fns) {
 //       fn(x) x + 1,
 //       fn(x) x * x
 //   )
-fn pipeline(input, stages...) {
-	if len(stages) {
-		0 -> input
-		_ -> {
-			channels := [make_chan()] // input channel
+fn pipeline(input, stages...) if len(stages) {
+	0 -> input
+	_ -> {
+		channels := [make_chan()] // input channel
 
-			// Create a channel for each stage
-			range(len(stages)) |> each(fn(_) {
-				channels << make_chan()
-			})
+		// Create a channel for each stage
+		range(len(stages)) |> each(fn(_) channels << make_chan())
 
-			// Start each stage
-			stages |> each(fn(stageFn, i) go(fn() {
-				fn stageLoop {
-					data := chan_recv(channels.(i)).data
-					if data.type {
-						:data -> {
-							result := stageFn(data.value)
-							chan_send(channels.(i + 1), {
-								type: :data
-								value: result
-							})
-							stageLoop()
-						}
-						:done -> {
-							chan_send(channels.(i + 1), { type: :done })
-							?
-						}
+		// Start each stage
+		stages |> each(fn(stageFn, i) go(fn() {
+			fn stageLoop {
+				data := chan_recv(channels.(i)).data
+				if data.type {
+					:data -> {
+						result := stageFn(data.value)
+						chan_send(channels.(i + 1), {
+							type: :data
+							value: result
+						})
+						stageLoop()
+					}
+					:done -> {
+						chan_send(channels.(i + 1), { type: :done })
+						?
 					}
 				}
-				stageLoop()
-			}))
-
-			// Send input
-			chan_send(channels.0, {
-				type: :data
-				value: input
-			})
-			chan_send(channels.0, { type: :done })
-
-			// Get result from last channel
-			result := chan_recv(channels.(len(stages))).data
-			if result.type {
-				:data -> result.value
-				_ -> ?
 			}
+			stageLoop()
+		}))
+
+		// Send input
+		chan_send(channels.0, {
+			type: :data
+			value: input
+		})
+		chan_send(channels.0, { type: :done })
+
+		// Get result from last channel
+		result := chan_recv(channels.(len(stages))).data
+		if result.type {
+			:data -> result.value
 		}
 	}
 }
@@ -487,9 +484,7 @@ fn debounce(fnToRun, waitTime) {
 			mutex.lock()
 			shouldRun := thisCall = callCounter
 			mutex.unlock()
-			if shouldRun {
-				true -> fnToRun(args...)
-			}
+			if shouldRun -> fnToRun(args...)
 		})
 	}
 }
@@ -506,14 +501,10 @@ fn throttle(fnToRun, waitTime) {
 		mutex.lock()
 		now := time()
 		shouldRun := now - lastCall >= waitTime
-		if shouldRun {
-			true -> lastCall <- now
-		}
+		if shouldRun -> lastCall <- now
 		mutex.unlock()
 
-		if shouldRun {
-			true -> fnToRun(args...)
-		}
+		if shouldRun -> fnToRun(args...)
 	}
 }
 
@@ -672,7 +663,7 @@ cs CountDownLatch(count) {
 //   rw := ReadWriteLock()
 //   rw.readLock().lock()  // can be held by many readers
 //   rw.writeLock().lock() // exclusive — waits for all readers to release
-cs ReadWriteLock {
+fn ReadWriteLock {
 	// readerCount tracks the number of active readers
 	readerCount := AtomicReference(0)
 	// writeMutex ensures only one writer at a time
@@ -684,14 +675,15 @@ cs ReadWriteLock {
 	{
 		// readLock returns a lock object for read access
 		readLock: fn() {
-			cs lock {
+			// a block yielding the object (cs here would return the class itself)
+			{
 				{
 					// lock acquires read access. Multiple readers may
 					// hold the lock simultaneously, but writers are blocked.
 					lock: fn() {
 						readMutex.lock()
 						count := readerCount.update(fn(v) v + 1)
-						if count = 1 {
+						if count = 1 -> {
 							// First reader — block future writers
 							writeMutex.lock()
 						}
@@ -702,8 +694,10 @@ cs ReadWriteLock {
 					unlock: fn() {
 						readerCount.update(fn(v) v - 1)
 						if readerCount.get() = 0 {
-							// Last reader — allow writers through
-							writeMutex.unlock()
+							true -> {
+								// Last reader — allow writers through
+								writeMutex.unlock()
+							}
 						}
 					}
 				}
@@ -712,18 +706,15 @@ cs ReadWriteLock {
 
 		// writeLock returns a lock object for exclusive write access
 		writeLock: fn() {
-			cs lock {
+			// a block yielding the object (cs here would return the class itself)
+			{
 				{
 					// lock acquires exclusive write access. Blocks if
 					// any readers or another writer hold the lock.
-					lock: fn() {
-						writeMutex.lock()
-					}
+					lock: fn() writeMutex.lock()
 
 					// unlock releases write access
-					unlock: fn() {
-						writeMutex.unlock()
-					}
+					unlock: fn() writeMutex.unlock()
 				}
 			}
 		}
@@ -744,8 +735,8 @@ cs ReadWriteLock {
 // Composable chains:
 //   cf.thenApply(fn(v) v * 2)                 // transform result
 //   cf.thenCompose(fn(v) CompletableFuture(fn() nextStep(v)))  // flat-map
-//   CompletableFuture.allOf([cf1, cf2])       // wait for all
-//   CompletableFuture.anyOf([cf1, cf2])       // first to complete
+//   CompletableFutureAllOf([cf1, cf2])       // wait for all
+//   CompletableFutureAnyOf([cf1, cf2])       // first to complete
 //
 // Example:
 //   cf := CompletableFuture(fn() 42)
@@ -756,7 +747,7 @@ cs CompletableFuture(fnToRun) {
 	mutex := Mutex()
 
 	// Spawn the computation goroutine if a function was provided
-	if fnToRun {
+	if fnToRun -> {
 		spawn(fn() {
 			result := fnToRun()
 			mutex.lock()
@@ -775,7 +766,6 @@ cs CompletableFuture(fnToRun) {
 			result := chan_recv(resultCh).data
 			if result.type {
 				:success -> result.value
-				_ -> ?
 			}
 		}
 
@@ -786,7 +776,6 @@ cs CompletableFuture(fnToRun) {
 			result := chan_recv(resultCh).data
 			if result.type {
 				:success -> callback(result.value)
-				_ -> ?
 			}
 		})
 
@@ -796,7 +785,6 @@ cs CompletableFuture(fnToRun) {
 			result := chan_recv(resultCh).data
 			if result.type {
 				:success -> fnToApply(result.value)
-				_ -> ?
 			}
 		})
 
@@ -809,7 +797,6 @@ cs CompletableFuture(fnToRun) {
 					nextCf := fnToCompose(result.value)
 					nextCf.get()
 				}
-				_ -> ?
 			}
 		})
 
@@ -826,7 +813,7 @@ cs CompletableFuture(fnToRun) {
 		// complete manually completes the future with a value
 		complete: fn(value) {
 			mutex.lock()
-			if !completed {
+			if !completed -> {
 				completed <- true
 				chan_send(resultCh, {
 					type: :success
@@ -843,7 +830,7 @@ cs CompletableFuture(fnToRun) {
 
 // allOf returns a CompletableFuture that completes when all given
 // CompletableFutures complete. The result is a list of their values.
-fn CompletableFuture.allOf(cfs) CompletableFuture(fn() {
+fn CompletableFutureAllOf(cfs) CompletableFuture(fn() {
 	resultCh := make_chan(1)
 	remaining := len(cfs)
 	results := range(len(cfs)) |> map(fn(_) ?)
@@ -852,16 +839,17 @@ fn CompletableFuture.allOf(cfs) CompletableFuture(fn() {
 	cfs |> each(fn(cf, i) go(fn() {
 		value := cf.get()
 		mutex.lock()
-		results.(i) := value
+		results.(i) <- value
 		remaining <- remaining - 1
 		if remaining = 0 {
-			mutex.unlock()
-			chan_send(resultCh, {
-				type: :success
-				value: results
-			})
-		} else {
-			mutex.unlock()
+			true -> {
+				mutex.unlock()
+				chan_send(resultCh, {
+					type: :success
+					value: results
+				})
+			}
+			_ -> mutex.unlock()
 		}
 	}))
 
@@ -870,7 +858,7 @@ fn CompletableFuture.allOf(cfs) CompletableFuture(fn() {
 
 // anyOf returns a CompletableFuture that completes with the first result
 // produced by any of the given CompletableFutures.
-fn CompletableFuture.anyOf(cfs) CompletableFuture(fn() {
+fn CompletableFutureAnyOf(cfs) CompletableFuture(fn() {
 	resultCh := make_chan(1)
 	cfs |> each(fn(cf) go(fn() {
 		value := cf.get()
@@ -913,27 +901,29 @@ cs ThreadLocal(fnToInit) {
 	{
 		// local returns a per-goroutine accessor with its own
 		// independent copy of the value.
+		// local returns a per-goroutine accessor with its own
+		// independent copy of the value.
 		local: fn() {
 			mutex.lock()
 			counter <- counter + 1
 			key := counter
 			mutex.unlock()
 
-			cs accessor {
+			{
 				// get returns the value, initialising with fnToInit
 				// if not yet set.
 				get: fn() {
 					mutex.lock()
-					if store.(key) {
-						value := store.(key)
-						mutex.unlock()
-						value
-					} else {
-						value := fnToInit()
-						store.(key) <- value
-						mutex.unlock()
-						value
+					value := if store.(key) {
+						true -> store.(key)
+						_ -> {
+							v := fnToInit()
+							store.(key) <- v
+							v
+						}
 					}
+					mutex.unlock()
+					value
 				}
 
 				// set stores a value for this goroutine's scope
@@ -946,9 +936,7 @@ cs ThreadLocal(fnToInit) {
 				// remove clears the value for this goroutine's scope
 				remove: fn() {
 					mutex.lock()
-					if store.(key) {
-						store.(key) <- ?
-					}
+					store.(key) <- _
 					mutex.unlock()
 				}
 			}
@@ -971,7 +959,7 @@ cs ThreadLocal(fnToInit) {
 //   ex := Exchanger()
 //   spawn(fn() { ex.exchange('A') })
 //   ex.exchange('B')  // => 'A'
-cs Exchanger {
+fn Exchanger {
 	ch := make_chan(1)
 
 	{
@@ -1005,7 +993,7 @@ cs Exchanger {
 //   sched := ScheduledExecutor()
 //   sched.schedule(fn() println('Hello'), 0.5)
 //   // prints 'Hello' after 0.5 seconds
-cs ScheduledExecutor {
+fn ScheduledExecutor {
 	taskCh := make_chan()
 	running := true
 
@@ -1016,7 +1004,7 @@ cs ScheduledExecutor {
 				:schedule -> {
 					go(fn() {
 						wait(msg.delay)
-						if running {
+						if running -> {
 							msg.task()
 						}
 					})
@@ -1024,7 +1012,7 @@ cs ScheduledExecutor {
 				}
 				:scheduleAtFixedRate -> {
 					fn tick {
-						if running {
+						if running -> {
 							msg.task()
 							wait(msg.period)
 							tick()
@@ -1038,7 +1026,7 @@ cs ScheduledExecutor {
 				}
 				:scheduleWithFixedDelay -> {
 					fn tick {
-						if running {
+						if running -> {
 							msg.task()
 							wait(msg.delay)
 							tick()
@@ -1109,7 +1097,7 @@ cs ScheduledExecutor {
 //   cs.submit(CompletableFuture(fn() 1))
 //   cs.submit(CompletableFuture(fn() 2))
 //   cs.poll()  // => 1 or 2 (whichever completes first)
-cs CompletionService {
+fn CompletionService {
 	resultCh := make_chan(10)
 
 	{
@@ -1127,10 +1115,7 @@ cs CompletionService {
 		// or ? if none are available
 		poll: fn() {
 			result := chan_try_recv(resultCh)
-			if result.ok {
-				true -> result.data.value
-				_ -> ?
-			}
+			if result.ok -> result.data.value
 		}
 
 		// take blocks until a result is available and returns it
@@ -1138,7 +1123,6 @@ cs CompletionService {
 			result := chan_recv(resultCh).data
 			if result.type {
 				:result -> result.value
-				_ -> ?
 			}
 		}
 
@@ -1176,14 +1160,16 @@ cs CyclicBarrier(parties) {
 			if msg.type {
 				:await -> {
 					waiters << msg.reply
-					if len(waiters) = parties -> {
-						// All parties arrived — release them and reset
-						currentCycle <- currentCycle + 1
-						range(len(waiters)) |> each(fn(i) chan_send(waiters.(i), {
-							type: :released
-							cycle: currentCycle
-						}))
-						waiters <- []
+					if len(waiters) = parties {
+						true -> {
+							// All parties arrived — release them and reset
+							currentCycle <- currentCycle + 1
+							range(len(waiters)) |> each(fn(i) chan_send(waiters.(i), {
+								type: :released
+								cycle: currentCycle
+							}))
+							waiters <- []
+						}
 					}
 					loop()
 				}
@@ -1210,7 +1196,6 @@ cs CyclicBarrier(parties) {
 			result := chan_recv(replyCh).data
 			if result.type {
 				:released -> result.cycle
-				_ -> ?
 			}
 		}
 
@@ -1246,7 +1231,7 @@ cs CyclicBarrier(parties) {
 //   phaser.register()
 //   phaser.arriveAndAwaitAdvance()  // phase 0 -> 1
 //   phaser.arriveAndDeregister()    // phase 1 -> 2
-cs Phaser {
+fn Phaser {
 	phaseCh := make_chan()
 	participants := 0
 	phase := 0
@@ -1265,31 +1250,37 @@ cs Phaser {
 				}
 				:arrive -> {
 					participants <- participants - 1
-					if participants <= 0 -> {
-						participants <- 0
-						phase <- phase + 1
-						// Signal all waiters
-						range(msg.waiters) |> each(fn(i) chan_send(msg.waiters.(i), {
-							type: :advanced
-							phase: phase
-						}))
-					} else {
-						// Signal just this arrival
-						chan_send(msg.reply, {
-							type: :arrived
-							phase: phase
-						})
+					if participants <= 0 {
+						true -> {
+							participants <- 0
+							phase <- phase + 1
+							// Signal all waiters
+							range(msg.waiters) |> each(fn(i) chan_send(msg.waiters.(i), {
+								type: :advanced
+								phase: phase
+							}))
+						}
+						_ -> {
+							// Signal just this arrival
+							chan_send(msg.reply, {
+								type: :arrived
+								phase: phase
+							})
+						}
 					}
 					loop()
 				}
 				:awaitAdvance -> {
-					if participants <= 0 -> {
-						chan_send(msg.reply, {
-							type: :advanced
-							phase: phase
-						})
-					} else {
-						msg.waiters << msg.reply
+					if participants <= 0 {
+						true -> {
+							chan_send(msg.reply, {
+								type: :advanced
+								phase: phase
+							})
+						}
+						_ -> {
+							msg.waiters << msg.reply
+						}
 					}
 					loop()
 				}
@@ -1299,7 +1290,8 @@ cs Phaser {
 		loop()
 	})
 
-	{
+	// bound so methods can call their siblings (Oak has no implicit self)
+	inst := {
 		// register adds participants to the phaser
 		register: fn(count) chan_send(phaseCh, {
 			type: :register
@@ -1321,9 +1313,7 @@ cs Phaser {
 			})
 			result := chan_recv(replyCh).data
 			if result.type {
-				:arrived -> result.phase
-				:advanced -> result.phase
-				_ -> ?
+				:arrived, :advanced -> result.phase
 			}
 		}
 
@@ -1347,17 +1337,15 @@ cs Phaser {
 					advanced := chan_recv(waitCh).data
 					if advanced.type {
 						:advanced -> advanced.phase
-						_ -> ?
 					}
 				}
-				_ -> ?
 			}
 		}
 
 		// arriveAndDeregister arrives and then deregisters
 		arriveAndDeregister: fn() {
-			phase := arrive()
-			deregister()
+			phase := inst.arrive()
+			inst.deregister()
 			phase
 		}
 
@@ -1376,6 +1364,7 @@ cs Phaser {
 		// close terminates the background goroutine
 		close: fn() chan_send(phaseCh, { type: :close })
 	}
+	inst
 }
 
 // ─── BlockingQueue ─────────────────────────────────────────────────────────
@@ -1396,10 +1385,11 @@ cs Phaser {
 //   q.put('b')
 //   q.take()  // => 'a'
 //   q.take()  // => 'b'
-cs BlockingQueue(capacity) {
+fn BlockingQueue(capacity) {
 	ch := make_chan(capacity)
 
-	{
+	// bound so methods can call their siblings (Oak has no implicit self)
+	inst := {
 		// put adds an item, blocking if the queue is full
 		put: fn(value) chan_send(ch, value)
 
@@ -1407,41 +1397,37 @@ cs BlockingQueue(capacity) {
 		take: fn() chan_recv(ch).data
 
 		// offer adds an item without blocking, returns false if full
-		offer: fn(value) if chan_try_send(ch, value).ok {
-			true -> true
-			_ -> false
-		}
+		offer: fn(value) chan_try_send(ch, value).ok
 
 		// poll removes and returns an item without blocking, ? if empty
 		poll: fn() {
 			result := chan_try_recv(ch)
-			if result.ok {
-				true -> result.data
-				_ -> ?
-			}
+			if result.ok -> result.data
 		}
 
 		// size returns the number of items currently in the queue
-		size: fn() len(ch)
+		// (len(ch) would count the handle's keys, not queued items)
+		size: fn() channels() |> reduce(0, fn(acc, c) if c.id = ch.id {
+			true -> c.queued
+			_ -> acc
+		})
 
 		// remainingCapacity returns how many more items can be added
-		remainingCapacity: fn() capacity - size()
+		remainingCapacity: fn() capacity - inst.size()
 
 		// isEmpty returns true if the queue has no items
-		isEmpty: fn() size() = 0
+		isEmpty: fn() inst.size() = 0
 
 		// clear removes all items from the queue
 		clear: fn() {
 			fn drain {
 				result := chan_try_recv(ch)
-				if result.ok {
-					true -> drain()
-					_ -> ?
-				}
+				if result.ok -> drain()
 			}
 			drain()
 		}
 	}
+	inst
 }
 
 // ─── ForkJoinPool ───────────────────────────────────────────────────────────
@@ -1465,26 +1451,30 @@ cs BlockingQueue(capacity) {
 //       return computeC(pool.join(f1), pool.join(f2))
 //   })
 //   result := pool.join(future)
-cs ForkJoinPool(numWorkers) {
+fn ForkJoinPool(numWorkers) {
 	taskCh := make_chan(numWorkers * 2)
-	doneCh := make_chan()
+	// buffered: workers report exit without blocking on a reader
+	doneCh := make_chan(numWorkers)
 
 	// Spawn worker goroutines
 	range(numWorkers) |> each(fn(_) go(fn() {
 		fn workerLoop {
+			// ? only when the runtime cannot block (single-threaded JS with
+			// an empty queue): the worker retires and joiners run tasks inline
 			task := chan_recv(taskCh).data
-			if task.type {
-				:task -> {
-					result := task.taskFn()
-					if task.replyCh {
-						chan_send(task.replyCh, {
+			if true {
+				task == ? -> ?
+				task.type == :task -> {
+					// a joiner may have stolen the task already
+					if chan_try_recv(task.claim).ok {
+						true -> chan_send(task.replyCh, {
 							type: :success
-							value: result
+							value: task.taskFn()
 						})
 					}
 					workerLoop()
 				}
-				:close -> {
+				task.type == :close -> {
 					chan_send(doneCh, true)
 					?
 				}
@@ -1493,23 +1483,33 @@ cs ForkJoinPool(numWorkers) {
 		workerLoop()
 	}))
 
-	{
+	// bound so methods can call their siblings (Oak has no implicit self)
+	inst := {
 		// submit adds a task to the pool and returns a Future-like
 		// object that can be joined
 		submit: fn(taskFn) {
 			replyCh := make_chan(1)
+			// one-token claim channel: whoever takes the token (a worker, or a
+			// joiner stealing the work) runs the task exactly once
+			claim := make_chan(1)
+			chan_send(claim, true)
 			chan_send(taskCh, {
 				type: :task
 				taskFn: taskFn
 				replyCh: replyCh
+				claim: claim
 			})
-			cs future {
+			// a block yielding the object (cs here would return the class itself)
+			{
 				{
-					join: fn() {
-						result := chan_recv(replyCh).data
-						if result.type {
-							:success -> result.value
-							_ -> ?
+					join: fn() if chan_try_recv(claim).ok {
+						true -> taskFn()
+						_ -> {
+							result := chan_recv(replyCh).data
+							if true {
+								result == ? -> ?
+								result.type == :success -> result.value
+							}
 						}
 					}
 				}
@@ -1517,7 +1517,7 @@ cs ForkJoinPool(numWorkers) {
 		}
 
 		// fork spawns a subtask and returns a joinable future
-		fork: fn(taskFn) submit(taskFn)
+		fork: fn(taskFn) inst.submit(taskFn)
 
 		// shutdown signals all workers to exit after finishing current tasks
 		shutdown: fn() range(numWorkers) |> each(fn(_) chan_send(taskCh, {
@@ -1530,10 +1530,11 @@ cs ForkJoinPool(numWorkers) {
 		// parallelSubmit submits multiple tasks and returns their results
 		// in order
 		parallelSubmit: fn(fns) {
-			futures := fns |> map(fn(fnItem) submit(fnItem))
+			futures := fns |> map(fn(fnItem) inst.submit(fnItem))
 			futures |> map(fn(future) future.join())
 		}
 	}
+	inst
 }
 
 // ─── ReentrantLock ────────────────────────────────────────────────────────
@@ -1565,7 +1566,7 @@ cs ForkJoinPool(numWorkers) {
 //   lock.isHeldByCurrentGoroutine()  // => true
 //   lock.unlock()
 //   lock.unlock()
-cs ReentrantLock {
+fn ReentrantLock {
 	mutex := Mutex()
 	holdCount := 0
 	owner := ?
@@ -1574,26 +1575,29 @@ cs ReentrantLock {
 		lock: fn() {
 			// If already held by this goroutine, just increment the count
 			if owner != ? {
-				owner.holdCount <- owner.holdCount + 1
-			} else {
-				// First acquisition: delegate to Mutex
-				mutex.lock()
-				owner <- {
-					holdCount: 1
+				true -> {
+					owner.holdCount <- owner.holdCount + 1
+				}
+				_ -> {
+					// First acquisition: delegate to Mutex
+					mutex.lock()
+					owner <- {
+						holdCount: 1
+					}
 				}
 			}
 		}
 
-		unlock: fn() if owner {
+		unlock: fn() if owner != ? -> {
 			owner.holdCount <- owner.holdCount - 1
-			if owner.holdCount = 0 {
+			if owner.holdCount = 0 -> {
 				mutex.unlock()
 				owner <- ?
 			}
 		}
 
 		tryLock: fn() if !owner {
-			mutex.tryLock() -> {
+			true -> if mutex.tryLock() {
 				true -> {
 					owner <- {
 						holdCount: 1
@@ -1602,15 +1606,17 @@ cs ReentrantLock {
 				}
 				_ -> false
 			}
-			_ -> owner.holdCount <- owner.holdCount + 1
+			_ -> {
+				owner.holdCount <- owner.holdCount + 1
 				true
+			}
 		}
 
 		isLocked: fn() owner != ?
 
 		isHeldByCurrentGoroutine: fn() owner != ?
 
-		getHoldCount: fn() if owner {
+		getHoldCount: fn() if owner != ? {
 			true -> owner.holdCount
 			_ -> 0
 		}
@@ -1644,7 +1650,7 @@ cs ReentrantLock {
 //   chm.put('b', 2)
 //   chm.keys()        // => ['a', 'b']
 //   chm.values()      // => [1, 2]
-cs ConcurrentHashMap {
+fn ConcurrentHashMap {
 	// Use a Mutex per bucket for fine-grained locking.
 	// Buckets are stored in an array; each bucket is a Mutex-guarded map.
 	_BUCKET_COUNT := 16
@@ -1654,34 +1660,24 @@ cs ConcurrentHashMap {
 		// Simple hash: use string representation for deterministic bucketing
 		strKey := string(key)
 		sum := 0
-		strKey |> each(fn(ch) {
-			sum <- sum + _charCode(ch)
-		})
+		strKey |> each(fn(ch) sum <- sum + codepoint(ch))
 		sum % _BUCKET_COUNT
 	}
 
 	fn ensureBuckets {
 		if len(buckets) = 0 {
-			buckets := []
-			fn init {
-				0 -> {
-					fn loop(i) {
-						if i < _BUCKET_COUNT {
-							buckets <- {
-								mutex: Mutex()
-								map: {}
-							}
-							loop(i + 1)
-						}
-					}
-					loop(0)
+			true -> {
+				fn loop(i) if i < _BUCKET_COUNT -> {
+					buckets << { mutex: Mutex(), map: {} }
+					loop(i + 1)
 				}
+				loop(0)
 			}
-			init()
 		}
 	}
 
-	{
+	// bound so methods can call their siblings (Oak has no implicit self)
+	inst := {
 		// put inserts or replaces a key-value pair
 		put: fn(key, value) {
 			ensureBuckets()
@@ -1706,7 +1702,8 @@ cs ConcurrentHashMap {
 			ensureBuckets()
 			idx := bucketIndex(key)
 			buckets.(idx).mutex.lock()
-			buckets.(idx).map <- buckets.(idx).map |> filter(fn(k) k != key)
+			// O(1) key deletion (the old filter rebuild crashed on objects)
+			buckets.(idx).map.(key) <- _
 			buckets.(idx).mutex.unlock()
 		}
 
@@ -1724,32 +1721,28 @@ cs ConcurrentHashMap {
 		size: fn() {
 			ensureBuckets()
 			total := 0
-			fn countBucket(i) {
-				if i < _BUCKET_COUNT {
-					buckets.(i).mutex.lock()
-					total <- total + len(buckets.(i).map)
-					buckets.(i).mutex.unlock()
-					countBucket(i + 1)
-				}
+			fn countBucket(i) if i < _BUCKET_COUNT -> {
+				buckets.(i).mutex.lock()
+				total <- total + len(buckets.(i).map)
+				buckets.(i).mutex.unlock()
+				countBucket(i + 1)
 			}
 			countBucket(0)
 			total
 		}
 
 		// isEmpty returns true if there are no entries
-		isEmpty: fn() size() = 0
+		isEmpty: fn() inst.size() = 0
 
 		// keys returns all keys
 		keys: fn() {
 			ensureBuckets()
 			result := []
-			fn collectBucket(i) {
-				if i < _BUCKET_COUNT {
-					buckets.(i).mutex.lock()
-					map(buckets.(i).map) |> each(fn(k) result <- append(result, k))
-					buckets.(i).mutex.unlock()
-					collectBucket(i + 1)
-				}
+			fn collectBucket(i) if i < _BUCKET_COUNT -> {
+				buckets.(i).mutex.lock()
+				keys(buckets.(i).map) |> each(fn(k) result << k)
+				buckets.(i).mutex.unlock()
+				collectBucket(i + 1)
 			}
 			collectBucket(0)
 			result
@@ -1759,13 +1752,12 @@ cs ConcurrentHashMap {
 		values: fn() {
 			ensureBuckets()
 			result := []
-			fn collectBucket(i) {
-				if i < _BUCKET_COUNT {
-					buckets.(i).mutex.lock()
-					map(buckets.(i).map) |> each(fn(v) result <- append(result, v))
-					buckets.(i).mutex.unlock()
-					collectBucket(i + 1)
-				}
+			fn collectBucket(i) if i < _BUCKET_COUNT -> {
+				buckets.(i).mutex.lock()
+				bucket := buckets.(i).map
+				keys(bucket) |> each(fn(k) result << bucket.(k))
+				buckets.(i).mutex.unlock()
+				collectBucket(i + 1)
 			}
 			collectBucket(0)
 			result
@@ -1788,17 +1780,16 @@ cs ConcurrentHashMap {
 		// clear removes all entries
 		clear: fn() {
 			ensureBuckets()
-			fn clearBucket(i) {
-				if i < _BUCKET_COUNT {
-					buckets.(i).mutex.lock()
-					buckets.(i).map <- {}
-					buckets.(i).mutex.unlock()
-					clearBucket(i + 1)
-				}
+			fn clearBucket(i) if i < _BUCKET_COUNT -> {
+				buckets.(i).mutex.lock()
+				buckets.(i).map <- {}
+				buckets.(i).mutex.unlock()
+				clearBucket(i + 1)
 			}
 			clearBucket(0)
 		}
 	}
+	inst
 }
 
 // ─── CopyOnWrite ─────────────────────────────────────────────────────────
@@ -1820,40 +1811,41 @@ cs ConcurrentHashMap {
 //   cow.add('b')
 //   cow.toList()      // => ['a', 'b']
 //   cow.size()        // => 2
-cs CopyOnWrite {
+fn CopyOnWrite {
 	items := []
 
 	{
 		// add appends an element to the end
-		add: fn(item) items <- append(items, item)
+		add: fn(item) items <- append(items, [item])
 
 		// addAt inserts an element at a specific index
-		addAt: fn(index, item) items <- items.(0..index) + [item] + items.(index..)
+		addAt: fn(index, item) items <- [slice(items, 0, index), [item], slice(items, index
+			len(items))] |> reduce([], fn(acc, part) part |> reduce(acc, append))
 
 		// remove removes the first occurrence of an element
 		remove: fn(item) {
 			idx := -1
 			items |> each(fn(el, i) if el = item -> idx <- i)
-			if idx >= 0 {
-				items <- items.(0..idx) + items.(idx + 1..)
+			if idx >= 0 -> {
+				items <- [slice(items, 0, idx), slice(items, idx + 1, len(items))] |>
+					reduce([], fn(acc, part) part |> reduce(acc, append))
 			}
 		}
 
 		// removeAt removes an element at a specific index
 		removeAt: fn(index) if index < len(items) {
-			items <- items.(0..index) + items.(index + 1..)
+			true -> {
+				items <- [slice(items, 0, index), slice(items, index + 1, len(items))] |>
+					reduce([], fn(acc, part) part |> reduce(acc, append))
+			}
 		}
 
 		// contains? returns true if the element is present
-		contains?: fn(item) items |> filter(fn(el) el = item) |> if _ {
-			true
-			_ -> false
-		}
+		contains?: fn(item) len(items |> filter(fn(el) el = item)) > 0
 
 		// get returns the element at an index, or ?
 		get: fn(index) if index < len(items) {
 			true -> items.(index)
-			_ -> ?
 		}
 
 		// size returns the number of elements
@@ -1906,7 +1898,10 @@ cs CopyOnWrite {
 //   ai.incrementAndGet()
 //   ai.get()  // => 2
 cs AtomicInteger(initial) {
-	ref := AtomicReference(if initial { initial } else { 0 })
+	ref := AtomicReference(if initial != ? {
+		true -> initial
+		_ -> 0
+	})
 
 	{
 		get: fn() ref.get()
@@ -1961,7 +1956,10 @@ cs AtomicInteger(initial) {
 //   al.addAndGet(1000000)
 //   al.get()  // => 1000001
 cs AtomicLong(initial) {
-	ref := AtomicReference(if initial { initial } else { 0 })
+	ref := AtomicReference(if initial != ? {
+		true -> initial
+		_ -> 0
+	})
 
 	{
 		get: fn() ref.get()
@@ -2021,7 +2019,10 @@ cs AtomicLong(initial) {
 //   ab.compareAndSet(false, true)
 //   ab.get()  // => true
 cs AtomicBoolean(initial) {
-	ref := AtomicReference(if initial { true } else { false })
+	ref := AtomicReference(if initial != ? {
+		true -> initial
+		_ -> false
+	})
 
 	{
 		get: fn() ref.get()
@@ -2059,104 +2060,103 @@ cs AtomicBoolean(initial) {
 //   dq.put({ value: 'b', delay: 3 })
 //   item := dq.take()  // => { value: 'a', delay: 1 }
 //   item := dq.take()  // => { value: 'b', delay: 3 }
-cs DelayQueue {
-	// Internal priority queue ordered by expiry time.
-	items := []
-	notifyCh := makeChannel(1)
+fn DelayQueue {
+	// entries are {item, at}, kept in ascending order of `at`, the absolute
+	// time() at which the item becomes available
+	entries := []
+	mutex := Mutex()
 
-	fn _now() time() // Returns current time in seconds
-
-	fn _insert(item) {
-		items << item
-		items <- items |> sort(fn(a, b) a.delay < b.delay)
+	fn insertSorted(list, entry) {
+		fn sub(i) if i < len(list) & list.(i).at <= entry.at {
+			true -> sub(i + 1)
+			_ -> slice(list, 0, i) |> append([entry]) |> append(slice(list, i, len(list)))
+		}
+		sub(0)
 	}
 
-	fn _removeReady() {
-		fn loop {
-			if len(items) {
-				0 -> {
-					fn checkAll {
-						if len(items) {
-							now := _now()
-							item := items.0
-							if item.delay <= now {
-								items <- items.(1..)
-								send(notifyCh, item, ?)
-								checkAll()
-							}
-						}
-					}
-					checkAll()
-				}
+	fn put(item) {
+		delay := if type(item.delay) {
+			:int, :float -> item.delay
+			_ -> 0
+		}
+		mutex.lock()
+		entries <- insertSorted(entries, { item: item, at: time() + delay })
+		mutex.unlock()
+		true
+	}
+
+	// head returns the first entry and whether it is due, under the lock
+	fn takeReady(remove?) {
+		mutex.lock()
+		result := if true {
+			(len(entries)) == 0 -> ?
+			entries.0.at <= time() -> {
+				entry := entries.0
+				if remove? -> entries <- slice(entries, 1, len(entries))
+				entry.item
 			}
 		}
-		loop()
+		mutex.unlock()
+		result
+	}
+
+	// how long to sleep before the head may be due (capped so new,
+	// earlier items are noticed promptly)
+	fn nextWait {
+		mutex.lock()
+		w := if len(entries) {
+			0 -> 0.01
+			_ -> entries.0.at - time()
+		}
+		mutex.unlock()
+		if true {
+			w > 0.05 -> 0.05
+			w < 0.001 -> 0.001
+			_ -> w
+		}
 	}
 
 	{
-		// put inserts an element with its delay
-		put: fn(item) {
-			_insert(item)
-			_removeReady()
-		}
+		// put inserts an element with its delay (seconds; default 0)
+		put: put
 
 		// offer inserts an element, returning true if inserted
-		offer: fn(item) {
-			_insert(item)
-			_removeReady()
-			true
-		}
+		offer: put
 
-		// take blocks until a ready element is available, returns it
-		take: fn() {
-			_removeReady()
-			// If nothing ready, poll and block until notify
-			item := recv(notifyCh)
-			if item {
-				item
-			} else {
-				_removeReady()
-				take()
-			}
-		}
-
-		// poll returns the next ready element, or ? if none available
-		poll: fn() {
-			_removeReady()
-			if len(items) {
-				0 -> {
-					now := _now()
-					item := items.0
-					if item.delay <= now {
-						items <- items.(1..)
-						item
+		// take blocks until an element's delay has elapsed, then removes and
+		// returns it
+		take: fn {
+			fn loop {
+				item := takeReady(true)
+				if item {
+					? -> {
+						wait(nextWait())
+						loop()
 					}
+					_ -> item
 				}
 			}
+			loop()
 		}
 
-		// peek returns the next element without removing it, if ready
-		peek: fn() {
-			_removeReady()
-			if len(items) {
-				0 -> {
-					now := _now()
-					item := items.0
-					if item.delay <= now {
-						item
-					}
-				}
-			}
-		}
+		// poll removes and returns the next ready element, or ? if none is due
+		poll: fn() takeReady(true)
+
+		// peek returns the next ready element without removing it, or ?
+		peek: fn() takeReady(false)
 
 		// size returns the total number of elements (ready + delayed)
-		size: fn() len(items)
+		size: fn() len(entries)
 
 		// isEmpty returns true if there are no elements
-		isEmpty: fn() len(items) = 0
+		isEmpty: fn() len(entries) = 0
 
 		// clear removes all elements
-		clear: fn() items <- []
+		clear: fn {
+			mutex.lock()
+			entries <- []
+			mutex.unlock()
+		}
 	}
 }
 
@@ -2177,14 +2177,12 @@ cs DelayQueue {
 //   sq := thread.SynchronousQueue()
 //   go(fn { sq.put('hello') })
 //   result := sq.take()  // => 'hello'
-cs SynchronousQueue {
+fn SynchronousQueue {
 	ch := makeChannel(1)
 
 	{
 		// put blocks until a taker is waiting, then transfers the value
-		put: fn(value) {
-			send(ch, value)
-		}
+		put: fn(value) send(ch, value)
 
 		// take blocks until a putter is waiting, then returns the value
 		take: fn() recv(ch)
@@ -2210,9 +2208,12 @@ cs SynchronousQueue {
 			spawn(fn {
 				value := recv(ch, fn() send(resultCh, ?, ?))
 				if value {
-					send(resultCh, value, ?)
-				} else {
-					send(resultCh, ?, ?)
+					true -> {
+						send(resultCh, value, ?)
+					}
+					_ -> {
+						send(resultCh, ?, ?)
+					}
 				}
 			})
 			recv(resultCh)
@@ -2232,136 +2233,43 @@ cs SynchronousQueue {
 // java.util.concurrent.TimeUnit.
 //
 // Usage:
-//   millis := thread.TimeUnit.SECONDS.toMillis(5)   // => 5000
-//   seconds := thread.TimeUnit.MINUTES.toSeconds(2)  // => 120
-//   nanos := thread.TimeUnit.MILLISECONDS.toNanos(100) // => 100000000
+//   millis := thread.TimeUnitSeconds().toMillis(5)   // => 5000
+//   seconds := thread.TimeUnitMinutes().toSeconds(2)  // => 120
+//   nanos := thread.TimeUnitMilliseconds().toNanos(100) // => 100000000
 //
 // Example:
-//   delayMs := thread.TimeUnit.SECONDS.toMillis(3)
+//   delayMs := thread.TimeUnitSeconds().toMillis(3)
 //   // use delayMs as a delay value
-cs TimeUnit {
-	_NANOS_PER_SECOND := 1000000000
-	_NANOS_PER_MILLI := 1000000
-	_NANOS_PER_MICRO := 1000
-
+cs TimeUnit(nanosPerUnit) {
 	{
-		// Convert from this unit to another
-		toNanos: fn(duration) {
-			toNanos(duration)
-		}
-		toMicros: fn(duration) {
-			toNanos(duration) / _NANOS_PER_MICRO
-		}
-		toMillis: fn(duration) {
-			toNanos(duration) / _NANOS_PER_MILLI
-		}
-		toSeconds: fn(duration) {
-			toNanos(duration) / _NANOS_PER_SECOND
-		}
-		toMinutes: fn(duration) {
-			toNanos(duration) / (_NANOS_PER_SECOND * 60)
-		}
-		toHours: fn(duration) {
-			toNanos(duration) / (_NANOS_PER_SECOND * 3600)
-		}
-		toDays: fn(duration) {
-			toNanos(duration) / (_NANOS_PER_SECOND * 86400)
-		}
+		// divisor used by convert() to translate between units
+		_nanosPerUnit: nanosPerUnit
 
-		// Convert from another unit to this unit
-		convert: fn(duration, sourceUnit) {
-			nanos := sourceUnit.toNanos(duration)
-			toNanos(nanos)
-		}
+		// Convert a duration expressed in this unit into another unit
+		toNanos: fn(d) d * nanosPerUnit
+		toMicros: fn(d) d * nanosPerUnit / 1000
+		toMillis: fn(d) d * nanosPerUnit / 1000000
+		toSeconds: fn(d) d * nanosPerUnit / 1000000000
+		toMinutes: fn(d) d * nanosPerUnit / 60000000000
+		toHours: fn(d) d * nanosPerUnit / 3600000000000
+		toDays: fn(d) d * nanosPerUnit / 86400000000000
 
-		// Utility: sleep for the given duration
-		sleep: fn(duration) {
-			wait(toSeconds(duration))
-		}
+		// Convert a duration expressed in sourceUnit into this unit
+		convert: fn(d, sourceUnit) d * sourceUnit._nanosPerUnit / nanosPerUnit
 	}
 }
 
 // TimeUnit constants
-fn TimeUnit.NANOS {
-	TimeUnit {
-		toNanos: fn(d) d
-		toMicros: fn(d) d / 1000
-		toMillis: fn(d) d / 1000000
-		toSeconds: fn(d) d / 1000000000
-		toMinutes: fn(d) d / 60000000000
-		toHours: fn(d) d / 3600000000000
-		toDays: fn(d) d / 86400000000000
-	}
-}
+fn TimeUnitNANOS() TimeUnit(1)
 
-fn TimeUnit.MICROS {
-	TimeUnit {
-		toNanos: fn(d) d * 1000
-		toMicros: fn(d) d
-		toMillis: fn(d) d / 1000
-		toSeconds: fn(d) d / 1000000
-		toMinutes: fn(d) d / 60000000
-		toHours: fn(d) d / 3600000000
-		toDays: fn(d) d / 86400000000
-	}
-}
+fn TimeUnitMICROS() TimeUnit(1000)
 
-fn TimeUnit.MILLIS {
-	TimeUnit {
-		toNanos: fn(d) d * 1000000
-		toMicros: fn(d) d * 1000
-		toMillis: fn(d) d
-		toSeconds: fn(d) d / 1000
-		toMinutes: fn(d) d / 60000
-		toHours: fn(d) d / 3600000
-		toDays: fn(d) d / 86400000
-	}
-}
+fn TimeUnitMILLIS() TimeUnit(1000000)
 
-fn TimeUnit.SECONDS {
-	TimeUnit {
-		toNanos: fn(d) d * 1000000000
-		toMicros: fn(d) d * 1000000
-		toMillis: fn(d) d * 1000
-		toSeconds: fn(d) d
-		toMinutes: fn(d) d / 60
-		toHours: fn(d) d / 3600
-		toDays: fn(d) d / 86400
-	}
-}
+fn TimeUnitSECONDS() TimeUnit(1000000000)
 
-fn TimeUnit.MINUTES {
-	TimeUnit {
-		toNanos: fn(d) d * 60000000000
-		toMicros: fn(d) d * 60000000
-		toMillis: fn(d) d * 60000
-		toSeconds: fn(d) d * 60
-		toMinutes: fn(d) d
-		toHours: fn(d) d / 60
-		toDays: fn(d) d / 1440
-	}
-}
+fn TimeUnitMINUTES() TimeUnit(60000000000)
 
-fn TimeUnit.HOURS {
-	TimeUnit {
-		toNanos: fn(d) d * 3600000000000
-		toMicros: fn(d) d * 3600000000
-		toMillis: fn(d) d * 3600000
-		toSeconds: fn(d) d * 3600
-		toMinutes: fn(d) d * 60
-		toHours: fn(d) d
-		toDays: fn(d) d / 24
-	}
-}
+fn TimeUnitHOURS() TimeUnit(3600000000000)
 
-fn TimeUnit.DAYS {
-	TimeUnit {
-		toNanos: fn(d) d * 86400000000000
-		toMicros: fn(d) d * 86400000000
-		toMillis: fn(d) d * 86400000
-		toSeconds: fn(d) d * 86400
-		toMinutes: fn(d) d * 1440
-		toHours: fn(d) d * 24
-		toDays: fn(d) d
-	}
-}
+fn TimeUnitDAYS() TimeUnit(86400000000000)

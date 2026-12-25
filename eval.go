@@ -7,11 +7,16 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"reflect"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"unsafe"
+
+	"github.com/spcfork/magnolia/internal/websocket"
+
+	"github.com/spcfork/magnolia/internal/wasm"
 )
 
 // byte slice helpers from the Ink interpreter source code,
@@ -154,6 +159,41 @@ func (v FloatValue) Eq(u Value) bool {
 // intent explicit, but many arithmetic operations between ints and pointers
 // are still permitted (e.g. pointer + int). Internally we just store a
 // uintptr.
+// BufValue is a safe managed byte buffer — the unboxed, allocation-safe
+// face of the mem*/pointer layer. Where memread/memwrite target raw
+// addresses (interoperability escape hatch), BufValue is heap-managed:
+// no segfaults, no Oak-heap corruption, and O(1) byte get/set. The VM and
+// interpreter touch a Go []byte directly; codegen-c lowers bufget/bufset
+// to plain C array indexing, making typed hot loops C-speed (A3 track).
+type BufValue struct {
+	Data []byte
+	// Shared bufs (worker.sharedBuf) cross worker boundaries by reference:
+	// every engine sees the same bytes, coordinated with ___atomic.
+	Shared bool
+}
+
+func (v BufValue) String() string {
+	return fmt.Sprintf("buf(%d)", len(v.Data))
+}
+func (v BufValue) Eq(u Value) bool {
+	if _, ok := u.(EmptyValue); ok {
+		return true
+	}
+	w, ok := u.(BufValue)
+	if !ok {
+		return false
+	}
+	if len(v.Data) != len(w.Data) {
+		return false
+	}
+	for i := range v.Data {
+		if v.Data[i] != w.Data[i] {
+			return false
+		}
+	}
+	return true
+}
+
 type PointerValue uintptr
 
 func (v PointerValue) String() string {
@@ -178,6 +218,124 @@ type BoolValue bool
 // interned bools
 const oakTrue = BoolValue(true)
 const oakFalse = BoolValue(false)
+
+// intValCache holds pre-boxed Value interfaces for the dominant integer range
+// so that makeIntValue returns zero-allocation interface values for loop
+// counters, indices, codepoints, and small arithmetic results (M1 TODO-07, §7.1).
+//
+// intHiCache lazily extends the cache upward (65536..intHiCacheMax-1) for
+// accumulators and results that exceed the eager range (arith's running sum
+// reaches ~500k, fib results overflow 65535). Published via atomic pointer:
+// readers load once and index lock-free; growth copies-and-swaps so a
+// concurrent engine thread never sees a torn table. Boxes handed out are
+// immortal, so a reader racing a grow simply keeps its freshly-boxed value.
+var (
+	intCacheLo    = int64(-4096)
+	intCacheHi    = int64(65535)
+	intHiCacheMax = int64(1 << 20)
+	intValCache   []Value
+)
+
+func init() {
+	intValCache = make([]Value, int(intCacheHi-intCacheLo)+1)
+	for i := range intValCache {
+		// Direct construction: calling makeIntValue here would read the
+		// cache entry being filled (nil) and poison the whole table.
+		intValCache[i] = IntValue(intCacheLo + int64(i))
+	}
+}
+
+// makeIntValue returns a Value for n, reusing the pre-boxed cache entry when
+// n lies inside the cached range. Integers are not pointer-shaped, so a bare
+// IntValue(n) conversion allocates on every call; the cache removes that
+// allocation for the overwhelming majority of runtime integers.
+// maxEvalDepth bounds nested user-fn body evaluations (recursion guard).
+// Tail-optimized self-recursion is a legal infinite loop and never grows
+// the stack; NON-tail recursion (1 + f(n-1)) grows it linearly until the
+// Go runtime kills the whole process — the guard converts that into a
+// runtime error the host can display.
+const maxEvalDepth = 20000
+
+func (c *Context) guardCallDepth() *runtimeError {
+	if c.eng.evalDepth.Add(1) > maxEvalDepth {
+		c.eng.evalDepth.Add(-1)
+		return &runtimeError{
+			reason: fmt.Sprintf("recursion depth exceeded: more than %d nested calls", maxEvalDepth),
+		}
+	}
+	return nil
+}
+
+// makeBoolValue returns the shared bool singleton (zero alloc). Comparison
+// sites used to return BoolValue(...) directly — boxing a fresh bool per
+// test (MAGALLOC/alloc_objects: ~4M objects per fib25 iteration).
+func makeBoolValue(b bool) Value {
+	if b {
+		return oakTrue
+	}
+	return oakFalse
+}
+
+func makeIntValue(n int64) Value {
+	if n >= intCacheLo {
+		if n <= intCacheHi {
+			return intValCache[n-intCacheLo]
+		}
+		if n < intHiCacheMax {
+			idx := int(n - intCacheHi - 1)
+			intHiMu.RLock()
+			hit := idx < len(intHiTbl) && intHiTbl[idx] != nil
+			var cached Value
+			if hit {
+				cached = intHiTbl[idx]
+			}
+			intHiMu.RUnlock()
+			if hit {
+				return cached
+			}
+			v := IntValue(n)
+			intHiStore(idx, v)
+			return v
+		}
+	}
+	return IntValue(n)
+}
+
+// intHiStore boxes v into the high-range table, growing it as needed.
+// Fill is IN PLACE under a mutex: the previous copy-and-swap design copied
+// the WHOLE table on every first-touch of a pre-allocated (nil) slot — the
+// parser's sequential int traffic (~100K distinct offsets) paid O(n^2)
+// full-table copies, ~34GB of allocation churn on one parse batch (proven
+// via MAGALLOC alloc_space: intHiStore = 92% of all bytes). Readers take a
+// brief RLock instead of relying on an atomic snapshot; the table is
+// bounded by intHiCacheMax, so growth copies are rare and small.
+var intHiMu sync.RWMutex
+var intHiTbl []Value
+
+func intHiStore(idx int, v Value) {
+	intHiMu.Lock()
+	defer intHiMu.Unlock()
+	if idx < len(intHiTbl) {
+		if intHiTbl[idx] == nil {
+			intHiTbl[idx] = v
+		}
+		return
+	}
+	grow := len(intHiTbl) * 2
+	if grow < 4096 {
+		grow = 4096
+	}
+	if grow <= idx {
+		grow = idx + 1
+	}
+	next := make([]Value, grow)
+	copy(next, intHiTbl)
+	next[idx] = v
+	intHiTbl = next
+}
+
+// makeInt is an alias kept short at VM hot sites.
+func makeInt(n int64) Value { return makeIntValue(int64(n)) }
 
 func (v BoolValue) String() string {
 	if v {
@@ -270,10 +428,40 @@ const objMuN = 32
 
 var objMu [objMuN]sync.RWMutex
 
+// maxLiveGoroutines bounds concurrent spawned goroutines; go() runs
+// inline beyond this.
+const maxLiveGoroutines = 64
+
+// engConcurrent flips monotonically to true the first time go()/listen()
+// spawn concurrent goroutines (env.go). While false, every lock helper
+// below returns the shared serial mutex, which is uncontended in
+// single-goroutine execution, eliminating atomic lock traffic on the hot
+// path (M1 TODO-06, §7.3). The Store inside go()/listen() happens before
+// the spawned goroutine can run (goroutine-creation happens-before edge),
+// so no access can observe the transition mid-race.
+var engConcurrent atomic.Bool
+
+// serialMu is the uncontended mutex handed out while the engine is in
+// single-goroutine mode. Helpers return it already locked (readers must
+// Unlock/RUnlock exactly as with the striped path).
+var serialMu sync.RWMutex
+
+// ifaceDataPtr extracts the data word of an interface value without
+// reflection (the second machine word of an eface). For ObjectValue (a
+// map), *ListValue and *StringValue this is exactly the identity pointer
+// that reflect.ValueOf(v).Pointer() returns, at zero allocation cost.
+func ifaceDataPtr(v interface{}) uintptr {
+	return (*[2]uintptr)(unsafe.Pointer(&v))[1]
+}
+
 // objLock acquires an exclusive lock for the given ObjectValue and
 // returns the mutex so the caller can Unlock it.
 func objLock(m ObjectValue) *sync.RWMutex {
-	mu := &objMu[reflect.ValueOf(m).Pointer()/8%objMuN]
+	if !engConcurrent.Load() {
+		serialMu.Lock()
+		return &serialMu
+	}
+	mu := &objMu[ifaceDataPtr(m)/8%objMuN]
 	mu.Lock()
 	return mu
 }
@@ -281,7 +469,11 @@ func objLock(m ObjectValue) *sync.RWMutex {
 // objRLock acquires a shared read lock for the given ObjectValue and
 // returns the mutex so the caller can RUnlock it.
 func objRLock(m ObjectValue) *sync.RWMutex {
-	mu := &objMu[reflect.ValueOf(m).Pointer()/8%objMuN]
+	if !engConcurrent.Load() {
+		serialMu.RLock()
+		return &serialMu
+	}
+	mu := &objMu[ifaceDataPtr(m)/8%objMuN]
 	mu.RLock()
 	return mu
 }
@@ -294,7 +486,11 @@ var listMu [listMuN]sync.RWMutex
 // listLock acquires an exclusive lock for the given *ListValue and
 // returns the mutex so the caller can Unlock it.
 func listLock(l *ListValue) *sync.RWMutex {
-	mu := &listMu[reflect.ValueOf(l).Pointer()/8%listMuN]
+	if !engConcurrent.Load() {
+		serialMu.Lock()
+		return &serialMu
+	}
+	mu := &listMu[uintptr(unsafe.Pointer(l))/8%listMuN]
 	mu.Lock()
 	return mu
 }
@@ -302,7 +498,11 @@ func listLock(l *ListValue) *sync.RWMutex {
 // listRLock acquires a shared read lock for the given *ListValue and
 // returns the mutex so the caller can RUnlock it.
 func listRLock(l *ListValue) *sync.RWMutex {
-	mu := &listMu[reflect.ValueOf(l).Pointer()/8%listMuN]
+	if !engConcurrent.Load() {
+		serialMu.RLock()
+		return &serialMu
+	}
+	mu := &listMu[uintptr(unsafe.Pointer(l))/8%listMuN]
 	mu.RLock()
 	return mu
 }
@@ -315,7 +515,11 @@ var strMu [strMuN]sync.RWMutex
 // strLock acquires an exclusive lock for the given *StringValue and
 // returns the mutex so the caller can Unlock it.
 func strLock(s *StringValue) *sync.RWMutex {
-	mu := &strMu[reflect.ValueOf(s).Pointer()/8%strMuN]
+	if !engConcurrent.Load() {
+		serialMu.Lock()
+		return &serialMu
+	}
+	mu := &strMu[uintptr(unsafe.Pointer(s))/8%strMuN]
 	mu.Lock()
 	return mu
 }
@@ -323,7 +527,11 @@ func strLock(s *StringValue) *sync.RWMutex {
 // strRLock acquires a shared read lock for the given *StringValue and
 // returns the mutex so the caller can RUnlock it.
 func strRLock(s *StringValue) *sync.RWMutex {
-	mu := &strMu[reflect.ValueOf(s).Pointer()/8%strMuN]
+	if !engConcurrent.Load() {
+		serialMu.RLock()
+		return &serialMu
+	}
+	mu := &strMu[uintptr(unsafe.Pointer(s))/8%strMuN]
 	mu.RLock()
 	return mu
 }
@@ -342,7 +550,7 @@ func (v ObjectValue) stringWithSeen(seen map[uintptr]bool, depth int) string {
 	if depth > 64 {
 		return "{...}"
 	}
-	ptr := reflect.ValueOf(v).Pointer()
+	ptr := ifaceDataPtr(v)
 	if seen[ptr] {
 		return "{...}"
 	}
@@ -465,6 +673,10 @@ type ClassValue struct {
 	defn   *classNode
 	scope  scope
 	static ObjectValue
+	// vmCtor: for a bytecode-lowered class (___class_make, no parents) the
+	// compiled constructor closure; a call is a pure forward to it, so the
+	// VM dispatches it directly instead of bouncing through the tree-walker
+	vmCtor *closureVal
 }
 
 func (v ClassValue) String() string {
@@ -685,6 +897,15 @@ func (sc *scope) update(name string, v Value) *runtimeError {
 type engine struct {
 	// interpreter lock to ensure lack of data races
 	sync.Mutex
+	// liveGoroutines counts go()/go_future()-spawned goroutines; when it
+	// reaches maxLiveGoroutines, new go() calls run INLINE (synchronously)
+	// instead of spawning — bounded fan-out with transparent inline
+	// fallback. Nested with-pipes inside futures otherwise explode into
+	// thousands of runnable goroutines and livelock small-CPU hosts while
+	// every Future.get() blocks forever. Inline execution preserves both
+	// contracts: fire-and-forget side effects run, Future closures still
+	// chan_send their result (get() unblocks).
+	liveGoroutines atomic.Int64
 	// serializes asynchronous callback evaluation spawned from builtins
 	asyncEvalLock sync.Mutex
 	// interpreter event loop waitgroup
@@ -709,11 +930,71 @@ type engine struct {
 	chanMap    map[int64]chan Value
 	chanLock   sync.Mutex
 	nextChanID int64
+	// compiled Wasm modules loaded through the native engine, keyed by the
+	// stable integer handles surfaced to Magnolia as {type, id} objects.
+	// Runtime state lives here, not in package variables, so every compiled
+	// module is inspectable and freeable from inside the language.
+	wasmLock       sync.Mutex
+	wasmMods       map[int64]*wasm.Module
+	nextWasmID     int64
+	wasmInsts      map[int64]*wasm.Instance
+	nextWasmInstID int64
+	// live network connections owned by the engine: raw sockets and
+	// websockets keyed by the stable integer handles surfaced to Magnolia as
+	// {type, id} objects. Runtime state lives here, not in package variables,
+	// so each engine (and everything reachable from it) can be fully
+	// introspected and controlled from inside the language.
+	netLock     sync.Mutex
+	socketConns map[int64]*oakSocketConn
+	nextSockID  int64
+	wsConns     map[int64]*websocket.Conn
+	nextWsID    int64
 	// log async error streams through this
 	reportErr func(error)
 	// bytecode() builtin: cache compiled chunks keyed by *fnNode pointer
 	bytecodeCache     map[*fnNode]*bytecodeChunk
 	bytecodeCacheLock sync.RWMutex
+	// self-snapshot libs (see selfsnapshot.go): nil for a plain build
+	snapshotFiles map[string][]byte
+	// --- embedding surface (host hooks + instruction budget) ---
+	// printHook, when set, receives every print() payload instead of stdout.
+	// Set BEFORE running programs (no internal locking; engines are not
+	// safe to reconfigure concurrently with execution).
+	printHook func([]byte) int
+	// inputHook, when set, produces input() lines (return "", false for EOF)
+	// instead of the shared stdin reader.
+	inputHook func() (string, bool)
+	// stepBudget, when > 0, bounds the number of top-level node evaluations
+	// counted in evalExprWithOpt (every statement, call, and literal the
+	// evaluator dispatches on). Exceeding it raises a runtime error, so
+	// hosts can police runaway scripts deterministically.
+	stepBudget atomic.Int64
+	steps      atomic.Int64
+
+	// evalDepth counts nested user-fn body evaluations. Non-tail recursion
+	// grows the Go goroutine stack linearly; past ~1GB the runtime KILLS the
+	// process with an uncatchable fatal stack-overflow dump. maxEvalDepth
+	// turns that kill into a typed runtime error well before the limit.
+	evalDepth atomic.Int64
+
+	// --- worker contexts (worker.go) ---
+	// entryFile / entrySource identify the program this engine runs, so
+	// ___worker_spawn() with no file starts a worker on the same program.
+	entryFile   string
+	entrySource []byte
+	// self links a worker engine to its parent; nil for a top-level engine.
+	self *workerLink
+	// entryDone is closed once the entry program's top-level evaluation
+	// returns. Automatic worker callbacks wait for it because top-level code
+	// does not run under asyncEvalLock. Explicit manual listeners instead
+	// return queued data to the caller for synchronous delivery at a safe
+	// point in its own event loop. nil when no entry is tracked.
+	entryDone     chan struct{}
+	entryDoneOnce sync.Once
+	// workers spawned by this engine, keyed by handle id.
+	workerLock   sync.Mutex
+	workers      map[int64]*workerLink
+	nextWorkerID int64
 }
 
 type Context struct {
@@ -726,6 +1007,8 @@ type Context struct {
 	currentFile string
 	// top level ("global") scope of this context
 	scope
+	// Macro declarations persist across evaluations in this context (e.g. REPL).
+	macroDeclarations Value
 	// cached Oak VM for evaluation
 	vm Value
 }
@@ -744,12 +1027,18 @@ func normalizeRootPath(rootPath string) string {
 }
 
 func NewContext(rootPath string) Context {
+	loadSelfSnapshot()
 	eng := engine{
 		importMap:     map[string]scope{},
+		snapshotFiles: snapshotFiles,
 		fileMap:       map[uintptr]*os.File{},
 		nameRefs:      map[uintptr]*StringValue{},
 		namePtrs:      map[string]uintptr{},
 		chanMap:       map[int64]chan Value{},
+		wasmMods:      map[int64]*wasm.Module{},
+		wasmInsts:     map[int64]*wasm.Instance{},
+		socketConns:   map[int64]*oakSocketConn{},
+		wsConns:       map[int64]*websocket.Conn{},
 		bytecodeCache: map[*fnNode]*bytecodeChunk{},
 		reportErr: func(err error) {
 			fmt.Println(err)
@@ -770,6 +1059,31 @@ func NewContextWithCwd() Context {
 		os.Exit(1)
 	}
 	return NewContext(cwd)
+}
+
+// SetPrintHook installs a host sink for print(); every payload the program
+// prints is handed to fn instead of os.Stdout, and the returned int becomes
+// print()'s result. Pass nil to restore stdout. Configure before running.
+func (c *Context) SetPrintHook(fn func([]byte) int) {
+	c.eng.printHook = fn
+}
+
+// SetInputHook installs a host source for input(); each call returns the
+// next line and whether data was available (false = EOF, surfaced to the
+// program as the standard {type: :error, error: 'EOF'} object). Pass nil to
+// restore the shared stdin reader. Configure before running.
+func (c *Context) SetInputHook(fn func() (string, bool)) {
+	c.eng.inputHook = fn
+}
+
+// SetStepBudget bounds the number of top-level node evaluations a program
+// may perform (0 = unlimited). Runaway scripts — infinite recursion, hot
+// loops — abort with a runtime error instead of hanging the host. The
+// counter resets on every call, so one Context can run many bounded
+// programs.
+func (c *Context) SetStepBudget(n int64) {
+	c.eng.stepBudget.Store(n)
+	c.eng.steps.Store(0)
 }
 
 func (c *Context) ChildContext(rootPath string) Context {
@@ -814,6 +1128,10 @@ type runtimeError struct {
 	reason string
 	pos
 	stackTrace []stackEntry
+	// kind is the typed-error classification (errors.oak hierarchy:
+	// index/key/type/value/math/domain/io/network/parse/syntax). Empty = the
+	// display layer classifies from the reason text.
+	kind string
 }
 
 func (e *runtimeError) Error() string {
@@ -839,11 +1157,22 @@ func (c *Context) evalGo(programReader io.Reader) (Value, error) {
 	}
 	tokenizer := newTokenizer(string(program), fileName)
 	tokens := tokenizer.tokenize()
+	expanded, declarations, expandErr := c.preprocessMacros(string(program), tokens, fileName)
+	if expandErr != nil {
+		return nil, expandErr
+	}
+	if expanded != string(program) {
+		tokenizer = newTokenizer(expanded, fileName)
+		tokens = tokenizer.tokenize()
+	}
 
 	parser := newParser(tokens)
 	nodes, err := parser.parse()
 	if err != nil {
 		return nil, err
+	}
+	if declarations != nil {
+		c.macroDeclarations = declarations
 	}
 
 	nodes = optimizeAST(nodes)
@@ -879,11 +1208,22 @@ func (c *Context) EvalBytecode(programReader io.Reader) (Value, error) {
 	}
 	tokenizer := newTokenizer(string(program), fileName)
 	tokens := tokenizer.tokenize()
+	expanded, declarations, expandErr := c.preprocessMacros(string(program), tokens, fileName)
+	if expandErr != nil {
+		return nil, expandErr
+	}
+	if expanded != string(program) {
+		tokenizer = newTokenizer(expanded, fileName)
+		tokens = tokenizer.tokenize()
+	}
 
 	parser := newParser(tokens)
 	nodes, parseErr := parser.parse()
 	if parseErr != nil {
 		return nil, parseErr
+	}
+	if declarations != nil {
+		c.macroDeclarations = declarations
 	}
 
 	nodes = optimizeAST(nodes)
@@ -1111,7 +1451,11 @@ func (c *Context) evalFnCall(maybeFn Value, thunkable bool, args []Value) (Value
 		}
 
 		// Direct evaluation — skip thunk wrapper for non-thunkable calls
+		if derr := c.guardCallDepth(); derr != nil {
+			return nil, derr
+		}
 		v, err := c.evalExprWithOpt(fn.defn.body, fnScope, true)
+		c.eng.evalDepth.Add(-1)
 		if err != nil {
 			err.stackTrace = append(err.stackTrace, stackEntry{
 				name: fn.defn.name,
@@ -1176,24 +1520,24 @@ var divisionByZeroErr = runtimeError{
 func intBinaryOp(op tokKind, left, right IntValue) (Value, *runtimeError) {
 	switch op {
 	case plus:
-		return IntValue(left + right), nil
+		return makeIntValue(int64(left + right)), nil
 	case minus:
-		return IntValue(left - right), nil
+		return makeIntValue(int64(left - right)), nil
 	case times:
-		return IntValue(left * right), nil
+		return makeIntValue(int64(left * right)), nil
 	case divide:
 		if right == 0 {
 			return nil, &divisionByZeroErr
 		}
 		if left%right == 0 {
-			return IntValue(left / right), nil
+			return makeIntValue(int64(left / right)), nil
 		}
 		return FloatValue(float64(left) / float64(right)), nil
 	case modulus:
 		if right == 0 {
 			return nil, &divisionByZeroErr
 		}
-		return IntValue(left % right), nil
+		return makeIntValue(int64(left % right)), nil
 	case power:
 		// int ** int can produce a float if exponent is negative
 		if right < 0 {
@@ -1204,13 +1548,13 @@ func intBinaryOp(op tokKind, left, right IntValue) (Value, *runtimeError) {
 		if result > math.MaxInt64 || result < math.MinInt64 {
 			return FloatValue(result), nil
 		}
-		return IntValue(int64(result)), nil
+		return makeIntValue(int64(result)), nil
 	case xor:
-		return IntValue(left ^ right), nil
+		return makeIntValue(int64(left ^ right)), nil
 	case and:
-		return IntValue(left & right), nil
+		return makeIntValue(int64(left & right)), nil
 	case or:
-		return IntValue(left | right), nil
+		return makeIntValue(int64(left | right)), nil
 	case pushArrow:
 		// bitwise left shift
 		if right < 0 {
@@ -1218,7 +1562,7 @@ func intBinaryOp(op tokKind, left, right IntValue) (Value, *runtimeError) {
 				reason: fmt.Sprintf("Shift amount must be non-negative, got %d", right),
 			}
 		}
-		return IntValue(left << uint(right)), nil
+		return makeIntValue(int64(left << uint(right))), nil
 	case rshift:
 		// bitwise right shift
 		if right < 0 {
@@ -1226,15 +1570,15 @@ func intBinaryOp(op tokKind, left, right IntValue) (Value, *runtimeError) {
 				reason: fmt.Sprintf("Shift amount must be non-negative, got %d", right),
 			}
 		}
-		return IntValue(left >> uint(right)), nil
+		return makeIntValue(int64(left >> uint(right))), nil
 	case greater:
-		return BoolValue(left > right), nil
+		return makeBoolValue(left > right), nil
 	case less:
-		return BoolValue(left < right), nil
+		return makeBoolValue(left < right), nil
 	case geq:
-		return BoolValue(left >= right), nil
+		return makeBoolValue(left >= right), nil
 	case leq:
-		return BoolValue(left <= right), nil
+		return makeBoolValue(left <= right), nil
 	}
 	return nil, &runtimeError{
 		reason: fmt.Sprintf("Invalid binary operator %s for ints %s, %s", token{kind: op}, left, right),
@@ -1262,13 +1606,13 @@ func floatBinaryOp(op tokKind, left, right FloatValue) (Value, *runtimeError) {
 	case power:
 		return FloatValue(math.Pow(float64(left), float64(right))), nil
 	case greater:
-		return BoolValue(left > right), nil
+		return makeBoolValue(left > right), nil
 	case less:
-		return BoolValue(left < right), nil
+		return makeBoolValue(left < right), nil
 	case geq:
-		return BoolValue(left >= right), nil
+		return makeBoolValue(left >= right), nil
 	case leq:
-		return BoolValue(left <= right), nil
+		return makeBoolValue(left <= right), nil
 	}
 	return nil, &runtimeError{
 		reason: fmt.Sprintf("Invalid binary operator %s for floats %s, %s", token{kind: op}, left, right),
@@ -1295,7 +1639,13 @@ func incompatibleError(op tokKind, left, right Value, position pos) *runtimeErro
 	}
 }
 
+// shallowEqual is `=`: identity for lists and objects (`==` is the deep,
+// structural comparison). Identity is O(1) and safe on cyclic graphs
+// (lru nodes, parent links), where a deep walk would never terminate.
 func shallowEqual(left, right Value) bool {
+	if _, ok := right.(EmptyValue); ok {
+		return true
+	}
 	switch l := left.(type) {
 	case *ListValue:
 		r, ok := right.(*ListValue)
@@ -1305,29 +1655,44 @@ func shallowEqual(left, right Value) bool {
 		if !ok {
 			return false
 		}
-		return reflect.ValueOf(l).Pointer() == reflect.ValueOf(r).Pointer()
+		return ifaceDataPtr(l) == ifaceDataPtr(r)
 	default:
 		return left.Eq(right)
 	}
 }
 
 func (c *Context) evalExprWithOpt(node astNode, sc scope, thunkable bool) (Value, *runtimeError) {
+	// instruction budget: one counted evaluation per dispatched node. Cheap
+	// (two atomic ops) and coarse enough not to dominate dispatch cost.
+	if b := c.eng.stepBudget.Load(); b > 0 {
+		if c.eng.steps.Add(1) > b {
+			return nil, &runtimeError{
+				reason: fmt.Sprintf("instruction budget exceeded: more than %d evaluations", b),
+			}
+		}
+	}
 	switch n := node.(type) {
 	case emptyNode:
 		return empty, nil
 	case nullNode:
 		return null, nil
 	case stringNode:
-		payload := make([]byte, len(n.payload))
-		copy(payload, n.payload)
-		v := StringValue(payload)
+		// Oak strings are MUTABLE (`s << t` appends in place, `s.(i) := c`
+		// overwrites in place), so every evaluation of a literal must yield
+		// storage the literal does not share. An earlier "alias, not copy"
+		// shortcut assumed immutability: payloads built by bytes.Buffer carry
+		// spare capacity, so `'<' << x` appended INTO the node's backing array
+		// and every result of the same literal aliased the last one (broke
+		// `magnolia cat --html` and the whole www static lib copy).
+		v := make(StringValue, len(n.payload))
+		copy(v, n.payload)
 		return &v, nil
 	case intNode:
-		return IntValue(n.payload), nil
+		return makeIntValue(int64(n.payload)), nil
 	case floatNode:
 		return FloatValue(n.payload), nil
 	case boolNode:
-		return BoolValue(n.payload), nil
+		return makeBoolValue(n.payload), nil
 	case atomNode:
 		return AtomValue(n.payload), nil
 	case listNode:
@@ -1903,9 +2268,49 @@ func (c *Context) evalExprWithOpt(node astNode, sc scope, thunkable bool) (Value
 			pos:    n.pos(),
 		}
 	case binaryNode:
-		leftComputed, err := c.evalExpr(n.left, sc)
-		if err != nil {
-			return nil, err
+		// Literal-string fast paths: string literals must be copied on
+		// evaluation (Oak strings are mutable), but =, != and + only READ
+		// their operands — borrow the node payload instead of materializing
+		// a throwaway copy. Hot in tokenizers/highlighters/HTML builders
+		// (`c = '('`, `'<span' + x`).
+		var leftComputed, rightComputed Value
+		var err *runtimeError
+		haveRight := false
+		if ls, ok := n.left.(stringNode); ok && n.op == plus {
+			rightComputed, err = c.evalExpr(n.right, sc)
+			if err != nil {
+				return nil, err
+			}
+			if rs, ok := rightComputed.(*StringValue); ok {
+				base := make(StringValue, 0, len(ls.payload)+len(*rs))
+				base = append(base, ls.payload...)
+				base = append(base, *rs...)
+				return &base, nil
+			}
+			leftCopy := make(StringValue, len(ls.payload))
+			copy(leftCopy, ls.payload)
+			leftComputed = &leftCopy
+			haveRight = true
+		} else {
+			leftComputed, err = c.evalExpr(n.left, sc)
+			if err != nil {
+				return nil, err
+			}
+			if rs, ok := n.right.(stringNode); ok {
+				if lv, ok := leftComputed.(*StringValue); ok {
+					switch n.op {
+					case eq, deepEq:
+						return makeBoolValue(bytes.Equal(*lv, rs.payload)), nil
+					case neq:
+						return makeBoolValue(!bytes.Equal(*lv, rs.payload)), nil
+					case plus:
+						base := make(StringValue, 0, len(*lv)+len(rs.payload))
+						base = append(base, *lv...)
+						base = append(base, rs.payload...)
+						return &base, nil
+					}
+				}
+			}
 		}
 
 		// short-circuit boolean comparisons
@@ -1916,24 +2321,26 @@ func (c *Context) evalExprWithOpt(node astNode, sc scope, thunkable bool) (Value
 			}
 		}
 
-		rightComputed, err := c.evalExpr(n.right, sc)
-		if err != nil {
-			return nil, err
+		if !haveRight {
+			rightComputed, err = c.evalExpr(n.right, sc)
+			if err != nil {
+				return nil, err
+			}
 		}
 
 		switch n.op {
 		case eq:
-			return BoolValue(shallowEqual(leftComputed, rightComputed)), nil
+			return makeBoolValue(shallowEqual(leftComputed, rightComputed)), nil
 		case deepEq:
-			return BoolValue(leftComputed.Eq(rightComputed)), nil
+			return makeBoolValue(leftComputed.Eq(rightComputed)), nil
 		case neq:
 			// Fast path: int != int (very common in loop guards)
 			if li, ok := leftComputed.(IntValue); ok {
 				if ri, ok := rightComputed.(IntValue); ok {
-					return BoolValue(li != ri), nil
+					return makeBoolValue(li != ri), nil
 				}
 			}
-			return BoolValue(!leftComputed.Eq(rightComputed)), nil
+			return makeBoolValue(!leftComputed.Eq(rightComputed)), nil
 		}
 
 		// Fast path: int op int (dominant case in arithmetic-heavy code)
@@ -1941,32 +2348,32 @@ func (c *Context) evalExprWithOpt(node astNode, sc scope, thunkable bool) (Value
 			if rightInt, ok := rightComputed.(IntValue); ok {
 				switch n.op {
 				case plus:
-					return IntValue(leftInt + rightInt), nil
+					return makeIntValue(int64(leftInt + rightInt)), nil
 				case minus:
-					return IntValue(leftInt - rightInt), nil
+					return makeIntValue(int64(leftInt - rightInt)), nil
 				case times:
-					return IntValue(leftInt * rightInt), nil
+					return makeIntValue(int64(leftInt * rightInt)), nil
 				case less:
-					return BoolValue(leftInt < rightInt), nil
+					return makeBoolValue(leftInt < rightInt), nil
 				case greater:
-					return BoolValue(leftInt > rightInt), nil
+					return makeBoolValue(leftInt > rightInt), nil
 				case leq:
-					return BoolValue(leftInt <= rightInt), nil
+					return makeBoolValue(leftInt <= rightInt), nil
 				case geq:
-					return BoolValue(leftInt >= rightInt), nil
+					return makeBoolValue(leftInt >= rightInt), nil
 				case divide:
 					if rightInt == 0 {
 						return nil, &runtimeError{reason: "Division by zero", pos: n.pos()}
 					}
 					if leftInt%rightInt == 0 {
-						return IntValue(leftInt / rightInt), nil
+						return makeIntValue(int64(leftInt / rightInt)), nil
 					}
 					return FloatValue(float64(leftInt) / float64(rightInt)), nil
 				case modulus:
 					if rightInt == 0 {
 						return nil, &runtimeError{reason: "Division by zero", pos: n.pos()}
 					}
-					return IntValue(leftInt % rightInt), nil
+					return makeIntValue(int64(leftInt % rightInt)), nil
 				default:
 					val, err := intBinaryOp(n.op, leftInt, rightInt)
 					if err != nil {
@@ -1993,13 +2400,13 @@ func (c *Context) evalExprWithOpt(node astNode, sc scope, thunkable bool) (Value
 					}
 					return FloatValue(leftFloat / rightFloat), nil
 				case less:
-					return BoolValue(leftFloat < rightFloat), nil
+					return makeBoolValue(leftFloat < rightFloat), nil
 				case greater:
-					return BoolValue(leftFloat > rightFloat), nil
+					return makeBoolValue(leftFloat > rightFloat), nil
 				case leq:
-					return BoolValue(leftFloat <= rightFloat), nil
+					return makeBoolValue(leftFloat <= rightFloat), nil
 				case geq:
-					return BoolValue(leftFloat >= rightFloat), nil
+					return makeBoolValue(leftFloat >= rightFloat), nil
 				default:
 					val, err := floatBinaryOp(n.op, leftFloat, rightFloat)
 					if err != nil {
@@ -2035,13 +2442,13 @@ func (c *Context) evalExprWithOpt(node astNode, sc scope, thunkable bool) (Value
 				case minus:
 					return PointerValue(uintptr(ptr) - uintptr(left)), nil
 				case greater:
-					return BoolValue(uintptr(left) > uintptr(ptr)), nil
+					return makeBoolValue(uintptr(left) > uintptr(ptr)), nil
 				case less:
-					return BoolValue(uintptr(left) < uintptr(ptr)), nil
+					return makeBoolValue(uintptr(left) < uintptr(ptr)), nil
 				case geq:
-					return BoolValue(uintptr(left) >= uintptr(ptr)), nil
+					return makeBoolValue(uintptr(left) >= uintptr(ptr)), nil
 				case leq:
-					return BoolValue(uintptr(left) <= uintptr(ptr)), nil
+					return makeBoolValue(uintptr(left) <= uintptr(ptr)), nil
 				default:
 					return nil, incompatibleError(n.op, leftComputed, rightComputed, n.pos())
 				}
@@ -2137,13 +2544,13 @@ func (c *Context) evalExprWithOpt(node astNode, sc scope, thunkable bool) (Value
 				mu.Unlock()
 				return left, nil
 			case greater:
-				return BoolValue(bytes.Compare(*left, *right) > 0), nil
+				return makeBoolValue(bytes.Compare(*left, *right) > 0), nil
 			case less:
-				return BoolValue(bytes.Compare(*left, *right) < 0), nil
+				return makeBoolValue(bytes.Compare(*left, *right) < 0), nil
 			case geq:
-				return BoolValue(bytes.Compare(*left, *right) >= 0), nil
+				return makeBoolValue(bytes.Compare(*left, *right) >= 0), nil
 			case leq:
-				return BoolValue(bytes.Compare(*left, *right) <= 0), nil
+				return makeBoolValue(bytes.Compare(*left, *right) <= 0), nil
 			}
 			return nil, incompatibleError(n.op, leftComputed, rightComputed, n.pos())
 		case BoolValue:
@@ -2154,11 +2561,17 @@ func (c *Context) evalExprWithOpt(node astNode, sc scope, thunkable bool) (Value
 
 			switch n.op {
 			case plus, or:
-				return BoolValue(left || right), nil
+				if left || right {
+					return oakTrue, nil
+				}
+				return oakFalse, nil
 			case times, and:
-				return BoolValue(left && right), nil
+				if left && right {
+					return oakTrue, nil
+				}
+				return oakFalse, nil
 			case xor:
-				return BoolValue(left != right), nil
+				return makeBoolValue(left != right), nil
 			}
 		case *ListValue:
 			switch n.op {
@@ -2179,28 +2592,28 @@ func (c *Context) evalExprWithOpt(node astNode, sc scope, thunkable bool) (Value
 				case minus:
 					return PointerValue(uintptr(left) - uintptr(r)), nil
 				case greater:
-					return BoolValue(uintptr(left) > uintptr(r)), nil
+					return makeBoolValue(uintptr(left) > uintptr(r)), nil
 				case less:
-					return BoolValue(uintptr(left) < uintptr(r)), nil
+					return makeBoolValue(uintptr(left) < uintptr(r)), nil
 				case geq:
-					return BoolValue(uintptr(left) >= uintptr(r)), nil
+					return makeBoolValue(uintptr(left) >= uintptr(r)), nil
 				case leq:
-					return BoolValue(uintptr(left) <= uintptr(r)), nil
+					return makeBoolValue(uintptr(left) <= uintptr(r)), nil
 				default:
 					return nil, incompatibleError(n.op, leftComputed, rightComputed, n.pos())
 				}
 			case PointerValue:
 				switch n.op {
 				case minus:
-					return IntValue(int64(uintptr(left) - uintptr(r))), nil
+					return makeIntValue(int64(uintptr(left) - uintptr(r))), nil
 				case greater:
-					return BoolValue(uintptr(left) > uintptr(r)), nil
+					return makeBoolValue(uintptr(left) > uintptr(r)), nil
 				case less:
-					return BoolValue(uintptr(left) < uintptr(r)), nil
+					return makeBoolValue(uintptr(left) < uintptr(r)), nil
 				case geq:
-					return BoolValue(uintptr(left) >= uintptr(r)), nil
+					return makeBoolValue(uintptr(left) >= uintptr(r)), nil
 				case leq:
-					return BoolValue(uintptr(left) <= uintptr(r)), nil
+					return makeBoolValue(uintptr(left) <= uintptr(r)), nil
 				default:
 					return nil, incompatibleError(n.op, leftComputed, rightComputed, n.pos())
 				}
@@ -2262,7 +2675,11 @@ func (c *Context) evalExprWithOpt(node astNode, sc scope, thunkable bool) (Value
 			if thunkable {
 				return thunkValue{defn: fn.defn, scope: fnScope}, nil
 			}
+			if derr := c.guardCallDepth(); derr != nil {
+				return nil, derr
+			}
 			v, err := c.evalExprWithOpt(fn.defn.body, fnScope, true)
+			c.eng.evalDepth.Add(-1)
 			if err != nil {
 				err.stackTrace = append(err.stackTrace, stackEntry{
 					name: fn.defn.name, pos: fn.defn.pos(),
@@ -2361,6 +2778,27 @@ func (c *Context) evalExprWithOpt(node astNode, sc scope, thunkable bool) (Value
 					return c.evalExprWithOpt(branch.body, sc, thunkable)
 				}
 				if tv, ok := target.(BoolValue); ok && cv == tv {
+					return c.evalExprWithOpt(branch.body, sc, thunkable)
+				}
+			}
+		case *StringValue:
+			// literal-string arms compare against the node payload directly
+			// (no per-arm copy of the literal — tokenizer `if c { '(' -> ...}`)
+			for _, branch := range n.branches {
+				if lit, ok := branch.target.(stringNode); ok {
+					if bytes.Equal(*cv, lit.payload) {
+						return c.evalExprWithOpt(branch.body, sc, thunkable)
+					}
+					continue
+				}
+				target, err := c.evalExpr(branch.target, sc)
+				if err != nil {
+					return nil, err
+				}
+				if _, isEmpty := target.(EmptyValue); isEmpty {
+					return c.evalExprWithOpt(branch.body, sc, thunkable)
+				}
+				if cond.Eq(target) {
 					return c.evalExprWithOpt(branch.body, sc, thunkable)
 				}
 			}

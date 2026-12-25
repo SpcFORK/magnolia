@@ -1,5 +1,8 @@
 pack := import('pack')
 packUtils := import('pack-utils')
+fs := import('fs')
+std := import('std')
+str := import('str')
 {
 	slice: slice
 } := import('std')
@@ -15,6 +18,59 @@ fn run(t) {
 	)
 	'pack exports run function' |> t.eq(type(pack.run), :function)
 	'pack exports collectVFSFiles function' |> t.eq(type(pack.collectVFSFiles), :function)
+	'pack rejects reserved VFS manifest' |> t.assert(pack._vfsProblem({ '__oak_entry__': 'x' }) != ?)
+	'pack accepts ordinary VFS filenames' |> t.eq(pack._vfsProblem({ 'assets/file': 'x' }), ?)
+
+	// Exercise native staging without a subprocess: the injected build command
+	// writes to the path requested by pack, just as `magnolia build` does.
+	{
+		dir := ___runtime_tempdir(___runtime_sys_info().cwd)
+		entry := dir + '/entry.oak'
+		stub := dir + '/interp'
+		out := dir + '/program'
+		fs.writeFile(entry, 'print(1)')
+		fs.writeFile(stub, 'interpreter')
+		fs.writeFile(out, 'old output')
+		messages := []
+		config := {
+			entry: entry, output: out, interp: stub, oakExe: 'fake-builder'
+			log: fn(msg) ?
+			abort: fn(msg) messages << msg
+			exec: fn(command, args, stdin) { type: :end, status: 1, stdout: 'bad source', stderr: '' }
+		}
+		failure := pack.run(config)
+		'pack reports build errors' |> t.eq(failure.type, :error)
+		'pack preserves existing output after build failure' |> t.eq(fs.readFile(out), 'old output')
+		'pack forwards compiler diagnostics' |> t.assert(str.contains?(failure.message, 'bad source'))
+		'pack invokes custom abort once' |> t.eq(len(messages), 1)
+		'pack cleans failed staging directory' |> t.eq(len(fs.listFiles(dir)), 3)
+
+		config.exec <- fn(command, args, stdin) {
+			fs.writeFile(args.4, 'generated bundle')
+			{ type: :end, status: 0, stdout: '', stderr: '' }
+		}
+		success := pack.run(config)
+		'pack success returns structured result' |> t.eq(success.type, :ok)
+		'pack installs generated program' |> t.assert(str.startsWith?(fs.readFile(out), 'interpreter'))
+		'pack cleans successful staging directory' |> t.eq(len(fs.listFiles(dir)), 3)
+		fs.writeFile(out, 'keep output')
+		config.includeVFS <- dir + '/missing-assets'
+		missing := pack.run(config)
+		'pack fails on missing VFS input' |> t.eq(missing.type, :error)
+		'missing VFS input preserves existing output' |> t.eq(fs.readFile(out), 'keep output')
+		'pack cleans staging after missing VFS input' |> t.eq(len(fs.listFiles(dir)), 3)
+		config.includeVFS <- ?
+
+		config.output <- entry
+		collision := pack.run(config)
+		'pack rejects output equal to source' |> t.eq(collision.type, :error)
+		'pack leaves source intact' |> t.eq(fs.readFile(entry), 'print(1)')
+		config.output <- stub
+		'pack rejects output equal to interpreter' |> t.eq(pack.run(config).type, :error)
+		'pack leaves interpreter intact' |> t.eq(fs.readFile(stub), 'interpreter')
+		rm(dir)
+	}
+
 
 	{
 		// serializeVFS emits MessagePack, so an empty map is the single byte
@@ -46,7 +102,7 @@ fn run(t) {
 		// a real serialized payload rather than a JSON literal.
 		'packUtils deserializeVFS with data' |> t.eq(
 			{
-				payload := packUtils.serializeVFS({'test.txt': 'data'})
+				payload := packUtils.serializeVFS({ 'test.txt': 'data' })
 				vfs := packUtils.deserializeVFS(payload)
 				vfs.('test.txt')
 			}

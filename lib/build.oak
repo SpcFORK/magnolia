@@ -1,6 +1,29 @@
 // oak build -- compiler and bundler
 
 std := import('std')
+str := import('str')
+sort := import('sort')
+fs := import('fs')
+fmt := import('fmt')
+path := import('path')
+json := import('json')
+syntax := import('syntax')
+bundleUtils := import('bundle-utils')
+transform := import('ast-transform')
+transpile := import('transpile')
+astOptimize := import('ast-optimize')
+comptime := import('comptime')
+astWat := import('ast-wat')
+packModule := import('pack')
+buildIncludes := import('build-includes')
+buildIdent := import('build-ident')
+buildAst := import('build-ast')
+buildAnalyze := import('build-analyze')
+buildRender := import('build-render')
+buildConfig := import('build-config')
+buildImports := import('build-imports')
+threadLib := import('thread')
+runtimeCodegen := import('runtime-codegen')
 slice := std.slice
 default := std.default
 clone := std.clone
@@ -14,54 +37,34 @@ merge := std.merge
 once := std.once
 keys := std.keys
 
-str := import('str')
 join := str.join
 replace := str.replace
 split := str.split
 startsWith? := str.startsWith?
 
-sort := import('sort')
 sort! := sort.sort!
 
-fs := import('fs')
 readFile := fs.readFile
 writeFile := fs.writeFile
 statFile := fs.statFile
 
-fmt := import('fmt')
 printf := fmt.printf
 format := fmt.format
 
-path := import('path')
 dir := path.dir
 resolve := path.resolve
 
-json := import('json')
 encodeJSON := json.serialize
 
-syntax := import('syntax')
-bundleUtils := import('bundle-utils')
-transform := import('ast-transform')
-transpile := import('transpile')
-packModule := import('pack')
-buildIncludes := import('build-includes')
-buildIdent := import('build-ident')
-buildAst := import('build-ast')
-buildAnalyze := import('build-analyze')
-buildRender := import('build-render')
-buildConfig := import('build-config')
-buildImports := import('build-imports')
 
-threadLib := import('thread')
 pmap := threadLib.pmap
 
-runtimeCodegen := import('runtime-codegen')
-bytes := import('bytes')
 OakNativeRuntime := runtimeCodegen.OakNativeRuntime
 OakJSRuntime := runtimeCodegen.OakJSRuntime
 
+Log := printf
 Abort := fn(msg) {
-	printf(msg)
+	Log(msg)
 	exit(1)
 }
 
@@ -75,6 +78,8 @@ Ts? := false
 Lua? := false
 Java? := false
 Graph? := false
+C? := false
+CC? := false
 Target := 'oak'
 Output := ?
 Includes := []
@@ -82,15 +87,13 @@ IncludeVFS := ?
 VFSFiles := {}
 AbsoluteEntry := ?
 
-fn requireOpt(flag, value) {
-	buildConfig.requireOpt(flag, value, Abort, format)
-}
+fn requireOpt(flag, value) buildConfig.requireOpt(flag, value, Abort, format)
 parseInclude := buildIncludes.parseInclude
 parseIncludes := buildIncludes.parseIncludes
 
 fn applyConfig(config) {
 	state := {
-		printf: printf
+		Log: Log
 		Abort: Abort
 		Entry: Entry
 		Web?: Web?
@@ -102,6 +105,8 @@ fn applyConfig(config) {
 		Lua?: Lua?
 		Java?: Java?
 		Graph?: Graph?
+		C?: C?
+		CC?: CC?
 		Target: Target
 		Output: Output
 		Includes: Includes
@@ -121,7 +126,7 @@ fn applyConfig(config) {
 		printf
 		format
 	)
-	printf <- state.Log
+	Log <- state.Log
 	Abort <- state.Abort
 	Entry <- state.Entry
 	Web? <- state.Web?
@@ -133,6 +138,8 @@ fn applyConfig(config) {
 	Lua? <- state.Lua?
 	Java? <- state.Java?
 	Graph? <- state.Graph?
+	C? <- state.C?
+	CC? <- state.CC?
 	Target <- state.Target
 	Output <- state.Output
 	Includes <- state.Includes
@@ -143,12 +150,10 @@ fn applyConfig(config) {
 
 Configured := ?
 
-fn configure(config) {
-	Configured <- config
-}
+fn configure(config) Configured <- config
 
 fn compile() if Configured {
-	? -> Abort('[oak build] No config set. Call configure() first.')
+	? -> Abort('[magnolia build] No config set. Call configure() first.')
 	_ -> run(Configured)
 }
 
@@ -185,8 +190,35 @@ ImportAssignmentNode := {
 // The path must be absolute, but the text is optional if the path is
 // guaranteed to be cached.
 fn cachedParse(path, text) if cached := ModuleNodes.(path) {
-	? -> buildImports.cachedParse(path, text, ModuleNodes, Log, Abort, syntax, format)
+	? -> {
+		// NO hintFix here: text arrives already fixed exactly once (disk
+		// modules via addImportsFromFile's reader, runtime-embedded libs
+		// via addImportsFromSource). Re-planning already-compressed text
+		// cascaded pieces onto piece calls (workPiece1(workPiece1, ...)) —
+		// parse-valid, semantically garbage.
+		buildImports.cachedParse(path, text, ModuleNodes, Log, Abort, parserFor(path), format)
+	}
 	_ -> cached
+}
+
+// PreParsed.(path) holds what hintFixParse already computed for a disk
+// module (its tokens, or the parse-gate AST when a fix applied), so
+// cachedParse does not tokenize/parse the same text a second time. The
+// entry is consumed once and only used when the text is identical.
+PreParsed := {}
+fn parserFor(path) if pre := PreParsed.(path) {
+	? -> syntax
+	_ -> {
+		PreParsed.(path) <- _
+		shim := std.merge({}, syntax)
+		shim.parse <- fn(text) if true {
+			text != pre.text -> syntax.parse(text)
+			pre.nodes != ? -> pre.nodes
+			pre.tokens != ? -> syntax.parseTokens(pre.tokens)
+			_ -> syntax.parse(text)
+		}
+		shim
+	}
 }
 
 // addImportsFromFile reads and parses a file at a given path, and potentially
@@ -194,15 +226,21 @@ fn cachedParse(path, text) if cached := ModuleNodes.(path) {
 // module. Calling this on an entrypoint module will eventually reach all of
 // the modules it imports recursively.
 fn addImportsFromFile(path) {
-	buildImports.addImportsFromFile(path, readFile, printf, addImportsFromSource)
+	// PLAIN reader: hintFix is applied exactly once per source, in
+	// addImportsFromSource (covers disk modules AND runtime-embedded lib
+	// text). Fixing here too re-planned already-compressed text and
+	// cascaded pieces onto piece calls.
+	buildImports.addImportsFromFile(path, fn(p) readFile(p), printf, addImportsFromSource)
 }
 // addImportsFromSource takes an Oak source file and recursively imports
 // modules included from that entrypoint. It is dual to addImportsFromFile, but
 // takes a source file rather than a path to a file on disk.
 fn addImportsFromSource(path, file) {
+	fixed := transpile.hintFixParse(file)
+	PreParsed.(path) <- fixed
 	buildImports.addImportsFromSource(
 		path
-		file
+		fixed.text
 		ModuleNodes
 		ImportAssignmentNode
 		Web?
@@ -228,35 +266,33 @@ fn wrapModule(block) buildAst.wrapModule(block)
 
 fn bundleCommonPrefix(paths) buildAst.bundleCommonPrefix(paths)
 
-fn wrapBundle(modules, entryModuleName) {
-	buildAst.wrapBundle(modules, entryModuleName, Includes, ImportCallNode)
-}
+fn wrapBundle(modules, entryModuleName) buildAst.wrapBundle(modules, entryModuleName, Includes
+	ImportCallNode)
 
 fn analyzeNode(node) buildAnalyze.analyzeNode(node, Web? | Ts?)
 
 // renderOakNodes renders Oak AST nodes to Oak program text
-fn renderOakBundle(bundleNode) {
-	buildRender.renderOakBundle(bundleNode, VFSFiles, encodeJSON, OakNativeRuntime, formatIdent, Abort)
-}
+fn renderOakBundle(bundleNode) buildRender.renderOakBundle(bundleNode, VFSFiles, encodeJSON
+	OakNativeRuntime, formatIdent, Abort)
 
 // renderJSNodes renders Oak AST nodes to JavaScript program text.
 // renderJSNodes is also responsible for adding the JavaScript Oak runtime,
 // which provides language compatibility features.
-fn renderJSBundle(bundleNode) {
-	buildRender.renderJSBundle(bundleNode, VFSFiles, encodeJSON, OakJSRuntime, formatIdent, clone)
-}
+fn renderJSBundle(bundleNode) buildRender.renderJSBundle(bundleNode, VFSFiles, encodeJSON
+	OakJSRuntime, formatIdent, clone)
 
 fn renderWasmBundle(bundleNode) {
+	typedWat := astWat.emitTypedWAT(bundleNode)
 	runtimeCodegen.renderWasmBundle(
 		bundleNode
-		fn(node) buildRender.renderOakBundle(node, VFSFiles, encodeJSON, OakNativeRuntime, formatIdent, Abort)
+		fn(node) buildRender.renderOakBundle(node, VFSFiles, encodeJSON, OakNativeRuntime, formatIdent
+			Abort)
+		typedWat
 	)
 }
 
 // renderAstBundle serializes the bundled AST as JSON
-fn renderAstBundle(bundleNode) {
-	encodeJSON(bundleNode)
-}
+fn renderAstBundle(bundleNode) encodeJSON(bundleNode)
 
 // renderBinBundle serializes the bundled AST to a compact bytecode binary.
 // The preamble (from runtime-native.oak) is compiled into the bytecode so
@@ -288,12 +324,15 @@ fn renderBinBundle(bundleNode) {
 
 	// Binary format: MGbc <version:u16> <sections>
 	// Each section: <len:u32> <data>
+	fn u16le(n) char(n & 0xFF) << char((n >> 8) & 0xFF)
+	fn u32le(n) char(n & 0xFF) << char((n >> 8) & 0xFF) << char((n >> 16) & 0xFF) << char((n >> 24) &
+		0xFF)
 
-	header := 'MGbc' << bytes.le2(2)
-	bcSection := bytes.le4(len(bcStr)) << bcStr
-	cpSection := bytes.le4(len(cpStr)) << cpStr
-	ftSection := bytes.le4(len(ftStr)) << ftStr
-	tlSection := bytes.le4(len(tlStr)) << tlStr
+	header := 'MGbc' + u16le(2)
+	bcSection := u32le(len(bcStr)) << bcStr
+	cpSection := u32le(len(cpStr)) << cpStr
+	ftSection := u32le(len(ftStr)) << ftStr
+	tlSection := u32le(len(tlStr)) << tlStr
 
 	header << bcSection << cpSection << ftSection << tlSection
 }
@@ -305,67 +344,58 @@ fn renderDocBundle(bundleNode) {
 	output <- output << '---\n\n'
 
 	// lastExpr extracts the tail expression (return value) from a body node
-	fn lastExpr(node) if node {
-		? -> ?
-		_ -> if node.type {
-			:block -> if node.exprs != ? & len(node.exprs) > 0 {
-				true -> node.exprs.(len(node.exprs) - 1)
-				_ -> ?
-			}
-			_ -> node
+	fn lastExpr(node) if true {
+		node == ? -> ?
+		node.type == :block -> if node.exprs != ? & len(node.exprs) > 0 {
+			true -> node.exprs.(len(node.exprs) - 1)
 		}
+		_ -> node
 	}
 
 	// inferType returns a short type descriptor string for a node
-	fn inferType(node) if node {
-		? -> ?
-		_ -> if node.type {
-			:string -> ':string'
-			:int -> ':int'
-			:float -> ':float'
-			:bool -> ':bool'
-			:atom -> ':atom'
-			:null -> '?'
-			:list -> ':list'
-			:object -> ':object'
-			:function -> ':function'
-			:class -> ':function'
-			:identifier -> ?
-			:assignment -> inferType(node.right)
-			:block -> inferType(lastExpr(node))
-			:binary -> if node.op {
-				// comparison operators
-				:equal, :notEqual, :greater, :less, :greaterEqual, :lessEqual, :and, :or -> ':bool'
-				:plus, :minus, :times, :divide, :modulus -> {
-					lt := inferType(node.left)
-					rt := inferType(node.right)
-					if lt = rt {
-						true -> lt
-						_ -> if lt != ? -> lt
-					}
-				}
-				:pushArrow -> inferType(node.left)
-				_ -> ?
-			}
-			:unary -> if node.op {
-				:exclam -> ':bool'
-				:minus -> inferType(node.right)
-				_ -> ?
-			}
-			:fnCall -> ?
-			:ifExpr -> {
-				// try inferring from the first branch body
-				if len(node.branches) {
-					0 -> ?
-					_ -> {
-						firstBranch := node.branches.(0)
-						inferType(firstBranch.body)
-					}
+	fn inferType(node) if true {
+		node == ? -> ?
+		node.type == :string -> ':string'
+		node.type == :int -> ':int'
+		node.type == :float -> ':float'
+		node.type == :bool -> ':bool'
+		node.type == :atom -> ':atom'
+		node.type == :null -> '?'
+		node.type == :list -> ':list'
+		node.type == :object -> ':object'
+		node.type == :function, node.type == :class -> ':function'
+		node.type == :identifier -> ?
+		node.type == :assignment -> inferType(node.right)
+		node.type == :block -> inferType(lastExpr(node))
+		node.type == :binary -> if node.op {
+			// comparison operators
+			:equal, :notEqual, :greater, :less, :greaterEqual, :lessEqual, :and, :or -> ':bool'
+			:plus, :minus, :times, :divide, :modulus -> {
+				lt := inferType(node.left)
+				rt := inferType(node.right)
+				if lt = rt {
+					true -> lt
+					_ -> if lt != ? -> lt
 				}
 			}
-			:propertyAccess -> ?
-			_ -> ?
+			:pushArrow -> inferType(node.left)
 		}
+		node.type == :unary -> if node.op {
+			:exclam -> ':bool'
+			:minus -> inferType(node.right)
+		}
+		node.type == :fnCall -> ?
+		node.type == :ifExpr -> {
+			// try inferring from the first branch body
+			if len(node.branches) {
+				0 -> ?
+				_ -> {
+					firstBranch := node.branches.(0)
+					inferType(firstBranch.body)
+				}
+			}
+		}
+		node.type == :propertyAccess -> ?
 	}
 
 	// inferReturnType gets return type of a function/class body
@@ -380,13 +410,10 @@ fn renderDocBundle(bundleNode) {
 	// isThunk returns true if the body's tail expression is a function or class
 	fn isThunk(bodyNode) {
 		tail := lastExpr(bodyNode)
-		if tail {
-			? -> false
-			_ -> if tail.type {
-				:function -> true
-				:class -> true
-				_ -> false
-			}
+		if true {
+			tail == ? -> false
+			tail.type == :function, tail.type == :class -> true
+			_ -> false
 		}
 	}
 
@@ -394,42 +421,33 @@ fn renderDocBundle(bundleNode) {
 	fn renderConstVal(node) if node.type {
 		:string -> {
 			s := node.val
-			if s = ? {
-				true -> ?
-				_ -> if len(s) > 60 {
-					true -> '\'' << slice(s, 0, 57) << '...\''
-					_ -> '\'' << s << '\''
-				}
+			if true {
+				s = ? -> ?
+				len(s) > 60 -> '\'' + slice(s, 0, 57) << '...\''
+				_ -> '\'' + s << '\''
 			}
 		}
-		:int -> string(node.val)
-		:float -> string(node.val)
-		:bool -> string(node.val)
-		:atom -> ':' << string(node.val)
+		:int, :float, :bool -> string(node.val)
+		:atom -> ':' + string(node.val)
 		:null -> '?'
 		:list -> if node.elems != ? {
 			true -> if len(node.elems) {
 				0 -> '[]'
-				_ -> '[' << string(len(node.elems)) << ' items]'
+				_ -> '[' + string(len(node.elems)) << ' items]'
 			}
 			_ -> '[]'
 		}
 		:object -> if node.entries != ? {
 			true -> if len(node.entries) {
 				0 -> '{}'
-				_ -> '{' << string(len(node.entries)) << ' entries}'
+				_ -> '{' + string(len(node.entries)) << ' entries}'
 			}
 			_ -> '{}'
 		}
 		:function -> 'fn(...)'
 		:class -> 'cs(...)'
-		:fnCall -> if node.function != ? {
-			true -> if node.function.type = :identifier {
-				true -> node.function.val << '(...)'
-				_ -> ?
-			}
-		}
-		_ -> ?
+		:fnCall -> if node.function != ? -> if node.function.type = :identifier -> node.function.val <<
+			'(...)'
 	}
 
 	// formatAnnotation builds the annotation line for a function signature
@@ -437,17 +455,13 @@ fn renderDocBundle(bundleNode) {
 		parts := []
 		retType := inferReturnType(bodyNode)
 		thunk? := isThunk(bodyNode)
-		if thunk? {
-			true -> parts <- parts << '**thunk** '
-		}
-		if retType != ? {
-			true -> parts <- parts << 'returns `' << retType << '`'
-		}
+		if thunk? -> parts <- parts << '**thunk** '
+		if retType != ? -> parts <- parts << 'returns `' + retType << '`'
 		if len(parts) {
 			0 -> ''
 			_ -> {
 				joined := parts |> join('')
-				'> ' << joined << '\n\n'
+				'> ' + joined << '\n\n'
 			}
 		}
 	}
@@ -456,81 +470,73 @@ fn renderDocBundle(bundleNode) {
 		:block -> {
 			node.exprs |> each(fn(expr) docNode(expr, depth))
 		}
-		:assignment -> if node.local? {
-			true -> if node.left.val != ? {
-				true -> if node.right.type {
-					:function -> {
-						name := node.left.val
-						args := node.right.args |> map(fn(a) a) |> join(', ')
-						restArg := node.right.restArg
-						sig := if restArg {
-							?, '' -> name << '(' << args << ')'
-							_ -> name << '(' << args << (if len(node.right.args) { 0 -> '', _ -> ', ' }) << restArg << '...)'
-						}
-						output <- output << string(depth) << '### `' << sig << '`\n\n'
-						ann := formatAnnotation(node.right.body)
-						if ann != '' -> output <- output << ann
-					}
-					:class -> {
-						name := node.left.val
-						args := node.right.args |> map(fn(a) a) |> join(', ')
-						restArg := node.right.restArg
-						sig := if restArg {
-							?, '' -> name << '(' << args << ')'
-							_ -> name << '(' << args << (if len(node.right.args) { 0 -> '', _ -> ', ' }) << restArg << '...)'
-						}
-						output <- output << string(depth) << '### `cs ' << sig << '`\n\n'
-						ann := formatAnnotation(node.right.body)
-						if ann != '' -> output <- output << ann
-					}
-					_ -> {
-						name := node.left.val
-						valStr := renderConstVal(node.right)
-						if valStr != ? {
-							true -> output <- output << string(depth) << '- `' << name << '` · `' << valStr << '`\n'
-							_ -> output <- output << string(depth) << '- `' << name << '` — constant\n'
-						}
-					}
-				}
-			}
-		}
-		:function -> if node.name != '' {
-			true -> {
-				args := node.args |> map(fn(a) a) |> join(', ')
-				restArg := node.restArg
+		:assignment -> if node.local? -> if node.left.val != ? -> if node.right.type {
+			:function -> {
+				name := node.left.val
+				args := node.right.args |> map(fn(a) a) |> join(', ')
+				restArg := node.right.restArg
 				sig := if restArg {
-					?, '' -> node.name << '(' << args << ')'
-					_ -> node.name << '(' << args << (if len(node.args) { 0 -> '', _ -> ', ' }) << restArg << '...)'
+					?, '' -> name << '(' + args << ')'
+					_ -> name << '(' + args << (if len(node.right.args) { 0 -> '', _ -> ', ' }) << restArg <<
+						'...)'
 				}
-				output <- output << '### `' << sig << '`\n\n'
-				ann := formatAnnotation(node.body)
+				output <- output << string(depth) << '### `' + sig << '`\n\n'
+				ann := formatAnnotation(node.right.body)
 				if ann != '' -> output <- output << ann
 			}
-		}
-		:class -> if node.name != '' {
-			true -> {
-				args := node.args |> map(fn(a) a) |> join(', ')
-				restArg := node.restArg
+			:class -> {
+				name := node.left.val
+				args := node.right.args |> map(fn(a) a) |> join(', ')
+				restArg := node.right.restArg
 				sig := if restArg {
-					?, '' -> node.name << '(' << args << ')'
-					_ -> node.name << '(' << args << (if len(node.args) { 0 -> '', _ -> ', ' }) << restArg << '...)'
+					?, '' -> name << '(' + args << ')'
+					_ -> name << '(' + args << (if len(node.right.args) { 0 -> '', _ -> ', ' }) << restArg <<
+						'...)'
 				}
-				output <- output << '### `cs ' << sig << '`\n\n'
-				ann := formatAnnotation(node.body)
+				output <- output << string(depth) << '### `cs ' + sig << '`\n\n'
+				ann := formatAnnotation(node.right.body)
 				if ann != '' -> output <- output << ann
 			}
-		}
-		:fnCall -> if node.function.type = :identifier & node.function.val = '__oak_modularize' {
-			true -> {
-				arg0 := node.args.(0)
-				arg1 := node.args.(1)
-				moduleName := arg0.val
-				output <- output << '## Module: `' << moduleName << '`\n\n'
-				// The second arg is a function whose body contains module declarations
-				if arg1.type = :function {
-					true -> docNode(arg1.body, '')
+			_ -> {
+				name := node.left.val
+				valStr := renderConstVal(node.right)
+				if valStr != ? {
+					true -> output <- output << string(depth) << '- `' + name << '` · `' + valStr << '`\n'
+					_ -> output <- output << string(depth) << '- `' + name << '` — constant\n'
 				}
 			}
+		}
+		:function -> if node.name != '' -> {
+			args := node.args |> map(fn(a) a) |> join(', ')
+			restArg := node.restArg
+			sig := if restArg {
+				?, '' -> node.name << '(' + args << ')'
+				_ -> node.name << '(' + args << (if len(node.args) { 0 -> '', _ -> ', ' }) << restArg <<
+					'...)'
+			}
+			output <- output << '### `' + sig << '`\n\n'
+			ann := formatAnnotation(node.body)
+			if ann != '' -> output <- output << ann
+		}
+		:class -> if node.name != '' -> {
+			args := node.args |> map(fn(a) a) |> join(', ')
+			restArg := node.restArg
+			sig := if restArg {
+				?, '' -> node.name << '(' + args << ')'
+				_ -> node.name << '(' + args << (if len(node.args) { 0 -> '', _ -> ', ' }) << restArg <<
+					'...)'
+			}
+			output <- output << '### `cs ' + sig << '`\n\n'
+			ann := formatAnnotation(node.body)
+			if ann != '' -> output <- output << ann
+		}
+		:fnCall -> if node.function.type = :identifier & node.function.val = '__oak_modularize' -> {
+			arg0 := node.args.(0)
+			arg1 := node.args.(1)
+			moduleName := arg0.val
+			output <- output << '## Module: `' + moduleName << '`\n\n'
+			// The second arg is a function whose body contains module declarations
+			if arg1.type = :function -> docNode(arg1.body, '')
 		}
 	}
 
@@ -541,7 +547,8 @@ fn renderDocBundle(bundleNode) {
 // renderTsBundle produces TypeScript output (JS with type annotations)
 fn renderTsBundle(bundleNode) {
 	// TypeScript target uses the JS renderer as base, then wraps with TS header
-	jsOutput := buildRender.renderJSBundle(bundleNode, VFSFiles, encodeJSON, OakJSRuntime, fn(name, key) buildIdent.formatIdent(true, name, key), clone)
+	jsOutput := buildRender.renderJSBundle(bundleNode, VFSFiles, encodeJSON, OakJSRuntime, fn(name
+		key) buildIdent.formatIdent(true, name, key), clone)
 
 	tsHeader := '// @ts-nocheck — Oak-generated TypeScript bundle\n'
 	tsHeader << '// Type stubs for Oak runtime\n'
@@ -561,9 +568,7 @@ fn renderLuaBundle(bundleNode) {
 	fn luaIdent(name) {
 		clean := if type(name) != :string { true -> '__oak_nonstring_ident', _ -> name |> clone() }
 		clean <- clean |> replace('?', '_qm') |> replace('!', '_exclam')
-		luaReserved |> each(fn(kw) if clean = kw {
-			true -> clean <- '__oak_lua_' << clean
-		})
+		luaReserved |> each(fn(kw) if clean = kw -> clean <- '__oak_lua_' + clean)
 		if clean = 'import' -> clean <- '__oak_module_import'
 		clean
 	}
@@ -642,10 +647,12 @@ fn renderLuaBundle(bundleNode) {
 	output <- output << '  if obj == nil then return nil end\n'
 	output <- output << '  local t = _oakType(obj)\n'
 	output <- output << '  if t == "string" then\n'
-	output <- output << '    if _oakType(key) ~= "number" or key % 1 ~= 0 or key < 0 then return nil end\n'
+	output <- output <<
+		'    if _oakType(key) ~= "number" or key % 1 ~= 0 or key < 0 then return nil end\n'
 	output <- output << '    return _oakStringsub(obj, math.floor(key) + 1, math.floor(key) + 1)\n'
 	output <- output << '  elseif t == "table" then\n'
-	output <- output << '    if _oakType(key) == "number" and key % 1 == 0 and key >= 0 and __oak_listp(obj) then\n'
+	output <- output <<
+		'    if _oakType(key) == "number" and key % 1 == 0 and key >= 0 and __oak_listp(obj) then\n'
 	output <- output << '      return obj[math.floor(key) + 1]\n'
 	output <- output << '    end\n'
 	output <- output << '    return obj[key]\n'
@@ -654,7 +661,8 @@ fn renderLuaBundle(bundleNode) {
 	output <- output << 'end\n\n'
 	output <- output << 'local function __oak_set(obj, key, value)\n'
 	output <- output << '  if obj == nil or _oakType(obj) ~= "table" then return value end\n'
-	output <- output << '  if _oakType(key) == "number" and key % 1 == 0 and key >= 0 and __oak_listp(obj) then\n'
+	output <- output <<
+		'  if _oakType(key) == "number" and key % 1 == 0 and key >= 0 and __oak_listp(obj) then\n'
 	output <- output << '    obj[math.floor(key) + 1] = value\n'
 	output <- output << '    return value\n'
 	output <- output << '  end\n'
@@ -666,7 +674,8 @@ fn renderLuaBundle(bundleNode) {
 	output <- output << '  return _oakTostring(v)\n'
 	output <- output << 'end\n\n'
 	output <- output << 'local function __oak_add(a, b)\n'
-	output <- output << '  if _oakType(a) == "number" and _oakType(b) == "number" then return a + b end\n'
+	output <- output <<
+		'  if _oakType(a) == "number" and _oakType(b) == "number" then return a + b end\n'
 	output <- output << '  return __as_oak_string(a) .. __as_oak_string(b)\n'
 	output <- output << 'end\n\n'
 	output <- output << 'local function __oak_and(a, b)\n'
@@ -701,7 +710,8 @@ fn renderLuaBundle(bundleNode) {
 	output <- output << 'end\n\n'
 	output <- output << 'local function string(v)\n'
 	output <- output << '  if v == nil then return "" end\n'
-	output <- output << '  if _oakType(v) == "number" and v % 1 == 0 then return _oakTostring(_oakFloor(v)) end\n'
+	output <- output <<
+		'  if _oakType(v) == "number" and v % 1 == 0 then return _oakTostring(_oakFloor(v)) end\n'
 	output <- output << '  return _oakTostring(v)\n'
 	output <- output << 'end\n\n'
 	output <- output << 'local function int(v)\n'
@@ -730,7 +740,8 @@ fn renderLuaBundle(bundleNode) {
 	output <- output << 'end\n\n'
 	output <- output << 'local function acos(x) return math.acos(x) end\n'
 	output <- output << 'local function asin(x) return math.asin(x) end\n'
-	output <- output << 'local function atan(x, y) if y then return math.atan(x, y) end return math.atan(x) end\n'
+	output <- output <<
+		'local function atan(x, y) if y then return math.atan(x, y) end return math.atan(x) end\n'
 	output <- output << 'local function cos(x) return math.cos(x) end\n'
 	output <- output << 'local function sin(x) return math.sin(x) end\n'
 	output <- output << 'local function tan(x) return math.tan(x) end\n'
@@ -748,16 +759,16 @@ fn renderLuaBundle(bundleNode) {
 	output <- output << 'end\n'
 	output <- output << 'local function srand(n) math.randomseed(int(n)) end\n\n'
 	output <- output << 'local function env()\n'
-	output <- output << '  return setmetatable({}, { __index = function(_, k) return os.getenv(k) end })\n'
+	output <- output <<
+		'  return setmetatable({}, { __index = function(_, k) return os.getenv(k) end })\n'
 	output <- output << 'end\n\n'
 	output <- output << 'local function exit(code) os.exit(int(code or 0)) end\n\n'
 	// Render the AST to Lua
 	fn renderReturnLua(node) ?
-	fn renderNode(node) { renderNodeMode(node, false) }
-	fn renderChild(node) { renderNodeMode(node, false) }
+	fn renderNode(node) renderNodeMode(node, false)
+	fn renderChild(node) renderNodeMode(node, false)
 	fn renderNodeMode(node, stmtMode) if node.type {
-		:null -> 'nil'
-		:empty -> 'nil'
+		:null, :empty -> 'nil'
 		:string -> '\'' + (node.val |> map(fn(c) if c {
 			'\\' -> '\\\\'
 			'\'' -> '\\\''
@@ -773,8 +784,7 @@ fn renderLuaBundle(bundleNode) {
 		:object -> '{' + (node.entries |> map(fn(entry) {
 			{ key: k, val: v } := entry
 			if k.type {
-				:identifier -> '["' + k.val + '"]=' + renderChild(v)
-				:string -> '["' + k.val + '"]=' + renderChild(v)
+				:identifier, :string -> '["' + k.val + '"]=' + renderChild(v)
 				:int -> '[' + string(k.val) + ']=' + renderChild(v)
 				_ -> '[' + renderChild(k) + ']=' + renderChild(v)
 			}
@@ -793,7 +803,7 @@ fn renderLuaBundle(bundleNode) {
 			:and -> '__oak_and(' + renderChild(node.left) + ', ' + renderChild(node.right) + ')'
 			:xor -> '__oak_xor(' + renderChild(node.left) + ', ' + renderChild(node.right) + ')'
 			:or -> '__oak_or(' + renderChild(node.left) + ', ' + renderChild(node.right) + ')'
-			:eq -> '__oak_eq(' + renderChild(node.left) + ', ' + renderChild(node.right) + ')'
+			:eq, :deepEq -> '__oak_eq(' + renderChild(node.left) + ', ' + renderChild(node.right) + ')'
 			:neq -> '(not __oak_eq(' + renderChild(node.left) + ', ' + renderChild(node.right) + '))'
 			:greater -> '(' + renderChild(node.left) + ' > ' + renderChild(node.right) + ')'
 			:less -> '(' + renderChild(node.left) + ' < ' + renderChild(node.right) + ')'
@@ -801,8 +811,8 @@ fn renderLuaBundle(bundleNode) {
 			:leq -> '(' + renderChild(node.left) + ' <= ' + renderChild(node.right) + ')'
 			:pushArrow -> '__oak_push(' + renderChild(node.left) + ', ' + renderChild(node.right) + ')'
 		}
-		:assignment -> if node.left.type {
-			:propertyAccess -> {
+		:assignment -> if true {
+			node.left.type == :propertyAccess -> {
 				container := renderChild(node.left.left)
 				key := if node.left.right.type {
 					:identifier -> '"' + node.left.right.val + '"'
@@ -814,7 +824,8 @@ fn renderLuaBundle(bundleNode) {
 				}
 				'__oak_set(' + container + ', ' + key + ', ' + renderChild(node.right) + ')'
 			}
-			:object -> (if node.local? & stmtMode { true -> _oakAssignmentPrefix(node), _ -> '' }) +
+			node.left.type == :object -> (if node.local? & stmtMode { true -> _oakAssignmentPrefix(node)
+				_ -> '' }) +
 				'(function()\nlocal __oak_assgn = ' + renderChild(node.right) + '\n' + {
 				result := ''
 				node.left.entries |> each(fn(entry) {
@@ -827,43 +838,43 @@ fn renderLuaBundle(bundleNode) {
 				})
 				result
 			} + 'return __oak_assgn\nend)()'
-			:list -> (if node.local? & stmtMode { true -> _oakAssignmentPrefix(node), _ -> '' }) +
+			node.left.type == :list -> (if node.local? & stmtMode { true -> _oakAssignmentPrefix(node)
+				_ -> '' }) +
 				'(function()\nlocal __oak_assgn = ' + renderChild(node.right) + '\n' + {
 				result := ''
 				node.left.elems |> each(fn(elem, i) if elem.type {
-					:identifier -> result <- result + luaIdent(elem.val) + ' = __oak_assgn[' + string(i + 1) + ']\n'
+					:identifier -> result <- result + luaIdent(elem.val) + ' = __oak_assgn[' + string(i + 1) +
+						']\n'
 					:empty -> ?
 				})
 				result
 			} + 'return __oak_assgn\nend)()'
-			_ -> if node.local? & stmtMode {
-				true -> 'local ' + luaIdent(node.left.val) + ' = ' + renderChild(node.right)
-				_ -> '(function() ' + luaIdent(node.left.val) + ' = ' + renderChild(node.right) + '; return ' + luaIdent(node.left.val) + ' end)()'
-			}
+			node.local? & stmtMode -> 'local ' + luaIdent(node.left.val) + ' = ' + renderChild(node.right)
+			_ -> '(function() ' + luaIdent(node.left.val) + ' = ' + renderChild(node.right) + '; return ' +
+				luaIdent(node.left.val) + ' end)()'
 		}
 		:propertyAccess -> if node.right.type {
 			:identifier -> renderChild(node.left) + '["' + node.right.val + '"]'
 			_ -> '__oak_acc(' + renderChild(node.left) + ', ' + renderChild(node.right) + ')'
 		}
 		:ifExpr -> '(function()\n' + {
-				result := ''
-				node.branches |> each(fn(br, i) {
-					prefix := if i { 0 -> 'if ', _ -> 'elseif ' }
-					if br.target.type = :empty {
-						true -> result <- result + 'else ' + renderReturnLua(br.body) + '\n'
-						_ -> result <- result + prefix + '__oak_eq(__oak_cond, ' + renderChild(br.target) + ') then ' + renderReturnLua(br.body) + '\n'
-					}
-				})
-				'local __oak_cond = ' + renderChild(node.cond) + '\n' + result + 'end\nend)()'
-			}
+			result := ''
+			node.branches |> each(fn(br, i) {
+				prefix := if i { 0 -> 'if ', _ -> 'elseif ' }
+				if br.target.type = :empty {
+					true -> result <- result + 'else ' + renderReturnLua(br.body) + '\n'
+					_ -> result <- result + prefix + '__oak_eq(__oak_cond, ' + renderChild(br.target) +
+						') then ' + renderReturnLua(br.body) + '\n'
+				}
+			})
+			'local __oak_cond = ' + renderChild(node.cond) + '\n' + result + 'end\nend)()'
+		}
 		:block -> '(function()\n' + _oakOperandPreamble(node.exprs) + {
 			result := ''
 			lastIdx := len(node.exprs) - 1
-			node.exprs |> each(fn(expr, i) {
-				if i = lastIdx {
-					true -> result <- result + renderReturnLua(expr) + '\n'
-					_ -> result <- result + renderNodeMode(expr, true) + ';\n'
-				}
+			node.exprs |> each(fn(expr, i) if i = lastIdx {
+				true -> result <- result + renderReturnLua(expr) + '\n'
+				_ -> result <- result + renderNodeMode(expr, true) + ';\n'
 			})
 			result
 		} + 'end)()'
@@ -890,26 +901,33 @@ fn renderLuaBundle(bundleNode) {
 					true -> {
 						result := ''
 						lastIdx := len(node.body.exprs) - 1
-						node.body.exprs |> each(fn(expr, i) {
-							if i = lastIdx {
-								true -> result <- result + renderReturnLua(expr) + '\n'
-								_ -> result <- result + renderNodeMode(expr, true) + ';\n'
-							}
+						node.body.exprs |> each(fn(expr, i) if i = lastIdx {
+							true -> result <- result + renderReturnLua(expr) + '\n'
+							_ -> result <- result + renderNodeMode(expr, true) + ';\n'
 						})
 						result
 					}
 					_ -> renderReturnLua(node.body) + '\n'
 				}
 			} + 'end'
-			if node.name {
-				'' -> fnBody
-				? -> fnBody
-				_ -> if stmtMode {
-					true -> 'local ' + luaIdent(node.name) + ';\n' + luaIdent(node.name) + ' = ' + fnBody
-					_ -> '(function() ' + luaIdent(node.name) + ' = ' + fnBody + '; return ' + luaIdent(node.name) + ' end)()'
-				}
+			if true {
+				node.name == '', node.name == ? -> fnBody
+				stmtMode -> 'local ' + luaIdent(node.name) + ';\n' + luaIdent(node.name) + ' = ' + fnBody
+				_ -> '(function() ' + luaIdent(node.name) + ' = ' + fnBody + '; return ' + luaIdent(node.name) +
+					' end)()'
 			}
 		}
+		:whileExpr -> (if stmtMode {
+			true -> ''
+			_ -> '(function() '
+		}) + 'while ' + renderChild(node.cond) + ' do\n' + {
+			result := ''
+			node.body.exprs |> each(fn(expr) result <- result + renderNodeMode(expr, true) + '\n')
+			result
+		} + 'end' + (if stmtMode {
+			true -> ''
+			_ -> '\nreturn nil\nend)()'
+		})
 		:fnCall -> renderChild(node.function) + '(' + (node.args |> map(renderNode) |> join(', ')) + ')'
 	}
 
@@ -920,7 +938,8 @@ fn renderLuaBundle(bundleNode) {
 	// assigns a pre-declared upvalue. Every body pre-declares all locals that
 	// bind in operand position (not crossing nested block/function/class
 	// boundaries) at the top — mirroring the Go backend's collectBlockLocals.
-	fn _oakIsBoundary?(node) type(node) = :object & (node.type = :function | node.type = :class | node.type = :block)
+	fn _oakIsBoundary?(node) type(node) = :object & (node.type = :function | node.type = :class |
+		node.type = :block)
 
 	fn _oakAddName?(acc, name) {
 		if name != ? & type(name) = :string & !contains?(acc.names, name) {
@@ -937,12 +956,9 @@ fn renderLuaBundle(bundleNode) {
 			:object -> {
 				node.left.entries |> each(fn(entry) {
 					{ key: k, val: v } := entry
-					name := if v.type {
-						:identifier -> v.val
-						_ -> if k.type = :identifier | k.type = :string {
-							true -> k.val
-							_ -> ?
-						}
+					name := if true {
+						v.type == :identifier -> v.val
+						k.type = :identifier | k.type = :string -> k.val
 					}
 					_oakAddName?(acc, name)
 				})
@@ -958,26 +974,25 @@ fn renderLuaBundle(bundleNode) {
 
 	// Walk a subtree without crossing block/function/class boundaries and
 	// collect every bound local (destructured or plain) plus named fns.
-	fn _oakCollectLocalsIn(node, acc) {
-		if type(node) {
-			:list -> {
-				node |> each(fn(elem) _oakCollectLocalsIn(elem, acc))
+	fn _oakCollectLocalsIn(node, acc) if type(node) {
+		:list -> {
+			node |> each(fn(elem) _oakCollectLocalsIn(elem, acc))
+			acc
+		}
+		:object -> if _oakIsBoundary?(node) {
+			true -> acc
+			_ -> {
+				if node.type = :assignment & node.local? -> _oakCollectAssignment(node, acc)
+				if node.type = :function & type(node.name) = :string & node.name != '' -> _oakAddName?(acc
+					node.name)
+				keys(node) |> each(fn(k) {
+					skip := node.type = :assignment & k = 'left'
+					if !skip -> _oakCollectLocalsIn(node.(k), acc)
+				})
 				acc
 			}
-			:object -> if _oakIsBoundary?(node) {
-				true -> acc
-				_ -> {
-					if node.type = :assignment & node.local? -> _oakCollectAssignment(node, acc)
-					if node.type = :function & type(node.name) = :string & node.name != '' -> _oakAddName?(acc, node.name)
-					keys(node) |> each(fn(k) {
-						skip := node.type = :assignment & k = 'left'
-						if !skip -> _oakCollectLocalsIn(node.(k), acc)
-					})
-					acc
-				}
-			}
-			_ -> acc
 		}
+		_ -> acc
 	}
 
 	fn _oakPreambleLine(names) if len(names) > 0 {
@@ -990,30 +1005,26 @@ fn renderLuaBundle(bundleNode) {
 	// which emit their own statement locals). Ends with `;`.
 	fn _oakOperandPreamble(exprs) {
 		acc := { names: [] }
-		exprs |> each(fn(e) {
-			if _oakIsBoundary?(e) {
-				true -> ?
-				_ -> if type(e) = :object & e.type = :assignment & e.local? {
-					true -> if e.right != ? {
-						true -> _oakCollectLocalsIn(e.right, acc)
-						_ -> acc
-					}
-					_ -> if type(e) = :object & e.type = :function {
-						true -> acc
-						_ -> _oakCollectLocalsIn(e, acc)
-					}
-				}
+		exprs |> each(fn(e) if true {
+			_oakIsBoundary?(e) -> ?
+			type(e) = :object & e.type = :assignment & e.local? -> if e.right != ? {
+				true -> _oakCollectLocalsIn(e.right, acc)
+				_ -> acc
 			}
+			type(e) = :object & e.type = :function -> acc
+			_ -> _oakCollectLocalsIn(e, acc)
 		})
 		_oakPreambleLine(acc.names)
 	}
 
 	// Bound names of a single local?-assignment node as a Lua statement-local
 	// prefix (statement position only; operand position uses the preamble).
-	fn _oakAssignmentPrefix(node) { 'local ' + (_oakCollectAssignment(node, { names: [] }).names |> map(luaIdent) |> join(', ')) + ';\n' }
+	fn _oakAssignmentPrefix(node) 'local ' + (_oakCollectAssignment(node, { names: [] }).names |>
+		map(luaIdent) |> join(', ')) + ';\n'
 
 	renderReturnLua <- fn(node) if {
-		node.type = :function & type(node.name) = :string & node.name != '' -> renderNodeMode(node, true) + '\nreturn ' + luaIdent(node.name)
+		node.type = :function & type(node.name) = :string & node.name != '' -> renderNodeMode(node
+			true) + '\nreturn ' + luaIdent(node.name)
 		node.type = :assignment -> if node.left.type {
 			:propertyAccess -> renderChild(node) + '\nreturn ' + renderChild(node.left)
 			:object, :list -> renderNodeMode(node, true) + '\nreturn __oak_assgn'
@@ -1040,23 +1051,19 @@ fn renderJavaBundle(bundleNode) {
 	fn javaIdent(name) {
 		clean := name |> clone()
 		clean <- clean |> replace('?', '_qm') |> replace('!', '_exclam')
-		javaReserved |> each(fn(kw) if clean = kw {
-			true -> clean <- '__oak_java_' << clean
-		})
+		javaReserved |> each(fn(kw) if clean = kw -> clean <- '__oak_java_' + clean)
 		if clean = 'import' -> clean <- '__oak_module_import'
 		clean
 	}
 
-	fn javaStr(s) {
-		'"' << s |> map(fn(c) if c {
-			'\\' -> '\\\\'
-			'"' -> '\\"'
-			'\n' -> '\\n'
-			'\r' -> '\\r'
-			'\t' -> '\\t'
-			_ -> c
-		}) << '"'
-	}
+	fn javaStr(s) '"' + s |> map(fn(c) if c {
+		'\\' -> '\\\\'
+		'"' -> '\\"'
+		'\n' -> '\\n'
+		'\r' -> '\\r'
+		'\t' -> '\\t'
+		_ -> c
+	}) << '"'
 
 	output := '// oak build --java\n'
 	output <- output << '// Magnolia/Oak to Java transpiled bundle\n'
@@ -1077,7 +1084,8 @@ fn renderJavaBundle(bundleNode) {
 	output <- output << '      Map<?,?> ma = (Map<?,?>) a, mb = (Map<?,?>) b;\n'
 	output <- output << '      if (ma.size() != mb.size()) return false;\n'
 	output <- output << '      for (var e : ma.entrySet())\n'
-	output <- output << '        if (!Boolean.TRUE.equals(__oak_eq(e.getValue(), mb.get(e.getKey())))) return false;\n'
+	output <- output <<
+		'        if (!Boolean.TRUE.equals(__oak_eq(e.getValue(), mb.get(e.getKey())))) return false;\n'
 	output <- output << '      return true;\n'
 	output <- output << '    }\n'
 	output <- output << '    return a.equals(b);\n'
@@ -1100,7 +1108,8 @@ fn renderJavaBundle(bundleNode) {
 	output <- output << '    return String.valueOf(v);\n'
 	output <- output << '  }\n\n'
 
-	output <- output << '  static void __oak_modularize(String name, Function<Void, Object> factory) {\n'
+	output <- output <<
+		'  static void __oak_modularize(String name, Function<Void, Object> factory) {\n'
 	output <- output << '    __Oak_Modules.put(name, factory);\n'
 	output <- output << '  }\n\n'
 
@@ -1120,97 +1129,108 @@ fn renderJavaBundle(bundleNode) {
 
 	// Render the AST to Java
 	fn renderNode(node) if node.type {
-		:null -> 'null'
-		:empty -> 'null'
+		:null, :empty -> 'null'
 		:string -> javaStr(node.val)
-		:int -> string(node.val)
-		:float -> string(node.val)
-		:bool -> string(node.val)
+		:int, :float, :bool -> string(node.val)
 		:identifier -> javaIdent(node.val)
-		:atom -> '"' << node.val << '"'
-		:list -> 'new ArrayList<>(Arrays.asList(' << node.elems |> map(renderNode) |> join(', ') << '))'
-		:object -> 'new HashMap<>(Map.of(' << node.entries |> map(fn(entry) {
+		:atom -> '"' + node.val << '"'
+		:list -> 'new ArrayList<>(Arrays.asList(' + node.elems |> map(renderNode) |> join(', ') << '))'
+		:object -> 'new HashMap<>(Map.of(' + node.entries |> map(fn(entry) {
 			{ key: k, val: v } := entry
 			if k.type {
-				:identifier, :string -> '"' << k.val << '", ' << renderNode(v)
-				:int -> 'String.valueOf(' << string(k.val) << '), ' << renderNode(v)
-				_ -> renderNode(k) << ', ' << renderNode(v)
+				:identifier, :string -> '"' + k.val << '", ' + renderNode(v)
+				:int -> 'String.valueOf(' + string(k.val) << '), ' + renderNode(v)
+				_ -> renderNode(k) << ', ' + renderNode(v)
 			}
 		}) |> join(', ') << '))'
 		:unary -> if node.op {
-			:minus -> '(-((Number) ' << renderNode(node.right) << ').doubleValue())'
-			:exclam -> '(!Boolean.TRUE.equals(' << renderNode(node.right) << '))'
+			:minus -> '(-((Number) ' + renderNode(node.right) << ').doubleValue())'
+			:exclam -> '(!Boolean.TRUE.equals(' + renderNode(node.right) << '))'
 		}
 		:binary -> if node.op {
-			:plus -> '(__as_oak_string(' << renderNode(node.left) << ') + __as_oak_string(' << renderNode(node.right) << '))'
-			:minus -> '(((Number) ' << renderNode(node.left) << ').doubleValue() - ((Number) ' << renderNode(node.right) << ').doubleValue())'
-			:times -> '(((Number) ' << renderNode(node.left) << ').doubleValue() * ((Number) ' << renderNode(node.right) << ').doubleValue())'
-			:divide -> '(((Number) ' << renderNode(node.left) << ').doubleValue() / ((Number) ' << renderNode(node.right) << ').doubleValue())'
-			:modulus -> '(((Number) ' << renderNode(node.left) << ').doubleValue() % ((Number) ' << renderNode(node.right) << ').doubleValue())'
-			:and -> '(Boolean.TRUE.equals(' << renderNode(node.left) << ') ? ' << renderNode(node.right) << ' : false)'
-			:or -> '(Boolean.TRUE.equals(' << renderNode(node.left) << ') ? true : ' << renderNode(node.right) << ')'
-			:eq -> '__oak_eq(' << renderNode(node.left) << ', ' << renderNode(node.right) << ')'
-			:neq -> '(!Boolean.TRUE.equals(__oak_eq(' << renderNode(node.left) << ', ' << renderNode(node.right) << ')))'
-			:greater -> '(((Comparable) ' << renderNode(node.left) << ').compareTo(' << renderNode(node.right) << ') > 0)'
-			:less -> '(((Comparable) ' << renderNode(node.left) << ').compareTo(' << renderNode(node.right) << ') < 0)'
-			:geq -> '(((Comparable) ' << renderNode(node.left) << ').compareTo(' << renderNode(node.right) << ') >= 0)'
-			:leq -> '(((Comparable) ' << renderNode(node.left) << ').compareTo(' << renderNode(node.right) << ') <= 0)'
-			:pushArrow -> '__oak_push((List<Object>) ' << renderNode(node.left) << ', ' << renderNode(node.right) << ')'
+			:plus -> '(__as_oak_string(' + renderNode(node.left) << ') + __as_oak_string(' +
+				renderNode(node.right) << '))'
+			:minus -> '(((Number) ' + renderNode(node.left) << ').doubleValue() - ((Number) ' +
+				renderNode(node.right) << ').doubleValue())'
+			:times -> '(((Number) ' + renderNode(node.left) << ').doubleValue() * ((Number) ' +
+				renderNode(node.right) << ').doubleValue())'
+			:divide -> '(((Number) ' + renderNode(node.left) << ').doubleValue() / ((Number) ' +
+				renderNode(node.right) << ').doubleValue())'
+			:modulus -> '(((Number) ' + renderNode(node.left) << ').doubleValue() % ((Number) ' +
+				renderNode(node.right) << ').doubleValue())'
+			:and -> '(Boolean.TRUE.equals(' + renderNode(node.left) << ') ? ' + renderNode(node.right) <<
+				' : false)'
+			:or -> '(Boolean.TRUE.equals(' + renderNode(node.left) << ') ? true : ' +
+				renderNode(node.right) << ')'
+			:eq, :deepEq -> '__oak_eq(' + renderNode(node.left) << ', ' + renderNode(node.right) << ')'
+			:neq -> '(!Boolean.TRUE.equals(__oak_eq(' + renderNode(node.left) << ', ' +
+				renderNode(node.right) << ')))'
+			:greater -> '(((Comparable) ' + renderNode(node.left) << ').compareTo(' +
+				renderNode(node.right) << ') > 0)'
+			:less -> '(((Comparable) ' + renderNode(node.left) << ').compareTo(' +
+				renderNode(node.right) << ') < 0)'
+			:geq -> '(((Comparable) ' + renderNode(node.left) << ').compareTo(' + renderNode(node.right) <<
+				') >= 0)'
+			:leq -> '(((Comparable) ' + renderNode(node.left) << ').compareTo(' + renderNode(node.right) <<
+				') <= 0)'
+			:pushArrow -> '__oak_push((List<Object>) ' + renderNode(node.left) << ', ' +
+				renderNode(node.right) << ')'
 		}
 		:assignment -> if node.left.type {
 			:propertyAccess -> {
 				container := renderNode(node.left.left)
 				key := if node.left.right.type {
-					:identifier -> '"' << node.left.right.val << '"'
-					_ -> 'String.valueOf(' << renderNode(node.left.right) << ')'
+					:identifier -> '"' + node.left.right.val << '"'
+					_ -> 'String.valueOf(' + renderNode(node.left.right) << ')'
 				}
-				'((HashMap<String, Object>) ' << container << ').put(' << key << ', ' << renderNode(node.right) << ')'
+				'((HashMap<String, Object>) ' + container << ').put(' + key << ', ' +
+					renderNode(node.right) << ')'
 			}
-			:object -> '((Function<Void, Object>) (__oak_v) -> {\n' << {
-				result := 'Object __oak_assgn = ' << renderNode(node.right) << ';\n'
+			:object -> '((Function<Void, Object>) (__oak_v) -> {\n' + {
+				result := 'Object __oak_assgn = ' + renderNode(node.right) << ';\n'
 				node.left.entries |> each(fn(entry) {
 					{ key: k, val: v } := entry
 					name := if v.type {
 						:identifier -> v.val
 						_ -> k.val
 					}
-					result <- result << javaIdent(name) << ' = __oak_acc(__oak_assgn, "' << k.val << '");\n'
+					result <- result << javaIdent(name) << ' = __oak_acc(__oak_assgn, "' + k.val << '");\n'
 				})
 				result
 			} << 'return __oak_assgn;\n}).apply(null)'
-			:list -> '((Function<Void, Object>) (__oak_v) -> {\n' << {
-				result := 'Object __oak_assgn = ' << renderNode(node.right) << ';\n'
+			:list -> '((Function<Void, Object>) (__oak_v) -> {\n' + {
+				result := 'Object __oak_assgn = ' + renderNode(node.right) << ';\n'
 				node.left.elems |> each(fn(elem, i) if elem.type {
-					:identifier -> result <- result << javaIdent(elem.val) << ' = ((List<Object>) __oak_assgn).get(' << string(i) << ');\n'
+					:identifier -> result <- result << javaIdent(elem.val) <<
+						' = ((List<Object>) __oak_assgn).get(' + string(i) << ');\n'
 					:empty -> ?
 				})
 				result
 			} << 'return __oak_assgn;\n}).apply(null)'
-			_ -> javaIdent(node.left.val) << ' = ' << renderNode(node.right)
+			_ -> javaIdent(node.left.val) << ' = ' + renderNode(node.right)
 		}
 		:propertyAccess -> if node.right.type {
-			:identifier -> '__oak_acc(' << renderNode(node.left) << ', "' << node.right.val << '")'
-			_ -> '__oak_acc(' << renderNode(node.left) << ', ' << renderNode(node.right) << ')'
+			:identifier -> '__oak_acc(' + renderNode(node.left) << ', "' + node.right.val << '")'
+			_ -> '__oak_acc(' + renderNode(node.left) << ', ' + renderNode(node.right) << ')'
 		}
-		:ifExpr -> '((Function<Void, Object>) (__oak_v) -> {\n' << {
+		:ifExpr -> '((Function<Void, Object>) (__oak_v) -> {\n' + {
 			result := ''
 			node.branches |> each(fn(br, i) {
 				prefix := if i { 0 -> 'if ', _ -> 'else if ' }
 				if br.target.type = :empty {
-					true -> result <- result << 'else { return ' << renderNode(br.body) << '; }\n'
-					_ -> result <- result << prefix << '(Boolean.TRUE.equals(__oak_eq(__oak_cond, ' << renderNode(br.target) << '))) { return ' << renderNode(br.body) << '; }\n'
+					true -> result <- result << 'else { return ' + renderNode(br.body) << '; }\n'
+					_ -> result <- result << prefix << '(Boolean.TRUE.equals(__oak_eq(__oak_cond, ' +
+						renderNode(br.target) << '))) { return ' + renderNode(br.body) << '; }\n'
 				}
 			})
-			'Object __oak_cond = ' << renderNode(node.cond) << ';\n' << result << 'return null;\n'
+			'Object __oak_cond = ' + renderNode(node.cond) << ';\n' + result << 'return null;\n'
 		} << '}).apply(null)'
-		:block -> '((Function<Void, Object>) (__oak_v) -> {\n' << {
+		:block -> '((Function<Void, Object>) (__oak_v) -> {\n' + {
 			result := ''
 			lastIdx := len(node.exprs) - 1
-			node.exprs |> each(fn(expr, i) {
-				if i = lastIdx {
-					true -> result <- result << 'return (Object) (' << renderNode(expr) << ');\n'
-					_ -> result <- result << renderNode(expr) << ';\n'
-				}
+			node.exprs |> each(fn(expr, i) if i = lastIdx {
+				true -> result <- result << 'return (Object) (' + renderNode(expr) << ');\n'
+				_ -> result <- result << renderNode(expr) << ';\n'
 			})
 			result
 		} << '}).apply(null)'
@@ -1219,16 +1239,16 @@ fn renderJavaBundle(bundleNode) {
 			// Java lambdas with multiple statements need Function interface
 			fnBody := '(Function<Object[], Object>) (__oak_args) -> {\n' + {
 				// Destructure args
-				argBindings := args |> map(fn(a, i) 'Object ' + javaIdent(a) + ' = __oak_args.length > ' + string(i) + ' ? __oak_args[' + string(i) + '] : null;\n') |> join('')
+				argBindings := args |>
+					map(fn(a, i) 'Object ' + javaIdent(a) + ' = __oak_args.length > ' + string(i) +
+					' ? __oak_args[' + string(i) + '] : null;\n') |> join('')
 				argBindings + if node.body.type = :block {
 					true -> {
 						result := ''
 						lastIdx := len(node.body.exprs) - 1
-						node.body.exprs |> each(fn(expr, i) {
-							if i = lastIdx {
-								true -> result <- result + 'return (Object) (' + renderNode(expr) + ');\n'
-								_ -> result <- result + renderNode(expr) + ';\n'
-							}
+						node.body.exprs |> each(fn(expr, i) if i = lastIdx {
+							true -> result <- result + 'return (Object) (' + renderNode(expr) + ');\n'
+							_ -> result <- result + renderNode(expr) + ';\n'
 						})
 						result
 					}
@@ -1240,11 +1260,25 @@ fn renderJavaBundle(bundleNode) {
 				_ -> javaIdent(node.name) + ' = ' + fnBody
 			}
 		}
-		:fnCall -> '((Function<Object[], Object>) ' << renderNode(node.function) << ').apply(new Object[]{' << node.args |> map(renderNode) |> join(', ') << '})'
+		:whileExpr -> {
+			// bind the statement block first: a bare { stmts } operand
+			// mid push-chain trips the Oak-side parser
+			wbody := {
+				result := 'while (Boolean.TRUE.equals(' + renderNode(node.cond) << ')) {\n'
+				if node.body.decls != ? -> node.body.decls |>
+					each(fn(d) result <- result << 'Object ' + javaIdent(d) << ' = null;\n')
+				node.body.exprs |> each(fn(expr) result <- result << renderNode(expr) << ';\n')
+				result <- result << '}\n'
+				result
+			}
+			'((Function<Void, Object>) (__oak_v) -> {\n' + wbody << 'return null;\n}).apply(null)'
+		}
+		:fnCall -> '((Function<Object[], Object>) ' + renderNode(node.function) <<
+			').apply(new Object[]{' + node.args |> map(renderNode) |> join(', ') << '})'
 	}
 
 	output <- output << '  public static void main(String[] args) {\n'
-	output <- output << '    ' << renderNode(bundleNode) << ';\n'
+	output <- output << '    ' + renderNode(bundleNode) << ';\n'
 	output <- output << '  }\n'
 	output <- output << '}\n'
 	output
@@ -1254,6 +1288,14 @@ fn renderJavaBundle(bundleNode) {
 fn renderGoBundle(bundleNode) {
 	codegenGo := import('codegen-go')
 	codegenGo.renderGoBundle(bundleNode)
+}
+
+// renderCBundle transpiles the Oak AST bundle to self-contained C11
+// ("Goose+ Mode", TODO-14). --cc additionally invokes the system compiler
+// to produce a native binary next to the emitted source.
+fn renderCBundle(bundleNode) {
+	codegenC := import('codegen-c')
+	codegenC.renderCBundle(bundleNode)
 }
 
 // renderNativeBundle compiles the Oak AST bundle to native machine code
@@ -1282,7 +1324,7 @@ fn renderNativeBundle(bundleNode) {
 		_ -> nativeCodegen.createX86_64Generator()
 	}
 
-	compiled := generator.compile(irProgram)
+	compiled := generator.compile(irProgram, ?)
 
 	result := linker.link({
 		format: format
@@ -1305,7 +1347,8 @@ fn renderGraphBundle(bundleNode) {
 
 	// Sanitize a module name/path into a Mermaid-safe node id
 	fn sanitizeId(s) {
-		s |> replace('/', '_') |> replace('\\', '_') |> replace('.', '_') |> replace('-', '_') |> replace(' ', '_') |> replace(':', '_')
+		s |> replace('/', '_') |> replace('\\', '_') |> replace('.', '_') |> replace('-', '_') |>
+			replace(' ', '_') |> replace(':', '_')
 	}
 
 	// Short display name from a path (last segment)
@@ -1332,18 +1375,17 @@ fn renderGraphBundle(bundleNode) {
 				}
 				:assignment -> if {
 					node.local? = true &
-					type(node.right) = :object &
-					node.right.type = :fnCall &
-					type(node.right.function) = :object &
-					node.right.function.type = :identifier &
-					node.right.function.val = 'import' &
-					len(node.right.args) = 1 &
-					type(node.right.args.(0)) = :object &
-					node.right.args.(0).type = :string -> {
+						type(node.right) = :object &
+						node.right.type = :fnCall &
+						type(node.right.function) = :object &
+						node.right.function.type = :identifier &
+						node.right.function.val = 'import' &
+						len(node.right.args) = 1 &
+						type(node.right.args.(0)) = :object &
+						node.right.args.(0).type = :string -> {
 						imports <- imports << node.right.args.(0).val
 					}
 				}
-				_ -> ?
 			}
 		}
 		if type(nodes) = :list {
@@ -1388,14 +1430,11 @@ fn renderGraphBundle(bundleNode) {
 				imports := resolveImports(name)
 				imports |> each(visit)
 			}
-			_ -> ?
 		}
 		roots |> each(visit)
 		// Build result map for every visited module
 		result := {}
-		visited |> keys() |> each(fn(name) {
-			result.(name) <- resolveImports(name)
-		})
+		visited |> keys() |> each(fn(name) result.(name) <- resolveImports(name))
 		result
 	}
 
@@ -1420,23 +1459,20 @@ fn renderGraphBundle(bundleNode) {
 	})
 
 	// Helper to pick node shape
-	fn shapeFor(name) if name = AbsoluteEntry {
-		true -> mermaid.ShapeStadium
-		_ -> if isProjectModule?(name) {
-			true -> mermaid.ShapeRect
-			_ -> mermaid.ShapeRound
-		}
+	fn shapeFor(name) if true {
+		name = AbsoluteEntry -> mermaid.ShapeStadium
+		isProjectModule?(name) -> mermaid.ShapeRect
+		_ -> mermaid.ShapeRound
 	}
 
 	// Add project modules subgraph (if more than one project file)
 	if len(projectNames) > 1 {
-		true -> g |> mermaid.subgraph('project_modules', 'Project Modules', fn(sg) {
-			projectNames |> each(fn(name) {
+		true -> g |> mermaid.subgraph('project_modules', 'Project Modules', fn(sg) projectNames |>
+			each(fn(name) {
 				id := sanitizeId(name)
 				label := shortName(name)
 				sg |> mermaid.node(id, label, shapeFor(name))
-			})
-		})
+		}))
 		_ -> projectNames |> each(fn(name) {
 			id := sanitizeId(name)
 			label := shortName(name)
@@ -1464,21 +1500,18 @@ fn renderGraphBundle(bundleNode) {
 	familyKeys |> each(fn(fam) {
 		members := stdlibFamilies.(fam)
 		if len(members) > 1 {
-			true -> g |> mermaid.subgraph('stdlib_' << sanitizeId(fam), fam, fn(sg) {
-				members |> each(fn(name) {
-					id := sanitizeId(name)
-					sg |> mermaid.node(id, name, shapeFor(name))
-				})
-			})
+			true -> g |> mermaid.subgraph('stdlib_' + sanitizeId(fam), fam, fn(sg) members |> each(fn(name) {
+				id := sanitizeId(name)
+				sg |> mermaid.node(id, name, shapeFor(name))
+			}))
 			_ -> singletons <- singletons << members.(0)
 		}
 	})
-	if len(singletons) > 0 -> g |> mermaid.subgraph('stdlib_core', 'Standard Library', fn(sg) {
-		singletons |> each(fn(name) {
-			id := sanitizeId(name)
-			sg |> mermaid.node(id, name, shapeFor(name))
-		})
-	})
+	if len(singletons) > 0 -> g |>
+		mermaid.subgraph('stdlib_core', 'Standard Library', fn(sg) singletons |> each(fn(name) {
+				id := sanitizeId(name)
+				sg |> mermaid.node(id, name, shapeFor(name))
+	}))
 
 	// Add all edges across the full tree (deduplicated)
 	seenEdges := {}
@@ -1493,7 +1526,6 @@ fn renderGraphBundle(bundleNode) {
 					seenEdges.(edgeKey) <- true
 					g |> mermaid.edge(fromId, toId)
 				}
-				_ -> ?
 			}
 		})
 	})
@@ -1518,66 +1550,95 @@ fn renderGraphBundle(bundleNode) {
 }
 
 // renderBundle transforms a bundle's AST nodes to compiled program text
-fn renderBundle(bundleNode) {
-	buildRender.renderBundle(
-		bundleNode
-		Target
-		renderOakBundle
-		renderJSBundle
-		renderWasmBundle
-		renderAstBundle
-		renderBinBundle
-		renderDocBundle
-		renderTsBundle
-		renderLuaBundle
-		renderJavaBundle
-		renderGoBundle
-		renderNativeBundle
-		renderGraphBundle
-	)
-}
+fn renderBundle(bundleNode) buildRender.renderBundle(
+	bundleNode
+	Target
+	renderOakBundle
+	renderJSBundle
+	renderWasmBundle
+	renderAstBundle
+	renderBinBundle
+	renderDocBundle
+	renderTsBundle
+	renderLuaBundle
+	renderJavaBundle
+	renderGoBundle
+	renderNativeBundle
+	renderGraphBundle
+	renderCBundle
+)
 
 fn runOak(config) {
 	applyConfig(config)
 
 	// clear state for repeated invocations from non-CLI callers
 	ModuleNodes <- {}
+	PreParsed <- {}
 	transpile.clearTranspilers()
 
 	// Start from entrypoint and explicit includes, collect all static imports
-	printf(format('[oak build] Bundling with entrypoint {{0}}', Entry))
-	printf(format('[oak build] AbsoluteEntry = {{0}}', AbsoluteEntry))
+	Log(format('[magnolia build] Bundling with entrypoint {{0}}', Entry))
+	Log(format('[magnolia build] AbsoluteEntry = {{0}}', AbsoluteEntry))
 	Includes |> with each() fn(spec) if ___runtime_lib?(spec.name) {
 		true -> if Web? | Ts? -> addImportsFromSource(spec.name, ___runtime_lib(spec.name))
 		_ -> if ModuleNodes.(spec.path) = ? -> addImportsFromFile(spec.path)
 	}
-	printf('[oak build] About to import entry file...')
+	Log('[magnolia build] About to import entry file...')
 	if config.source != ? {
 		true -> addImportsFromSource(AbsoluteEntry, config.source)
 		_ -> addImportsFromFile(AbsoluteEntry)
 	}
-	printf('[oak build] Import resolution complete.')
+	Log('[magnolia build] Import resolution complete.')
 
-	printf(format('[oak build] Compiling {{0}} modules...', len(ModuleNodes |> keys())))
+	Log(format('[magnolia build] Compiling {{0}} modules...', len(ModuleNodes |> keys())))
 
 	// compile the import map into a bundle with an entrypoint and render to
 	// bundle program text
 	moduleKeys := ModuleNodes |> keys() |> sort!()
-	compiledModules := pmap(moduleKeys, fn(name) [name, name |> cachedParse() |> transform.wrapBlock() |> transpile.transpileNode() |> analyzeNode() |> wrapModule()])
+	// MIR-assisted fast paths (plan §10.1): the AST pre-pass folds constants
+	// and propagates literal bindings for every target. Tail-call lowering to
+	// :whileExpr is gated to targets whose renderer supports the node type.
+	lowerTail := Target = 'web' | Target = 'ts' | Target = 'lua' | Target = 'java'
+	compiledModules := pmap(moduleKeys, fn(name) {
+		// comptime fold at the Macro→Bundle boundary (C++ constexpr analog):
+		// pure-literal subexpressions become values before ANY backend sees
+		// them — Go, C11 (--target c), native all inherit folded constants
+		optd := name |> cachedParse() |> transform.wrapBlock() |> comptime.fold()
+		optd <- astOptimize.optimizeProgram(optd, lowerTail)
+		// wave C10 (plan §19.24): hoist capture-free named nested fns to
+		// module scope so the C emitter emits plain module functions instead
+		// of per-call boxed closures. Gated to the C target; interp and
+		// bytecode never see the transform.
+		if Target = 'c' -> optd <- ___c10_hoist(optd)
+		[name, optd |> transpile.transpileNode() |> analyzeNode() |> wrapModule()]
+	})
 	BundleFile := compiledModules |>
 		wrapBundle(AbsoluteEntry) |>
 		renderBundle()
 
-	printf('[oak build] Rendering complete.')
+	Log('[magnolia build] Rendering complete.')
 
-	if config.inMemory? = true {
-		true -> {type: :ok, value: BundleFile, target: Target}
-		_ -> if writeFile(Output, BundleFile) {
-			? -> std.error(format('[oak build] Could not write bundle to {{0)}', Output)}
-			_ -> {
-				printf(format('[oak build] Bundle written to {{0}}', Output))
-				{type: :ok, value: BundleFile, target: Target}
+	if true {
+		config.inMemory? = true -> { type: :ok, value: BundleFile, target: Target }
+		(writeFile(Output, BundleFile)) == ? -> { type: :error
+			message: format('[magnolia build] Could not write bundle to {{0}}', Output) }
+		_ -> {
+			Log(format('[magnolia build] Bundle written to {{0}}', Output))
+			if CC? {
+				// --cc: compile the emitted C with the system compiler
+				true -> {
+					ccOut := if str.endsWith?(Output, '.c') {
+						true -> str.slice(Output, 0, len(Output) - 2)
+						_ -> Output + '.out'
+					}
+					ccRes := exec('gcc', ['-O3', '-march=native', '-o', ccOut, Output, '-lm'], '')
+					if ccRes.status = 0 {
+						true -> Log(format('[magnolia build] Native binary written to {{0}}', ccOut))
+						_ -> std.println('[magnolia build] gcc failed:\n' + ccRes.stderr)
+					}
+				}
 			}
+			{ type: :ok, value: BundleFile, target: Target }
 		}
 	}
 }
@@ -1585,111 +1646,104 @@ fn runOak(config) {
 // ordinary Builder engine for Oak -> JS. Native Oak uses the applet emitter
 // until the generic Oak renderer can compile this generated runtime correctly.
 fn jvmInput?(entry) {
-    name := if type(entry) = :string {true -> str.lower(entry), _ -> ''}
-    str.endsWith?(name, '.class') | str.endsWith?(name, '.jar') |
-    str.endsWith?(name, '.zip') | str.endsWith?(name, '.java') |
-    str.endsWith?(name, '.applet.json') |
-    str.endsWith?(name, '.applet') | str.endsWith?(name, '.html') |
-    str.endsWith?(name, '.htm') | str.endsWith?(name, '.jnlp')
+	name := if type(entry) = :string { true -> str.lower(entry), _ -> '' }
+	str.endsWith?(name, '.class') | str.endsWith?(name, '.jar') |
+		str.endsWith?(name, '.zip') | str.endsWith?(name, '.java') |
+		str.endsWith?(name, '.applet.json') |
+		str.endsWith?(name, '.applet') | str.endsWith?(name, '.html') |
+		str.endsWith?(name, '.htm') | str.endsWith?(name, '.jnlp')
 }
 // Reverse Builder route: verified, edited standalone Oak -> new .class or
 // unsigned .jar. No supplied Oak code is executed during bytecode assembly.
 fn editedOakBinary?(config) type(config.entry) = :string & type(config.output) = :string &
-    str.endsWith?(str.lower(config.entry), '.oak') &
-    (str.endsWith?(str.lower(config.output), '.class') |
-     str.endsWith?(str.lower(config.output), '.jar'))
+	str.endsWith?(str.lower(config.entry), '.oak') &
+	(str.endsWith?(str.lower(config.output), '.class') |
+	str.endsWith?(str.lower(config.output), '.jar'))
 fn findAppletAdapter(directory, depth) if depth >= 32 {
-    true -> ?
-    _ -> {
-        candidate := resolve('lib/build-applet.oak', directory)
-        if statFile(candidate) != ? {
-            true -> candidate
-            _ -> if dir(directory) = directory {
-                true -> ?
-                _ -> findAppletAdapter(dir(directory), depth + 1)
-            }
-        }
-    }
+	true -> ?
+	_ -> {
+		candidate := resolve('lib/build-applet.oak', directory)
+		if true {
+			statFile(candidate) != ? -> candidate
+			dir(directory) = directory -> ?
+			_ -> findAppletAdapter(dir(directory), depth + 1)
+		}
+	}
 }
 fn recompileOakBinary(config) {
-    problem := ?
-    if config.web? = true | config.wasm? = true | config.java? = true |
-        config.ts? = true | config.lua? = true | config.go? = true |
-        config.native? = true | config.ast? = true | config.bin? = true |
-        config.doc? = true | config.graph? = true ->
-        problem <- 'Oak-to-class/JAR cannot use another Builder target flag'
-    source := config.source |> default(if problem = ? {true -> readFile(config.entry), _ -> ?})
-    if source = ? & problem = ? -> problem <- 'cannot read edited Oak source: ' + config.entry
-    opts := config.applet |> default({})
-    adapterPath := opts.adapterPath |>
-        default(env().MAGNOLIA_APPLET_ADAPTER) |>
-        default(if statFile(resolve('lib/build-applet.oak')) != ? {
-            true -> resolve('lib/build-applet.oak')
-            _ -> findAppletAdapter(dir(resolve(config.entry)), 0)
-        })
-    if problem = ? & adapterPath = ? ->
-        problem <- 'Magnolia applet adapter not found; supply applet.adapterPath'
-    compiled := if problem = ? {
-        true -> import(resolve('applet-recompile.oak', dir(adapterPath))).fromOak(source)
-        _ -> ?
-    }
-    if problem = ? & compiled.type = :error -> problem <- compiled.message
-    jar? := str.endsWith?(str.lower(config.output), '.jar')
-    if problem = ? & !jar? & len(compiled.value) != 1 ->
-        problem <- 'Oak archive contains multiple classes; output a .jar with an original JAR, or use api.recompileOak / build recompile --output DIRECTORY'
-    if problem = ? & jar? & compiled.originalJar = ? ->
-        problem <- 'Oak archive has no original JAR; use a class output'
-    if problem = ? & config.inMemory? != true & statFile(config.output) != ? ->
-        problem <- 'refusing to overwrite ' + config.output
-    packed := if problem = ? & jar? & compiled.changedInstructions > 0 {
-        true -> import(resolve('jvm-jar-write.oak', dir(adapterPath))).repack(
-            compiled.originalJar, compiled.value)
-        _ -> ?
-    }
-    if problem = ? & packed != ? & packed.type = :error -> problem <- packed.message
-    if problem != ? {
-        true -> std.error(problem)
-        _ -> {
-            bytes := if jar? {
-                true -> if packed = ? {true -> compiled.originalJar, _ -> packed.value}
-                _ -> compiled.value.(0)
-            }
-            target := if jar? {true -> 'jar', _ -> 'class'}
-            if config.inMemory? = true {
-                true -> {type: :ok, target: target, value: bytes,
-                    changedInstructions: compiled.changedInstructions, entry: compiled.entry}
-                _ -> if writeFile(config.output, bytes) = ? {
-                    true -> std.error('could not write ' + target + ' ' + config.output)
-                    _ -> {type: :ok, target: target, value: bytes,
-                        changedInstructions: compiled.changedInstructions, entry: compiled.entry}
-                }
-            }
-        }
-    }
+	problem := ?
+	if config.web? = true | config.wasm? = true | config.java? = true |
+		config.ts? = true | config.lua? = true | config.go? = true |
+		config.native? = true | config.ast? = true | config.bin? = true |
+		config.doc? = true | config.graph? = true ->
+		problem <- 'Oak-to-class/JAR cannot use another Builder target flag'
+	source := config.source |> default(if problem = ? -> readFile(config.entry))
+	if source = ? & problem = ? -> problem <- 'cannot read edited Oak source: ' + config.entry
+	opts := config.applet |> default({})
+	adapterPath := opts.adapterPath |>
+		default(env().MAGNOLIA_APPLET_ADAPTER) |>
+		default(if statFile(resolve('lib/build-applet.oak')) != ? {
+			true -> resolve('lib/build-applet.oak')
+			_ -> findAppletAdapter(dir(resolve(config.entry)), 0)
+	})
+	if problem = ? & adapterPath = ? ->
+		problem <- 'Magnolia applet adapter not found; supply applet.adapterPath'
+	compiled := if problem = ? -> import(resolve('applet-recompile.oak'
+		dir(adapterPath))).fromOak(source)
+	if problem = ? & compiled.type = :error -> problem <- compiled.message
+	jar? := str.endsWith?(str.lower(config.output), '.jar')
+	if problem = ? & !jar? & len(compiled.value) != 1 ->
+		problem <-
+		'Oak archive contains multiple classes; output a .jar with an original JAR, or use api.recompileOak / build recompile --output DIRECTORY'
+	if problem = ? & jar? & compiled.originalJar = ? ->
+		problem <- 'Oak archive has no original JAR; use a class output'
+	if problem = ? & config.inMemory? != true & statFile(config.output) != ? ->
+		problem <- 'refusing to overwrite ' + config.output
+	packed := if problem = ? & jar? & compiled.changedInstructions >
+		0 -> import(resolve('jvm-jar-write.oak', dir(adapterPath))).repack(
+		compiled.originalJar, compiled.value)
+	if problem = ? & packed != ? & packed.type = :error -> problem <- packed.message
+	if problem != ? {
+		true -> { type: :error, message: problem }
+		_ -> {
+			bytes := if jar? {
+				true -> if packed = ? { true -> compiled.originalJar, _ -> packed.value }
+				_ -> compiled.value.(0)
+			}
+			target := if jar? { true -> 'jar', _ -> 'class' }
+			if true {
+				config.inMemory? = true -> { type: :ok, target: target, value: bytes
+					changedInstructions: compiled.changedInstructions, entry: compiled.entry }
+				writeFile(config.output, bytes) = ? -> { type: :error, message: 'could not write ' +
+					target + ' ' + config.output }
+				_ -> { type: :ok, target: target, value: bytes
+					changedInstructions: compiled.changedInstructions, entry: compiled.entry }
+			}
+		}
+	}
 }
-fn run(config) if editedOakBinary?(config) {
-    true -> recompileOakBinary(config)
-    _ -> if jvmInput?(config.entry) {
-    true -> {
-        // Lazy loading keeps ordinary Oak builds independent of applet files.
-        // An alternate location may be provided programmatically for callers
-        // outside the Magnolia checkout.
-        config.applet <- config.applet |> default({})
-        adapterPath := config.applet.adapterPath |>
-            default(env().MAGNOLIA_APPLET_ADAPTER) |>
-            default(if statFile(resolve('lib/build-applet.oak')) != ? {
-                true -> resolve('lib/build-applet.oak')
-                _ -> findAppletAdapter(dir(resolve(config.entry)), 0)
-            })
-        if adapterPath = ? {
-            true -> std.error('Magnolia applet adapter not found; supply applet.adapterPath')
-            _ -> {
-                config.applet.adapterPath <- adapterPath
-                buildApplet := import(adapterPath)
-                buildApplet.run(config, runOak)
-            }
-        }
-    }
-    _ -> runOak(config)
-    }
+fn run(config) if true {
+	editedOakBinary?(config) -> recompileOakBinary(config)
+	jvmInput?(config.entry) -> {
+		// Lazy loading keeps ordinary Oak builds independent of applet files.
+		// An alternate location may be provided programmatically for callers
+		// outside the Magnolia checkout.
+		config.applet <- config.applet |> default({})
+		adapterPath := config.applet.adapterPath |>
+			default(env().MAGNOLIA_APPLET_ADAPTER) |>
+			default(if statFile(resolve('lib/build-applet.oak')) != ? {
+				true -> resolve('lib/build-applet.oak')
+				_ -> findAppletAdapter(dir(resolve(config.entry)), 0)
+		})
+		if adapterPath = ? {
+			true -> { type: :error
+				message: 'Magnolia applet adapter not found; supply applet.adapterPath' }
+			_ -> {
+				config.applet.adapterPath <- adapterPath
+				buildApplet := import(adapterPath)
+				buildApplet.run(config, runOak)
+			}
+		}
+	}
+	_ -> runOak(config)
 }

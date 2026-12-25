@@ -9,14 +9,36 @@ append := std.append
 merge := std.merge
 keys := std.keys
 
+// readsOutside? reports whether `n` reads identifier `x` outside any nested
+// fn literal or class body (those run later, after `x` is bound locally)
+fn readsOutside?(n, x) if type(n) {
+	:list -> n |> std.some(fn(c) readsOutside?(c, x))
+	:object -> if n.type {
+		:identifier -> n.val = x
+		:function, :class -> false
+		_ -> n |> keys() |> std.some(fn(k) if k {
+			'tok', 'decls' -> false
+			_ -> readsOutside?(n.(k), x)
+		})
+	}
+	_ -> false
+}
+
 fn analyzeNode(node, web?) {
 	fn analyzeSubexpr(node, ctx, tail?) if node.type {
 		:block -> {
 			blCtx := clone(ctx)
 
 			blCtx.decls := {}
+			blCtx.parentArgs := ctx.args
 			blCtx.args := {}
-			node.exprs := node.exprs |> map(fn(n, i) analyzeSubexpr(n, blCtx, i + 1 = len(node.exprs)))
+			blCtx.renames := clone(ctx.renames)
+			// only the LAST expr of a block in tail position is itself in tail
+			// position. Marking every block's last expr as tail trampolined
+			// non-tail self-calls (`if n > 0 -> g(n - 1)` mid-body): the
+			// thunk was discarded and the recursive call never ran.
+			node.exprs := node.exprs |>
+				map(fn(n, i) analyzeSubexpr(n, blCtx, tail? & i + 1 = len(node.exprs)))
 
 			node.decls := blCtx.decls |> keys() |> with filter() fn(decl) ctx.args.(decl) = ?
 			node
@@ -30,12 +52,26 @@ fn analyzeNode(node, web?) {
 
 			fnCtx.decls := {}
 			fnCtx.args := {}
-			node.args |> with each() fn(arg) fnCtx.args.(arg) := true
+			fnCtx.parentArgs := {}
+			fnCtx.fnDepth := ctx.fnDepth + 1
+			fnCtx.renames := clone(ctx.renames)
+			node.args |> with each() fn(arg) {
+				fnCtx.args.(arg) <- true
+				fnCtx.renames.(arg) <- _
+			}
+			if node.restArg != ? & node.restArg != '' -> fnCtx.renames.(node.restArg) <- _
+			// `fn name ...` binds `name` in the enclosing scope, so a shadow
+			// rename inherited from an outer scope (`name := f(name)` there)
+			// must not apply to it: neither to self-references in its body
+			// nor to later reads in the scope it is declared in. Otherwise
+			// the decl emits `name = function name` while reads resolve to
+			// the outer `name__oak_shN` (md BlockQuoteLineReader looped).
+			if node.name != ? & node.name != '' -> fnCtx.renames.(node.name) <- _
 			node.body := analyzeSubexpr(node.body, fnCtx, true)
 
 			node.decls := fnCtx.decls |> keys() |> with filter() fn(decl) fnCtx.args.(decl) = ?
 
-			trampolinedFnName := '__oak_trampolined_' << fnCtx.enclosingFn.name
+			trampolinedFnName := '__oak_trampolined_' + fnCtx.enclosingFn.name
 			if web? & fnCtx.enclosingFn.recurred? = true -> node <- {
 				type: :function
 				name: node.name
@@ -86,18 +122,21 @@ fn analyzeNode(node, web?) {
 				}
 			}
 
-			if node.name != '' -> ctx.decls.(node.name) := true
+			if node.name != ? & node.name != '' -> {
+				ctx.decls.(node.name) <- true
+				ctx.renames.(node.name) <- _
+			}
 
 			node
 		}
 		:ifExpr -> {
 			node.cond := analyzeSubexpr(node.cond, ctx, false)
-			node.branches := node.branches |> with map() fn(br) analyzeSubexpr(br, ctx, true)
+			node.branches := node.branches |> with map() fn(br) analyzeSubexpr(br, ctx, tail?)
 			node
 		}
 		:ifBranch -> {
 			node.target := analyzeSubexpr(node.target, ctx, false)
-			node.body := analyzeSubexpr(node.body, ctx, true)
+			node.body := analyzeSubexpr(node.body, ctx, tail?)
 			node
 		}
 		:fnCall -> {
@@ -125,7 +164,7 @@ fn analyzeNode(node, web?) {
 						args: [{
 							type: :identifier
 							tok: node.tok
-							val: '__oak_trampolined_' << node.function.val
+							val: '__oak_trampolined_' + node.function.val
 						}] |> append(node.args)
 						restArg: node.restArg
 					}
@@ -134,30 +173,51 @@ fn analyzeNode(node, web?) {
 			}
 		}
 		:unary -> node.right := analyzeSubexpr(node.right, ctx, false)
-		:binary, :propertyAccess -> {
+		:binary -> {
 			node.left := analyzeSubexpr(node.left, ctx, false)
 			node.right := analyzeSubexpr(node.right, ctx, false)
 			node
 		}
-		:assignment -> {
+		// `o.name`: the member name is a key, never a variable reference
+		:propertyAccess -> {
 			node.left := analyzeSubexpr(node.left, ctx, false)
-			node.right := analyzeSubexpr(node.right, ctx, false)
-
-			if node.local? -> if node.left.type {
-				:identifier -> ctx.decls.(node.left.val) := true
-				:list -> node.left.elems |> with each() fn(el) if el.type {
-					:identifier -> ctx.decls.(el.val) := true
-				}
-				:object -> node.left.entries |> with each() fn(entry) if entry.val.type {
-					:identifier -> ctx.decls.(entry.val.val) := true
-				}
-			}
-
+			if node.right.type != :identifier -> node.right := analyzeSubexpr(node.right, ctx, false)
 			node
+		}
+		// a renamed local: later reads/writes use its fresh name
+		:identifier -> if ctx.renames.(node.val) {
+			? -> node
+			_ -> merge({}, node, { val: ctx.renames.(node.val) })
+		}
+		// `x := f(x)` as the FIRST declaration of x in a fn-local scope reads
+		// the OUTER x on the engine (the local does not exist until bound),
+		// but JS hoists every scope decl, so the RHS would read undefined.
+		// Rename this local (and its later uses in scope) to a fresh name so
+		// the RHS keeps reading the outer binding. Module scope is exempt:
+		// its decls are the module's exports.
+		:assignment -> if node.local? & node.left.type = :identifier & ctx.fnDepth > 0 {
+			true -> {
+				x := node.left.val
+				node.right := analyzeSubexpr(node.right, ctx, false)
+				fresh? := ctx.decls.(x) = ? & ctx.renames.(x) = ? & ctx.args.(x) = ? & ctx.parentArgs.(x) = ? &
+					readsOutside?(node.right, x)
+				if fresh? -> {
+					ctx.counter.n := ctx.counter.n + 1
+					ctx.renames.(x) <- x + '__oak_sh' + string(ctx.counter.n)
+				}
+				node.left := analyzeSubexpr(node.left, ctx, false)
+				ctx.decls.(node.left.val) <- true
+				node
+			}
+			_ -> analyzeAssignment(node, ctx)
 		}
 		:list -> node.elems := node.elems |> with map() fn(el) analyzeSubexpr(el, ctx, false)
+		// `{name: v}`: an identifier key is a key, never a variable reference
 		:object -> node.entries := node.entries |> with map() fn(entry) {
-			key: analyzeSubexpr(entry.key, ctx, false)
+			key: if entry.key.type {
+				:identifier -> entry.key
+				_ -> analyzeSubexpr(entry.key, ctx, false)
+			}
 			val: analyzeSubexpr(entry.val, ctx, false)
 		}
 		:class -> {
@@ -165,21 +225,51 @@ fn analyzeNode(node, web?) {
 			clsCtx := clone(ctx)
 			clsCtx.decls := {}
 			clsCtx.args := {}
-			node.args |> with each() fn(arg) clsCtx.args.(arg) := true
+			clsCtx.parentArgs := {}
+			clsCtx.fnDepth := ctx.fnDepth + 1
+			clsCtx.renames := clone(ctx.renames)
+			node.args |> with each() fn(arg) {
+				clsCtx.args.(arg) <- true
+				clsCtx.renames.(arg) <- _
+			}
 			node.body := analyzeSubexpr(node.body, clsCtx, true)
 			node.decls := clsCtx.decls |> keys() |> with filter() fn(decl) clsCtx.args.(decl) = ?
 
-			// Analyze static expressions and parents
-			node.staticExprs := node.staticExprs |> with map() fn(expr) analyzeSubexpr(expr, ctx, false)
+			// Static expressions run in their own child scope (the engine's
+			// staticScope): their locals become static members, not
+			// declarations of the enclosing scope. Parents see the args.
+			stCtx := clone(ctx)
+			stCtx.decls := {}
+			node.staticExprs := node.staticExprs |> with map() fn(expr) analyzeSubexpr(expr, stCtx, false)
 			node.parents := node.parents |> with map() fn(p) analyzeSubexpr(p, ctx, false)
 
 			// Declare class name in enclosing scope
-			ctx.decls.(node.name) := true
+			ctx.decls.(node.name) <- true
 			node
 		}
 		_ -> node
 	}
+	fn analyzeAssignment(node, ctx) {
+		node.left := analyzeSubexpr(node.left, ctx, false)
+		node.right := analyzeSubexpr(node.right, ctx, false)
+
+		if node.local? -> if node.left.type {
+			:identifier -> ctx.decls.(node.left.val) <- true
+			:list -> node.left.elems |> with each() fn(el) if el.type {
+				:identifier -> ctx.decls.(el.val) <- true
+			}
+			:object -> node.left.entries |> with each() fn(entry) if entry.val.type {
+				:identifier -> ctx.decls.(entry.val.val) <- true
+			}
+		}
+
+		node
+	}
 	analyzeSubexpr(node, {
+		fnDepth: 0
+		renames: {}
+		parentArgs: {}
+		counter: { n: 0 }
 		decls: {
 			import: true, int: true, float: true, atom: true, string: true
 			codepoint: true, char: true, type: true, len: true, keys: true

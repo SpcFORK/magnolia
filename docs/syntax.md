@@ -14,7 +14,7 @@ syntax := import('syntax')
 
 ## Metaprogramming and Macros
 
-`syntax` now includes AST macro expansion helpers.
+`syntax` includes AST macro expansion helpers. Macros use `mc name(args) body`; see [syntax-macros](syntax-macros.md).
 
 ### `Macro(expander)`
 
@@ -37,7 +37,7 @@ Recursively walks AST node(s) and expands macro calls.
 - `ast` - One AST node or a list of AST nodes
 - `macros` - Object mapping identifier names to `Macro(...)` values
 
-**Returns:** Expanded AST node(s)
+**Returns:** Expanded AST node(s), or an error object. See [syntax-macros](syntax-macros.md) for expansion limits and hygiene limitations.
 
 ### `parseWithMacros(text, macros)`
 

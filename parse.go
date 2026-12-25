@@ -1058,6 +1058,9 @@ func (p *parser) parseUnit() (astNode, error) {
 		case fnKeyword:
 			p.next()
 			return atomNode{payload: "fn", tok: &tok}, nil
+		case mcKeyword:
+			p.next()
+			return atomNode{payload: "mc", tok: &tok}, nil
 		case withKeyword:
 			p.next()
 			return atomNode{payload: "with", tok: &tok}, nil
@@ -1196,6 +1199,8 @@ func (p *parser) parseUnit() (astNode, error) {
 		}
 
 		return blockNode{exprs: exprs, tok: &tok, hasLocal: exprsHaveLocal(exprs)}, nil
+	case mcKeyword:
+		return nil, parseError{reason: "mc declaration could not be expanded", pos: tok.pos}
 	case fnKeyword:
 		p.pushMinPrec(0)
 		defer p.popMinPrec()

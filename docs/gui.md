@@ -22,22 +22,30 @@ GUI internals are split into focused modules that can also be imported directly:
 - [gui-form](gui-form.md)
 - [gui-loop](gui-loop.md)
 
-Because Magnolia does not currently expose direct DOM built-ins, the web backend
-uses a command queue model. You can optionally pass `options.webBridge` to
-`createWindow(...)` to forward recorded Canvas/WebGL operations to host-side
-JavaScript.
+The web backend uses a command queue model; a host must interpret the
+commands to actually present them. `options.webBridge` receives operations
+recorded by `gui-web` individually, but immediate-mode drawing also writes
+straight to `window.messages` and is not forwarded through that callback.
+For complete frame batches, pass `options.webFrameBridge`; see the frame
+helpers below and [the browser worker graph](../samples/web-worker-graph/).
+
+## Sound controls
+
+`GUI.soundPlayer(options)` provides Oak-controlled per-player playback in the
+browser and through SDL2 on Windows and Linux. Native players can use
+`GUI.attachSoundPlayer` to pump with a window; close every player yourself. `GUI.soundControl(backend)` also
+accepts an application-provided backend. See
+[gui-audio.md](gui-audio.md) for the API, host contract and platform limits.
 
 ## Performance
 
-The GUI renderer includes several performance optimizations for 2D and 3D rendering. See **[gui-performance.md](gui-performance.md)** for:
+The GUI renderer includes several performance optimizations for 2D and 3D rendering. See **gui-performance.md** for:
 
-- Projection parameter caching (40–50% reduction in vertex overhead)
-- Deferred lighting for culled faces (20–30% faster backface culling)
-- Renderer mesh caching (100% bypass of repeated allocations)
-- Circle outline trig optimization (95% reduction in per-segment trigonometry)
-- Benchmarking guide and best practices
+- Projection parameter caching and deferred lighting for culled faces
+- Renderer mesh caching and circle outline trig optimization
+- Benchmarking guidance and the limits of headless measurements
 
-Expected overall improvement: **5–15% FPS gain** on typical hardware.
+Performance gains depend on the workload and backend; benchmark on the target host.
 
 ## Import
 
@@ -82,6 +90,13 @@ returns a packed RGB integer that can be passed to the native drawing helpers.
 
 This is useful on native backends that currently draw with opaque packed colors
 instead of full RGBA surfaces.
+
+## Nested child trees
+
+The experimental managed child tree supports explicit hierarchy, hit tests and
+pointer routing, but does not yet render or composite child surfaces. Closing
+a parent does not automatically destroy its children. See
+[gui-window-nest.md](gui-window-nest.md) for the tested boundary.
 
 ## Window lifecycle
 
@@ -178,7 +193,15 @@ Optional frame batching helpers.
         - `options.layer3D`: `auto` (default), `d3d9`, `cpu`, `none`
     Selected capabilities are exposed on `window.layers` when using the Windows backend.
     Vulkan selection currently bootstraps Vulkan instance/surface state but still uses a stable fallback presenter for frame display.
-- On Linux/Web they are safe no-ops for API consistency.
+- On Linux they are safe no-ops for API consistency.
+- On Web, `beginFrame` clears the command list and records `:frame_begin`.
+  `endFrame` records `:frame_end`, then synchronously calls the optional
+  `webFrameBridge(commands)` with a shallow copy of `window.messages`,
+  including immediate-mode draw commands. The list is copied; the command
+  objects are not, so the host should not mutate them. Copying the list takes
+  time and memory proportional to its length. Bridge exceptions are not caught. `webBridge` still receives its individual `gui-web` records,
+  including the frame markers. Hosts using both callbacks must avoid drawing
+  the same operation twice. No browser drawing occurs without a host bridge.
 
 ### `close(window)`
 
@@ -368,7 +391,10 @@ gui.drawText(window, 24, 32, 'Font-aware text', gui.rgb(248, 232, 242))
 
 Clears the custom font and returns to backend defaults.
 
-### `fillRect(window, x, y, width, height, color?)`
+### `fillRect(window, x, y, width, height, color, borderColor, exact?)`
+
+The optional `exact?` flag requests the specified bounds without the legacy
+one-pixel expansion. It defaults to false to preserve existing drawing behavior.
 
 Fills a rectangle.
 

@@ -274,3 +274,28 @@ The transpile middleware is automatically available in:
 2. Check that token information is preserved
 3. Use `transpile.walkNode` to recursively transform nested nodes
 4. Test your transpiler on simple cases first
+
+### Lowering a Voxel module before Oak visitors
+
+Voxel support is opt-in. Parse a complete Voxel module and register its
+module-level adapter **before** Oak AST visitors. The adapter leaves ordinary
+Oak nodes unchanged and does not modify the registry on import:
+
+```oak
+vx := import('voxel-parse')
+voxelAst := import('ast-voxel')
+transpile := import('transpile')
+
+parsed := vx.parse('var x = 1 + 2;')
+if parsed.ok -> {
+    transpile.registerTranspiler(voxelAst.voxelModuleTranspiler)
+    transpile.registerTranspiler(transpile.createTranspiler(transpile.optimizeConstants))
+    oakAst := transpile.transpileNode(parsed.ast)
+    // oakAst is now an Oak AST; render it with build-render-node.
+}
+```
+
+This is explicit AST processing, not automatic detection of `.vxl` files by
+`build` or `pack`. The adapter does not inject runtime helper imports;
+`ast-voxel.voxelToOak` generates those imports when emitting Oak source.
+Voxel runtime coverage is incomplete, so not all generated programs execute.

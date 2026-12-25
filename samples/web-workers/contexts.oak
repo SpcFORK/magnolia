@@ -1,0 +1,156 @@
+// One bundle, every context: page, dedicated workers, shared worker,
+// service worker, audio + paint worklets (animation: graceful fallback).
+{ println: println, range: range, each: each, map: map } := import('std')
+{ endsWith?: endsWith? } := import('str')
+worker := import('worker')
+
+fn fib(n) if n < 2 {
+	true -> n
+	_ -> fib(n - 1) + fib(n - 2)
+}
+
+worker.task(:fib, fn(n) fib(n))
+worker.task(:where, fn(_) {
+	context: worker.context()
+	host: worker.host()
+	name: worker.name()
+	data: worker.data()
+})
+// shared memory: lane 0 is bumped lock-free, lane 1 by a load + store that
+// is only correct because it runs under a Web Lock
+worker.taskAsync(:count, fn(p, done) {
+	fn loop(i) if i < p.n {
+		true -> {
+			worker.atomicAdd(p.buf, 0, 1)
+			worker.lock('counter', fn(release) {
+				worker.atomicStore(p.buf, 1, worker.atomicLoad(p.buf, 1) + 1)
+				release()
+				loop(i + 1)
+			})
+		}
+		_ -> done(true)
+	}
+	loop(0)
+})
+
+// shared-worker state: every connected page hits the same counter
+hits := { n: 0 }
+worker.task(:hit, fn(_) {
+	hits.n := hits.n + 1
+	hits.n
+})
+
+if worker.context() {
+	:audioWorklet -> worker.registerProcessor('mg-gain', {
+		parameters: [{ name: 'gain', defaultValue: 0.5 }]
+		process: fn(inputs, outputs, params) {
+			// (outputs.0.0 would lex as outputs . 0.0)
+			channels := outputs.0
+			out := channels.0
+			g := params.gain.0
+			range(len(out)) |> each(fn(i) out.(i) <- 0.25 * g)
+			true
+		}
+	})
+	:paintWorklet -> worker.registerPaint('mg-paint', {
+		paint: fn(ctx, size) {
+			ctx.fillStyle := 'rgb(255, 0, 0)'
+			call(ctx, :fillRect, 0, 0, size.width, size.height)
+		}
+	})
+	:serviceWorker -> {
+		worker.on(:install, fn { skipWaiting: true })
+		worker.on(:activate, fn { claim: true })
+		worker.on(:fetch, fn(e) if endsWith?(e.url, '/mg-hello') {
+			true -> {
+				status: 200
+				headers: { 'content-type': 'text/plain' }
+				body: 'hello from ' + string(worker.context())
+			}
+		})
+	}
+}
+
+fn step(label, value) println(label + ' ' + string(value))
+
+fn audio(next) {
+	octx := __oak_js_new(OfflineAudioContext, 1, 512, 44100)
+	worker.addWorklet(:audio, octx, fn(r) if r.type {
+		:error -> {
+			step('audio', r.error)
+			next()
+		}
+		_ -> {
+			node := __oak_js_new(AudioWorkletNode, octx, 'mg-gain')
+			call(node, :connect, octx.destination)
+			call(call(octx, :startRendering), :then, fn(rendered) {
+				data := call(rendered, :getChannelData, 0)
+				step('audio', data.(300))
+				next()
+			})
+		}
+	})
+}
+
+fn paint(next) worker.addWorklet(:paint, ?, fn(r) {
+	step('paint', r.type)
+	next()
+})
+
+fn animation(next) worker.addWorklet(:animation, ?, fn(r) {
+	step('animation', r.type)
+	next()
+})
+
+fn memory(pool, next) if worker.info().sharedMemory {
+	true -> {
+		sb := worker.sharedBuf(8)
+		pool.map(:count, range(4) |> map(fn(_) { buf: sb, n: 100 }), fn(_) {
+			step('memory', [worker.atomicLoad(sb, 0), worker.atomicLoad(sb, 1)])
+			next()
+		})
+	}
+	_ -> {
+		step('memory', worker.sharedBuf(8).type)
+		next()
+	}
+}
+
+fn shared(next) {
+	a := worker.spawnShared({ name: 'hub' })
+	b := worker.spawnShared({ name: 'hub' })
+	a.run(:where, ?, fn(r) {
+		step('shared', [r.context, r.name])
+		a.run(:hit, ?, fn(h1) b.run(:hit, ?, fn(h2) {
+			step('shared hits', [h1, h2])
+			next()
+		}))
+	})
+}
+
+fn service(next) {
+	sw := worker.serviceWorker({})
+	sw.onError(fn(e) step('sw error', e.error))
+	sw.onReady(fn() sw.run(:where, ?, fn(r) {
+		step('sw', r.context)
+		next()
+	}))
+}
+
+if worker.main?() {
+	true -> {
+		i := worker.info()
+		step('main', [i.context, i.host, i.main, i.spawn, i.sharedMemory])
+		pool := worker.pool({ size: 2, data: { role: :pool } })
+		pool.map(:fib, [10, 20, 25], fn(fibs) {
+			step('fib', fibs)
+			pool.run(:where, ?, fn(w) {
+				step('where', [w.context, w.host, w.name, w.data])
+				memory(pool, fn() {
+					pool.close()
+					shared(fn() service(fn() audio(fn() paint(fn() animation(fn() println('done'))))))
+				})
+			})
+		})
+	}
+}

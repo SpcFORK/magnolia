@@ -1,0 +1,213 @@
+// errors — typed error objects and result conventions over the engine's
+// :error value protocol.
+//
+
+{
+	each: each
+	string: string
+	len: len
+	keys: keys
+	contains?: contains?
+} := import('std')
+// The engine already returns errors as VALUES ({type: :error, message}) and
+// every caller matches on type(e) = :error (parseSource, imports, cmds).
+// What was missing is classification: Backolon ships IndexError/KeyError/
+// TypeError/..., Magnolia had one anonymous shape. This lib adds a `kind`
+// atom to the SAME shape — nothing about the existing convention changes,
+// untyped errors keep working everywhere — plus composition helpers so
+// library callers stop hand-rolling ok?/err? plumbing.
+//
+// Kind hierarchy (parent chains, self implied):
+//
+//   index → domain → error
+//   key → domain → error
+//   type → domain → error
+//   value → domain → error
+//   math → domain → error
+//   parse → syntax → error
+//   io → error
+//   network → io → error
+//   domain → error
+//   syntax → error
+//   unknown → error
+//
+// Values: of/kind/is/wrap build and classify; err?/ok? test the convention;
+// expect aborts a cmd the standard way; allOk collapses a list of results.
+
+fn _errv(m) { type: :error, message: m }
+
+// of(kind, message) — typed error; unknown/empty kinds become :unknown.
+cs of(kind, message) {
+	k := kind
+	if k = '' -> k <- :unknown
+	if k = ? -> k <- :unknown
+	k <- _asKind(k)
+	{ type: :error, kind: k, message: message }
+}
+
+// _asKind(v) — normalize a kind to the ATOM the engine convention promises.
+// Object-literal keys stringify ('io'), so raw kind fields come back as
+// strings; every reader must compare against :atoms.
+fn _asKind(v) if type(v) = :string {
+	true -> atom(v)
+	_ -> v
+}
+
+// Inline checks used internally on local identifiers only. The public err?
+// remains a function; callers need not know about the macro. Restricting the
+// argument to an identifier ensures the expanded check has no repeated side
+// effects or generated temporary that could capture a caller binding.
+mc __errors_is_error(_) {
+	vt := import('VirtualToken')
+	arg := __macroArgAst(0)
+	if arg.type != :identifier {
+		true -> { type: :error, kind: :macro, error: '__errors_is_error expects a local identifier' }
+		_ -> vt.BinaryNode(:and,
+			vt.BinaryNode(:eq, vt.FnCallNode(vt.IdentifierNode('type'), [arg]), vt.AtomNode('object')),
+			vt.BinaryNode(:eq, vt.PropertyAccessNode(arg, vt.IdentifierNode('type')), vt.AtomNode('error'))
+		)
+	}
+}
+
+// err?(v) — true when v is an error object per the engine convention.
+fn err?(v) type(v) = :object & v.type = :error
+
+// ok?(v) — anything that is not an error object.
+fn ok?(v) !__errors_is_error(v)
+
+// kind(e) — e's kind atom; :error for legacy untyped errors; ? otherwise.
+fn kind(e) if !__errors_is_error(e) {
+	true -> ?
+	_ -> {
+		// contains?(keys(...)) — the e.kind? postfix form misbehaves on
+		// dynamic member access (engine error objects surfaced :error
+		// even when they carried a real kind).
+		if contains?(keys(e), 'kind') {
+			true -> _asKind(e.kind)
+			_ -> :error
+		}
+	}
+}
+
+// _parentOf(kind) — direct parent atom, or ? for roots/unknown kinds.
+PARENTS := {
+	index: :domain
+	key: :domain
+	type: :domain
+	value: :domain
+	math: :domain
+	parse: :syntax
+	network: :io
+	domain: :error
+	io: :error
+	syntax: :error
+	unknown: :error
+}
+fn _parentOf(k) if contains?(keys(PARENTS), string(k)) {
+	true -> PARENTS.(k)
+}
+
+// is(e, kinds...) — membership test across the kind hierarchy: an io error
+// matches :io, :network's parent chain, and :error itself. Chains are short
+// (max 3: network→io→error), so a recursive walk beats any loop construct.
+fn _wantedSet(kinds) {
+	w := {}
+	kinds |> with each() fn(x) w.(string(x)) <- true
+	w
+}
+fn _chainHas(k, wanted) if contains?(keys(wanted), string(k)) {
+	true -> true
+	_ -> {
+		p := _parentOf(k)
+		if p = ? {
+			true -> false
+			_ -> _chainHas(p, wanted)
+		}
+	}
+}
+fn is(e, kinds) if kind(e) = ? {
+	true -> false
+	_ -> _chainHas(kind(e), _wantedSet(kinds))
+}
+
+// wrap(e, kind, prefix) — re-emit with a new kind and a context prefix,
+// preserving the inner error for unwrapping.
+fn wrap(e, kind, prefix) if !__errors_is_error(e) {
+	true -> e
+	_ -> {
+		inner := of(kind, prefix + string(e.message))
+		{
+			type: :error
+			kind: inner.kind
+			message: inner.message
+			inner: e
+		}
+	}
+}
+
+// unwrap(e) — strip one wrap layer; the innermost message survives.
+// contains? guard, not e.inner?: the postfix-? form misbehaves on dynamic
+// member access (returns ? even when the field exists — same quirk kind()
+// works around below).
+fn unwrap(e) if __errors_is_error(e) & contains?(keys(e), 'inner') {
+	true -> e.inner
+	_ -> e
+}
+
+// expect(v, who) — cmd convention: abort with a clear message when v is an
+// error, otherwise pass the value through.
+fn expect(v, who) if __errors_is_error(v) {
+	true -> {
+		k := kind(v)
+		if k = ? -> k <- :error
+		print(who + ': [' + string(k) + '] ' + string(v.message))
+		exit(1)
+		v
+	}
+	_ -> v
+}
+
+// allOk(results) — collapse a list of results into one: first error wins.
+fn allOk(results) {
+	first := ?
+	results |> with each() fn(r) if first = ? & __errors_is_error(r) -> first <- r
+	if first = ? {
+		true -> { ok: true }
+		_ -> first
+	}
+}
+
+// pick(e) — for sites that want a value or a fallback instead of matching:
+// pick(e, fallback) = e unless it is an error, then fallback.
+fn pick(e, fallback) if __errors_is_error(e) {
+	true -> fallback
+	_ -> e
+}
+
+// expose the plain constructor too, so callers import one module for the
+// whole genre (std.error stays valid and interoperable).
+fn error(message) _errv(message)
+
+// --- ?-propagation (Rust ergonomics over typed errors) -------------------
+// Rust's `expr?` early-return, expressed with the value-protocol the
+// engine already has: andThen unwraps one layer and SHORT-CIRCUITS the
+// chain by returning the error unchanged, so composing with |> reads like
+// `?` at each step. mapErr re-kinds an error as it bubbles (the `?` +
+// From conversion analog).
+
+// andThen(e, f) — f receives the unwrapped payload (unwrap strips wrap
+// layers); an error in, error out untouched — no f call.
+fn andThen(e, f) {
+	e2 := unwrap(e)
+	if __errors_is_error(e2) {
+		true -> e2
+		_ -> f(e2)
+	}
+}
+
+// mapErr(e, kind, prefix) — re-emit a bubbling error under a new kind with
+// context (the wrap semantics, but tolerant of non-errors: values pass).
+fn mapErr(e, kind, prefix) if __errors_is_error(e) {
+	true -> wrap(e, kind, prefix)
+	_ -> e
+}

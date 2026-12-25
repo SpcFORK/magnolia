@@ -1,0 +1,149 @@
+// Browser sound backend written in Oak. The compiled web target uses the
+// browser's audio element directly; no companion script or native SDL needed.
+fn _ok() { type: :ok }
+fn _error(message) { type: :error, error: message }
+
+// Oak strings are byte strings. Restrict URLs to ASCII (non-ASCII URL bytes
+// can be percent-encoded) rather than silently corrupting UTF-8 at the DOM.
+fn _asciiUrl?(text) {
+	fn scan(i) if i >= len(text) { true -> true, _ -> {
+		c := codepoint(text.(i))
+		if c < 32 | c >= 127 { true -> false, _ -> scan(i + 1) }
+	} }
+	type(text) = :string & len(text) > 0 & scan(0)
+}
+
+cs create(options) if ___runtime_go_version() != 'js' {
+	true -> _error('web audio requires the browser Oak target')
+	_ -> if type(globalThis.document) != :object | type(globalThis.document.createElement) != :function {
+		true -> _error('browser audio is unavailable')
+		_ -> {
+			state := { listener: ?, audio: ?, generation: 0, request: 0, closed: false, intent: :idle, volume: 1.0, muted: false }
+			fn emit(kind, el, message) if !state.closed & type(state.listener) = :function -> {
+				event := { type: kind }
+				if el != ? -> { event.position <- el.currentTime, event.duration <- el.duration }
+				if kind = :error -> event.error <- message
+				state.listener(event)
+			}
+			// Detach all callbacks before mutating a discarded element.
+			fn dispose(el) if el != ? -> __oak_js_try(fn() {
+				el.onloadedmetadata <- ?
+				el.onplaying <- ?
+				el.ontimeupdate <- ?
+				el.onseeked <- ?
+				el.onended <- ?
+				el.onerror <- ?
+				call(el, :pause)
+				call(el, :removeAttribute, 'src')
+				call(el, :load)
+			})
+			fn load(source) if !_asciiUrl?(source) {
+				true -> _error('browser sound URL must be ASCII or percent-encoded')
+				_ -> {
+					generation := state.generation + 1
+					candidate := { value: ? }
+					prepared := __oak_js_try(fn() {
+						el := call(globalThis.document, :createElement, 'audio')
+						candidate.value <- el
+						el.preload <- 'auto'
+						el.volume <- state.volume
+						el.muted <- state.muted
+						el.onloadedmetadata <- fn(_) if !state.closed & state.generation = generation & state.intent = :loading -> {
+							state.intent <- :ready
+							emit(:ready, el, ?)
+						}
+						el.onplaying <- fn(_) if !state.closed & state.generation = generation & state.intent = :playing & !el.paused -> emit(:playing, el, ?)
+						el.ontimeupdate <- fn(_) if !state.closed & state.generation = generation -> emit(:time, el, ?)
+						el.onseeked <- fn(_) if !state.closed & state.generation = generation -> emit(:time, el, ?)
+						el.onended <- fn(_) if !state.closed & state.generation = generation & state.intent = :playing -> {
+							state.intent <- :ended
+							emit(:ended, el, ?)
+						}
+						el.onerror <- fn(_) if !state.closed & state.generation = generation -> {
+							state.intent <- :error
+							state.request <- state.request + 1
+							emit(:error, el, 'browser media error')
+						}
+						el.src <- source
+						call(el, :load)
+					})
+					if prepared.type != :ok {
+						true -> { dispose(candidate.value), _error('browser could not load sound source') }
+						_ -> {
+							old := state.audio
+							state.generation <- generation
+							state.request <- state.request + 1
+							state.audio <- candidate.value
+							state.intent <- :loading
+							dispose(old)
+							_ok()
+						}
+					}
+				}
+			}
+			fn play() {
+				el := state.audio
+				if el = ? { true -> _error('load a sound first'), _ -> {
+					previous := state.intent
+					state.intent <- :playing
+					state.request <- state.request + 1
+					request := state.request
+					generation := state.generation
+					result := __oak_js_try(fn() call(el, :play))
+					if result.type != :ok {
+						true -> { state.intent <- previous, _error('browser rejected play') }
+						_ -> {
+							pending := result.ok
+							if pending != ? & type(pending.then) = :function -> call(pending, :then, fn(_) ?, fn(_) {
+								if !state.closed & request = state.request & generation = state.generation -> {
+									state.intent <- :error
+									emit(:error, el, 'browser rejected play')
+								}
+							})
+							_ok()
+						}
+					}
+				} }
+			}
+			fn pauseOrStop(stop) {
+				el := state.audio
+				if el = ? { true -> _error('load a sound first'), _ -> {
+					result := __oak_js_try(fn() {
+						if stop -> el.currentTime <- 0
+						call(el, :pause)
+					})
+					if result.type != :ok { true -> _error('browser could not pause or stop'), _ -> {
+						state.request <- state.request + 1
+						state.intent <- if stop { true -> :stopped, _ -> :paused }
+						emit(state.intent, el, ?)
+						_ok()
+					} }
+				} }
+			}
+			{
+				listen: fn(f) if state.closed | state.listener != ? | type(f) != :function { true -> _error('sound listener unavailable'), _ -> { state.listener <- f, _ok() } }
+				poll: fn() if state.closed { true -> _error('sound backend is closed'), _ -> _ok() }
+				command: fn(op, value) if state.closed { true -> _error('sound backend is closed'), _ -> if op {
+					:load -> load(value)
+					:play -> play()
+					:pause -> pauseOrStop(false)
+					:stop -> pauseOrStop(true)
+					:seek -> if state.audio = ? { true -> _error('load a sound first'), _ -> {
+						r := __oak_js_try(fn() state.audio.currentTime <- value)
+						if r.type = :ok { true -> _ok(), _ -> _error('browser could not seek') }
+					} }
+					:volume -> {
+						r := __oak_js_try(fn() if state.audio != ? -> state.audio.volume <- value)
+						if r.type = :ok { true -> { state.volume <- value, _ok() }, _ -> _error('browser could not set volume') }
+					}
+					:mute -> {
+						r := __oak_js_try(fn() if state.audio != ? -> state.audio.muted <- value)
+						if r.type = :ok { true -> { state.muted <- value, _ok() }, _ -> _error('browser could not set mute') }
+					}
+					:close -> { state.closed <- true, state.request <- state.request + 1, state.generation <- state.generation + 1, state.listener <- ?, dispose(state.audio), state.audio <- ?, _ok() }
+					_ -> _error('unsupported sound command')
+				} }
+			}
+		}
+	}
+}

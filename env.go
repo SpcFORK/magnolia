@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -25,7 +26,7 @@ import (
 	utf16pkg "unicode/utf16"
 	"unsafe"
 
-	"github.com/gorilla/websocket"
+	"github.com/spcfork/magnolia/internal/websocket"
 )
 
 func (c *Context) requireArgLen(fnName string, args []Value, count int) *runtimeError {
@@ -43,6 +44,8 @@ type builtinFn func([]Value) (Value, *runtimeError)
 type BuiltinFnValue struct {
 	name string
 	fn   builtinFn
+	// These host primitives inspect values without invoking nested callbacks.
+	shallowArgs bool
 }
 
 func (v BuiltinFnValue) String() string {
@@ -66,23 +69,29 @@ func (c *Context) LoadFunc(name string, fn builtinFn) {
 	})
 }
 
+// loadShallowFunc is restricted to builtins that never call nested closures.
+// User-registered LoadFunc values retain full recursive VM interop by default.
+func (c *Context) loadShallowFunc(name string, fn builtinFn) {
+	c.scope.put(name, BuiltinFnValue{name: name, fn: fn, shallowArgs: true})
+}
+
 func (c *Context) LoadBuiltins() {
 	// global initializations
 	rand.Seed(time.Now().UnixNano())
 
 	// core language and reflection
 	c.LoadFunc("import", c.oakImport)
-	c.LoadFunc("int", c.oakInt)
-	c.LoadFunc("float", c.oakFloat)
+	c.loadShallowFunc("int", c.oakInt)
+	c.loadShallowFunc("float", c.oakFloat)
 	c.LoadFunc("atom", c.oakAtom)
-	c.LoadFunc("string", c.oakString)
-	c.LoadFunc("codepoint", c.oakCodepoint)
-	c.LoadFunc("char", c.oakChar)
-	c.LoadFunc("type", c.oakType)
+	c.loadShallowFunc("string", c.oakString)
+	c.loadShallowFunc("codepoint", c.oakCodepoint)
+	c.loadShallowFunc("char", c.oakChar)
+	c.loadShallowFunc("type", c.oakType)
 	c.LoadFunc("name", c.oakName)
 	c.LoadFunc("csof", c.oakClassMatch)
-	c.LoadFunc("len", c.oakLen)
-	c.LoadFunc("keys", c.oakKeys)
+	c.loadShallowFunc("len", c.oakLen)
+	c.loadShallowFunc("keys", c.oakKeys)
 	c.LoadFunc("___stdlibs", c.oakStdlibs)
 
 	// os interfaces
@@ -101,21 +110,50 @@ func (c *Context) LoadBuiltins() {
 	c.LoadFunc("utf16", c.oakUTF16)
 	c.LoadFunc("bits", c.oakBits)
 	c.LoadFunc("addr", c.oakAddr)
+	// executable-memory bridge for lib/jit.oak runtime value specialization
+	c.LoadFunc("___runtime_jit_compile", c.oakRuntimeJITCompile)
+	c.LoadFunc("___runtime_jit_call", c.oakRuntimeJITCall)
+	c.LoadFunc("___runtime_jit_call_many", c.oakRuntimeJITCallMany)
+	c.LoadFunc("___runtime_jit_free", c.oakRuntimeJITFree)
 	c.LoadFunc("pointer", c.oakPointer) // convert integer or string to a pointer value
 	c.LoadFunc("memread", c.oakMemRead)
 	c.LoadFunc("memwrite", c.oakMemWrite)
+	c.LoadFunc("buf", c.oakBuf)
+	c.LoadFunc("bufget", c.oakBufGet)
+	c.LoadFunc("bufset", c.oakBufSet)
+	c.LoadFunc("buflen", c.oakBufLen)
 	c.LoadFunc("go", c.oakGo)
+	c.LoadFunc("go_future", c.oakGoFuture)
 	c.LoadFunc("lock_thread", c.oakLockThread)
 	c.LoadFunc("unlock_thread", c.oakUnlockThread)
 	c.LoadFunc("make_chan", c.oakMakeChan)
 	c.LoadFunc("chan_send", c.oakChanSend)
 	c.LoadFunc("chan_recv", c.oakChanRecv)
 	c.LoadFunc("chan_try_recv", c.oakChanTryRecv)
+	c.LoadFunc("chan_try_send", c.oakChanTrySend)
+	c.LoadFunc("___class_make", c.oakClassMake)
+	c.LoadFunc("___class_build", c.oakClassBuild)
 
 	// i/o interfaces
 	c.LoadFunc("input", c.callbackify(c.oakInput))
-	c.LoadFunc("print", c.oakPrint)
+	c.loadShallowFunc("print", c.oakPrint)
 	c.LoadFunc("ls", c.callbackify(c.oakLs))
+	c.LoadFunc("depOrder", c.oakDepOrder)
+	// ___s_* — string-primitive natives (byte semantics, matching Oak's
+	// byte-based len()). Oak libs dispatch via default(___s_x, ?) and fall
+	// back to pure-Oak implementations when a host does not provide them:
+	// the VM contract includes these, so every Go-hosted Magnolia has them
+	// and every Oak lib stays portable.
+	c.LoadFunc("___s_indexof", c.oakSNativeIndexOf)
+	c.LoadFunc("___s_contains", c.oakSNativeContains)
+	c.LoadFunc("___s_split", c.oakSNativeSplit)
+	c.LoadFunc("___s_slice", c.oakSNativeSlice)
+	c.LoadFunc("___s_replace", c.oakSNativeReplace)
+	c.LoadFunc("___s_join", c.oakSNativeJoin)
+	c.LoadFunc("___sort_by", c.oakSortBy)
+	c.LoadFunc("___s_idents", c.oakSNativeIdents)
+	// worker contexts (worker.go)
+	c.loadWorkerBuiltins()
 	c.LoadFunc("rm", c.callbackify(c.oakRm))
 	c.LoadFunc("mkdir", c.callbackify(c.oakMkdir))
 	c.LoadFunc("stat", c.callbackify(c.oakStat))
@@ -151,12 +189,42 @@ func (c *Context) LoadBuiltins() {
 
 	// language and runtime APIs
 	c.LoadFunc("___runtime_lib", c.rtLib)
+	// AST pass for the C codegen: wave C10 hoists capture-free named nested
+	// functions to module scope before rendering (plan §19.23)
+	c.LoadFunc("___c10_hoist", c.oakC10Hoist)
 	c.LoadFunc("___runtime_lib?", c.rtIsLib)
 	c.LoadFunc("___runtime_gc", c.rtGC)
 	c.LoadFunc("___runtime_mem", c.rtMem)
 	c.LoadFunc("___runtime_proc", c.rtProc)
 	c.LoadFunc("___runtime_go_version", c.rtGoVersion)
 	c.LoadFunc("___runtime_sys_info", c.rtSysInfo)
+	c.LoadFunc("___runtime_realpath", c.rtRealpath)
+	c.LoadFunc("___runtime_selfexe", c.rtSelfExe)
+	c.LoadFunc("___runtime_move", c.rtMove)
+	c.LoadFunc("___runtime_chmod", c.rtChmod)
+	c.LoadFunc("___runtime_tempdir", c.rtTempDir)
+	c.LoadFunc("___runtime_sockets", c.rtSockets)
+	c.LoadFunc("___runtime_close_all", c.rtCloseAll)
+	c.LoadFunc("___runtime_chans", c.rtChans)
+	c.LoadFunc("___runtime_drop_chans", c.rtDropChans)
+	c.LoadFunc("___runtime_files", c.rtFiles)
+	c.LoadFunc("___runtime_close_files", c.rtCloseFiles)
+
+	// native Wasm engine host surface
+	c.LoadFunc("___wasm_compile", c.oakWasmCompile)
+	c.LoadFunc("___wasm_call", c.oakWasmCall)
+	c.LoadFunc("___wasm_free", c.oakWasmFree)
+	c.LoadFunc("___wasm_exports", c.oakWasmExports)
+	c.LoadFunc("___wasm_state", c.oakWasmState)
+	c.LoadFunc("___wasm_instantiate", c.oakWasmInstantiate)
+	c.LoadFunc("___wasm_free_instance", c.oakWasmFreeInstance)
+	c.LoadFunc("___wasm_mem_read", c.oakWasmMemRead)
+	c.LoadFunc("___wasm_mem_write", c.oakWasmMemWrite)
+	c.LoadFunc("___wasm_exports_detail", c.oakWasmExportsDetail)
+	c.LoadFunc("___wasm_global_read", c.oakWasmGlobalRead)
+	c.LoadFunc("___wasm_global_write", c.oakWasmGlobalWrite)
+	c.LoadFunc("___wasm_table_read", c.oakWasmTableRead)
+	c.LoadFunc("___wasm_table_write", c.oakWasmTableWrite)
 
 	// execution mode switching
 	c.LoadFunc("bytecode", c.oakBytecodeCall)
@@ -167,6 +235,9 @@ func errObj(message string) ObjectValue {
 	return ObjectValue{
 		"type":  AtomValue("error"),
 		"error": MakeString(message),
+		// typed-error kind (errors.oak hierarchy) as an ATOM so Oak-side
+		// errors.is()/kind() match engine errors exactly like lib-made ones.
+		"kind": AtomValue(classifyReason(message)),
 	}
 }
 
@@ -174,20 +245,14 @@ func syscallErrObj(message string) ObjectValue {
 	return ObjectValue{
 		"type":  AtomValue("error"),
 		"error": MakeString(message),
+		"kind":  AtomValue(classifyReason(message)),
 		"errno": IntValue(0),
 		"r1":    IntValue(0),
 		"r2":    IntValue(0),
 	}
 }
 
-var (
-	wsConnMu      sync.Mutex
-	wsConnMap     = map[int64]*websocket.Conn{}
-	wsNextConnID  int64
-	socketConnMu  sync.Mutex
-	socketConnMap = map[int64]*oakSocketConn{}
-	socketNextID  int64
-)
+var ()
 
 type oakSocketConn struct {
 	conn      net.Conn
@@ -282,9 +347,9 @@ func (c *Context) getWebsocket(arg Value, fnName string) (*websocket.Conn, int64
 		}
 	}
 
-	wsConnMu.Lock()
-	conn, ok := wsConnMap[int64(id)]
-	wsConnMu.Unlock()
+	c.eng.netLock.Lock()
+	conn, ok := c.eng.wsConns[int64(id)]
+	c.eng.netLock.Unlock()
 	if !ok {
 		return nil, 0, &runtimeError{
 			reason: fmt.Sprintf("Websocket %s is not available", arg),
@@ -294,35 +359,41 @@ func (c *Context) getWebsocket(arg Value, fnName string) (*websocket.Conn, int64
 	return conn, int64(id), nil
 }
 
-func storeWebsocket(conn *websocket.Conn) ObjectValue {
-	wsConnMu.Lock()
-	id := wsNextConnID
-	wsNextConnID++
-	wsConnMap[id] = conn
-	wsConnMu.Unlock()
+// storeWebsocket registers a live websocket with the engine and returns its
+// stable handle object. State is engine-owned; nothing is global.
+func (c *Context) storeWebsocket(conn *websocket.Conn) ObjectValue {
+	c.eng.netLock.Lock()
+	id := c.eng.nextWsID
+	c.eng.nextWsID++
+	c.eng.wsConns[id] = conn
+	c.eng.netLock.Unlock()
 
 	return websocketObj(id)
 }
 
-func storeSocket(conn net.Conn, isTLS bool, serverTLS bool) ObjectValue {
-	socketConnMu.Lock()
-	id := socketNextID
-	socketNextID++
-	socketConnMap[id] = &oakSocketConn{
+// storeSocket registers a live raw socket with the engine and returns its
+// stable handle object.
+func (c *Context) storeSocket(conn net.Conn, isTLS bool, serverTLS bool) ObjectValue {
+	c.eng.netLock.Lock()
+	id := c.eng.nextSockID
+	c.eng.nextSockID++
+	c.eng.socketConns[id] = &oakSocketConn{
 		conn:      conn,
 		reader:    bufio.NewReader(conn),
 		isTLS:     isTLS,
 		serverTLS: serverTLS,
 	}
-	socketConnMu.Unlock()
+	c.eng.netLock.Unlock()
 
 	return socketObj(id)
 }
 
-func removeSocket(id int64) {
-	socketConnMu.Lock()
-	delete(socketConnMap, id)
-	socketConnMu.Unlock()
+// removeSocket drops a raw socket from the engine registry. The handle becomes
+// permanently invalid for every context sharing this engine.
+func (c *Context) removeSocket(id int64) {
+	c.eng.netLock.Lock()
+	delete(c.eng.socketConns, id)
+	c.eng.netLock.Unlock()
 }
 
 func (c *Context) getSocket(arg Value, fnName string) (*oakSocketConn, int64, *runtimeError) {
@@ -347,9 +418,9 @@ func (c *Context) getSocket(arg Value, fnName string) (*oakSocketConn, int64, *r
 		}
 	}
 
-	socketConnMu.Lock()
-	conn, ok := socketConnMap[int64(id)]
-	socketConnMu.Unlock()
+	c.eng.netLock.Lock()
+	conn, ok := c.eng.socketConns[int64(id)]
+	c.eng.netLock.Unlock()
 	if !ok {
 		return nil, 0, &runtimeError{
 			reason: fmt.Sprintf("Socket %s is not available", arg),
@@ -359,10 +430,10 @@ func (c *Context) getSocket(arg Value, fnName string) (*oakSocketConn, int64, *r
 	return conn, int64(id), nil
 }
 
-func removeWebsocket(id int64) {
-	wsConnMu.Lock()
-	delete(wsConnMap, id)
-	wsConnMu.Unlock()
+func (c *Context) removeWebsocket(id int64) {
+	c.eng.netLock.Lock()
+	delete(c.eng.wsConns, id)
+	c.eng.netLock.Unlock()
 }
 
 func (c *Context) getGoChan(arg Value, fnName string) (chan Value, *runtimeError) {
@@ -469,7 +540,7 @@ func (c *Context) oakStdlibs(args []Value) (Value, *runtimeError) {
 	}
 
 	obj := make(map[string]Value)
-	for name, source := range stdlibs {
+	for name, source := range allStdlibSources() {
 		obj[name] = MakeString(source)
 	}
 	return ObjectValue(obj), nil
@@ -491,6 +562,20 @@ func (c *Context) oakImport(args []Value) (Value, *runtimeError) {
 	// if a stdlib, just import the library from binary
 	if isStdLib(pathStr) {
 		return c.LoadLib(pathStr)
+	}
+
+	// Embedded sources (stdlib libs and CLI commands) reference each other
+	// with './name.ext' relative paths that have no meaning on disk; map
+	// them back onto the embedded library set so the bundled lib tree is
+	// self-contained.
+	if strings.HasPrefix(c.currentFile, "(") {
+		base := strings.TrimPrefix(pathStr, "./")
+		if ext := filepath.Ext(base); ext != "" {
+			base = base[:len(base)-len(ext)]
+		}
+		if base != pathStr && isStdLib(base) {
+			return c.LoadLib(base)
+		}
 	}
 
 	supportedExts := []string{".oak", ".ok", ".mag", ".mg"}
@@ -726,6 +811,10 @@ func (c *Context) oakType(args []Value) (Value, *runtimeError) {
 		return AtomValue("function"), nil
 	case PointerValue:
 		return AtomValue("pointer"), nil
+	case BufValue:
+		// buf(n) values reached the panic below: type(buf(4)) killed the
+		// whole process instead of reporting :buf
+		return AtomValue("buf"), nil
 	}
 
 	panic("Unreachable: unknown runtime value")
@@ -814,7 +903,7 @@ func makeIntListUpTo(max int) Value {
 }
 
 func (c *Context) oakKeys(args []Value) (Value, *runtimeError) {
-	if err := c.requireArgLen("print", args, 1); err != nil {
+	if err := c.requireArgLen("keys", args, 1); err != nil {
 		return nil, err
 	}
 
@@ -1208,6 +1297,75 @@ func (c *Context) oakAddr(args []Value) (Value, *runtimeError) {
 	}
 }
 
+// oakBuf — allocate a zeroed managed byte buffer: buf(n) -> BufValue of
+// n bytes. The safe allocation primitive for the mem*/pointer layer.
+func (c *Context) oakBuf(args []Value) (Value, *runtimeError) {
+	if err := c.requireArgLen("buf", args, 1); err != nil {
+		return nil, err
+	}
+	n, ok := args[0].(IntValue)
+	if !ok || n < 0 {
+		return nil, &runtimeError{reason: fmt.Sprintf("buf size must be a non-negative int, got %s", args[0])}
+	}
+	return BufValue{Data: make([]byte, n)}, nil
+}
+
+// oakBufGet — bufget(b, i) -> byte at index i as an int (0-255).
+func (c *Context) oakBufGet(args []Value) (Value, *runtimeError) {
+	if err := c.requireArgLen("bufget", args, 2); err != nil {
+		return nil, err
+	}
+	buf, ok := args[0].(BufValue)
+	if !ok {
+		return nil, &runtimeError{reason: "bufget argument 1 must be a buf"}
+	}
+	i, ok := args[1].(IntValue)
+	if !ok {
+		return nil, &runtimeError{reason: "bufget index must be an int"}
+	}
+	if i < 0 || int(i) >= len(buf.Data) {
+		return nil, &runtimeError{reason: fmt.Sprintf("bufget index %d out of range (len %d)", i, len(buf.Data))}
+	}
+	return IntValue(buf.Data[i]), nil
+}
+
+// oakBufSet — bufset(b, i, v) writes byte v (0-255) at index i; returns b
+// so bufset can compose in pipes.
+func (c *Context) oakBufSet(args []Value) (Value, *runtimeError) {
+	if err := c.requireArgLen("bufset", args, 3); err != nil {
+		return nil, err
+	}
+	buf, ok := args[0].(BufValue)
+	if !ok {
+		return nil, &runtimeError{reason: "bufset argument 1 must be a buf"}
+	}
+	i, ok := args[1].(IntValue)
+	if !ok {
+		return nil, &runtimeError{reason: "bufset index must be an int"}
+	}
+	v, ok := args[2].(IntValue)
+	if !ok {
+		return nil, &runtimeError{reason: "bufset value must be an int"}
+	}
+	if i < 0 || int(i) >= len(buf.Data) {
+		return nil, &runtimeError{reason: fmt.Sprintf("bufset index %d out of range (len %d)", i, len(buf.Data))}
+	}
+	buf.Data[i] = byte(v % 256)
+	return buf, nil
+}
+
+// oakBufLen — buflen(b) -> number of bytes.
+func (c *Context) oakBufLen(args []Value) (Value, *runtimeError) {
+	if err := c.requireArgLen("buflen", args, 1); err != nil {
+		return nil, err
+	}
+	buf, ok := args[0].(BufValue)
+	if !ok {
+		return nil, &runtimeError{reason: "buflen argument must be a buf"}
+	}
+	return IntValue(len(buf.Data)), nil
+}
+
 func (c *Context) oakMemRead(args []Value) (Value, *runtimeError) {
 	if err := c.requireArgLen("memread", args, 2); err != nil {
 		return nil, err
@@ -1368,6 +1526,7 @@ func (c *Context) oakSyscall(args []Value) (Value, *runtimeError) {
 		return ObjectValue{
 			"type":  AtomValue("error"),
 			"error": MakeString(err.Error()),
+			"kind":  AtomValue(classifyReason(err.Error())),
 			"errno": IntValue(err),
 			"r1":    IntValue(r1),
 			"r2":    IntValue(r2),
@@ -1435,6 +1594,7 @@ func (c *Context) oakWinMsgLoop(args []Value) (Value, *runtimeError) {
 			return ObjectValue{
 				"type":  AtomValue("error"),
 				"error": MakeString(callErr.Error()),
+				"kind":  AtomValue(classifyReason(callErr.Error())),
 				"errno": IntValue(callErr),
 				"r1":    IntValue(r1),
 				"r2":    IntValue(0),
@@ -1450,6 +1610,10 @@ func (c *Context) oakWinMsgLoop(args []Value) (Value, *runtimeError) {
 }
 
 func (c *Context) oakGo(args []Value) (Value, *runtimeError) {
+	// From this point the engine may run Oak code concurrently: flip the
+	// global lock gate before the spawned goroutine can observe it
+	// (M1 TODO-06, §7.3). Monotonic - never flips back to false.
+	engConcurrent.Store(true)
 	if len(args) < 1 {
 		return nil, &runtimeError{
 			reason: "go requires at least 1 argument (function to run)",
@@ -1476,15 +1640,81 @@ func (c *Context) oakGo(args []Value) (Value, *runtimeError) {
 	// Mark the engine as concurrent so that new scopes allocate mutexes.
 	c.eng.concurrent = true
 
+	// Bounded fan-out: inline execution when too many spawned goroutines
+	// are already live (see engine.liveGoroutines).
+	if c.eng.liveGoroutines.Load() >= maxLiveGoroutines {
+		_, err := fork.EvalFnValueParallel(fn, false, fnArgs...)
+		if err != nil {
+			c.eng.reportErr(err)
+		}
+		return null, nil
+	}
+	c.eng.liveGoroutines.Add(1)
 	c.eng.Add(1)
 	go func() {
 		defer c.eng.Done()
+		defer c.eng.liveGoroutines.Add(-1)
 		_, err := fork.EvalFnValueParallel(fn, false, fnArgs...)
 		if err != nil {
 			c.eng.reportErr(err)
 		}
 	}()
 
+	return null, nil
+}
+
+// oakGoFuture — goroutine-spawn primitive that ALWAYS delivers to the
+// result channel: Oak's `go(fn)` runs the fn via a callback chain, and a
+// runtime error inside that chain aborts evaluation before the Oak-side
+// chan_send runs — leaving Future.get() blocked on chan_recv forever (the
+// CLI worker-future hangs). go_future evaluates the fn directly and sends
+// {type: :success|:error, value|error} on the channel in EVERY case.
+func (c *Context) oakGoFuture(args []Value) (Value, *runtimeError) {
+	if err := c.requireArgLen("go_future", args, 2); err != nil {
+		return nil, err
+	}
+	fn := args[0]
+	if !c.isGoTargetValue(fn) {
+		return nil, &runtimeError{reason: "go_future argument 1 must be a function"}
+	}
+	engConcurrent.Store(true)
+	fork := c.forkContext()
+	c.eng.concurrent = true
+	goCh, gerr := fork.getGoChan(args[1], "go_future")
+	if gerr != nil {
+		return nil, gerr
+	}
+	inline := c.eng.liveGoroutines.Load() >= maxLiveGoroutines
+	deliver := func(val Value, err *runtimeError) {
+		if err != nil {
+			c.eng.reportErr(err)
+			goCh <- ObjectValue{
+				"type":  AtomValue("error"),
+				"error": MakeString(err.Error()),
+				"kind":  AtomValue(classifyReason(err.Error())),
+			}
+			return
+		}
+		goCh <- ObjectValue{
+			"type":  AtomValue("success"),
+			"value": val,
+		}
+	}
+	if inline {
+		// saturated: run synchronously, still deliver to the channel
+		val, err := fork.EvalFnValueParallel(fn, false)
+		deliver(val, err)
+		return null, nil
+	}
+	c.eng.liveGoroutines.Add(1)
+	c.eng.Add(1)
+	go func() {
+		defer c.eng.Done()
+		defer c.eng.liveGoroutines.Add(-1)
+		val, err := fork.EvalFnValueParallel(fn, false)
+		fork.Unlock()
+		deliver(val, err)
+	}()
 	return null, nil
 }
 
@@ -1654,6 +1884,124 @@ func (c *Context) oakChanTryRecv(args []Value) (Value, *runtimeError) {
 	}
 }
 
+// chan_try_send(ch, value) delivers value only if that would not block,
+// returning {ok: true} on delivery and {ok: false} when the channel is full.
+func (c *Context) oakChanTrySend(args []Value) (Value, *runtimeError) {
+	if err := c.requireArgLen("chan_try_send", args, 2); err != nil {
+		return nil, err
+	}
+
+	ch, err := c.getGoChan(args[0], "chan_try_send")
+	if err != nil {
+		return nil, err
+	}
+
+	select {
+	case ch <- args[1]:
+		return ObjectValue{"ok": oakTrue}, nil
+	default:
+		return ObjectValue{"ok": oakFalse}, nil
+	}
+}
+
+// ___class_make(name, ctor, statics) backs the bytecode engine's class
+// lowering: it returns a real ClassValue (so static access, equality and
+// type() match the tree-walker) whose constructor forwards to the compiled
+// ctor fn. statics, when not ?, is called with the class and returns the
+// static members (the engine's staticScope snapshot).
+func (c *Context) oakClassMake(args []Value) (Value, *runtimeError) {
+	if err := c.requireArgLen("___class_make", args, 3); err != nil {
+		return nil, err
+	}
+	name, ok := args[0].(*StringValue)
+	if !ok {
+		return nil, &runtimeError{reason: "___class_make name must be a string"}
+	}
+	tok := &token{}
+	sc := newScope(nil)
+	sc.put("__mg_ctor", args[1])
+	class := ClassValue{
+		defn: &classNode{
+			name:    string(*name),
+			restArg: "__mg_args",
+			body: fnCallNode{
+				fn:      identifierNode{payload: "__mg_ctor", tok: tok},
+				restArg: identifierNode{payload: "__mg_args", tok: tok},
+				tok:     tok,
+			},
+			tok: tok,
+		},
+		scope:  sc,
+		static: ObjectValue{},
+	}
+	if cl, ok := args[1].(*closureVal); ok {
+		class.vmCtor = cl
+	}
+	if _, isNull := args[2].(NullValue); !isNull {
+		members, err := c.evalFnCall(args[2], false, []Value{class})
+		if err != nil {
+			return nil, err
+		}
+		if obj, ok := members.(ObjectValue); ok {
+			for k, v := range obj {
+				if k != string(*name) {
+					class.static[k] = v
+				}
+			}
+		}
+	}
+	return class, nil
+}
+
+// ___class_build(parents, args, rest, body) constructs an inheriting
+// instance like constructClassValue: parents (objects, or classes/fns
+// called with the constructor's arguments) merge in order, then the
+// body thunk's own object.
+func (c *Context) oakClassBuild(args []Value) (Value, *runtimeError) {
+	if err := c.requireArgLen("___class_build", args, 4); err != nil {
+		return nil, err
+	}
+	parents, _ := args[0].(*ListValue)
+	var cargs []Value
+	if l, ok := args[1].(*ListValue); ok {
+		cargs = append(cargs, *l...)
+	}
+	if l, ok := args[2].(*ListValue); ok {
+		cargs = append(cargs, *l...)
+	}
+	instance := ObjectValue{}
+	if parents != nil {
+		for _, parent := range *parents {
+			if obj, ok := parent.(ObjectValue); ok {
+				mergeObjectValue(instance, obj)
+				continue
+			}
+			inst, err := c.evalFnCall(parent, false, append([]Value(nil), cargs...))
+			if err != nil {
+				return nil, err
+			}
+			obj, ok := inst.(ObjectValue)
+			if !ok {
+				return nil, &runtimeError{reason: fmt.Sprintf("Parent class %s must construct an object, got %s", parent, inst)}
+			}
+			mergeObjectValue(instance, obj)
+		}
+	}
+	own, err := c.evalFnCall(args[3], false, nil)
+	if err != nil {
+		return nil, err
+	}
+	if own == nil || own.Eq(null) {
+		return instance, nil
+	}
+	obj, ok := own.(ObjectValue)
+	if !ok {
+		return nil, &runtimeError{reason: fmt.Sprintf("Inherited class body must construct an object, got %s", own)}
+	}
+	mergeObjectValue(instance, obj)
+	return instance, nil
+}
+
 var inputReaderInit sync.Once
 var inputReader *bufio.Reader
 
@@ -1662,12 +2010,27 @@ func initInputReader() {
 }
 
 func (c *Context) oakInput(_ []Value) (Value, *runtimeError) {
+	if c.eng.inputHook != nil {
+		if line, ok := c.eng.inputHook(); ok {
+			return ObjectValue{
+				"type": AtomValue("data"),
+				"data": MakeString(line),
+			}, nil
+		}
+		return ObjectValue{
+			"type":  AtomValue("error"),
+			"error": MakeString("EOF"),
+			"kind":  AtomValue("io"),
+			"data":  MakeString(""),
+		}, nil
+	}
 	inputReaderInit.Do(initInputReader)
 	str, err := inputReader.ReadString('\n')
 	if err == io.EOF {
 		return ObjectValue{
 			"type":  AtomValue("error"),
 			"error": MakeString("EOF"),
+			"kind":  AtomValue("io"),
 			// if any data was read before encountering EOF, ensure the caller
 			// still gets that data.
 			"data": MakeString(str),
@@ -1696,6 +2059,9 @@ func (c *Context) oakPrint(args []Value) (Value, *runtimeError) {
 		}
 	}
 
+	if c.eng.printHook != nil {
+		return IntValue(c.eng.printHook(*outputString)), nil
+	}
 	n, _ := os.Stdout.Write(*outputString)
 	return IntValue(n), nil
 }
@@ -1731,6 +2097,398 @@ func (c *Context) oakLs(args []Value) (Value, *runtimeError) {
 		"type": AtomValue("data"),
 		"data": &fileList,
 	}, nil
+}
+
+// oakDepOrder — native topological ordering of Oak files by their import
+// graph: every import('x') dependency lands before its dependent, std and
+// the other heavily-imported libs first (most-dependents tie-break), cmd
+// entry points last. lib/ stems take precedence when a cmd file shares the
+// stem (cmd/hints must not shadow lib/hints). Bulk passes (hints --all,
+// fmt --all) order 280+ files; the Go tokenizer scans each file in
+// microseconds while the Oak-level equivalent costs minutes (std string
+// ops are per-character recursions on the tree-walking VM).
+func (c *Context) oakDepOrder(args []Value) (Value, *runtimeError) {
+	if err := c.requireArgLen("depOrder", args, 1); err != nil {
+		return nil, err
+	}
+	lp, ok := args[0].(*ListValue)
+	if !ok {
+		return nil, &runtimeError{reason: "depOrder expects a list of file paths"}
+	}
+	list := *lp
+	paths := make([]string, 0, len(list))
+	for _, v := range list {
+		if sv, ok := v.(*StringValue); ok {
+			paths = append(paths, sv.stringContent())
+		}
+	}
+	stems := map[string]string{}
+	for _, p := range paths {
+		if strings.Contains(p, "cmd/") {
+			continue
+		}
+		stems[strings.TrimSuffix(filepath.Base(p), ".oak")] = p
+	}
+	for _, p := range paths {
+		if !strings.Contains(p, "cmd/") {
+			continue
+		}
+		stem := strings.TrimSuffix(filepath.Base(p), ".oak")
+		if _, seen := stems[stem]; !seen {
+			stems[stem] = p
+		}
+	}
+	deps := map[string][]string{}
+	depcount := map[string]int{}
+	for _, p := range paths {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			deps[p] = nil
+			continue
+		}
+		tk := newTokenizer(string(data), p)
+		toks := tk.tokenize()
+		var ds []string
+		for i := 0; i+2 < len(toks); i++ {
+			if toks[i].kind == identifier && toks[i].payload == "import" &&
+				toks[i+1].kind == leftParen && toks[i+2].kind == stringLiteral {
+				if target, hit := stems[toks[i+2].payload]; hit && target != p {
+					ds = append(ds, target)
+					depcount[target]++
+				}
+			}
+		}
+		deps[p] = ds
+	}
+	done := map[string]bool{}
+	order := make([]string, 0, len(paths))
+	for len(order) < len(paths) {
+		chosen := ""
+		chosenCount := -1
+		readyExists := false
+		for _, p := range paths {
+			if done[p] {
+				continue
+			}
+			unmet := false
+			for _, d := range deps[p] {
+				if !done[d] {
+					unmet = true
+					break
+				}
+			}
+			if unmet {
+				continue
+			}
+			readyExists = true
+			if depcount[p] > chosenCount {
+				chosen = p
+				chosenCount = depcount[p]
+			}
+		}
+		if !readyExists {
+			// cycle fallback: emit the most-referenced remaining file
+			for _, p := range paths {
+				if done[p] {
+					continue
+				}
+				if depcount[p] > chosenCount {
+					chosen = p
+					chosenCount = depcount[p]
+				}
+			}
+		}
+		if chosen == "" {
+			break
+		}
+		done[chosen] = true
+		order = append(order, chosen)
+	}
+	out := make(ListValue, len(order))
+	for i, p := range order {
+		out[i] = MakeString(p)
+	}
+	return &out, nil
+}
+
+// sNativeStr extracts a string argument for the ___s_* natives.
+func sNativeStr(args []Value, i int) (string, *runtimeError) {
+	if sv, ok := args[i].(*StringValue); ok {
+		return sv.stringContent(), nil
+	}
+	return "", &runtimeError{reason: fmt.Sprintf("___s_* argument %d is not a string", i+1)}
+}
+
+func (c *Context) oakSNativeIndexOf(args []Value) (Value, *runtimeError) {
+	if err := c.requireArgLen("___s_indexof", args, 2); err != nil {
+		return nil, err
+	}
+	s, e1 := sNativeStr(args, 0)
+	if e1 != nil {
+		return nil, e1
+	}
+	sub, e2 := sNativeStr(args, 1)
+	if e2 != nil {
+		return nil, e2
+	}
+	return IntValue(strings.Index(s, sub)), nil
+}
+
+func (c *Context) oakSNativeContains(args []Value) (Value, *runtimeError) {
+	if err := c.requireArgLen("___s_contains", args, 2); err != nil {
+		return nil, err
+	}
+	s, e1 := sNativeStr(args, 0)
+	if e1 != nil {
+		return nil, e1
+	}
+	sub, e2 := sNativeStr(args, 1)
+	if e2 != nil {
+		return nil, e2
+	}
+	return BoolValue(strings.Contains(s, sub)), nil
+}
+
+// oakSNativeIdents returns the distinct identifier-shaped tokens
+// ([A-Za-z_$][A-Za-z0-9_$]*) of a string in first-occurrence order. It backs
+// reachability analyses over generated source (e.g. the JS runtime tree-shake
+// in lib/build-jsshake.oak), which a per-character Oak loop made ~1000x slower.
+func (c *Context) oakSNativeIdents(args []Value) (Value, *runtimeError) {
+	if err := c.requireArgLen("___s_idents", args, 1); err != nil {
+		return nil, err
+	}
+	sv, ok := args[0].(*StringValue)
+	if !ok {
+		return nil, &runtimeError{reason: fmt.Sprintf("___s_idents expects a string, got %s", args[0])}
+	}
+	return identTokens(*sv), nil
+}
+
+func isIdentStartByte(b byte) bool {
+	return b == '_' || b == '$' || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func isIdentByte(b byte) bool {
+	return isIdentStartByte(b) || (b >= '0' && b <= '9')
+}
+
+func identTokens(s []byte) *ListValue {
+	seen := make(map[string]struct{}, 256)
+	out := ListValue{}
+	for i := 0; i < len(s); {
+		b := s[i]
+		if isIdentStartByte(b) {
+			j := i + 1
+			for j < len(s) && isIdentByte(s[j]) {
+				j++
+			}
+			// property names (`x.addr`, `a?.b`) are never references to
+			// top-level declarations; counting them kept unrelated runtime
+			// functions alive whenever a field shared their name. `...spread`
+			// is a real reference, so a `..`-preceded token still counts.
+			if i > 0 && s[i-1] == '.' && !(i > 1 && s[i-2] == '.') {
+				i = j
+				continue
+			}
+			tok := string(s[i:j])
+			if _, dup := seen[tok]; !dup {
+				seen[tok] = struct{}{}
+				out = append(out, MakeString(tok))
+			}
+			i = j
+			continue
+		}
+		if b >= '0' && b <= '9' {
+			// skip numeric literals whole so 0x1f / 1e9 tails are not names
+			j := i + 1
+			for j < len(s) && isIdentByte(s[j]) {
+				j++
+			}
+			i = j
+			continue
+		}
+		i++
+	}
+	return &out
+}
+
+func (c *Context) oakSNativeSplit(args []Value) (Value, *runtimeError) {
+	if err := c.requireArgLen("___s_split", args, 2); err != nil {
+		return nil, err
+	}
+	s, e1 := sNativeStr(args, 0)
+	if e1 != nil {
+		return nil, e1
+	}
+	sep, e2 := sNativeStr(args, 1)
+	if e2 != nil {
+		return nil, e2
+	}
+	var parts []string
+	if sep == "" {
+		// per-codepoint, matching Oak's split('abc') character mode
+		parts = make([]string, 0, len(s))
+		for _, r := range s {
+			parts = append(parts, string(r))
+		}
+	} else {
+		// empties preserved: 'a,,b' -> ['a', '', 'b'] (Oak semantics)
+		parts = strings.Split(s, sep)
+	}
+	out := make(ListValue, len(parts))
+	for i, p := range parts {
+		out[i] = MakeString(p)
+	}
+	return &out, nil
+}
+
+func (c *Context) oakSNativeSlice(args []Value) (Value, *runtimeError) {
+	if err := c.requireArgLen("___s_slice", args, 1); err != nil {
+		return nil, err
+	}
+	s, e1 := sNativeStr(args, 0)
+	if e1 != nil {
+		return nil, e1
+	}
+	i := 0
+	j := len(s)
+	if len(args) > 1 {
+		if iv, ok := args[1].(IntValue); ok {
+			i = int(iv)
+		}
+	}
+	if len(args) > 2 {
+		if iv, ok := args[2].(IntValue); ok {
+			j = int(iv)
+		}
+	}
+	if i < 0 {
+		i = 0
+	}
+	if j > len(s) {
+		j = len(s)
+	}
+	if i >= j {
+		return MakeString(""), nil
+	}
+	return MakeString(s[i:j]), nil
+}
+
+func (c *Context) oakSNativeReplace(args []Value) (Value, *runtimeError) {
+	if err := c.requireArgLen("___s_replace", args, 3); err != nil {
+		return nil, err
+	}
+	s, e1 := sNativeStr(args, 0)
+	if e1 != nil {
+		return nil, e1
+	}
+	old, e2 := sNativeStr(args, 1)
+	if e2 != nil {
+		return nil, e2
+	}
+	nw, e3 := sNativeStr(args, 2)
+	if e3 != nil {
+		return nil, e3
+	}
+	if old == "" {
+		return MakeString(s), nil
+	}
+	return MakeString(strings.ReplaceAll(s, old, nw)), nil
+}
+
+// oakSortBy is the native fast path behind lib/sort.oak sort!:
+// ___sort_by(xs, keys) stably reorders xs (and keys) in place by keys when
+// every key is an int, every key a finite float, or every key a string, and
+// returns xs. Any other key mix returns ? so the Oak quicksort handles it
+// with the language's own < semantics.
+func (c *Context) oakSortBy(args []Value) (Value, *runtimeError) {
+	if len(args) < 2 {
+		return null, nil
+	}
+	xs, ok1 := args[0].(*ListValue)
+	keys, ok2 := args[1].(*ListValue)
+	if !ok1 || !ok2 || len(*xs) != len(*keys) {
+		return null, nil
+	}
+	n := len(*keys)
+	if n < 2 {
+		return xs, nil
+	}
+	perm := make([]int, n)
+	for i := range perm {
+		perm[i] = i
+	}
+	ks := *keys
+	switch ks[0].(type) {
+	case IntValue:
+		v := make([]int64, n)
+		for i, k := range ks {
+			iv, ok := k.(IntValue)
+			if !ok {
+				return null, nil
+			}
+			v[i] = int64(iv)
+		}
+		sort.SliceStable(perm, func(a, b int) bool { return v[perm[a]] < v[perm[b]] })
+	case FloatValue:
+		v := make([]float64, n)
+		for i, k := range ks {
+			fv, ok := k.(FloatValue)
+			if !ok || math.IsNaN(float64(fv)) {
+				return null, nil
+			}
+			v[i] = float64(fv)
+		}
+		sort.SliceStable(perm, func(a, b int) bool { return v[perm[a]] < v[perm[b]] })
+	case *StringValue:
+		v := make([]string, n)
+		for i, k := range ks {
+			sv, ok := k.(*StringValue)
+			if !ok {
+				return null, nil
+			}
+			v[i] = sv.stringContent()
+		}
+		sort.SliceStable(perm, func(a, b int) bool { return v[perm[a]] < v[perm[b]] })
+	default:
+		return null, nil
+	}
+	sortedXs := make([]Value, n)
+	sortedKs := make([]Value, n)
+	for i, j := range perm {
+		sortedXs[i] = (*xs)[j]
+		sortedKs[i] = ks[j]
+	}
+	copy(*xs, sortedXs)
+	if keys != xs {
+		copy(*keys, sortedKs)
+	}
+	return xs, nil
+}
+
+func (c *Context) oakSNativeJoin(args []Value) (Value, *runtimeError) {
+	if err := c.requireArgLen("___s_join", args, 1); err != nil {
+		return nil, err
+	}
+	lp, ok := args[0].(*ListValue)
+	if !ok {
+		return nil, &runtimeError{reason: "___s_join expects a list of strings"}
+	}
+	sep := ""
+	if len(args) > 1 {
+		if sv, ok := args[1].(*StringValue); ok {
+			sep = sv.stringContent()
+		}
+	}
+	parts := make([]string, 0, len(*lp))
+	for _, v := range *lp {
+		if sv, ok := v.(*StringValue); ok {
+			parts = append(parts, sv.stringContent())
+		} else {
+			return nil, &runtimeError{reason: "___s_join list element is not a string"}
+		}
+	}
+	return MakeString(strings.Join(parts, sep)), nil
 }
 
 func (c *Context) oakRm(args []Value) (Value, *runtimeError) {
@@ -1845,6 +2603,9 @@ func (c *Context) oakOpen(args []Value) (Value, *runtimeError) {
 		flags = os.O_RDWR | os.O_CREATE | os.O_APPEND
 	case "truncate":
 		flags = os.O_RDWR | os.O_CREATE | os.O_TRUNC
+	case "exclusive":
+		// Atomic create-new: never truncate an existing file or follow a final symlink.
+		flags = os.O_RDWR | os.O_CREATE | os.O_EXCL
 	default:
 		return nil, &runtimeError{
 			reason: fmt.Sprintf("Invalid flag for open(): %s", flagsAtom),
@@ -2133,6 +2894,9 @@ func (h oakHTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (ctx *Context) oakListen(args []Value) (Value, *runtimeError) {
+	// listen() spawns concurrent event goroutines: flip the lock gate
+	// (M1 TODO-06). Monotonic - never flips back to false.
+	engConcurrent.Store(true)
 	if err := ctx.requireArgLen("listen", args, 2); err != nil {
 		return nil, err
 	}
@@ -2465,7 +3229,7 @@ func (c *Context) oakSocketConnect(args []Value) (Value, *runtimeError) {
 		return errObj(fmt.Sprintf("Could not connect socket: %s", dialErr.Error())), nil
 	}
 
-	socket := storeSocket(conn, options.useTLS, false)
+	socket := c.storeSocket(conn, options.useTLS, false)
 	return socketInfo(socket, conn, options.useTLS), nil
 }
 
@@ -2524,7 +3288,7 @@ func (c *Context) oakSocketRecv(args []Value) (Value, *runtimeError) {
 			if count > 0 {
 				return socketDataEvent(buf[:count]), nil
 			}
-			removeSocket(id)
+			c.removeSocket(id)
 			return socketClosedEvent(), nil
 		}
 		return errObj(fmt.Sprintf("Could not read socket data: %s", readErr.Error())), nil
@@ -2557,7 +3321,7 @@ func (c *Context) oakSocketRecvExact(args []Value) (Value, *runtimeError) {
 	c.Lock()
 	if readErr != nil {
 		if readErr == io.EOF || readErr == io.ErrUnexpectedEOF {
-			removeSocket(id)
+			c.removeSocket(id)
 		}
 		return errObj(fmt.Sprintf("Could not read exact socket data: %s", readErr.Error())), nil
 	}
@@ -2583,7 +3347,7 @@ func (c *Context) oakSocketRecvLine(args []Value) (Value, *runtimeError) {
 			if line != "" {
 				return socketDataEvent([]byte(strings.TrimRight(line, "\r\n"))), nil
 			}
-			removeSocket(id)
+			c.removeSocket(id)
 			return socketClosedEvent(), nil
 		}
 		return errObj(fmt.Sprintf("Could not read socket line: %s", readErr.Error())), nil
@@ -2650,7 +3414,7 @@ func (c *Context) oakSocketClose(args []Value) (Value, *runtimeError) {
 	c.Unlock()
 	closeErr := socketConn.conn.Close()
 	c.Lock()
-	removeSocket(id)
+	c.removeSocket(id)
 	if closeErr != nil {
 		return errObj(fmt.Sprintf("Could not close socket: %s", closeErr.Error())), nil
 	}
@@ -2722,7 +3486,7 @@ func (ctx *Context) oakSocketListen(args []Value) (Value, *runtimeError) {
 				return
 			}
 
-			socket := storeSocket(conn, options.useTLS, options.useTLS)
+			socket := ctx.storeSocket(conn, options.useTLS, options.useTLS)
 
 			ctx.Lock()
 			_, cbErr := ctx.EvalFnValueAsync(cb, false, ObjectValue{
@@ -2817,7 +3581,7 @@ func (c *Context) oakWSDial(args []Value) (Value, *runtimeError) {
 
 	return ObjectValue{
 		"type":    AtomValue("ok"),
-		"socket":  storeWebsocket(conn),
+		"socket":  c.storeWebsocket(conn),
 		"status":  status,
 		"headers": respHeaders,
 	}, nil
@@ -2881,7 +3645,7 @@ func (c *Context) oakWSRecv(args []Value) (Value, *runtimeError) {
 		// marks the connection as permanently failed after any read error,
 		// and a subsequent ReadMessage will panic with "repeated read on
 		// failed websocket connection".
-		removeWebsocket(id)
+		c.removeWebsocket(id)
 
 		if closeErr, ok := readErr.(*websocket.CloseError); ok {
 			return websocketClosedEvent(closeErr.Code, closeErr.Text), nil
@@ -2926,7 +3690,7 @@ func (c *Context) oakWSClose(args []Value) (Value, *runtimeError) {
 
 	// Remove from map first so concurrent ws_recv callers get "not available"
 	// instead of racing with conn.Close() (which panics in gorilla/websocket).
-	removeWebsocket(id)
+	c.removeWebsocket(id)
 
 	frame := websocket.FormatCloseMessage(closeCode, closeText)
 	c.Unlock()
@@ -2980,7 +3744,7 @@ func (ctx *Context) oakWSListen(args []Value) (Value, *runtimeError) {
 			return
 		}
 
-		socket := storeWebsocket(conn)
+		socket := ctx.storeWebsocket(conn)
 		headers := makeHeaderObject(r.Header)
 
 		ctx.Lock()
@@ -3262,7 +4026,7 @@ func (c *Context) rtLib(args []Value) (Value, *runtimeError) {
 	switch arg := args[0].(type) {
 	case *StringValue:
 		libName := arg.stringContent()
-		if libSource, ok := stdlibs[libName]; ok {
+		if libSource, ok := stdlibSource(libName); ok {
 			return MakeString(libSource), nil
 		}
 		return null, nil
@@ -3282,8 +4046,7 @@ func (c *Context) rtIsLib(args []Value) (Value, *runtimeError) {
 	switch arg := args[0].(type) {
 	case *StringValue:
 		libName := arg.stringContent()
-		_, ok := stdlibs[libName]
-		return BoolValue(ok), nil
+		return BoolValue(stdlibExists(libName)), nil
 	default:
 		return nil, &runtimeError{
 			reason: fmt.Sprintf("Mismatched types in call ___runtime_lib?(%s)", args[0]),
@@ -3338,10 +4101,246 @@ func (c *Context) rtGoVersion(_ []Value) (Value, *runtimeError) {
 
 // ___runtime_sys_info returns system information
 func (c *Context) rtSysInfo(_ []Value) (Value, *runtimeError) {
+	// cwd: the process working directory (os.Getwd), exposed so Oak-side
+	// guards (e.g. the hints CD guard) can confine writes to the project
+	// being operated on without trusting PWD env vars or path spelling.
+	cwd, cwdErr := os.Getwd()
+	cwdStr := ""
+	if cwdErr == nil {
+		cwdStr = cwd
+	}
 	return ObjectValue{
 		"os":   MakeString(runtime.GOOS),
 		"arch": MakeString(runtime.GOARCH),
 		"cpus": IntValue(runtime.NumCPU()),
+		"cwd":  MakeString(cwdStr),
+	}, nil
+}
+
+// rtRealpath resolves a path to its absolute, symlink-resolved form so
+// Oak-side guards (e.g. the hints CD guard) can confine writes to the REAL
+// working directory even when path components — or the walked directory
+// itself — are symlinks. Returns "" when the path is not a string;
+// callers must treat "" as refuse-by-default.
+func (c *Context) rtRealpath(args []Value) (Value, *runtimeError) {
+	if err := c.requireArgLen("___runtime_realpath", args, 1); err != nil {
+		return nil, err
+	}
+	p, ok := args[0].(*StringValue)
+	if !ok {
+		return MakeString(""), nil
+	}
+	abs, absErr := filepath.Abs(string(*p))
+	if absErr != nil {
+		return MakeString(""), nil
+	}
+	rp, evalErr := filepath.EvalSymlinks(abs)
+	if evalErr != nil {
+		return MakeString(abs), nil
+	}
+	return MakeString(rp), nil
+}
+
+// rtSelfExe returns the absolute path of the running executable, so
+// maintenance scripts (e.g. tools/selfupdate.oak) can splice the running
+// binary's own trailer regardless of how it was invoked.
+func (c *Context) rtSelfExe(_ []Value) (Value, *runtimeError) {
+	exePath, err := os.Executable()
+	if err != nil {
+		return MakeString(""), nil
+	}
+	return MakeString(exePath), nil
+}
+
+// rtMove renames src to dst (atomic same-filesystem replace). Self-update
+// flows write the new binary image to <exe>.new and move it over the exe.
+func (c *Context) rtMove(args []Value) (Value, *runtimeError) {
+	if err := c.requireArgLen("___runtime_move", args, 2); err != nil {
+		return nil, err
+	}
+	src, ok1 := args[0].(*StringValue)
+	dst, ok2 := args[1].(*StringValue)
+	if !ok1 || !ok2 {
+		return nil, &runtimeError{reason: "___runtime_move expects two strings"}
+	}
+	if err := os.Rename(string(*src), string(*dst)); err != nil {
+		return BoolValue(false), nil
+	}
+	return BoolValue(true), nil
+}
+
+// rtTempDir creates a unique private staging directory on the destination's
+// filesystem. Callers own it and must remove it when finished.
+func (c *Context) rtTempDir(args []Value) (Value, *runtimeError) {
+	if err := c.requireArgLen("___runtime_tempdir", args, 1); err != nil {
+		return nil, err
+	}
+	parent, ok := args[0].(*StringValue)
+	if !ok {
+		return nil, &runtimeError{reason: "___runtime_tempdir expects a string"}
+	}
+	dir, err := os.MkdirTemp(parent.stringContent(), ".magnolia-pack-*")
+	if err != nil {
+		return null, nil
+	}
+	return MakeString(dir), nil
+}
+
+// rtChmod sets the file mode so self-update can keep the target executable:
+// fs.writeFile creates 0644, and the atomic rename would otherwise replace
+// the running binary with a non-executable image.
+func (c *Context) rtChmod(args []Value) (Value, *runtimeError) {
+	if err := c.requireArgLen("___runtime_chmod", args, 2); err != nil {
+		return nil, err
+	}
+	path, ok := args[0].(*StringValue)
+	mode, ok2 := args[1].(IntValue)
+	if !ok || !ok2 {
+		return nil, &runtimeError{reason: "___runtime_chmod expects a string and an int"}
+	}
+	if err := os.Chmod(string(*path), os.FileMode(uint32(mode))); err != nil {
+		return BoolValue(false), nil
+	}
+	return BoolValue(true), nil
+}
+
+// ___runtime_sockets inventories every live connection the engine owns, so
+// Magnolia code can introspect runtime state from inside the language without
+// reaching into host internals. Lists are sorted by id for determinism.
+func (c *Context) rtSockets(_ []Value) (Value, *runtimeError) {
+	c.eng.netLock.Lock()
+	socketIDs := make([]int, 0, len(c.eng.socketConns))
+	for id := range c.eng.socketConns {
+		socketIDs = append(socketIDs, int(id))
+	}
+	sort.Ints(socketIDs)
+	sockets := ListValue{}
+	for _, id := range socketIDs {
+		conn := c.eng.socketConns[int64(id)]
+		sockets = append(sockets, ObjectValue{
+			"id":     IntValue(id),
+			"tls":    BoolValue(conn.isTLS),
+			"server": BoolValue(conn.serverTLS),
+		})
+	}
+	wsIDs := make([]int, 0, len(c.eng.wsConns))
+	for id := range c.eng.wsConns {
+		wsIDs = append(wsIDs, int(id))
+	}
+	sort.Ints(wsIDs)
+	websockets := ListValue{}
+	for _, id := range wsIDs {
+		websockets = append(websockets, ObjectValue{"id": IntValue(id)})
+	}
+	c.eng.netLock.Unlock()
+
+	return ObjectValue{
+		"sockets":    &sockets,
+		"websockets": &websockets,
+	}, nil
+}
+
+// ___runtime_chans inventories the engine's Go-interop channels so Magnolia
+// code can see live channel state from inside the language.
+func (c *Context) rtChans(_ []Value) (Value, *runtimeError) {
+	c.eng.chanLock.Lock()
+	ids := make([]int, 0, len(c.eng.chanMap))
+	for id := range c.eng.chanMap {
+		ids = append(ids, int(id))
+	}
+	sort.Ints(ids)
+	chans := ListValue{}
+	for _, id := range ids {
+		ch := c.eng.chanMap[int64(id)]
+		chans = append(chans, ObjectValue{
+			"id":     IntValue(id),
+			"cap":    IntValue(cap(ch)),
+			"queued": IntValue(len(ch)),
+		})
+	}
+	c.eng.chanLock.Unlock()
+
+	return ObjectValue{"channels": &chans}, nil
+}
+
+// ___runtime_drop_chans removes every channel handle from the engine registry
+// without closing the underlying Go channels; orphaned channels become
+// unreachable and are collected. Returns how many handles were dropped.
+func (c *Context) rtDropChans(_ []Value) (Value, *runtimeError) {
+	c.eng.chanLock.Lock()
+	dropped := len(c.eng.chanMap)
+	c.eng.chanMap = map[int64]chan Value{}
+	c.eng.chanLock.Unlock()
+
+	return IntValue(dropped), nil
+}
+
+// ___runtime_files inventories the engine's open file descriptors.
+func (c *Context) rtFiles(_ []Value) (Value, *runtimeError) {
+	c.eng.fdLock.Lock()
+	fds := make([]int, 0, len(c.eng.fileMap))
+	for fd := range c.eng.fileMap {
+		fds = append(fds, int(fd))
+	}
+	sort.Ints(fds)
+	files := ListValue{}
+	for _, fd := range fds {
+		f := c.eng.fileMap[uintptr(fd)]
+		entry := ObjectValue{"fd": IntValue(fd)}
+		if f != nil {
+			entry["name"] = MakeString(f.Name())
+		}
+		files = append(files, entry)
+	}
+	c.eng.fdLock.Unlock()
+
+	return ObjectValue{"files": &files}, nil
+}
+
+// ___runtime_close_files force-closes every file descriptor the engine owns
+// and empties the registry; later operations on those files fail, which is the
+// point of unconditional control. Returns how many files were closed.
+func (c *Context) rtCloseFiles(_ []Value) (Value, *runtimeError) {
+	c.eng.fdLock.Lock()
+	closed := 0
+	for fd, f := range c.eng.fileMap {
+		if f != nil {
+			f.Close()
+		}
+		delete(c.eng.fileMap, fd)
+		closed++
+	}
+	c.eng.fdLock.Unlock()
+
+	return IntValue(closed), nil
+}
+
+// ___runtime_close_all force-closes every live connection the engine owns and
+// drops the handles, giving Magnolia code unconditional runtime control over
+// the network state. Returns how many connections were closed per kind.
+func (c *Context) rtCloseAll(_ []Value) (Value, *runtimeError) {
+	c.eng.netLock.Lock()
+	closedSockets := 0
+	for id, conn := range c.eng.socketConns {
+		if conn.conn != nil {
+			conn.conn.Close()
+		}
+		delete(c.eng.socketConns, id)
+		closedSockets++
+	}
+	closedWebsockets := 0
+	for id, conn := range c.eng.wsConns {
+		if conn != nil {
+			conn.Close()
+		}
+		delete(c.eng.wsConns, id)
+		closedWebsockets++
+	}
+	c.eng.netLock.Unlock()
+
+	return ObjectValue{
+		"sockets":    IntValue(closedSockets),
+		"websockets": IntValue(closedWebsockets),
 	}, nil
 }
 

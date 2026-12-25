@@ -1,0 +1,548 @@
+// libhints — the smart syntax & sugar helper.
+//
+// Scans Oak source and reports, with a direct replacement for every finding:
+//   sugar-if        if c { true -> e }                     → if c -> e
+//   plain-if        if c { stmts }                         → arm form
+//   else            else { ... }                           → _ -> { ... }
+//   fn-brace        fn(x) { single-expr }                  → fn(x) single-expr
+//                   (braces are only required for several statements)
+//   idx-assign      x.(i) := v                             → x.(i) <- v
+//   string-push     'a' << b                               → 'a' + b
+//   flat-map        xs |> map(F) |> reduce([], append)     → xs |> flatMap(F)
+//   join-fold       xs |> reduce('', fn(a, c) a << c)      → xs |> join('')
+//   depth           containers nested deeper than 2        → extract a named
+//                   intermediate (suppress with // hints:allow on the line)
+//   dunder          ___builtin outside the mediation layer → runtime.oak
+//   escaped-import  import\('x'\) / import("'x'")          → import('x')
+//   while           while (...) — unsupported              → each / recursion
+//
+// Everything runs on the token stream, so hints work on files that do not
+// parse yet — exactly when they are needed most. checkFile returns
+// { ok, hints, defs }; defs feeds cross-file duplicate detection.
+
+{
+	each: each
+	len: len
+	slice: slice
+	default: default
+	range: range
+} := import('std')
+{
+	readFile: readFile
+} := import('fs')
+{
+	contains?: contains?
+	startsWith?: startsWith?
+	trim: trim
+	split: split
+} := import('str')
+syntax := import('syntax')
+
+CANON := {
+	_readU8: 'lib/bytes.oak'
+	_byteStr: 'lib/bytes.oak byteStr'
+	_u32LE: 'lib/bytes.oak'
+	_u16LE: 'lib/bytes.oak'
+	uvarint: 'lib/bytes.oak'
+	ivarint: 'lib/bytes.oak'
+	f64Bits: 'lib/bytes.oak'
+	f32Bits: 'lib/bytes.oak'
+	f64bits: 'lib/bytes.oak f64Bits'
+	f32bits: 'lib/bytes.oak f32Bits'
+	_zeros: 'std.zeros'
+	_platformError: 'windows-core.platformError'
+	_tok: 'one shared ast base module'
+}
+
+DUNDER := {
+	___stdlibs: 'implicit embedded stdlib — never call directly'
+	___c10_hoist: 'engine-internal — no Oak-side replacement'
+	___runtime_lib: 'runtime.runtimeLib()'
+	___runtime_gc: 'runtime.gc()'
+	___runtime_mem: 'runtime.mem()'
+	___runtime_proc: 'runtime.proc()'
+	___runtime_go_version: 'runtime.goVersion()'
+	___runtime_sys_info: 'runtime.sysInfo()'
+	___runtime_jit_compile: 'runtime.jitCompile(u)'
+	___runtime_jit_call: 'runtime.jitCall(h, args...)'
+	___runtime_jit_call_many: 'runtime.jitCallMany(h, argLists)'
+	___runtime_jit_free: 'runtime.jitFree(h)'
+	___runtime_sockets: 'runtime.sockets() / runtime.websockets()'
+	___runtime_close_all: 'runtime.closeAll()'
+	___runtime_chans: 'runtime.channels()'
+	___runtime_drop_chans: 'runtime.closeAll()'
+	___runtime_files: 'runtime.files()'
+	___runtime_close_files: 'runtime.closeAll()'
+	___wasm_compile: 'runtime.wasmCompile(m)'
+	___wasm_call: 'runtime.wasmCall(inst, name, args...)'
+	___wasm_free: 'runtime.wasmFree(m)'
+	___wasm_exports: 'runtime.wasmExports(m)'
+	___wasm_exports_detail: 'runtime.wasmExportsDetail(m)'
+	___wasm_state: 'runtime.wasmState()'
+	___wasm_instantiate: 'runtime.wasmInstantiate(m, hosts)'
+	___wasm_free_instance: 'runtime.wasmFreeInstance(i)'
+	___wasm_mem_read: 'runtime.wasmMemRead(i, addr, n)'
+	___wasm_mem_write: 'runtime.wasmMemWrite(i, addr, bytes)'
+	___wasm_global_read: 'runtime.wasmGlobalRead(i, name)'
+}
+
+DEPTH_REPORT_CAP := 5
+
+openTok? := fn(t) if t.type {
+	:leftParen, :leftBrace, :leftBracket -> true
+	_ -> false
+}
+
+closeTok? := fn(t) if t.type {
+	:rightParen, :rightBrace, :rightBracket -> true
+	_ -> false
+}
+
+exprTok? := fn(t) if t.type {
+	:identifier, :numberLiteral, :stringLiteral -> true
+	:trueLiteral, :falseLiteral, :nullLiteral -> true
+	:underscore, :ifKeyword, :fnKeyword -> true
+	_ -> false
+}
+
+hint := fn(rule, tok, message, replacement) {
+	{
+		rule: rule
+		line: tok.pos.1
+		col: tok.pos.2
+		message: message
+		replacement: replacement
+	}
+}
+
+// srcSlice — source text between two token offsets, trimmed.
+fn srcSlice(source, fromOff, toOff) trim(slice(source, fromOff, toOff))
+
+// ─── token walk ──────────────────────────────────────────────────────────────
+
+cs mkHint(rule, tok, message, replacement) {
+	{
+		rule: rule
+		line: tok.pos.1
+		col: tok.pos.2
+		message: message
+		replacement: replacement
+	}
+}
+
+// matchClose — index of the token closing the opener at index i, else -1.
+fn matchClose(toks, i) {
+	fn go(k, depth) if true {
+		k >= len(toks) -> 0 - 1
+		openTok?(toks.(k)) -> go(k + 1, depth + 1)
+		_ -> if closeTok?(toks.(k)) {
+			true -> if depth = 1 {
+				true -> k
+				_ -> go(k + 1, depth - 1)
+			}
+			_ -> go(k + 1, depth)
+		}
+		_ -> go(k + 1, depth)
+	}
+	go(i + 1, 1)
+}
+
+// segments — split toks[from..to) on depth-0 commas/newlines.
+// Returns { count, first } where first is the leading segment's tokens.
+cs segments(toks, from, to) {
+	state := {
+		count: 0
+		first: []
+		cur: []
+		depth: 0
+	}
+	fn flush {
+		if len(state.cur) > 0 {
+			true -> {
+				state.count <- state.count + 1
+				if state.count = 1 -> state.first <- state.cur
+				state.cur <- []
+			}
+		}
+	}
+	fn go(k) if k >= to {
+		true -> flush()
+		_ -> {
+			t := toks.(k)
+			if true {
+				openTok?(t) -> {
+					state.depth <- state.depth + 1
+					state.cur << t
+				}
+				closeTok?(t) -> {
+					state.depth <- state.depth - 1
+					state.cur << t
+				}
+				state.depth = 0 -> if true {
+					t.type = :comma, t.type = :newline -> flush()
+					_ -> state.cur << t
+				}
+				_ -> state.cur << t
+			}
+			go(k + 1)
+		}
+	}
+	go(from)
+	{
+		count: state.count
+		first: state.first
+	}
+}
+
+// nextReal — index of first token past synthetic separators (newline/comma)
+fn nextReal(toks, i, n) if i < n {
+	true -> if true {
+		toks.(i).type = :newline, toks.(i).type = :comma -> nextReal(toks, i + 1, n)
+		_ -> i
+	}
+	_ -> i
+}
+
+// backMatch — toks.(i) is a rightParen; return the matching leftParen index.
+fn backMatch(toks, i) {
+	fn go(k, depth) if true {
+		k < 0 -> 0 - 1
+		toks.(k).type = :leftParen -> if depth = 1 {
+			true -> k
+			_ -> go(k - 1, depth - 1)
+		}
+		toks.(k).type = :rightParen -> go(k - 1, depth + 1)
+		_ -> go(k - 1, depth)
+	}
+	go(i - 1, 1)
+}
+
+// prevReal — index of last real token before synthetic separators, walking back
+fn prevReal(toks, i) if i >= 0 {
+	true -> if true {
+		toks.(i).type = :newline, toks.(i).type = :comma -> prevReal(toks, i - 1)
+		_ -> i
+	}
+	_ -> 0 - 1
+}
+
+// armHead? — true when the first real token from i begins an arm head
+fn armHead?(toks, i, n) {
+	fn go2(k, d) if true {
+		k >= n -> false
+		d = 0 -> if true {
+			toks.(k).type = :branchArrow -> true
+			toks.(k).type = :comma, toks.(k).type = :newline -> false
+			_ -> go2(k + 1, 0)
+		}
+		openTok?(toks.(k)) -> go2(k + 1, d + 1)
+		closeTok?(toks.(k)) -> go2(k + 1, d - 1)
+		_ -> go2(k + 1, d)
+	}
+	go2(i, 0)
+}
+
+// blockHasArrow? — true when any depth-0 `->` appears in toks[i..to)
+fn blockHasArrow?(toks, i, to) {
+	fn go2(k, d) if true {
+		k >= to -> false
+		toks.(k).type = :branchArrow & d = 0 -> true
+		openTok?(toks.(k)) -> go2(k + 1, d + 1)
+		closeTok?(toks.(k)) -> go2(k + 1, d - 1)
+		_ -> go2(k + 1, d)
+	}
+	go2(i, 0)
+}
+
+// srcSlice — source text between two token offsets, trimmed.
+fn srcSlice(source, fromOff, toOff) trim(slice(source, fromOff, toOff))
+
+// guard-combinator style: bare match ifs with &-joined boolean arms keep
+// every rule at brace depth <= 3. No deep arm nesting anywhere.
+
+// R1 — fn(x) { single-expr } → fn(x) single-expr
+fn ruleFnBrace(toks, source, n, i) {
+	found := ?
+	adj := if i + 1 < n {
+		true -> if toks.(i + 1).type = :identifier {
+			true -> i + 2
+			_ -> i + 1
+		}
+		_ -> i + 1
+	}
+	lp := adj
+	rp := if {
+		lp < n & toks.(lp).type = :leftParen -> matchClose(toks, lp)
+		_ -> 0 - 1
+	}
+	lb := if {
+		rp > 0 & rp + 1 < n & toks.(rp + 1).type = :leftBrace -> rp + 1
+		_ -> 0 - 1
+	}
+	rb := if {
+		lb > 0 -> matchClose(toks, lb)
+		_ -> 0 - 1
+	}
+	seg := if {
+		rb > 0 -> segments(toks, lb + 1, rb)
+		_ -> {
+			count: 0
+			first: []
+		}
+	}
+	if {
+		rb > 0 & seg.count = 1 & len(seg.first) > 0 & exprTok?(seg.first.0) -> {
+			body := srcSlice(source, seg.first.0.pos.0, toks.(rb).pos.0)
+			head := srcSlice(source, toks.(i).pos.0, toks.(rp).pos.0 + 1)
+			found <- mkHint('fn-brace', toks.(i), 'fn body is a single expression — braces not needed', head + ' ' + body)
+		}
+	}
+	found
+}
+
+// R2/R4 — if-head analysis: sugar-if (single true-arm) and plain-if
+fn ruleIf(toks, source, n, i) {
+	found := ?
+	lb := 0 - 1
+	fn scan(k2) if k2 >= n {
+		true -> ?
+		_ -> {
+			tt := toks.(k2)
+			if true {
+				tt.type = :branchArrow -> lb <- 0 - 2
+				tt.type = :leftBrace -> lb <- k2
+				tt.type = :leftParen -> lb <- 0 - 2
+			}
+			if lb = 0 - 1 -> scan(k2 + 1)
+		}
+	}
+	scan(i + 1)
+	rb := if {
+		lb > 0 -> matchClose(toks, lb)
+		_ -> 0 - 1
+	}
+	seg := if {
+		rb > 0 -> segments(toks, lb + 1, rb)
+		_ -> {
+			count: 0
+			first: []
+		}
+	}
+	cond := if {
+		lb > 0 -> srcSlice(source, toks.(i + 1).pos.0, toks.(lb).pos.0)
+		_ -> ''
+	}
+	if true {
+		lb > 0 & rb > 0 & seg.count = 1 & len(seg.first) >= 3 & seg.first.0.type = :trueLiteral & seg.first.1.type = :branchArrow -> {
+			expr := srcSlice(source, seg.first.2.pos.0, toks.(rb).pos.0)
+			found <- mkHint('sugar-if', toks.(i), 'single true-arm if — use arrow sugar', 'if ' + cond + ' -> ' + expr)
+		}
+		lb > 0 & rb > 0 & seg.count = 1 & len(seg.first) >= 3 & seg.first.0.type = :qmark & seg.first.1.type = :branchArrow -> {
+			expr := srcSlice(source, seg.first.2.pos.0, toks.(rb).pos.0)
+			found <- mkHint('sugar-if', toks.(i), 'single ?-arm if — use arrow sugar with null test', 'if ' + cond + ' = ? -> ' + expr)
+		}
+		lb > 0 & rb > 0 & !blockHasArrow?(toks, lb + 1, rb) & seg.count = 1 & len(seg.first) > 0 -> {
+			body := srcSlice(source, seg.first.0.pos.0, toks.(rb).pos.0)
+			found <- mkHint('plain-if', toks.(i), 'plain if without arms is a parse error — wrap in arm form', 'if ' + cond + ' { true -> ' + body + ', _ -> ? }')
+		}
+		lb > 0 & rb > 0 & !blockHasArrow?(toks, lb + 1, rb) & seg.count > 1 -> {
+			body := trim(slice(source, toks.(lb + 1).pos.0, toks.(rb).pos.0))
+			found <- mkHint('plain-if', toks.(i), 'plain if without arms is a parse error — wrap in arm form', 'if ' + cond + ' { true -> { ' + body + ' } }')
+		}
+	}
+	found
+}
+
+// R8 — xs |> map(F) |> reduce([], append) → xs |> flatMap(F)
+fn ruleFlatMap(toks, source, n, i) {
+	found := ?
+	mend := if {
+		i + 2 < n & toks.(i + 1).type = :identifier & toks.(i + 1).val = 'map' & toks.(i + 2).type = :leftParen -> matchClose(toks, i + 2)
+		_ -> 0 - 1
+	}
+	if {
+		mend > 0 & mend + 8 < n & toks.(mend + 1).type = :pipeArrow & toks.(mend + 2).type = :identifier & toks.(mend + 2).val = 'reduce' & toks.(mend + 3).type = :leftParen & toks.(mend + 4).type = :leftBracket & toks.(mend + 5).type = :rightBracket & toks.(mend + 6).type = :comma & toks.(mend + 7).type = :identifier & toks.(mend + 7).val = 'append' -> {
+			mapArgs := trim(slice(source, toks.(i + 2).pos.0 + 1, toks.(mend).pos.0))
+			found <- mkHint('flat-map', toks.(i), 'map + reduce([], append) folds twice — flatMap does it in one pass', '|> flatMap(' + mapArgs + ')')
+		}
+	}
+	found
+}
+
+// R9 — xs |> reduce('', fn(a, c) a << X) → xs |> join('')
+fn ruleJoinFold(toks, source, n, i) {
+	found := ?
+	if {
+		toks.(i).val = 'reduce' & i + 2 < n & toks.(i + 1).type = :leftParen -> {
+			rp := matchClose(toks, i + 2)
+			if {
+				rp > 0 & i + 9 < rp & toks.(i + 2).type = :stringLiteral & toks.(i + 3).type = :comma & toks.(i + 4).type = :fnKeyword & toks.(i + 5).type = :leftParen & toks.(i + 6).type = :identifier & toks.(i + 7).type = :comma & toks.(i + 8).type = :identifier -> {
+					sk := if toks.(i + 9).type = :comma {
+						true -> i + 10
+						_ -> i + 9
+					}
+					if {
+						toks.(sk).type = :rightParen & sk + 2 < rp & toks.(sk + 1).type = :identifier & toks.(sk + 1).val = toks.(i + 6).val & toks.(sk + 2).type = :pushArrow -> {
+							jr := '|> join(' + char(39) + char(39) + ')'
+							found <- mkHint('join-fold', toks.(i), 'string fold with << rebuilds the accumulator — join does it natively', jr)
+						}
+					}
+				}
+			}
+		}
+	}
+	found
+}
+
+// one linear pass over the token stream, depth-tracked; returns hint list
+fn checkTokens(toks, source, allowRaw, n) {
+	acc := []
+	lines := split(source, '\n')
+	srcLine := fn(line) if line <= len(lines) {
+		true -> lines.(line - 1)
+		_ -> ''
+	}
+	fn go(i, depth, depthLine, reported) if i >= n {
+		true -> acc
+		_ -> {
+			t := toks.(i)
+			d2 := depth
+			dl2 := depthLine
+			rep2 := reported
+			if true {
+				openTok?(t) -> {
+					d2 <- depth + 1
+					if {
+						d2 > 2 & t.pos.1 != depthLine & reported < DEPTH_REPORT_CAP & !contains?(srcLine(t.pos.1), 'hints:allow') -> {
+							dl2 <- t.pos.1
+							rep2 <- reported + 1
+							acc << mkHint('depth', t, 'container nesting deeper than 2 — extract a named intermediate (or // hints:allow)', 'assign the inner expression to a named binding, then reference it')
+						}
+					}
+				}
+				closeTok?(t) -> d2 <- depth - 1
+			}
+			if t.type = :fnKeyword -> {
+				h := ruleFnBrace(toks, source, n, i)
+				if h != ? -> acc << h
+			}
+			if t.type = :ifKeyword -> {
+				h := ruleIf(toks, source, n, i)
+				if h != ? -> acc << h
+			}
+			if t.type = :identifier -> {
+				h := ruleJoinFold(toks, source, n, i)
+				if h != ? -> acc << h
+			}
+			if t.type = :pipeArrow -> {
+				h := ruleFlatMap(toks, source, n, i)
+				if h != ? -> acc << h
+			}
+			if t.type = :identifier {
+				true -> {
+					if t.val = 'else' -> acc << mkHint('else', t, 'else is not part of the match dialect', 'use an arm: _ -> { ... }')
+					if t.val = 'while' -> acc << mkHint('while', t, 'while is unsupported — use recursion, each, or range |> ...', 'range(n) |> each(fn(i) { ... })')
+					if {
+						startsWith?(string(t.val), '___') & !allowRaw & i + 1 < n & toks.(i + 1).type != :colon -> acc << mkHint('dunder', t, 'raw engine built-in — route through the mediation layer', default(DUNDER.(t.val), 'runtime.oak facade'))
+					}
+				}
+			}
+			if t.type = :assign -> {
+				p1 := prevReal(toks, i - 1)
+				p2 := if {
+					p1 >= 0 & toks.(p1).type = :rightParen -> backMatch(toks, p1)
+					_ -> 0 - 1
+				}
+				p3 := if {
+					p2 > 0 -> prevReal(toks, p2 - 1)
+					_ -> 0 - 1
+				}
+				if {
+					p3 >= 0 & toks.(p3).type = :dot -> acc << mkHint('idx-assign', t, 'index-assignment uses <-', 'replace := with <- at this position')
+				}
+			}
+			if {
+				t.type = :pushArrow & i >= 1 & toks.(i - 1).type = :stringLiteral -> acc << mkHint('string-push', t, '<< on strings is unreliable — concatenate with +', '+ (concatenate instead of push)')
+			}
+			go(i + 1, d2, dl2, rep2)
+		}
+	}
+	go(0, 0, 0, 0)
+}
+
+// collectDefs — top-level fn definitions for cross-file dup detection.
+fn collectDefs(toks) {
+	acc := []
+	fn go(i) if i >= len(toks) {
+		true -> acc
+		_ -> {
+			if toks.(i).type = :fnKeyword {
+				true -> if i + 1 < len(toks) {
+					true -> if toks.(i + 1).type = :identifier {
+						true -> acc << {
+							name: toks.(i + 1).val
+							line: toks.(i).pos.1
+						}
+					}
+				}
+			}
+			go(i + 1)
+		}
+	}
+	go(0)
+}
+
+// checkFile — scan one file. allowRaw suppresses dunder hints (the
+// mediation-layer libs themselves). Returns { ok, hints, defs }.
+fn checkFile(path, allowRaw) {
+	file := readFile(path)
+	if file {
+		? -> {
+			ok: false
+			error: 'could not read ' + path
+			hints: []
+			defs: []
+		}
+		_ -> {
+			toks := syntax.tokenize(file)
+			h := checkTokens(toks, file, allowRaw, len(toks))
+			// line-level rule: mangled imports (token-level quotes lie here)
+			ls := split(file, '\n')
+			h2 := lineRule(ls, h)
+			{
+				ok: true
+				hints: h2
+				defs: collectDefs(toks)
+			}
+		}
+	}
+}
+
+// lineRule — mangled-import detection over raw lines.
+fn lineRule(ls, acc) {
+	bs := char(92)
+	q := char(39)
+	msg1 := 'import' + bs + '(x' + bs + ') is mangled source'
+	msg2 := 'import("' + 'x") is mangled source'
+	rep := 'import(' + q + 'x' + q + ')'
+	fn go(i, a) if i >= len(ls) {
+		true -> a
+		_ -> {
+			a2 := a
+			if true {
+				contains?(ls.(i), 'import' + bs + '(') -> a2 <- a << mkHint('escaped-import', { pos: [0, i + 1, 1] }, msg1, rep)
+				contains?(ls.(i), 'import("' + '') -> a2 <- a << mkHint('escaped-import', { pos: [0, i + 1, 1] }, msg2, rep)
+			}
+			go(i + 1, a2)
+		}
+	}
+	go(0, acc)
+}
+
+{
+	checkFile: checkFile
+	checkTokens: checkTokens
+	collectDefs: collectDefs
+	CANON: CANON
+	DUNDER: DUNDER
+}

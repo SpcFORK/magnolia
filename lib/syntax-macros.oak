@@ -1,12 +1,23 @@
 // Macro expansion utilities for libsyntax.
 
 std := import('std')
-default := std.default
-clone := std.clone
-map := std.map
 {
 	parse: parse
 } := import('syntax-parse')
+comptime := import('comptime')
+default := std.default
+clone := std.clone
+map := std.map
+filter := std.filter
+slice := std.slice
+string := std.string
+range := std.range
+each := std.each
+contains? := std.contains?
+keys := std.keys
+
+// comptime.litOf wraps substituted runtime values as literal AST nodes
+// (quasiquote holes)
 
 // Macro wraps a macro expander function for AST transforms.
 // The expander receives `(args, callNode, macros)` and must return an AST node.
@@ -16,115 +27,545 @@ fn Macro(expand) {
 }
 
 // macro? checks whether a value is a syntax macro wrapper object.
-fn macro?(x) x.type = :macro & x.expand != ?
+// Type-guarded: lookups miss (returning ?) on every non-macro callee, so ?
+// must simply answer false rather than crash on property access.
+fn macro?(x) type(x) = :object & x.type = :macro & x.expand != ?
+
+// Accepted root kinds for expander results. Child fields are not validated.
+fn macroNodeType?(t) contains?([:null, :empty, :int, :float, :string, :atom, :bool,
+	:identifier, :list, :object, :unary, :binary, :assignment, :propertyAccess,
+	:fnCall, :function, :ifExpr, :ifBranch, :block, :class], t)
+
+// A non-mutating preflight mirrors the macro walker's supported children.
+// Macro-free modules can then bypass allocation and cloning entirely.
+fn hasMacroCall(ast, macros) {
+	state := { found: false }
+	fn visit(node) if !state.found -> if type(node) {
+		:list -> node |> each(visit)
+		:object -> if node.type {
+			:fnCall -> {
+				if node.function.type = :identifier & macros.(node.function.val) != ? -> state.found <- true
+				if !state.found -> { visit(node.function), visit(node.args), visit(node.restArg) }
+			}
+		:list -> visit(node.elems)
+			:object -> node.entries |> each(fn(e) { visit(e.key), visit(e.val) })
+			:function -> visit(node.body)
+			:class -> { visit(node.body), visit(node.parents), visit(node.staticExprs) }
+			:ifBranch -> { visit(node.target), visit(node.body) }
+			:assignment -> { visit(node.left), visit(node.right) }
+			:propertyAccess -> { visit(node.left), visit(node.right) }
+			:unary -> visit(node.right)
+			:binary -> { visit(node.left), visit(node.right) }
+			:ifExpr -> { visit(node.cond), node.branches |> each(fn(br) { visit(br.target), visit(br.body) }) }
+			:block -> visit(node.exprs)
+		}
+	}
+	visit(ast)
+	state.found
+}
 
 fn expandMacros(ast, macros) {
 	macros := default(macros, {})
+	budget := { depth: 0, count: 0, error: ? }
 
 	fn lookupMacro(name) {
 		candidate := macros.(name)
 		if macro?(candidate) {
 			true -> candidate
-			_ -> ?
 		}
 	}
 
-	fn expandNode(node) if node = ? {
-		true -> ?
-		_ -> if node.type {
-			:fnCall -> {
-				fnIdent := node.function
-				if fnIdent.type = :identifier {
-					true -> if macro := lookupMacro(fnIdent.val) {
-						? -> {
-							// no macro match, recurse into children normally
-							fnCallNode := clone(node)
-							fnCallNode.function := expandNode(node.function)
-							fnCallNode.args := node.args |> map(expandNode)
-							if node.restArg != ? -> fnCallNode.restArg := expandNode(node.restArg)
-							fnCallNode
-						}
-						_ -> {
-							expanded := macro.expand(node.args, node, macros)
-							expandNode(expanded)
-						}
-					}
-					_ -> {
+	fn expandNode(node) if true {
+		budget.error != ? -> node
+		node = ? -> ?
+		node.type == :fnCall -> {
+			fnIdent := node.function
+			if fnIdent.type = :identifier {
+				true -> if macro := lookupMacro(fnIdent.val) {
+					? -> {
+						// no macro match, recurse into children normally
 						fnCallNode := clone(node)
 						fnCallNode.function := expandNode(node.function)
 						fnCallNode.args := node.args |> map(expandNode)
 						if node.restArg != ? -> fnCallNode.restArg := expandNode(node.restArg)
 						fnCallNode
 					}
+					_ -> if budget.depth >= 64 | budget.count >= 4096 {
+						true -> {
+							budget.error <- { type: :error, kind: :macro, error: 'macro expansion limit exceeded' }
+							node
+						}
+						_ -> {
+							budget.depth <- budget.depth + 1
+							budget.count <- budget.count + 1
+							expanded := macro.expand(node.args, node, macros)
+							result := if type(expanded) != :object | (expanded.type != :error & !macroNodeType?(expanded.type)) {
+								true -> {
+									budget.error <- { type: :error, kind: :macro, error: 'macro must return one AST node' }
+									node
+								}
+								_ -> if expanded.type = :error {
+									true -> { budget.error <- expanded, node }
+									_ -> if macro.hygienic = true {
+										true -> expandNode(hygienize(expanded, node))
+										_ -> expandNode(expanded)
+									}
+								}
+							}
+							budget.depth <- budget.depth - 1
+							result
+						}
+					}
+				}
+				_ -> {
+					fnCallNode := clone(node)
+					fnCallNode.function := expandNode(node.function)
+					fnCallNode.args := node.args |> map(expandNode)
+					if node.restArg != ? -> fnCallNode.restArg := expandNode(node.restArg)
+					fnCallNode
 				}
 			}
-			:list -> {
-				listNode := clone(node)
-				listNode.elems := node.elems |> map(expandNode)
-				listNode
-			}
-			:object -> {
-				objNode := clone(node)
-				objNode.entries := node.entries |> map(fn(entry) {
-					key: expandNode(entry.key)
-					val: expandNode(entry.val)
-				})
-				objNode
-			}
-			:function -> {
-				fnNode := clone(node)
-				fnNode.body := expandNode(node.body)
-				fnNode
-			}
-			:assignment -> {
-				assignNode := clone(node)
-				assignNode.left := expandNode(node.left)
-				assignNode.right := expandNode(node.right)
-				assignNode
-			}
-			:propertyAccess -> {
-				accessNode := clone(node)
-				accessNode.left := expandNode(node.left)
-				accessNode.right := expandNode(node.right)
-				accessNode
-			}
-			:unary -> {
-				unaryNode := clone(node)
-				unaryNode.right := expandNode(node.right)
-				unaryNode
-			}
-			:binary -> {
-				binNode := clone(node)
-				binNode.left := expandNode(node.left)
-				binNode.right := expandNode(node.right)
-				binNode
-			}
-			:ifExpr -> {
-				ifNode := clone(node)
-				ifNode.cond := expandNode(node.cond)
-				ifNode.branches := node.branches |> map(fn(branch) {
-					type: :ifBranch
-					target: expandNode(branch.target)
-					body: expandNode(branch.body)
-				})
-				ifNode
-			}
-			:block -> {
-				block := clone(node)
-				block.exprs := node.exprs |> map(expandNode)
-				block
-			}
-			_ -> node
 		}
+		node.type == :list -> {
+			listNode := clone(node)
+			listNode.elems := node.elems |> map(expandNode)
+			listNode
+		}
+		node.type == :object -> {
+			objNode := clone(node)
+			objNode.entries := node.entries |> map(fn(entry) {
+				copy := clone(entry)
+				copy.key <- expandNode(entry.key)
+				copy.val <- expandNode(entry.val)
+				copy
+			})
+			objNode
+		}
+		node.type == :function -> {
+			fnNode := clone(node)
+			fnNode.body := expandNode(node.body)
+			fnNode
+		}
+		node.type == :class -> {
+			classNode := clone(node)
+			classNode.body := expandNode(node.body)
+			classNode.staticExprs := node.staticExprs |> map(expandNode)
+			classNode.parents := node.parents |> map(expandNode)
+			classNode
+		}
+		node.type == :ifBranch -> {
+			branch := clone(node)
+			branch.target := expandNode(node.target)
+			branch.body := expandNode(node.body)
+			branch
+		}
+		node.type == :assignment -> {
+			assignNode := clone(node)
+			assignNode.left := expandNode(node.left)
+			assignNode.right := expandNode(node.right)
+			assignNode
+		}
+		node.type == :propertyAccess -> {
+			accessNode := clone(node)
+			accessNode.left := expandNode(node.left)
+			accessNode.right := expandNode(node.right)
+			accessNode
+		}
+		node.type == :unary -> {
+			unaryNode := clone(node)
+			unaryNode.right := expandNode(node.right)
+			unaryNode
+		}
+		node.type == :binary -> {
+			binNode := clone(node)
+			binNode.left := expandNode(node.left)
+			binNode.right := expandNode(node.right)
+			binNode
+		}
+		node.type == :ifExpr -> {
+			ifNode := clone(node)
+			ifNode.cond := expandNode(node.cond)
+			ifNode.branches := node.branches |> map(fn(branch) {
+				copy := clone(branch)
+				copy.target <- expandNode(branch.target)
+				copy.body <- expandNode(branch.body)
+				copy
+			})
+			ifNode
+		}
+		node.type == :block -> {
+			block := clone(node)
+			block.exprs := node.exprs |> map(expandNode)
+			block
+		}
+		_ -> node
 	}
 
-	if type(ast) = :list {
+	result := if type(ast) = :list {
 		true -> ast |> map(expandNode)
 		_ -> expandNode(ast)
 	}
+	if budget.error = ? { true -> result, _ -> budget.error }
+}
+
+// --- macro hygiene -----------------------------------------------------
+// A macro's introduced bindings must not capture user variables at the call
+// site (anaphoric capture). hygienize renames every binding the expansion
+// introduces (decl LHS, fn params) that collides with an identifier used
+// inside the macro call's arguments — consistently across the whole expanded
+// subtree, and never touching the user's own argument nodes.
+
+// collectIdents gathers every identifier value in a subtree (names in USE).
+fn collectIdents(node, acc) if true {
+	node = ? -> acc
+	type(node) = :object -> if node.type {
+		:identifier -> {
+			acc << node.val
+			acc
+		}
+		:fnCall -> {
+			collectIdents(node.function, acc)
+			node.args |> each(fn(a) collectIdents(a, acc))
+			collectIdents(node.restArg, acc)
+			acc
+		}
+		:binary -> {
+			collectIdents(node.left, acc)
+			collectIdents(node.right, acc)
+			acc
+		}
+		:assignment -> {
+			collectIdents(node.left, acc)
+			collectIdents(node.right, acc)
+			acc
+		}
+		:propertyAccess -> {
+			collectIdents(node.left, acc)
+			collectIdents(node.right, acc)
+			acc
+		}
+		:unary -> collectIdents(node.right, acc)
+		:list -> {
+			node.elems |> each(fn(e) collectIdents(e, acc))
+			acc
+		}
+		:object -> {
+			node.entries |> each(fn(e) {
+				collectIdents(e.key, acc)
+				collectIdents(e.val, acc)
+			})
+			acc
+		}
+		:function -> {
+			node.args |> each(fn(p) acc << p)
+			if node.restArg != ? & node.restArg != '' -> acc << node.restArg
+			collectIdents(node.body, acc)
+			acc
+		}
+		:ifExpr -> {
+			collectIdents(node.cond, acc)
+			node.branches |> each(fn(b) {
+				collectIdents(b.target, acc)
+				collectIdents(b.body, acc)
+			})
+			acc
+		}
+		:block -> {
+			node.exprs |> each(fn(e) collectIdents(e, acc))
+			acc
+		}
+		_ -> acc
+	}
+	_ -> acc
+}
+
+// Track borrowed call-site subtrees by identity. Reused argument nodes must
+// not be rewritten even when their identifiers collide with generated locals.
+fn collectBorrowed(node, acc) if type(node) {
+	:object -> {
+		acc << node
+		keys(node) |> each(fn(k) if k != 'tok' -> collectBorrowed(node.(k), acc))
+	}
+	:list -> node |> each(fn(n) collectBorrowed(n, acc))
+}
+fn borrowed?(node, borrowed) borrowed |> std.some(fn(x) x = node)
+
+// collectBindings gathers names the subtree INTRODUCES: decl (`:=`) left
+// sides and fn parameter names — not ordinary uses.
+fn collectBindings(node, acc, borrowed) if true {
+	node = ? -> acc
+	borrowed?(node, borrowed) -> acc
+	type(node) = :object -> if node.type {
+		:assignment -> {
+			if node.left != ? & node.left.type = :identifier & (node.isLocal = true | node.local? = true) -> acc << node.left.val
+			collectBindings(node.right, acc, borrowed)
+			acc
+		}
+		:function -> {
+			node.args |> each(fn(p) acc << p)
+			if node.restArg != ? & node.restArg != '' -> acc << node.restArg
+			collectBindings(node.body, acc, borrowed)
+			acc
+		}
+		:fnCall -> {
+			collectBindings(node.function, acc, borrowed)
+			node.args |> each(fn(a) collectBindings(a, acc, borrowed))
+			acc
+		}
+		:binary -> {
+			collectBindings(node.left, acc, borrowed)
+			collectBindings(node.right, acc, borrowed)
+			acc
+		}
+		:propertyAccess -> {
+			collectBindings(node.left, acc, borrowed)
+			collectBindings(node.right, acc, borrowed)
+			acc
+		}
+		:unary -> collectBindings(node.right, acc, borrowed)
+		:list -> {
+			node.elems |> each(fn(e) collectBindings(e, acc, borrowed))
+			acc
+		}
+		:object -> {
+			node.entries |> each(fn(e) {
+				collectBindings(e.key, acc, borrowed)
+				collectBindings(e.val, acc, borrowed)
+			})
+			acc
+		}
+		:ifExpr -> {
+			collectBindings(node.cond, acc, borrowed)
+			node.branches |> each(fn(b) {
+				collectBindings(b.target, acc, borrowed)
+				collectBindings(b.body, acc, borrowed)
+			})
+			acc
+		}
+		:block -> {
+			node.exprs |> each(fn(e) collectBindings(e, acc, borrowed))
+			acc
+		}
+		_ -> acc
+	}
+	_ -> acc
+}
+
+gensymCounter := 0
+
+// hygienize renames introduced bindings that collide with call-site names.
+// Generated identifiers avoid names visible in this expansion and its arguments.
+fn hygienize(expanded, callNode) {
+	borrowed := []
+	collectBorrowed(callNode.args, borrowed)
+	collectBorrowed(callNode.restArg, borrowed)
+	userNames := []
+	callNode.args |> each(fn(a) collectIdents(a, userNames))
+	collectIdents(callNode.restArg, userNames)
+	introduced := collectBindings(expanded, [], borrowed)
+	used := collectIdents(expanded, [])
+	renames := {}
+	fn fresh() {
+		gensymCounter <- gensymCounter + 1
+		name := '__oak_macro_g' + string(gensymCounter)
+		if contains?(used, name) | contains?(userNames, name) { true -> fresh(), _ -> name }
+	}
+	introduced |> each(fn(nm) if contains?(userNames, nm) & renames.(nm) = ? -> {
+		renamed := fresh()
+		renames.(nm) <- renamed
+		used << renamed
+	})
+	if len(keys(renames)) = 0 {
+		true -> expanded
+		_ -> renameIdents(expanded, renames, borrowed)
+	}
+}
+
+// Preserve all node metadata; only rewrite generated identifiers. This is
+// deliberately limited hygiene, not a complete scope-aware macro expander.
+fn renameIdents(node, renames, borrowed) if true {
+	node = ? -> ?
+	borrowed?(node, borrowed) -> node
+	type(node) = :object -> if node.type {
+		:identifier -> if mapped := renames.(node.val) {
+			? -> node
+			_ -> { copy := clone(node), copy.val <- mapped, copy }
+		}
+		:fnCall -> {
+			copy := clone(node)
+			copy.function <- renameIdents(node.function, renames, borrowed)
+			copy.args <- node.args |> map(fn(a) renameIdents(a, renames, borrowed))
+			if node.restArg != ? -> copy.restArg <- renameIdents(node.restArg, renames, borrowed)
+			copy
+		}
+		:binary, :assignment -> {
+			copy := clone(node)
+			copy.left <- renameIdents(node.left, renames, borrowed)
+			copy.right <- renameIdents(node.right, renames, borrowed)
+			copy
+		}
+		:propertyAccess -> {
+			copy := clone(node)
+			copy.left <- renameIdents(node.left, renames, borrowed)
+			if node.right.type != :identifier -> copy.right <- renameIdents(node.right, renames, borrowed)
+			copy
+		}
+		:unary -> { copy := clone(node), copy.right <- renameIdents(node.right, renames, borrowed), copy }
+		:list -> { copy := clone(node), copy.elems <- node.elems |> map(fn(e) renameIdents(e, renames, borrowed)), copy }
+		:object -> {
+			copy := clone(node)
+			copy.entries <- node.entries |> map(fn(e) {
+				entry := clone(e)
+				if e.key.type != :identifier -> entry.key <- renameIdents(e.key, renames, borrowed)
+				entry.val <- renameIdents(e.val, renames, borrowed)
+				entry
+			})
+			copy
+		}
+		:function -> {
+			copy := clone(node)
+			copy.args <- node.args |> map(fn(p) if renames.(p) = ? { true -> p, _ -> renames.(p) })
+			if node.restArg != ? & node.restArg != '' & renames.(node.restArg) != ? -> copy.restArg <- renames.(node.restArg)
+			copy.body <- renameIdents(node.body, renames, borrowed)
+			copy
+		}
+		:ifExpr -> {
+			copy := clone(node)
+			copy.cond <- renameIdents(node.cond, renames, borrowed)
+			copy.branches <- node.branches |> map(fn(b) {
+				branch := clone(b)
+				branch.target <- renameIdents(b.target, renames, borrowed)
+				branch.body <- renameIdents(b.body, renames, borrowed)
+				branch
+			})
+			copy
+		}
+		:block -> { copy := clone(node), copy.exprs <- node.exprs |> map(fn(e) renameIdents(e, renames, borrowed)), copy }
+		_ -> node
+	}
+	_ -> node
 }
 
 // parseWithMacros parses source and applies AST macro expansion.
-fn parseWithMacros(text, macros) {
-	parse(text) |> expandMacros(macros)
+fn parseWithMacros(text, macros) parse(text) |> expandMacros(macros)
+
+// Extract top-level mc declarations. Their bodies execute in Virtual at build
+// time and the declarations are removed before rendering the runtime program.
+fn macroDefs(ast) if type(ast) = :list {
+	true -> ast |> map(fn(n) if type(n) = :object & n.type = :macroDef {
+		true -> { name: n.name, node: n }
+	}) |> filter(fn(d) d != ?)
+	_ -> []
+}
+
+// --- quote / quasiquote (P1) --------------------------------------------
+// P1 scope: library-level, no grammar change. quote(src) parses written
+// form WITHOUT evaluating it — the AST the macro author means, instead of
+// hand-built records. quasi(template, bindings) walks a quoted template and
+// substitutes every unquote(name) call site with the runtime value from
+// bindings (wrapped as a literal node), not arbitrary AST splices.
+
+fn quote(src) parse(src)
+
+// quasiSubst walks one template node replacing unquote(...) call sites.
+fn quasiSubst(node, bindings) if true {
+	node = ? -> ?
+	type(node) = :object -> if node.type {
+		:fnCall -> {
+			if node.function != ? & node.function.type = :identifier &
+				(node.function.val = 'unquote' | node.function.val = 'u') {
+				true -> {
+					if len(node.args) = 1 & node.args.(0).type = :identifier {
+						true -> {
+							v := bindings.(node.args.(0).val)
+							if v = ? {
+								true -> node
+								_ -> comptime.litOf(v)
+							}
+						}
+						_ -> node
+					}
+				}
+				_ -> {
+					c := {
+						type: :fnCall
+						function: node.function
+						tok: node.tok
+						args: node.args |> map(fn(a) quasiSubst(a, bindings))
+					}
+					if node.restArg != ? -> c.restArg <- quasiSubst(node.restArg, bindings)
+					c
+				}
+			}
+		}
+		:binary -> {
+			type: :binary
+			op: node.op
+			tok: node.tok
+			left: quasiSubst(node.left, bindings)
+			right: quasiSubst(node.right, bindings)
+		}
+		:unary -> {
+			type: :unary
+			op: node.op
+			tok: node.tok
+			right: quasiSubst(node.right, bindings)
+		}
+		:assignment -> {
+			type: :assignment
+			isLocal: node.isLocal
+			tok: node.tok
+			left: quasiSubst(node.left, bindings)
+			right: quasiSubst(node.right, bindings)
+		}
+		:propertyAccess -> {
+			type: :propertyAccess
+			tok: node.tok
+			left: quasiSubst(node.left, bindings)
+			right: quasiSubst(node.right, bindings)
+		}
+		:list -> {
+			type: :list
+			tok: node.tok
+			elems: node.elems |> map(fn(e) quasiSubst(e, bindings))
+		}
+		:object -> {
+			type: :object
+			tok: node.tok
+			entries: node.entries |> map(fn(e) {
+				key: quasiSubst(e.key, bindings)
+				val: quasiSubst(e.val, bindings)
+			})
+		}
+		:function -> {
+			type: :function
+			name: node.name
+			args: node.args
+			restArg: node.restArg
+			tok: node.tok
+			body: quasiSubst(node.body, bindings)
+		}
+		:ifExpr -> {
+			type: :ifExpr
+			tok: node.tok
+			cond: quasiSubst(node.cond, bindings)
+			branches: node.branches |> map(fn(b) {
+				type: :ifBranch
+				target: quasiSubst(b.target, bindings)
+				body: quasiSubst(b.body, bindings)
+			})
+		}
+		:block -> {
+			type: :block
+			tok: node.tok
+			exprs: node.exprs |> map(fn(e) quasiSubst(e, bindings))
+		}
+		_ -> node
+	}
+	_ -> node
+}
+
+fn quasi(template, bindings) if type(template) = :list {
+	true -> template |> map(fn(n) quasiSubst(n, bindings))
+	_ -> quasiSubst(template, bindings)
 }

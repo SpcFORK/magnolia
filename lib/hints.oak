@@ -1,0 +1,2280 @@
+// libhints — the smart syntax & sugar helper.
+//
+// Scans Oak source and reports, with a direct replacement for every finding:
+//   sugar-if        if c { true -> e }                     → if c -> e
+//   plain-if        if c { stmts }                         → arm form
+//   else            else { ... }                           → _ -> { ... }
+//   fn-brace        fn(x) { single-expr }                  → fn(x) single-expr
+//                   (braces are only required for several statements)
+//   idx-assign      x.(i) := v                             → x.(i) <- v
+//   string-push     'a' << b                               → 'a' + b
+//   flat-map        xs |> map(F) |> reduce([], append)     → xs |> flatMap(F)
+//   join-fold       xs |> reduce('', fn(a, c) a << c)      → xs |> join('')
+//   if-fold         if x { true -> 1, _ -> if c { true -> 2, _ -> 3 } }
+//                                                          → if true { x -> 1, c -> 2, _ -> 3 }
+//   depth           containers nested deeper than 2        → extract a named
+//                   intermediate (suppress with // hints:allow on the line)
+//   dunder          ___builtin outside the mediation layer → runtime.oak
+//   escaped-import  import\('x'\) / import("'x'")          → import('x')
+//   while           while (...) — unsupported              → each / recursion
+//
+// Everything runs on the token stream, so hints work on files that do not
+// parse yet — exactly when they are needed most. checkFile returns
+// { ok, hints, defs }; defs feeds cross-file duplicate detection.
+
+{
+	each: each
+	len: len
+	slice: slice
+	default: default
+	range: range
+	filter: filter
+	sorted: sorted
+	contains?: contains?
+	indexOf: indexOf
+	each: each
+} := import('std')
+{
+	readFile: readFile
+} := import('fs')
+{
+	startsWith?: startsWith?
+	trim: trim
+	split: split
+	contains?: sContains?
+} := import('str')
+syntax := import('syntax')
+subr := import('syntax-subrtopti')
+
+CANON := {
+	_readU8: 'lib/bytes.oak'
+	_byteStr: 'lib/bytes.oak byteStr'
+	_u32LE: 'lib/bytes.oak'
+	_u16LE: 'lib/bytes.oak'
+	uvarint: 'lib/bytes.oak'
+	ivarint: 'lib/bytes.oak'
+	f64Bits: 'lib/bytes.oak'
+	f32Bits: 'lib/bytes.oak'
+	f64bits: 'lib/bytes.oak f64Bits'
+	f32bits: 'lib/bytes.oak f32Bits'
+	_zeros: 'std.zeros'
+	_platformError: 'windows-core.platformError'
+	_tok: 'one shared ast base module'
+}
+
+DUNDER := {
+	___stdlibs: 'implicit embedded stdlib — never call directly'
+	___c10_hoist: 'engine-internal — no Oak-side replacement'
+	___runtime_lib: 'runtime.runtimeLib()'
+	___runtime_gc: 'runtime.gc()'
+	___runtime_mem: 'runtime.mem()'
+	___runtime_proc: 'runtime.proc()'
+	___runtime_go_version: 'runtime.goVersion()'
+	___runtime_sys_info: 'runtime.sysInfo()'
+	___runtime_jit_compile: 'runtime.jitCompile(u)'
+	___runtime_jit_call: 'runtime.jitCall(h, args...)'
+	___runtime_jit_call_many: 'runtime.jitCallMany(h, argLists)'
+	___runtime_jit_free: 'runtime.jitFree(h)'
+	___runtime_sockets: 'runtime.sockets() / runtime.websockets()'
+	___runtime_close_all: 'runtime.closeAll()'
+	___runtime_chans: 'runtime.channels()'
+	___runtime_drop_chans: 'runtime.closeAll()'
+	___runtime_files: 'runtime.files()'
+	___runtime_close_files: 'runtime.closeAll()'
+	___wasm_compile: 'runtime.wasmCompile(m)'
+	___wasm_call: 'runtime.wasmCall(inst, name, args...)'
+	___wasm_free: 'runtime.wasmFree(m)'
+	___wasm_exports: 'runtime.wasmExports(m)'
+	___wasm_exports_detail: 'runtime.wasmExportsDetail(m)'
+	___wasm_state: 'runtime.wasmState()'
+	___wasm_instantiate: 'runtime.wasmInstantiate(m, hosts)'
+	___wasm_free_instance: 'runtime.wasmFreeInstance(i)'
+	___wasm_mem_read: 'runtime.wasmMemRead(i, addr, n)'
+	___wasm_mem_write: 'runtime.wasmMemWrite(i, addr, bytes)'
+	___wasm_global_read: 'runtime.wasmGlobalRead(i, name)'
+}
+
+DEPTH_REPORT_CAP := 5
+
+openTok? := fn(t) if t.type {
+	:leftParen, :leftBrace, :leftBracket -> true
+	_ -> false
+}
+
+closeTok? := fn(t) if t.type {
+	:rightParen, :rightBrace, :rightBracket -> true
+	_ -> false
+}
+
+exprTok? := fn(t) if t.type {
+	:identifier, :numberLiteral, :stringLiteral -> true
+	:trueLiteral, :falseLiteral, :nullLiteral -> true
+	:underscore, :ifKeyword, :fnKeyword -> true
+	_ -> false
+}
+
+hint := fn(rule, tok, message, replacement) {
+	{
+		rule: rule
+		line: tok.pos.1
+		col: tok.pos.2
+		message: message
+		replacement: replacement
+	}
+}
+
+// srcSlice — source text between two token offsets, trimmed.
+fn srcSlice(source, fromOff, toOff) trim(slice(source, fromOff, toOff))
+
+// ─── token walk ──────────────────────────────────────────────────────────────
+
+cs mkHint(rule, tok, message, replacement) {
+	{
+		rule: rule
+		line: tok.pos.1
+		col: tok.pos.2
+		message: message
+		replacement: replacement
+		start: ?
+		end: ?
+	}
+}
+
+// mkHintSpan — hint whose replacement replaces source[start..end) exactly.
+// endTok is the last token of the span; endAdj chars past its offset.
+fn mkHintSpan(rule, tok, endTok, endAdj, message, replacement) {
+	h := mkHint(rule, tok, message, replacement)
+	h.start := tok.pos.0
+	h.end := endTok.pos.0 + endAdj
+	h
+}
+
+// matchClose — index of the token closing the opener at index i, else -1.
+// matchOpen — index of the bracket opening the closer at i (or -1)
+fn matchOpen(toks, i) {
+	fn go(k, d) if k < 0 {
+		true -> 0 - 1
+		_ -> {
+			t := toks.(k).type
+			d2 := if true {
+				t = :rightParen | t = :rightBrace | t = :rightBracket -> d + 1
+				t = :leftParen | t = :leftBrace | t = :leftBracket -> d - 1
+				_ -> d
+			}
+			if d2 = 0 {
+				true -> k
+				_ -> go(k - 1, d2)
+			}
+		}
+	}
+	go(i, 0)
+}
+
+fn matchClose(toks, i) {
+	fn go(k, depth) if true {
+		k >= len(toks) -> 0 - 1
+		openTok?(toks.(k)) -> go(k + 1, depth + 1)
+		closeTok?(toks.(k)) -> if depth = 1 {
+			true -> k
+			_ -> go(k + 1, depth - 1)
+		}
+		_ -> go(k + 1, depth)
+	}
+	go(i + 1, 1)
+}
+
+// segments — split toks[from..to) on depth-0 commas/newlines.
+// Returns { count, first } where first is the leading segment's tokens.
+cs segments(toks, from, to) {
+	state := {
+		count: 0
+		first: []
+		cur: []
+		depth: 0
+	}
+	fn flush {
+		if len(state.cur) > 0 {
+			true -> {
+				state.count <- state.count + 1
+				if state.count = 1 -> state.first <- state.cur
+				state.cur <- []
+			}
+		}
+	}
+	fn go(k) if k >= to {
+		true -> flush()
+		_ -> {
+			t := toks.(k)
+			if true {
+				openTok?(t) -> {
+					state.depth <- state.depth + 1
+					state.cur << t
+				}
+				closeTok?(t) -> {
+					state.depth <- state.depth - 1
+					state.cur << t
+				}
+				state.depth = 0 -> if true {
+					t.type = :comma, t.type = :newline -> flush()
+					_ -> state.cur << t
+				}
+				_ -> state.cur << t
+			}
+			go(k + 1)
+		}
+	}
+	go(from)
+	{
+		count: state.count
+		first: state.first
+	}
+}
+
+// nextReal — index of first token past synthetic separators (newline/comma)
+fn nextReal(toks, i, n) if i < n {
+	true -> if true {
+		toks.(i).type = :newline, toks.(i).type = :comma -> nextReal(toks, i + 1, n)
+		_ -> i
+	}
+	_ -> i
+}
+
+// backMatch — toks.(i) is a rightParen; return the matching leftParen index.
+fn backMatch(toks, i) {
+	fn go(k, depth) if true {
+		k < 0 -> 0 - 1
+		toks.(k).type = :leftParen -> if depth = 1 {
+			true -> k
+			_ -> go(k - 1, depth - 1)
+		}
+		toks.(k).type = :rightParen -> go(k - 1, depth + 1)
+		_ -> go(k - 1, depth)
+	}
+	go(i - 1, 1)
+}
+
+// prevReal — index of last real token before synthetic separators, walking back
+fn prevReal(toks, i) if i >= 0 {
+	true -> if true {
+		toks.(i).type = :newline, toks.(i).type = :comma -> prevReal(toks, i - 1)
+		_ -> i
+	}
+	_ -> 0 - 1
+}
+
+// stmtNl? — a newline that ENDS a statement/arm. The tokenizer puts an
+// auto-comma before every such newline (also after a trailing comment);
+// a newline after a binary op / `.` / `|>` has none — it is a continuation
+// (line-len writes those), and scanning must run on past it.
+fn stmtNl?(toks, k) toks.(k).type = :newline & (k = 0 | contains?([:comma, :newline, :comment, :leftBrace, :leftParen, :leftBracket], toks.(k - 1).type))
+
+// armHead? — true when the first real token from i begins an arm head
+fn armHead?(toks, i, n) {
+	fn go2(k, d) if true {
+		k >= n -> false
+		d = 0 -> if true {
+			toks.(k).type = :branchArrow -> true
+			toks.(k).type = :comma, toks.(k).type = :newline -> false
+			_ -> go2(k + 1, 0)
+		}
+		openTok?(toks.(k)) -> go2(k + 1, d + 1)
+		closeTok?(toks.(k)) -> go2(k + 1, d - 1)
+		_ -> go2(k + 1, d)
+	}
+	go2(i, 0)
+}
+
+// blockHasArrow? — true when any depth-0 `->` appears in toks[i..to)
+fn blockHasArrow?(toks, i, to) {
+	fn go2(k, d) if true {
+		k >= to -> false
+		toks.(k).type = :branchArrow & d = 0 -> true
+		openTok?(toks.(k)) -> go2(k + 1, d + 1)
+		closeTok?(toks.(k)) -> go2(k + 1, d - 1)
+		_ -> go2(k + 1, d)
+	}
+	go2(i, 0)
+}
+
+// srcSlice — source text between two token offsets, trimmed.
+fn srcSlice(source, fromOff, toOff) trim(slice(source, fromOff, toOff))
+
+// guard-combinator style: bare match ifs with &-joined boolean arms keep
+// every rule at brace depth <= 3. No deep arm nesting anywhere.
+
+// R1 — fn(x) { single-expr } → fn(x) single-expr
+fn ruleFnBrace(toks, source, n, i) {
+	found := ?
+	adj := if i + 1 < n {
+		true -> if toks.(i + 1).type = :identifier {
+			true -> i + 2
+			_ -> i + 1
+		}
+		_ -> i + 1
+	}
+	lp := adj
+	rp := if {
+		lp < n & toks.(lp).type = :leftParen -> matchClose(toks, lp)
+		_ -> 0 - 1
+	}
+	lb := if {
+		rp > 0 & rp + 1 < n & toks.(rp + 1).type = :leftBrace -> rp + 1
+		_ -> 0 - 1
+	}
+	rb := if {
+		lb > 0 -> matchClose(toks, lb)
+		_ -> 0 - 1
+	}
+	seg := if {
+		rb > 0 -> segments(toks, lb + 1, rb)
+		_ -> {
+			count: 0
+			first: []
+		}
+	}
+	if {
+		rb > 0 & seg.count = 1 & len(seg.first) > 0 & exprTok?(seg.first.0) -> {
+			body := srcSlice(source, seg.first.0.pos.0, toks.(rb).pos.0)
+			head := srcSlice(source, toks.(i).pos.0, toks.(rp).pos.0 + 1)
+			found <- mkHintSpan('fn-brace', toks.(i), toks.(rb), 1, 'fn body is a single expression — braces not needed', head + ' ' + body)
+		}
+	}
+	found
+}
+
+// R2/R4 — if-head analysis: sugar-if (single true-arm) and plain-if
+fn ruleIf(toks, source, n, i) {
+	found := ?
+	lb := 0 - 1
+	fn scan(k2) if k2 >= n {
+		true -> ?
+		_ -> {
+			tt := toks.(k2)
+			if true {
+				tt.type = :branchArrow -> lb <- 0 - 2
+				tt.type = :leftBrace -> lb <- k2
+				tt.type = :leftParen -> lb <- 0 - 2
+			}
+			if lb = 0 - 1 -> scan(k2 + 1)
+		}
+	}
+	scan(i + 1)
+	rb := if {
+		lb > 0 -> matchClose(toks, lb)
+		_ -> 0 - 1
+	}
+	seg := if {
+		rb > 0 -> segments(toks, lb + 1, rb)
+		_ -> {
+			count: 0
+			first: []
+		}
+	}
+	cond := if {
+		lb > 0 -> srcSlice(source, toks.(i + 1).pos.0, toks.(lb).pos.0)
+		_ -> ''
+	}
+	if true {
+		lb > 0 & rb > 0 & seg.count = 1 & len(seg.first) >= 3 & seg.first.0.type = :trueLiteral & seg.first.1.type = :branchArrow -> {
+			expr := srcSlice(source, seg.first.2.pos.0, toks.(rb).pos.0)
+			found <- mkHintSpan('sugar-if', toks.(i), toks.(rb), 1, 'single true-arm if — use arrow sugar', 'if ' + cond + ' -> ' + expr)
+		}
+		lb > 0 & rb > 0 & seg.count = 1 & len(seg.first) >= 3 & seg.first.0.type = :qmark & seg.first.1.type = :branchArrow -> {
+			expr := srcSlice(source, seg.first.2.pos.0, toks.(rb).pos.0)
+			found <- mkHintSpan('sugar-if', toks.(i), toks.(rb), 1, 'single ?-arm if — use arrow sugar with null test', 'if ' + cond + ' = ? -> ' + expr)
+		}
+		lb > 0 & rb > 0 & !blockHasArrow?(toks, lb + 1, rb) & seg.count = 1 & len(seg.first) > 0 -> {
+			body := srcSlice(source, seg.first.0.pos.0, toks.(rb).pos.0)
+			found <- mkHintSpan('plain-if', toks.(i), toks.(rb), 1, 'plain if without arms is a parse error — wrap in arm form', 'if ' + cond + ' { true -> ' + body + ', _ -> ? }')
+		}
+		lb > 0 & rb > 0 & !blockHasArrow?(toks, lb + 1, rb) & seg.count > 1 -> {
+			body := trim(slice(source, toks.(lb + 1).pos.0, toks.(rb).pos.0))
+			found <- mkHintSpan('plain-if', toks.(i), toks.(rb), 1, 'plain if without arms is a parse error — wrap in arm form', 'if ' + cond + ' { true -> { ' + body + ' } }')
+		}
+	}
+	found
+}
+
+// R8 — xs |> map(F) |> reduce([], append) → xs |> flatMap(F)
+fn ruleFlatMap(toks, source, n, i) {
+	found := ?
+	mend := if {
+		i + 2 < n & toks.(i + 1).type = :identifier & toks.(i + 1).val = 'map' & toks.(i + 2).type = :leftParen -> matchClose(toks, i + 2)
+		_ -> 0 - 1
+	}
+	if {
+		mend > 0 & mend + 8 < n & toks.(mend + 1).type = :pipeArrow & toks.(mend + 2).type = :identifier & toks.(mend + 2).val = 'reduce' & toks.(mend + 3).type = :leftParen & toks.(mend + 4).type = :leftBracket & toks.(mend + 5).type = :rightBracket & toks.(mend + 6).type = :comma & toks.(mend + 7).type = :identifier & toks.(mend + 7).val = 'append' -> {
+			mapArgs := trim(slice(source, toks.(i + 2).pos.0 + 1, toks.(mend).pos.0))
+			found <- mkHint('flat-map', toks.(i), 'map + reduce([], append) folds twice — flatMap does it in one pass', '|> flatMap(' + mapArgs + ')')
+		}
+	}
+	found
+}
+
+// pipeCall? set — stdlib iterables whose first argument is the collection;
+// plain-call form f(xs, ...) should expand into the pipe-with sugar.
+PIPE_CALLS := ['map', 'each', 'filter', 'reduce', 'sorted', 'join', 'flatMap', 'take', 'drop', 'some', 'every', 'find']
+ALNUM_CHARS := 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+
+// R10 — f(xs, R1, ..., Rn) → xs |> with f(R1, ...) Rn   (expand INTO sugar;
+// never fold pipes away — lambda-carrying calls belong in with-form)
+fn rulePipeWith(toks, source, n, i, P) {
+	found := ?
+	// the call must be a whole expression: `|>` binds loosest, so as an
+	// operand (`!some(xs, f)`, `1 + count(xs, f)`, `obj.map(a, f)`,
+	// `map(xs, f).0`) the rewrite would regroup or retarget it
+	fn fnParamsClose?(k) {
+		lp := matchOpen(toks, k)
+		lp > 0 & toks.(lp - 1).type = :fnKeyword | lp > 1 & toks.(lp - 1).type = :identifier & toks.(lp - 2).type = :fnKeyword
+	}
+	fn startOk?(k) if k < 0 {
+		true -> true
+		_ -> stmtNl?(toks, k) | contains?([:comma, :leftBrace, :leftParen, :leftBracket, :assign, :nonlocalAssign, :branchArrow, :colon], toks.(k).type) | toks.(k).type = :rightParen & fnParamsClose?(k)
+	}
+	fn endOk?(k) k >= n | contains?([:newline, :comma, :rightBrace, :rightParen, :rightBracket], toks.(k).type)
+	if {
+		i + 1 < n & toks.(i + 1).type = :leftParen & startOk?(i - 1) -> {
+			rp := matchClose(toks, i + 1)
+			if {
+				rp > 0 & endOk?(rp + 1) -> {
+					// split args at depth-0 commas; need >= 2 args.
+					// arg = [firstTokIdx, endOff] — endOff is the offset just
+					// past the arg's last real token (the comma/rparen start).
+					// pargs/pdepth/pstart live at fn-body level: nested-fn
+					// `<-`/`<<` mutation persists there (block-arm locals
+					// are NOT captured by reference).
+					pargs := []
+					pstart := i + 2
+					// arg spans are [firstTokIdx, endTokIdxExclusive) —
+					// token-index based so synthetic commas can never breed
+					// phantom args; slicing uses token start offsets.
+					fn go(k) if k > rp {
+						true -> ?
+						_ -> {
+							if toks.(k).type = :comma & P.(k) = P.(i + 1) {
+								true -> {
+									if pstart < k -> pargs << [pstart, k]
+									pstart <- k + 1
+								}
+							}
+							go(k + 1)
+						}
+					}
+					go(i + 2)
+					if pstart < rp -> pargs << [pstart, rp]
+					if len(pargs) >= 2 {
+						true -> {
+							// fn literal (last arg) becomes the trailing
+							// with-arg AFTER the parens: `x |> with f(a) fn`
+							// — with parses the call then appends one trailing
+							// node (parse.go withKeyword case), so fn INSIDE
+							// the parens is illegal here.
+							lastA := pargs.(len(pargs) - 1)
+							lastTok := toks.(lastA.0)
+							lastIsFn := lastTok.type = :fnKeyword
+							rest := []
+							firstA := pargs.(0)
+							pargs |> with each() fn(a) if a.0 != firstA.0 & (a.0 != lastA.0 | !lastIsFn) {
+								true -> rest << trim(srcSlice(source, toks.(a.0).pos.0, toks.(a.1).pos.0))
+							}
+							head := trim(srcSlice(source, toks.(firstA.0).pos.0, toks.(firstA.1).pos.0))
+							inside := joinParts(rest)
+							outside := if lastIsFn {
+								true -> ' ' + trim(srcSlice(source, lastTok.pos.0, toks.(lastA.1).pos.0))
+								_ -> ''
+							}
+							rep := head + ' |> with ' + toks.(i).val + '(' + inside + ')' + outside
+							found <- mkHintSpan('pipe-with', toks.(i), toks.(rp), 1, 'call takes the collection as its first argument — expand into the pipe-with sugar', rep)
+						}
+					}
+				}
+			}
+		}
+	}
+	found
+}
+
+// depthIn — open/close nesting depth at token k counting tokens after `from`
+fn depthIn(toks, from, k) if true {
+	k <= from -> 0
+	openTok?(toks.(k)) -> depthIn(toks, from, k - 1) + 1
+	closeTok?(toks.(k)) -> depthIn(toks, from, k - 1) - 1
+	_ -> depthIn(toks, from, k - 1)
+}
+
+// lambdaEnd — one past an anonymous fn body: matching brace when the body
+// opens with '{', else the statement line end (newline or enclosing close).
+fn lambdaEnd(toks, n, start) if true {
+	start >= n -> n
+	toks.(start).type = :leftBrace -> matchClose(toks, start) + 1
+	_ -> lambdaLineEnd(toks, n, start, 0)
+}
+
+fn lambdaLineEnd(toks, n, k, d) if true {
+	k >= n -> n
+	d = 0 & stmtNl?(toks, k) -> k
+	openTok?(toks.(k)) -> lambdaLineEnd(toks, n, k + 1, d + 1)
+	closeTok?(toks.(k)) -> if d = 0 {
+		true -> k
+		_ -> lambdaLineEnd(toks, n, k + 1, d - 1)
+	}
+	_ -> lambdaLineEnd(toks, n, k + 1, d)
+}
+
+// R11 — module bound then re-declared member-by-member: suggest
+// import-destructuring (`m := import('std')` + `map := m.map` decls
+// -> `{ map: map } := import('std')`).
+fn ruleImportDestructure(toks, source, n, i) {
+	found := ?
+	if i + 4 < n & toks.(i + 1).type = :assign & toks.(i + 2).type = :identifier & toks.(i + 2).val = 'import' & toks.(i + 3).type = :leftParen {
+		true -> {
+			rp := matchClose(toks, i + 3)
+			onlyStr := true
+			fn scanArg(k) if k >= rp {
+				true -> ?
+				_ -> {
+					if toks.(k).type != :stringLiteral & toks.(k).type != :comma {
+						true -> onlyStr <- false
+					}
+					scanArg(k + 1)
+				}
+			}
+			scanArg(i + 4)
+			if rp > i + 4 & onlyStr & toks.(i + 4).type = :stringLiteral {
+				true -> {
+					modTxt := srcSlice(source, toks.(i + 4).pos.0, toks.(rp).pos.0)
+					xName := string(toks.(i).val)
+					extracts := []
+					fn gather(k) if true {
+						k >= n -> ?
+						toks.(k).type = :newline | toks.(k).type = :comma -> gather(k + 1)
+						k + 5 <= n & toks.(k).type = :identifier & toks.(k + 1).type = :assign & toks.(k + 2).type = :identifier & string(toks.(k + 2).val) = xName & toks.(k + 3).type = :dot & toks.(k + 4).type = :identifier & string(toks.(k + 4).val) = string(toks.(k).val) -> if true {
+							k + 5 = n -> {
+								extracts << [k, k + 4]
+								gather(k + 5)
+							}
+							toks.(k + 5).type = :newline | toks.(k + 5).type = :comma -> {
+								extracts << [k, k + 4]
+								gather(k + 5)
+							}
+						}
+					}
+					gather(rp + 1)
+					if len(extracts) > 0 {
+						true -> {
+							lastEnd := extracts.(len(extracts) - 1).(1)
+							stray := false
+							fn scanStray(k) if k >= n {
+								true -> ?
+								_ -> {
+									if k < i | k > lastEnd -> if toks.(k).type = :identifier & string(toks.(k).val) = xName {
+										true -> stray <- true
+									}
+									scanStray(k + 1)
+								}
+							}
+							scanStray(0)
+							if !stray {
+								true -> {
+									pairs := []
+									extracts |> with each() fn(e) pairs << string(toks.(e.0).val) + ': ' + string(toks.(e.0).val)
+									endOff := if lastEnd + 1 < n {
+										true -> toks.(lastEnd + 1).pos.0
+										_ -> len(source)
+									}
+									rep := '{ ' + joinParts(pairs) + ' } := import(' + modTxt + ')'
+									found <- mkHintSpan('import-destructure', toks.(i), toks.(lastEnd), endOff - toks.(lastEnd).pos.0, 'module bound then re-declared member-by-member — destructure the import', rep)
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	found
+}
+
+// R12 — unused params on anonymous lambdas: drop the names (`fn(x) e` with
+// x unused -> `fn { e }` when a block follows, else `fn() e`); partial lists
+// keep only the used params.
+fn ruleUnusedParams(toks, source, n, i, P) {
+	found := ?
+	if i + 1 < n & toks.(i + 1).type != :identifier {
+		true -> {
+			lp := i + 1
+			if lp < n & toks.(lp).type = :leftParen {
+				true -> {
+					rp := matchClose(toks, lp)
+					if rp > 0 {
+						true -> {
+							params := []
+							fn gather(k) if k >= rp {
+								true -> ?
+								_ -> {
+									if toks.(k).type = :identifier & trim(string(toks.(k).val)) != '' & P.(k) = P.(lp) {
+										true -> params << string(toks.(k).val)
+									}
+									gather(k + 1)
+								}
+							}
+							gather(lp + 1)
+							if len(params) > 0 {
+								true -> {
+									bodyStart := rp + 1
+									bEnd := lambdaEnd(toks, n, bodyStart)
+									if bEnd > bodyStart & bEnd <= n {
+										true -> {
+											used := []
+											fn scanUse(k) if k >= bEnd {
+												true -> ?
+												_ -> {
+													if toks.(k).type = :identifier & trim(string(toks.(k).val)) != '' {
+														true -> used << string(toks.(k).val)
+													}
+													scanUse(k + 1)
+												}
+											}
+											scanUse(bodyStart)
+											// only a TRAILING run of unused params may go: dropping
+											// a middle one shifts every later positional binding
+											// (fn(x, i) i -> fn(i) i rebinds i to the first arg)
+											fn lastUsed(k) if true {
+												k < 0 -> -1
+												contains?(used, params.(k)) -> k
+												_ -> lastUsed(k - 1)
+											}
+											cut := lastUsed(len(params) - 1) + 1
+											kept := slice(params, 0, cut)
+											unused := slice(params, cut, len(params))
+											if len(unused) > 0 {
+												true -> {
+													endOff := if bEnd < n {
+														true -> toks.(bEnd).pos.0
+														_ -> len(source)
+													}
+													body := srcSlice(source, toks.(bodyStart).pos.0, endOff)
+													head := if len(unused) = len(params) {
+														true -> if toks.(bodyStart).type = :leftBrace {
+															true -> 'fn '
+															_ -> 'fn() '
+														}
+														_ -> 'fn(' + joinParts(kept) + ') '
+													}
+													found <- mkHintSpan('unused-param', toks.(i), toks.(bEnd - 1), endOff - toks.(bEnd - 1).pos.0, 'unused param(s) ' + joinParts(unused) + ' — drop them from the lambda', head + body)
+												}
+											}
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	found
+}
+
+// R13 — constructor fn ending in an object literal -> cs class sugar
+// (`fn mk(x, y) { ...; { x: x, y: y } }` -> `cs mk(x, y) { ... }`)
+fn ruleFnClass(toks, source, n, i, P) {
+	found := ?
+	if i + 2 < n & toks.(i + 1).type = :identifier & toks.(i + 2).type = :leftParen {
+		true -> {
+			rp := matchClose(toks, i + 2)
+			if rp > 0 & rp + 2 < n & toks.(rp + 1).type = :leftBrace {
+				true -> {
+					lb := rp + 1
+					rb := matchClose(toks, lb)
+					if rb > 0 & rb > lb + 1 {
+						true -> {
+							// last statement: real token before rb (skipping
+							// synthetic separators), then its matching opener
+							objEnd := prevReal(toks, rb - 1)
+							fn backBrace(k, depth) if true {
+								k < lb -> 0 - 1
+								toks.(k).type = :leftBrace -> if depth = 1 {
+									true -> k
+									_ -> backBrace(k - 1, depth - 1)
+								}
+								_ -> if toks.(k).type = :rightBrace {
+									true -> backBrace(k - 1, depth + 1)
+									_ -> backBrace(k - 1, depth)
+								}
+								_ -> backBrace(k - 1, depth)
+							}
+							objStart := backBrace(objEnd, 0)
+							// object must be a standalone final statement: a
+							// newline directly before it (statement boundary),
+							// and only synthetic separators after it. Otherwise
+							// `rows << { a: 1 }` would be read as a returned
+							// object literal (it is an argument).
+							sepOnly := true
+							fn scanSep(k) if k >= rb {
+								true -> ?
+								_ -> {
+									if toks.(k).type != :comma & toks.(k).type != :newline {
+										true -> sepOnly <- false
+									}
+									scanSep(k + 1)
+								}
+							}
+							scanSep(objEnd + 1)
+							nlBefore := objStart - 1 > lb & toks.(objStart - 1).type = :newline
+							if objEnd > lb & objStart > lb & nlBefore & sepOnly & toks.(objEnd).type = :rightBrace {
+								true -> {
+									hasColon := false
+									fn scanColon(k) if k >= objEnd {
+										true -> ?
+										_ -> {
+											if toks.(k).type = :colon & P.(k) = P.(objStart) {
+												true -> hasColon <- true
+											}
+											scanColon(k + 1)
+										}
+									}
+									scanColon(objStart + 1)
+									if hasColon {
+										true -> found <- mkHintSpan('fn-class', toks.(i), toks.(i + 1), toks.(i + 2).pos.0 - toks.(i + 1).pos.0, 'constructor returns an object literal — use cs class sugar', 'cs ' + string(toks.(i + 1).val))
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	found
+}
+
+// rnext/rprev — next/prev real token index (skips synthetic commas/newlines)
+fn rnext(toks, n, k) if true {
+	k >= n -> 0 - 1
+	toks.(k).type = :comma | toks.(k).type = :newline -> rnext(toks, n, k + 1)
+	_ -> k
+}
+
+fn rprev(toks, k) if true {
+	k < 0 -> 0 - 1
+	toks.(k).type = :comma | toks.(k).type = :newline -> rprev(toks, k - 1)
+	_ -> k
+}
+
+// wordy? — identifier-shaped bare word (atoms can't carry hyphens/spaces)
+fn wordy?(s, j) if true {
+	j >= len(s) -> true
+	contains?(ALNUM_CHARS, string(s.(j))) -> wordy?(s, j + 1)
+	_ -> false
+}
+
+// R14 — bare-word strings in comparisons: prefer atoms (`x = 'ok'` -> `x = :ok`)
+fn ruleAtomCmp(toks, source, n, i) {
+	found := ?
+	w := string(toks.(i).val)
+	if len(w) > 0 & wordy?(w, 0) {
+		true -> {
+			nx := rnext(toks, n, i + 1)
+			if nx > 0 & (toks.(nx).type = :eq | toks.(nx).type = :neq) {
+				true -> {
+					other := rnext(toks, n, nx + 1)
+					if other > 0 & (toks.(other).type = :identifier | toks.(other).type = :stringLiteral) & toks.(other).pos.1 = toks.(nx).pos.1 {
+						true -> {
+							opSrc := trim(srcSlice(source, toks.(i).pos.0, toks.(nx).pos.0))
+							rightSrc := trim(srcSlice(source, toks.(nx).pos.0, toks.(other).pos.0))
+							endTok := toks.(other)
+							off := toks.(other).pos.0 + len(string(toks.(other).val))
+							rep := ':' + w + ' ' + opSrc + ' ' + rightSrc
+							h := mkHint('atom-cmp', toks.(i), 'bare-word string in comparison — use an atom to keep key symbols stable', rep)
+							h.start := toks.(i).pos.0
+							h.end := off
+							found <- h
+						}
+					}
+				}
+				_ -> {
+					pv := rprev(toks, i - 1)
+					if pv > 0 & (toks.(pv).type = :eq | toks.(pv).type = :neq) {
+						true -> {
+							other := rprev(toks, pv - 1)
+							if other >= 0 & (toks.(other).type = :identifier | toks.(other).type = :stringLiteral) & toks.(other).pos.1 = toks.(pv).pos.1 {
+								true -> {
+									leftSrc := trim(srcSlice(source, toks.(other).pos.0, toks.(pv).pos.0))
+									opSrc := trim(srcSlice(source, toks.(pv).pos.0, toks.(i).pos.0))
+									h := mkHint('atom-cmp', toks.(i), 'bare-word string in comparison — use an atom to keep key symbols stable', leftSrc + ' ' + opSrc + ' :' + w)
+									h.start := toks.(other).pos.0
+									h.end := toks.(i).pos.0 + len(w) + 2
+									found <- h
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	found
+}
+
+// R15 — arms sharing an identical single-line result: chain the heads
+// (`200 -> 'ok', 201 -> 'ok'` -> `200, 201 -> 'ok'`)
+fn ruleArmChain(toks, source, n, i, P) {
+	found := ?
+	// cond: walk i+1 .. first depth-0 leftBrace
+	lb := 0 - 1
+	fn findLb(k, d) if true {
+		k >= n -> 0 - 1
+		d = 0 & toks.(k).type = :leftBrace -> k
+		openTok?(toks.(k)) -> findLb(k + 1, d + 1)
+		closeTok?(toks.(k)) -> findLb(k + 1, d - 1)
+		_ -> findLb(k + 1, d)
+	}
+	lb2 := findLb(i + 1, 0)
+	if lb2 > 0 {
+		true -> {
+			lb := lb2
+			rb := matchClose(toks, lb)
+			if rb > 0 & rb > lb + 1 {
+				true -> {
+					arms := []
+					fn collectArms(segStart, k) if k >= rb {
+						true -> if segStart < rb -> arms << [segStart, rb]
+						_ -> {
+							if (toks.(k).type = :comma | stmtNl?(toks, k)) & P.(k) = P.(lb) {
+								true -> {
+									if segStart < k -> arms << [segStart, k]
+									collectArms(k + 1, k + 1)
+								}
+								_ -> collectArms(segStart, k + 1)
+							}
+						}
+					}
+					collectArms(lb + 1, lb + 1)
+					fn findArrow(a, b) if true {
+						a >= b -> 0 - 1
+						toks.(a).type = :branchArrow & P.(a) = P.(lb) -> a
+						_ -> findArrow(a + 1, b)
+					}
+					fn pairArms(j, prevHead, prevBody, prevStart, prevEnd) if j >= len(arms) {
+						true -> ?
+						_ -> {
+							a := arms.(j)
+							ba := findArrow(a.0, a.1)
+							if ba >= 0 & ba + 1 < a.1 {
+								true -> {
+									armEnd := toks.(a.1).pos.0
+									bodySrc := trim(srcSlice(source, toks.(ba + 1).pos.0, armEnd))
+									headSrc := trim(srcSlice(source, toks.(a.0).pos.0, toks.(ba).pos.0))
+									if true {
+										// a skipped arm breaks the chain: only ADJACENT arms
+										// merge (pairing across it deleted every arm between
+										// and reordered first-match)
+										headSrc = '' | contains?(bodySrc, '\n') -> pairArms(j + 1, '', '', 0 - 1, 0 - 1)
+										prevBody != ? & prevBody = bodySrc -> {
+											found <- mkHintSpan('arm-chain', toks.(prevStart), toks.(a.1 - 1), armEnd - toks.(a.1 - 1).pos.0, 'arms share the same result — chain the heads', prevHead + ', ' + headSrc + ' -> ' + bodySrc)
+											pairArms(j + 2, '', '', 0 - 1, 0 - 1)
+										}
+										_ -> pairArms(j + 1, headSrc, bodySrc, a.0, a.1)
+									}
+								}
+								_ -> pairArms(j + 1, '', '', 0 - 1, 0 - 1)
+							}
+						}
+					}
+					pairArms(0, '', '', 0 - 1, 0 - 1)
+				}
+			}
+		}
+	}
+	found
+}
+
+// R17 — if-fold: Magnolia ifs are match blocks, so a `_ ->` arm whose body
+// is another if nests one block per test. Flatten the whole chain into ONE
+// match on true:
+//   if x { true -> 1, _ -> if c { true -> 2, _ -> if b { _ -> 3 } } }
+//   → if true { x -> 1, c -> 2, b = _ -> 3 }
+// A subject level S maps `true -> A` to `S -> A`, `P -> A` to `S == P -> A`
+// and `_ -> A` to `S = _ -> A` (S is still evaluated). Arm targets are
+// tested lazily top to bottom and stop at the first match on every backend
+// (test/conformance/ifarms), so later tests never run early. Only a level's
+// S can be re-read: when S feeds several targets it must be a plain
+// name/path, otherwise the chain stops at that level.
+fn lineIndent(source, off) {
+	fn back(k) if k > 0 & source.(k - 1) != '\n' {
+		true -> back(k - 1)
+		_ -> k
+	}
+	ls := back(off)
+	fn fwd(k) if k < len(source) & (source.(k) = '\t' | source.(k) = ' ') {
+		true -> fwd(k + 1)
+		_ -> k
+	}
+	slice(source, ls, fwd(ls))
+}
+
+fn lineRest(source, off) {
+	fn fwd(k) if k < len(source) & source.(k) != '\n' {
+		true -> fwd(k + 1)
+		_ -> k
+	}
+	trim(slice(source, off, fwd(off)))
+}
+
+// a subject that binds (`if p := f(x) {`) must stay a subject: moved into
+// an arm target its bindings are not scoped like a subject's on the
+// compiled backends (JS/Go/C)
+fn bindsSpan?(toks, from, to) {
+	fn go(k) if k >= to {
+		true -> false
+		_ -> if toks.(k).type {
+			:assign, :nonlocalAssign -> true
+			_ -> go(k + 1)
+		}
+	}
+	go(from)
+}
+
+fn simpleSpan?(toks, from, to) {
+	fn go(k) if k >= to {
+		true -> true
+		_ -> if toks.(k).type {
+			:identifier, :dot, :numberLiteral, :newline -> go(k + 1)
+			_ -> false
+		}
+	}
+	from < to & go(from)
+}
+
+// ifLevel — one if block starting at toks.(i): subject text + arms, or ?
+// for single-arm sugar, unterminated blocks and multi-line strings.
+fn ifLevel(toks, source, n, i) {
+	fn findLb(k, d) if true {
+		k >= n -> 0 - 1
+		d = 0 & toks.(k).type = :leftBrace -> k
+		d = 0 & toks.(k).type = :branchArrow -> 0 - 1
+		openTok?(toks.(k)) -> findLb(k + 1, d + 1)
+		closeTok?(toks.(k)) -> if d = 0 {
+			true -> 0 - 1
+			_ -> findLb(k + 1, d - 1)
+		}
+		_ -> findLb(k + 1, d)
+	}
+	lb := findLb(i + 1, 0)
+	rb := if lb > 0 {
+		true -> matchClose(toks, lb)
+		_ -> 0 - 1
+	}
+	fn multiStr?(k) if true {
+		k >= rb -> false
+		toks.(k).type = :stringLiteral & toks.(k + 1).pos.1 > toks.(k).pos.1 -> true
+		_ -> multiStr?(k + 1)
+	}
+	if lb < 0 | rb < 0 | multiStr?(i) {
+		true -> ?
+		_ -> {
+			subj := srcSlice(source, toks.(i + 1).pos.0, toks.(lb).pos.0)
+			arms := []
+			pre := []
+			pending := []
+			bad := false
+			// one arm segment [a, b): b is a depth-0 comma or rb
+			fn seg(a, b) {
+				fn skipLead(k) if k < b & (toks.(k).type = :newline | toks.(k).type = :comment) {
+					true -> {
+						if toks.(k).type = :comment -> pre << lineRest(source, toks.(k).pos.0)
+						skipLead(k + 1)
+					}
+					_ -> k
+				}
+				a2 := skipLead(a)
+				fn findAr(k, d) if true {
+					k >= b -> 0 - 1
+					d = 0 & toks.(k).type = :branchArrow -> k
+					openTok?(toks.(k)) -> findAr(k + 1, d + 1)
+					closeTok?(toks.(k)) -> findAr(k + 1, d - 1)
+					_ -> findAr(k + 1, d)
+				}
+				if a2 < b -> {
+					ar := findAr(a2, 0)
+					if ar < 0 {
+						true -> pending << srcSlice(source, toks.(a2).pos.0, toks.(b).pos.0)
+						_ -> {
+							bs := nextReal(toks, ar + 1, b)
+							fn skipNl(k) if k < b & toks.(k).type = :newline {
+								true -> skipNl(k + 1)
+								_ -> k
+							}
+							bs2 := skipNl(ar + 1)
+							if bs2 >= b {
+								true -> bad <- true
+								_ -> {
+									body := srcSlice(source, toks.(bs2).pos.0, toks.(b).pos.0)
+									// lone nested if filling the whole body?
+									innerIdx := if toks.(bs2).type = :ifKeyword {
+										true -> {
+											inner := ifLevel(toks, source, n, bs2)
+											if inner != ? & nextReal(toks, inner.rb + 1, n) >= b {
+												true -> bs2
+												_ -> 0 - 1
+											}
+										}
+										_ -> 0 - 1
+									}
+									arms << {
+										targets: pending << srcSlice(source, toks.(a2).pos.0, toks.(ar).pos.0)
+										body: body
+										ind: lineIndent(source, toks.(a2).pos.0)
+										pre: pre
+										inner: innerIdx
+									}
+									pending <- []
+									pre <- []
+								}
+							}
+						}
+					}
+				}
+			}
+			fn walk(k, a, d) if true {
+				k >= rb -> seg(a, rb)
+				d = 0 & toks.(k).type = :comma -> {
+					seg(a, k)
+					walk(k + 1, k + 1, 0)
+				}
+				openTok?(toks.(k)) -> walk(k + 1, a, d + 1)
+				closeTok?(toks.(k)) -> walk(k + 1, a, d - 1)
+				_ -> walk(k + 1, a, d)
+			}
+			walk(lb + 1, lb + 1, 0)
+			if bad | len(pending) > 0 {
+				true -> ?
+				_ -> {
+					lb: lb
+					rb: rb
+					subj: subj
+					condless?: subj = '' | subj = 'true'
+					simple?: simpleSpan?(toks, i + 1, lb)
+					binds?: bindsSpan?(toks, i + 1, lb)
+					arms: arms
+					tail: pre
+				}
+			}
+		}
+	}
+}
+
+// targets of one level that read S, excluding a chained trailing `_ -> if`
+// and any `_` after an earlier target (S was already evaluated there, so a
+// plain `_` is exact)
+fn levelUses(lv, chainLast?) {
+	cnt := 0
+	seen := false
+	range(len(lv.arms)) |> with each() fn(j) if chainLast? & j = len(lv.arms) - 1 {
+		false -> lv.arms.(j).targets |> with each() fn(t) {
+			if t != '_' | !seen -> cnt <- cnt + 1
+			seen <- true
+		}
+	}
+	cnt
+}
+
+fn foldTarget(lv, t, seen?) if {
+	lv.condless? -> t
+	t = 'true' -> lv.subj
+	t = '_' & seen? -> '_'
+	_ -> {
+		sp := if lv.simple? {
+			true -> lv.subj
+			_ -> '(' + lv.subj + ')'
+		}
+		// arm matching is structural: `==`, not identity `=` (lists/objects)
+		if t {
+			'_' -> sp + ' = _'
+			_ -> sp + ' == ' + t
+		}
+	}
+}
+
+fn chainable?(toks, source, n, lv) {
+	last := lv.arms.(len(lv.arms) - 1)
+	inner := if len(lv.arms) > 0 & last.inner >= 0 & len(last.targets) = 1 & last.targets.0 = '_' {
+		true -> ifLevel(toks, source, n, last.inner)
+	}
+	if inner != ? & len(inner.arms) > 0 & !inner.binds? & (inner.condless? | inner.simple? | levelUses(inner, false) <= 1) {
+		true -> inner
+	}
+}
+
+fn ruleIfFold(toks, source, n, i) {
+	head := ifLevel(toks, source, n, i)
+	if head = ? | len(head.arms) = 0 {
+		true -> ?
+		_ -> {
+			out := []
+			levels := 0
+			// indent with the FILE's unit (arm indent minus the if line's
+			// indent): space-indented files must not get tabs mixed in
+			li := lineIndent(source, toks.(i).pos.0)
+			a0 := head.arms.0.ind
+			unit := if true {
+				startsWith?(a0, li) & len(a0) > len(li) -> slice(a0, len(li), len(a0))
+				len(li) > 0 & !sContains?(li, '\t') -> '    '
+				_ -> '\t'
+			}
+			ai := li + unit
+			fn emitArm(lv, arm, seenT) {
+				arm.pre |> with each() fn(c) out << ai + c
+				lines := split(arm.body, '\n')
+				body := lines.0
+				slice(lines, 1, len(lines)) |> with each() fn(l) body <- body + '\n' + if {
+					l = '' -> ''
+					startsWith?(l, arm.ind) -> ai + slice(l, len(arm.ind), len(l))
+					_ -> l
+				}
+				ts := []
+				arm.targets |> with each() fn(t) {
+					ts << foldTarget(lv, t, seenT.(0))
+					seenT.(0) <- true
+				}
+				tj := ''
+				ts |> with each() fn(t) tj <- if tj {
+					'' -> t
+					_ -> tj + ', ' + t
+				}
+				out << ai + tj + ' -> ' + body
+			}
+			seenT := [false]
+			fn level(lv) {
+				levels <- levels + 1
+				seenT.(0) <- false
+				inner := chainable?(toks, source, n, lv)
+				nArms := if inner {
+					? -> len(lv.arms)
+					_ -> len(lv.arms) - 1
+				}
+				range(nArms) |> with each() fn(j) emitArm(lv, lv.arms.(j), seenT)
+				if inner != ? -> {
+					lv.arms.(len(lv.arms) - 1).pre |> with each() fn(c) out << ai + c
+					level(inner)
+				}
+				lv.tail |> with each() fn(c) out << ai + c
+			}
+			headOK := !head.binds? & (head.condless? | head.simple? | levelUses(head, chainable?(toks, source, n, head) != ?) <= 1)
+			if headOK & chainable?(toks, source, n, head) != ? {
+				true -> {
+					level(head)
+					rep := 'if true {\n'
+					out |> with each() fn(l) rep <- rep + l + '\n'
+					rep <- rep + li + '}'
+					mkHintSpan('if-fold', toks.(i), toks.(head.rb), 1, string(levels) + ' nested if levels — flatten into one match on true', rep)
+				}
+			}
+		}
+	}
+}
+
+// R16 — long lines: break at a continuation op (a line ENDS a statement
+// unless it ends with one of CONT_OPS, so the op carries the newline)
+// :dot is excluded: a break inside a property path (`vm.` NEWLINE
+// `chunk.code`) parses but is unreadable
+CONT_OPS := [:pipeArrow, :comma, :plus, :minus, :times, :divide, :modulus, :and, :or, :eq, :deepEq, :neq, :geq, :leq, :greater, :less, :assign, :nonlocalAssign, :withKeyword, :pushArrow, :rshift]
+// op token spellings (vals are null for operators — length comes from here)
+OPLEN := {
+	pipeArrow: 2
+	pushArrow: 2
+	rshift: 2
+	geq: 2
+	leq: 2
+	neq: 2
+	deepEq: 2
+	assign: 2
+	nonlocalAssign: 2
+	withKeyword: 4
+}
+LINE_MAX := 100
+
+fn ruleLineLen(toks, source, n) {
+	acc := []
+	lines := split(source, '\n')
+	fn leadWs(ln, c) if c < len(ln) & (slice(ln, c, c + 1) = '\t' | slice(ln, c, c + 1) = ' ') {
+		true -> leadWs(ln, c + 1)
+		_ -> slice(ln, 0, c)
+	}
+	// indent unit: follow the broken line's own style (a space-indented
+	// line never gets a tab mixed in); an unindented line uses the file's
+	// majority style; the space unit is the file's smallest space indent
+	tabN := 0
+	spN := 0
+	spMin := 0
+	lines |> with each() fn(l) {
+		w := leadWs(l, 0)
+		if true {
+			w = '' | len(w) = len(l) -> ?
+			slice(w, 0, 1) = '\t' -> tabN <- tabN + 1
+			sContains?(w, '\t') -> ?
+			_ -> {
+				spN <- spN + 1
+				if spMin = 0 | len(w) < spMin -> spMin <- len(w)
+			}
+		}
+	}
+	spUnit := if spMin {
+		0 -> '    '
+		_ -> slice('                ', 0, spMin)
+	}
+	fn unitFor(lead) if true {
+		sContains?(lead, '\t') -> '\t'
+		lead != '' -> spUnit
+		spN > tabN -> spUnit
+		_ -> '\t'
+	}
+	cands := []
+	fn scan(k) if k >= n {
+		true -> ?
+		_ -> {
+			t := toks.(k)
+			// synthetic tokens (the auto-comma before a closer) share the next
+			// token's position: breaking "after" one lands past the closer —
+			// at best a blank line, at worst `f(a)` NEWLINE `- 1`, a new
+			// statement. Real ops only, and never directly before a closer.
+			if contains?(CONT_OPS, t.type) & k + 1 < n & toks.(k + 1).pos.1 = t.pos.1 & toks.(k + 1).pos.0 > t.pos.0 & !contains?([:newline, :rightParen, :rightBrace, :rightBracket], toks.(k + 1).type) & t.pos.2 > 1 {
+				true -> cands << { tok: t, k: k }
+			}
+			scan(k + 1)
+		}
+	}
+	scan(0)
+	fn opLen(t) {
+		d := default(OPLEN.(string(t.type)), 1)
+		d
+	}
+	// pick(line cands): the LAST candidate whose break still fits in
+	// LINE_MAX (a pipe preferred), else the first one — so a line is cut
+	// as late as allowed and usually settles in one pass, instead of the
+	// old "last op on the line" which peeled one token per pass
+	fn fits?(c) c.tok.pos.2 - 1 + opLen(c.tok) <= LINE_MAX
+	fn pick(lc) {
+		fitting := lc |> filter(fits?)
+		pipes := fitting |> filter(fn(c) c.tok.type = :pipeArrow)
+		if true {
+			len(pipes) > 0 -> pipes.(len(pipes) - 1)
+			len(fitting) > 0 -> fitting.(len(fitting) - 1)
+			_ -> lc.0
+		}
+	}
+	// a line that is itself a continuation keeps its own indent (statement
+	// base + 1 tab); only a statement's first line adds the tab — otherwise
+	// every further break steps right and a long line never settles
+	fn lineFirst(k) if k > 0 & toks.(k - 1).type != :newline {
+		true -> lineFirst(k - 1)
+		_ -> k
+	}
+	fn contLine?(k) {
+		f := lineFirst(k)
+		f > 0 & !stmtNl?(toks, f - 1)
+	}
+	fn emitBreak(lc) {
+		c2 := pick(lc)
+		t2 := c2.tok
+		ln := lines.(t2.pos.1 - 1)
+		ind := if contLine?(c2.k) {
+			true -> leadWs(ln, 0)
+			_ -> leadWs(ln, 0) + unitFor(leadWs(ln, 0))
+		}
+		if len(ln) > LINE_MAX {
+			true -> {
+				off := t2.pos.0 + opLen(t2)
+				h := mkHint('line-len', t2, 'line over ' + string(LINE_MAX) + ' chars — break after the ' + string(t2.type) + ' (newlines between ops parse)', '\n' + ind)
+				// swallow the spaces after the op: the new line starts at
+				// the indent, not at `\t\t b`
+				fn sp(i) if i < len(source) & slice(source, i, i + 1) = ' ' {
+					true -> sp(i + 1)
+					_ -> i
+				}
+				h.start := off
+				h.end := sp(off)
+				acc << h
+			}
+		}
+	}
+	fn emit(j, lc) if j >= len(cands) {
+		true -> if len(lc) > 0 -> emitBreak(lc)
+		_ -> {
+			t := cands.(j)
+			if len(lc) > 0 & t.tok.pos.1 != lc.0.tok.pos.1 {
+				true -> {
+					emitBreak(lc)
+					emit(j + 1, [t])
+				}
+				_ -> {
+					lc << t
+					emit(j + 1, lc)
+				}
+			}
+		}
+	}
+	emit(0, [])
+	acc
+}
+
+// R17 — a decl immediately before an if, used only inside the block: move
+// it into the block body. Supersede gate: moving reorders the decl AFTER
+// the condition evaluates, so calls/builtin inits only move when the
+// condition has no call paths (identifier-before-paren); prim-literal
+// inits (no identifiers, no calls) move regardless.
+fn ruleDeclIntoIf(toks, source, n, i, P) {
+	found := ?
+	nameIdx := rprev(toks, i - 1)
+	if nameIdx >= 0 & toks.(nameIdx).type = :identifier {
+		true -> {
+			name := string(toks.(nameIdx).val)
+			initStart := rnext(toks, n, i + 1)
+			if initStart > 0 {
+				true -> {
+					fn findNl(k) if true {
+						k >= n -> 0 - 1
+						stmtNl?(toks, k) & P.(k) = P.(initStart) -> k
+						_ -> findNl(k + 1)
+					}
+					le2 := findNl(initStart)
+					if le2 > 0 {
+						true -> {
+							// if directly, or after a decl head (`r := if ...`)
+							nx1 := rnext(toks, n, le2 + 1)
+							ifIdx := 0 - 1
+							if true {
+								nx1 > 0 & toks.(nx1).type = :ifKeyword -> ifIdx <- nx1
+								nx1 > 0 & toks.(nx1).type = :identifier -> {
+									a1 := rnext(toks, n, nx1 + 1)
+									b1 := rnext(toks, n, a1 + 1)
+									if a1 > 0 & toks.(a1).type = :assign & b1 > 0 & toks.(b1).type = :ifKeyword {
+										true -> ifIdx <- b1
+									}
+								}
+							}
+							if ifIdx > 0 {
+								true -> {
+									fn findLb(k, d) if true {
+										k >= n -> 0 - 1
+										d = 0 & toks.(k).type = :leftBrace -> k
+										openTok?(toks.(k)) -> findLb(k + 1, d + 1)
+										closeTok?(toks.(k)) -> findLb(k + 1, d - 1)
+										_ -> findLb(k + 1, d)
+									}
+									lb := findLb(ifIdx + 1, 0)
+									if lb > ifIdx {
+										true -> {
+											rb := matchClose(toks, lb)
+											if rb > lb + 1 {
+												true -> {
+													callInCond := false
+													fn scanCond(k) if k >= lb {
+														true -> ?
+														_ -> {
+															if toks.(k).type = :leftParen {
+																true -> {
+																	p := rprev(toks, k - 1)
+																	if p >= ifIdx & p < k & toks.(p).type = :identifier {
+																		true -> callInCond <- true
+																	}
+																}
+															}
+															scanCond(k + 1)
+														}
+													}
+													scanCond(ifIdx + 1)
+													LIT_TYPES := [:numberLiteral, :stringLiteral, :plus, :minus, :times, :divide, :modulus, :eq, :neq, :greater, :less, :geq, :leq, :and, :or, :exclam]
+													pureInit := true
+													fn scanInit(k) if k >= le2 {
+														true -> ?
+														_ -> {
+															if toks.(k).type != :comma & toks.(k).type != :newline {
+																true -> if !contains?(LIT_TYPES, toks.(k).type) {
+																	true -> pureInit <- false
+																}
+															}
+															scanInit(k + 1)
+														}
+													}
+													scanInit(initStart)
+													if !callInCond | pureInit {
+														true -> {
+															uses := 0
+															redecl := false
+															fn scanBody(k) if k >= rb {
+																true -> ?
+																_ -> {
+																	if toks.(k).type = :identifier & trim(string(toks.(k).val)) = name {
+																		true -> {
+																			uses <- uses + 1
+																			nx := rnext(toks, n, k + 1)
+																			if nx > 0 & toks.(nx).type = :assign {
+																				true -> redecl <- true
+																			}
+																		}
+																	}
+																	scanBody(k + 1)
+																}
+															}
+															scanBody(lb + 1)
+															if uses > 0 & !redecl {
+																true -> {
+																	e1 := toks.(lb).pos.0 + 1
+																	srcLen := len(source)
+																	fn skipWs(m) if m < srcLen & (slice(source, m, m + 1) = ' ' | slice(source, m, m + 1) = '\t') {
+																		true -> skipWs(m + 1)
+																		_ -> m
+																	}
+																	j2 := skipWs(e1)
+																	if j2 < srcLen & slice(source, j2, j2 + 1) = '\n' {
+																		true -> {
+																			k2 := skipWs(j2 + 1)
+																			if k2 < srcLen {
+																				true -> {
+																					// text after the brace already begins with the
+																					// original newline+indent — just append the decl;
+																					// if-as-expression keeps its `name :=` head
+																					indentFull := slice(source, e1, k2)
+																					condSrc := srcSlice(source, toks.(ifIdx).pos.0, e1)
+																					outerHead := if nx1 > 0 & nx1 != ifIdx {
+																						true -> srcSlice(source, toks.(nx1).pos.0, toks.(ifIdx).pos.0)
+																						_ -> ''
+																					}
+																					declSrc := trim(srcSlice(source, toks.(nameIdx).pos.0, toks.(le2).pos.0))
+																					rep := if outerHead != '' {
+																						true -> outerHead + ' ' + condSrc
+																						_ -> condSrc
+																					} + indentFull + declSrc
+																					found <- mkHintSpan('decl-into-if', toks.(nameIdx), toks.(lb), 1, 'decl feeds only this if — move it into the block (kept after the condition; prim inits always move, call inits only when the condition has no call paths)', rep)
+																				}
+																			}
+																		}
+																	}
+																}
+															}
+														}
+													}
+												}
+											}
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	found
+}
+
+// joinParts — comma-join non-empty string parts
+fn joinParts(parts) {
+	out := ''
+	first := true
+	parts |> with each() fn(p) if trim(p) != '' {
+		true -> {
+			if first {
+				true -> {
+					out <- p
+					first <- false
+				}
+				_ -> out <- out + ', ' + p
+			}
+		}
+	}
+	out
+}
+
+// joinInScope? — true when the token stream binds `join` in this file's own
+// scope: a destructure import (`join: join`) or an assignment (`join := ...`).
+// The join-fold rewrite pipes into bare `join`, so it must resolve already.
+fn joinInScope?(toks, n) {
+	found := false
+	fn go(k) if k < n - 1 {
+		true -> ?
+		_ -> {
+			j := nextReal(toks, k + 1, n)
+			if {
+				toks.(k).type = :colon & j < n & toks.(j).type = :identifier & trim(string(toks.(j).val)) = 'join' -> found <- true
+				toks.(k).type = :identifier & trim(string(toks.(k).val)) = 'join' & toks.(k + 1).type = :assign -> found <- true
+			}
+			go(k + 1)
+		}
+	}
+	go(0)
+	found
+}
+
+// R9 — xs |> reduce('', fn(a, c) a << X) → xs |> join('')
+fn ruleJoinFold(toks, source, n, i) {
+	found := ?
+	if {
+		toks.(i).val = 'reduce' & joinInScope?(toks, n) & i + 2 < n & toks.(i + 1).type = :leftParen -> {
+			rp := matchClose(toks, i + 2)
+			if {
+				rp > 0 & i + 9 < rp & toks.(i + 2).type = :stringLiteral & toks.(i + 3).type = :comma & toks.(i + 4).type = :fnKeyword & toks.(i + 5).type = :leftParen & toks.(i + 6).type = :identifier & toks.(i + 7).type = :comma & toks.(i + 8).type = :identifier -> {
+					sk := if toks.(i + 9).type = :comma {
+						true -> i + 10
+						_ -> i + 9
+					}
+					if {
+						toks.(sk).type = :rightParen & sk + 2 < rp & toks.(sk + 1).type = :identifier & toks.(sk + 1).val = toks.(i + 6).val & toks.(sk + 2).type = :pushArrow -> {
+							jr := '|> join(' + char(39) + char(39) + ')'
+							h := mkHintSpan('join-fold', toks.(i), toks.(rp), 1, 'string fold with << rebuilds the accumulator — join does it natively', jr)
+							if i >= 1 -> if toks.(i - 1).type = :pipeArrow {
+								true -> h.start := toks.(i - 1).pos.0
+							}
+							found <- h
+						}
+					}
+				}
+			}
+		}
+	}
+	found
+}
+
+// one linear pass over the token stream, depth-tracked; returns hint list
+fn checkTokens(toks, source, allowRaw, n, walk?) {
+	acc := []
+	// P.(k) = open/close depth after token k (one O(n) pass; rules use
+	// P.(k) - P.(base) instead of per-call recursive probes)
+	P := []
+	fn fillP(k, d) if k >= n {
+		true -> ?
+		_ -> {
+			d2 := if true {
+				openTok?(toks.(k)) -> d + 1
+				closeTok?(toks.(k)) -> d - 1
+				_ -> d
+			}
+			P.(k) <- d2
+			fillP(k + 1, d2)
+		}
+	}
+	fillP(0, 0)
+	lines := split(source, '\n')
+	srcLine := fn(line) if line <= len(lines) {
+		true -> lines.(line - 1)
+		_ -> ''
+	}
+	fn go(i, depth, depthLine, reported) if i >= n {
+		true -> acc
+		_ -> {
+			t := toks.(i)
+			d2 := depth
+			dl2 := depthLine
+			rep2 := reported
+			if true {
+				openTok?(t) -> {
+					d2 <- depth + 1
+					if {
+						d2 > 2 & t.pos.1 != depthLine & reported < DEPTH_REPORT_CAP & !contains?(srcLine(t.pos.1), 'hints:allow') -> {
+							dl2 <- t.pos.1
+							rep2 <- reported + 1
+							acc << mkHint('depth', t, 'container nesting deeper than 2 — extract a named intermediate (or // hints:allow)', 'assign the inner expression to a named binding, then reference it')
+						}
+					}
+				}
+				closeTok?(t) -> d2 <- depth - 1
+			}
+			if t.type = :fnKeyword -> {
+				h := ruleFnBrace(toks, source, n, i)
+				if h != ? -> acc << h
+				h3 := ruleUnusedParams(toks, source, n, i, P)
+				if h3 != ? -> acc << h3
+				h4 := ruleFnClass(toks, source, n, i, P)
+				if h4 != ? -> acc << h4
+			}
+			if t.type = :ifKeyword -> {
+				h := ruleIf(toks, source, n, i)
+				if h != ? -> acc << h
+				h7 := ruleArmChain(toks, source, n, i, P)
+				if h7 != ? -> acc << h7
+				h9 := ruleIfFold(toks, source, n, i)
+				if h9 != ? -> acc << h9
+			}
+			if t.type = :stringLiteral -> {
+				h6 := ruleAtomCmp(toks, source, n, i)
+				if h6 != ? -> acc << h6
+			}
+			if t.type = :identifier {
+				true -> {
+					h := ruleJoinFold(toks, source, n, i)
+					if h != ? -> acc << h
+					if contains?(PIPE_CALLS, t.val) {
+						true -> {
+							pv := if i >= 1 {
+								true -> prevReal(toks, i - 1)
+								_ -> 0 - 1
+							}
+							if {
+								pv < 0 | toks.(pv).type != :pipeArrow & toks.(pv).type != :withKeyword -> {
+									h2 := rulePipeWith(toks, source, n, i, P)
+									if h2 != ? -> acc << h2
+								}
+							}
+						}
+					}
+					if t.val = 'else' {
+						true -> acc << mkHint('else', t, 'else is not part of the match dialect', 'use an arm: _ -> { ... }')
+					}
+					if t.val = 'while' {
+						true -> acc << mkHint('while', t, 'while is unsupported — use recursion, each, or range |> ...', 'range(n) |> each(fn(i) { ... })')
+					}
+					h5 := ruleImportDestructure(toks, source, n, i)
+					if h5 != ? -> acc << h5
+					if {
+						startsWith?(string(t.val), '___') & !allowRaw & i + 1 < n & toks.(i + 1).type != :colon -> acc << mkHint('dunder', t, 'raw engine built-in — route through the mediation layer', default(DUNDER.(t.val), 'runtime.oak facade'))
+					}
+				}
+			}
+			if t.type = :pipeArrow -> {
+				h := ruleFlatMap(toks, source, n, i)
+				if h != ? -> acc << h
+			}
+			if t.type = :assign {
+				true -> {
+					p1 := prevReal(toks, i - 1)
+					p2 := if {
+						p1 >= 0 & toks.(p1).type = :rightParen -> backMatch(toks, p1)
+						_ -> 0 - 1
+					}
+					p3 := if {
+						p2 > 0 -> prevReal(toks, p2 - 1)
+						_ -> 0 - 1
+					}
+					if {
+						p3 >= 0 & toks.(p3).type = :dot -> acc << mkHintSpan('idx-assign', t, t, 2, 'index-assignment uses <-', '<-')
+					}
+					h8 := ruleDeclIntoIf(toks, source, n, i, P)
+					if h8 != ? -> acc << h8
+				}
+			}
+			if {
+				t.type = :pushArrow & i >= 1 & toks.(i - 1).type = :stringLiteral -> acc << mkHintSpan('string-push', t, t, 2, '<< on strings is unreliable — concatenate with +', '+')
+			}
+			go(i + 1, d2, dl2, rep2)
+		}
+	}
+	// SEQUENTIAL each only — checkTokens runs inside CLI worker Futures;
+	// with-pipes here nest Futures inside a Future and starve the pool
+	// (main goroutine sat on chan receive forever).
+	// go() accumulates into acc directly (closure capture) — do NOT feed
+	// its return value back into acc (iterating a list while pushing into
+	// it never terminates). SEQUENTIAL each only: checkTokens runs inside
+	// CLI worker Futures; with-pipes here nest Futures in a Future and
+	// starve the pool (main goroutine sat on chan receive forever).
+	// the token walk was defined but never invoked, so every token rule
+	// (sugar-if, arm-chain, fn-brace, depth, if-fold, ...) was dead code
+	// walk? = true only from the `magnolia hints` CLI: the token rules
+	// (sugar-if, if-fold, fn-brace, ...) are report/--fix only. Build-time
+	// transpile.hintFix and the pre-run hints pass never ran them (the walk
+	// used to be dead code): several are not behavior-preserving everywhere
+	// (string-push), and the walk is too heavy to pay on every run/build.
+	if walk? = true -> go(0, 0, 0, 0)
+	each(ruleNullArm(toks, subr.endOffs(toks, source, n), n, P), fn(h) acc << widenArmDelete(source, h))
+	// an if-fold rewrites its whole chain: span hints inside it (sugar-if on
+	// an inner level, inner if-folds) would win as the innermost span and
+	// break the chain — drop them, the next --fix pass picks them up
+	folds := acc |> with filter() fn(h) h.rule = 'if-fold'
+	fn inFold?(h) {
+		hit := false
+		each(folds, fn(f) if h.start != ? & f.start <= h.start & h.end <= f.end & !(f.start = h.start & f.end = h.end) -> hit <- true)
+		hit
+	}
+	acc |> with filter() fn(h) !inFold?(h)
+}
+
+// ruleNullArm — a catch-all arm '_ -> ?' that does NOT come before any
+// other arm is redundant: an if block that matches nothing already
+// resolves to ?, so removing the arm is behavior-identical. (A LEADING
+// '_ -> ?' swallows every later arm — never flagged here.) The arm's
+// trailing comma is removed with it; a mid-block removal would otherwise
+// leave a double comma. Arm level = relative depth 0 via the P array, so
+// no closure state mutation is needed.
+// widenArmDelete — a deleted arm must not leave debris: an arm alone on
+// its line takes the whole line (incl. its newline); an inline LAST arm
+// (`true -> x, _ -> ?}`) takes the preceding `, ` with it.
+fn widenArmDelete(source, h) {
+	fn ws?(i) i >= 0 & i < len(source) & (slice(source, i, i + 1) = ' ' | slice(source, i, i + 1) = '\t')
+	fn back(i) if ws?(i - 1) {
+		true -> back(i - 1)
+		_ -> i
+	}
+	fn fwd(i) if ws?(i) {
+		true -> fwd(i + 1)
+		_ -> i
+	}
+	// the raw span may already carry trailing whitespace: trim to the token
+	fn trimEnd(i) if i > h.start & ws?(i - 1) {
+		true -> trimEnd(i - 1)
+		_ -> i
+	}
+	h.end := trimEnd(h.end)
+	ls := back(h.start)
+	re := fwd(h.end)
+	ownLine? := (ls = 0 | slice(source, ls - 1, ls) = '\n') & (re >= len(source) | slice(source, re, re + 1) = '\n')
+	tookComma? := h.end > h.start & slice(source, h.end - 1, h.end) = ','
+	if true {
+		ownLine? -> {
+			h.start := ls
+			h.end := if re < len(source) {
+				true -> re + 1
+				_ -> re
+			}
+		}
+		// own line but for a trailing comment: keep the comment, drop the
+		// arm AND the gap (no stray ` // c` at the arm's indent)
+		ls = 0 | slice(source, ls - 1, ls) = '\n' & slice(source, re, re + 2) = '//' -> h.end := re
+		!tookComma? & ls > 0 & slice(source, ls - 1, ls) = ',' -> h.start := ls - 1
+	}
+	h
+}
+
+fn ruleNullArm(toks, offs, n, P) {
+	out := []
+	eachIf := fn(bb) {
+		fn hasEarlierArrow(k) if true {
+			k <= bb -> false
+			P.(k) - P.(bb) = 0 & toks.(k).type = :branchArrow -> true
+			_ -> hasEarlierArrow(k - 1)
+		}
+		fn walk(j) if j >= n {
+			true -> ?
+			_ -> if P.(j) - P.(bb) < 0 {
+				true -> ?
+				_ -> {
+					// NOTE: a lone _ is its own token kind (:underscore), not
+					// an identifier with val '_'
+					if P.(j) - P.(bb) = 0 & j + 2 < n & toks.(j).type = :underscore & toks.(j + 1).type = :branchArrow & toks.(j + 2).type = :qmark {
+						true -> if hasEarlierArrow(j - 1) {
+							true -> {
+								e := offs.(j + 2)
+								if j + 3 < n & toks.(j + 3).type = :comma & P.(j + 3) - P.(bb) = 0 {
+									true -> e <- offs.(j + 3)
+									_ -> ?
+								}
+								h := mkHintSpan('null-arm', toks.(j), toks.(j + 2), 0, 'redundant catch-all arm: a failed if already resolves to ? — remove it', '')
+								h.start := toks.(j).pos.0
+								h.end := e
+								out << h
+							}
+							_ -> ?
+						}
+						_ -> ?
+					}
+					walk(j + 1)
+				}
+			}
+		}
+		walk(bb + 1)
+	}
+	fn scan(i) if i >= n {
+		true -> out
+		_ -> {
+			if toks.(i).type = :ifKeyword {
+				true -> {
+					fn findBrace(k) if true {
+						k >= n -> ?
+						toks.(k).type = :leftBrace -> k
+						_ -> findBrace(k + 1)
+					}
+					bb := findBrace(i + 1)
+					if bb != ? -> eachIf(bb)
+				}
+			}
+			scan(i + 1)
+		}
+	}
+	scan(0)
+}
+
+// pieceHints — subroutine piece hints for ONE file from tokens: site
+// hints plus (when nothing already emitted overlaps a site) one zero-span
+// 'subroutine-defs' hint carrying the piece definitions. This is the CLI
+// def construction consolidated into the engine so build-time hintFix
+// compresses bundles too — calls and defs land as ONE parse-gated group
+// in fixSource (sub/all), so a dropped group never orphans calls.
+fn pieceHints(toks, source, offs, n, existingHints) {
+	out := []
+	sp := subr.planToksReport(toks, source, offs)
+	if len(sp.pieces) > 0 {
+		true -> {
+			siteSpans := []
+			each(sp.pieces, fn(pc) pc.sites |> with each() fn(site) siteSpans << [toks.(site.0).pos.0, offs.(site.1 - 1)])
+			clashCount := len(filter(existingHints, fn(hh) len(siteSpans |> with filter() fn(ss) hh.start != ? & hh.start < ss.1 & hh.end > ss.0) > 0))
+			if clashCount = 0 {
+				true -> {
+					each(sp.pieces, fn(pc) {
+						each(range(len(pc.sites)), fn(si) {
+							site := pc.sites.(si)
+							h := mkHintSpan('subroutine', toks.(site.0), toks.(site.1 - 1), offs.(site.1 - 1) - toks.(site.1 - 1).pos.0, 'repeated pattern (x' + string(pc.count) + ') — abstract into ' + pc.name + '(' + pc.paramsJoin + ')', pc.calls.(si))
+							h.seq := pc.seq
+							out << h
+						})
+					})
+					ih := subr.importHeaderEnd(toks, n)
+					defOff := if ih = 0 {
+						true -> 0
+						_ -> offs.(ih - 1)
+					}
+					defsTxt := ''
+					each(sp.pieces, fn(pc) defsTxt <- defsTxt + 'fn ' + pc.name + '(' + pc.paramsJoin + ') ' + pc.body + '\n')
+					dh := mkHint('subroutine-defs', toks.(0), 'piece definitions for this file', defsTxt)
+					dh.start := defOff
+					dh.end := defOff
+					out << dh
+				}
+			}
+		}
+	}
+	out
+}
+
+// collectDefs — top-level fn definitions for cross-file dup detection.
+fn collectDefs(toks) {
+	acc := []
+	fn go(i) if i >= len(toks) {
+		true -> acc
+		_ -> {
+			if toks.(i).type = :fnKeyword {
+				true -> if i + 1 < len(toks) {
+					true -> if toks.(i + 1).type = :identifier {
+						true -> acc << {
+							name: toks.(i + 1).val
+							line: toks.(i).pos.1
+						}
+					}
+				}
+			}
+			go(i + 1)
+		}
+	}
+	go(0)
+}
+
+// checkFile — scan one file. allowRaw suppresses dunder hints (the
+// mediation-layer libs themselves). Returns { ok, hints, defs }.
+// ruleImportPos — root-level import statements that appear AFTER a
+// non-import statement belong at the top of the file (lib-level bodies bind
+// imports by value at their definition point, so late imports break fns
+// defined earlier and read badly). Emits a delete hint at each misplaced
+// site plus one grouped insert hint carrying the moved text.
+// token-level entry (tests): ruleImportPos over a whole token list
+fn ruleImportPosFor(toks, source) ruleImportPos(toks, source, len(toks))
+
+fn ruleImportPos(toks, source, n) {
+	out := []
+	if n = 0 {
+		true -> out
+		_ -> {
+			offs := subr.endOffs(toks, source, n)
+			ihTok := subr.importHeaderEnd(toks, n)
+			ihOff := if ihTok = 0 {
+				true -> 0
+				_ -> offs.(ihTok - 1)
+			}
+			// stmtEnd — first newline at depth 0 after m (or n)
+			fn stmtEnd(j, d) if j >= n {
+				true -> n
+				_ -> {
+					t := toks.(j)
+					d2 := d
+					if true {
+						t.type = :leftParen | t.type = :leftBrace | t.type = :leftBracket -> d2 <- d + 1
+						t.type = :rightParen | t.type = :rightBrace | t.type = :rightBracket -> d2 <- d - 1
+					}
+					if d2 = 0 & stmtNl?(toks, j) {
+						true -> j
+						_ -> stmtEnd(j + 1, d2)
+					}
+				}
+			}
+			// hasRootImport — statement contains a relative-depth-0 import(
+			fn hasRootImport(j, e, d) if j >= e {
+				true -> false
+				_ -> {
+					t := toks.(j)
+					// literal paths only: `m := import(name)` may depend on
+					// statements above it and must never be hoisted
+					if d = 0 & t.type = :identifier & t.val = 'import' & j + 3 < e & toks.(j + 1).type = :leftParen & toks.(j + 2).type = :stringLiteral & (toks.(j + 3).type = :rightParen | (toks.(j + 3).type = :comma & j + 4 < e & toks.(j + 4).type = :rightParen)) {
+						true -> true
+						_ -> {
+							d2 := d
+							if true {
+								t.type = :leftParen | t.type = :leftBrace | t.type = :leftBracket -> d2 <- d + 1
+								t.type = :rightParen | t.type = :rightBrace | t.type = :rightBracket -> d2 <- d - 1
+							}
+							hasRootImport(j + 1, e, d2)
+						}
+					}
+				}
+			}
+			misText := ''
+			misCount := 0
+			haveNonImport := false
+			// insert point: start of the FIRST root-level non-import
+			// statement (importHeaderEnd alone lands after a misplaced
+			// import, which would cancel the delete)
+			firstNonImpOff := ?
+			// comments are not statements: a leading comment block must not
+			// count as code before the imports (it made every import look
+			// misplaced and hoisted them above the file header)
+			fn skipNl(k) if k < n & (toks.(k).type = :newline | toks.(k).type = :comment) {
+				true -> skipNl(k + 1)
+				_ -> k
+			}
+			firstNonImpTok := ?
+			seenImp := {}
+			// names bound by the statement (identifiers before `import`)
+			fn boundNames(j, e, acc) if j >= e | (toks.(j).type = :identifier & toks.(j).val = 'import') {
+				true -> acc
+				_ -> {
+					if toks.(j).type = :identifier -> acc << toks.(j).val
+					boundNames(j + 1, e, acc)
+				}
+			}
+			// is any of names re-assigned (name := / name <-) in toks [a, b)?
+			fn assignedIn?(names, a, b) if a + 1 >= b {
+				true -> false
+				_ -> if toks.(a).type = :identifier & contains?(names, toks.(a).val) & (toks.(a + 1).type = :assign | toks.(a + 1).type = :nonlocalAssign) {
+					true -> true
+					_ -> assignedIn?(names, a + 1, b)
+				}
+			}
+			// a statement that may run code (a call) — imports run module code,
+			// so an import never moves across one (it would reorder side
+			// effects, e.g. nanotime() marks around a group of imports).
+			// fn/cs definitions and other imports are not counted.
+			fn stmtHasCall?(j, e) if j >= e {
+				true -> false
+				_ -> if (toks.(j).type = :identifier | toks.(j).type = :rightParen | toks.(j).type = :rightBracket) & j + 1 < e & toks.(j + 1).type = :leftParen & (j = 0 | (toks.(j - 1).type != :fnKeyword & toks.(j - 1).type != :csKeyword)) {
+					true -> true
+					_ -> stmtHasCall?(j + 1, e)
+				}
+			}
+			fn callBetween?(j, b) if j >= b {
+				true -> false
+				_ -> {
+					e := stmtEnd(j, 0)
+					def? := toks.(j).type = :fnKeyword | toks.(j).type = :csKeyword | hasRootImport(j, e, 0)
+					if !def? & stmtHasCall?(j, if e < b {
+						true -> e
+						_ -> b
+					}) {
+						true -> true
+						_ -> callBetween?(skipNl(e), b)
+					}
+				}
+			}
+			// is any of names referenced in toks [a, b)?
+			fn usedIn?(names, a, b) if true {
+				a >= b -> false
+				toks.(a).type = :identifier & contains?(names, toks.(a).val) -> true
+				_ -> usedIn?(names, a + 1, b)
+			}
+			fn walk(m) if m >= n {
+				true -> ?
+				_ -> {
+					e := stmtEnd(m, 0)
+					imp := hasRootImport(m, e, 0)
+					endTok0 := if e > m {
+						true -> e - 1
+						_ -> m
+					}
+					txt0 := trim(slice(source, toks.(m).pos.0, offs.(endTok0)))
+					// exact repeat of an earlier import whose names were not
+					// re-bound in between: deleting it changes nothing
+					dup? := imp & seenImp.(txt0) != ? & !assignedIn?(boundNames(m, e, []), seenImp.(txt0) + 1, m)
+					// hoisting is safe only when no bound name is referenced
+					// between the insert point and the original position
+					safe? := imp & (firstNonImpTok = ? | !usedIn?(boundNames(m, e, []), firstNonImpTok, m) & !callBetween?(firstNonImpTok, m))
+					if imp & seenImp.(txt0) = ? -> seenImp.(txt0) <- e
+					if imp & haveNonImport & (dup? | safe?) {
+						true -> {
+							endTok := endTok0
+							txt := txt0
+							nlAdj := 0
+							if offs.(endTok) < len(source) {
+								true -> if slice(source, offs.(endTok), offs.(endTok) + 1) = '\n' {
+									true -> nlAdj <- 1
+								}
+							}
+							out << mkHintSpan('import-position', toks.(m), toks.(endTok), nlAdj, if dup? {
+								true -> 'duplicate root-level import — remove it'
+								_ -> 'root-level import not at top of file — move it above the first statement'
+							}, '')
+							// an exact repeat of an earlier import is only deleted
+							if !dup? -> {
+								misText <- misText + txt + '\n'
+								misCount <- misCount + 1
+							}
+						}
+					}
+					if !imp -> {
+						haveNonImport <- true
+						if firstNonImpOff = ? -> {
+							firstNonImpOff <- toks.(m).pos.0
+							firstNonImpTok <- m
+						}
+					}
+					walk(skipNl(e))
+				}
+			}
+			walk(skipNl(0))
+			if misCount > 0 {
+				true -> {
+					hins := mkHint('import-position', toks.(0), 'move ' + string(misCount) + ' root-level import(s) to the top of the file', misText)
+					insAt := default(firstNonImpOff, ihOff)
+					hins.start := insAt
+					hins.end := insAt
+					out << hins
+				}
+			}
+			out
+		}
+	}
+}
+
+fn checkFile(path, allowRaw, walk?) {
+	file := readFile(path)
+	if file {
+		? -> {
+			ok: false
+			error: 'could not read ' + path
+			hints: []
+			defs: []
+			pieces: []
+			source: ?
+		}
+		_ -> {
+			toks := syntax.tokenize(file)
+			h := checkTokens(toks, file, allowRaw, len(toks), walk?)
+			// line-level rule: mangled imports (token-level quotes lie here)
+			ls := split(file, '\n')
+			h2 := lineRule(ls, h)
+			h2b := h2
+			ruleLineLen(toks, file, len(toks)) |> with each() fn(x) h2b << x
+			// subroutine abstraction: repeated same-shape statements become
+			// piece definitions + calls (parse-verified inside plan).
+			// NOTE: compute offs BEFORE any closure that captures it —
+			// closures bind values at creation (forward-ref trap).
+			offs := subr.endOffs(toks, file, len(toks))
+			sp := subr.planToksReport(toks, file, offs)
+			piecesPub := []
+			if len(sp.pieces) > 0 {
+				true -> {
+					// flat site spans; subroutine sites OWN their tokens
+					siteSpans := []
+					each(sp.pieces, fn(pc) pc.sites |> with each() fn(site) siteSpans << [toks.(site.0).pos.0, offs.(site.1 - 1)])
+					// drop other spanned hints (pipe-with, fn-brace, ...)
+					// overlapping a site
+					overlapsAny? := fn(hh, spans) {
+						hits := spans |> filter(fn(ss) hh.start < ss.1 & hh.end > ss.0)
+						len(hits) > 0
+					}
+					h2b <- h2b |> filter(fn(hh) if hh.start = ? | hh.end = ? {
+						true -> true
+						_ -> !overlapsAny?(hh, siteSpans)
+					})
+					// site hints; def hints are emitted by the CLI after
+					// cross-file aggregation
+					each(sp.pieces, fn(pc) {
+						each(range(len(pc.sites)), fn(si) {
+							site := pc.sites.(si)
+							hs := mkHintSpan('subroutine', toks.(site.0), toks.(site.1 - 1), offs.(site.1 - 1) - toks.(site.1 - 1).pos.0, 'repeated pattern (x' + string(pc.count) + ') — abstract into ' + pc.name + '(' + pc.paramsJoin + ')', pc.calls.(si))
+							hs.seq := pc.seq
+							h2b << hs
+						})
+					})
+					sp.pieces |> with each() fn(pc) {
+						sitePos := []
+						range(len(pc.sites)) |> with each() fn(si) {
+							pt := toks.(pc.sites.(si).(0)).pos
+							sitePos << { line: pt.1, col: pt.2 }
+						}
+						piecesPub << {
+							name: pc.name
+							seq: pc.seq
+							params: pc.paramsJoin
+							body: pc.body
+							count: pc.count
+							sites: sitePos
+						}
+					}
+				}
+			}
+			// root-level imports must sit at the top of the file
+			ruleImportPos(toks, file, len(toks)) |> with each() fn(x) h2b << x
+			{
+				ok: true
+				hints: h2b
+				defs: collectDefs(toks)
+				pieces: piecesPub
+				source: file
+			}
+		}
+	}
+}
+
+// lineRule — mangled-import detection over raw lines.
+fn lineRule(ls, acc) {
+	bs := char(92)
+	q := char(39)
+	msg1 := 'import' + bs + '(x' + bs + ') is mangled source'
+	msg2 := 'import("' + 'x") is mangled source'
+	rep := 'import(' + q + 'x' + q + ')'
+	fn go(i, a) if i >= len(ls) {
+		true -> a
+		_ -> {
+			a2 := a
+			if true {
+				contains?(ls.(i), 'import' + bs + '(') -> a2 <- a << mkHint('escaped-import', { pos: [0, i + 1, 1] }, msg1, rep)
+				contains?(ls.(i), 'import("' + '') -> a2 <- a << mkHint('escaped-import', { pos: [0, i + 1, 1] }, msg2, rep)
+			}
+			go(i + 1, a2)
+		}
+	}
+	go(0, acc)
+}
+
+// fixSource — apply span-carrying hints to source text. Innermost span wins
+// when hints nest (an outer fn-brace containing a fixed inner one is dropped;
+// the next pass fixes it). Advisory hints without spans are ignored.
+// Returns { source, applied, skipped }.
+cs fixSource(source, hints) {
+	// FULLY SEQUENTIAL: every Future closure captures variables BY VALUE at
+	// creation (lib-level capture), so `out <- cand` inside a with-pipe
+	// future updated only the closure's copy — applied hints silently
+	// vanished while skipped stayed 0. with-pipes are banned in this fn.
+	// Report-only rules: decl-into-if splices decls past non-if statements;
+	// atom-cmp rewrote CHAR-literal comparisons to atoms (always-false
+	// across distinct types).
+	spans := hints |> with filter() fn(h) h.start != ? & h.rule != 'decl-into-if' & h.rule != 'atom-cmp'
+	// linked groups (import-position: deletes + one insert; subroutine:
+	// calls + defs) are all-or-nothing, so they win overlap contests —
+	// a partially applied move duplicated imports. The losing hint is
+	// re-reported on the next pass. Otherwise innermost (later) wins.
+	fn linked?(h) h.rule = 'import-position' | h.rule = 'subroutine' | h.rule = 'subroutine-defs'
+	desc := spans |> with sorted() fn(a, b) if true {
+		linked?(a) != linked?(b) -> linked?(a)
+		_ -> a.start > b.start
+	}
+	kept := []
+	desc |> with each() fn(h) {
+		overlapped := false
+		kept |> with each() fn(k) if h.start < k.end & k.start < h.end -> overlapped <- true
+		if !overlapped -> kept << h
+	}
+	hasDefs := false
+	kept |> with each() fn(h) if h.rule = 'subroutine-defs' -> hasDefs <- true
+	groupMap := {}
+	groups := []
+	kept |> with each() fn(h) {
+		key := h.rule
+		// NOTE: a bare nested if as an arm body binds the INNER `_ ->` to
+		// the OUTER if (language parse) — explicit `true ->` markers are
+		// mandatory on every arm hosting a nested if.
+		if h.rule = 'subroutine' -> if hasDefs {
+			true -> key <- 'sub/all'
+			_ -> key <- 'sub/report-only'
+		}
+		if h.rule = 'subroutine-defs' -> key <- 'sub/all'
+		if key != 'sub/report-only' -> {
+			gv := default(groupMap.(key), ?)
+			if gv {
+				? -> {
+					groupMap.(key) <- [h]
+					groups << { key: key, first: h.start }
+				}
+				_ -> groupMap.(key) << h
+			}
+		}
+	}
+	fixedLog := []
+	skippedLog := []
+	// Bisect-parse applyGroups: try every group in one candidate (one full
+	// parse); on failure split the desc-ordered halves and recurse — same
+	// maximal-subset semantics as per-group commits with O(k log k) parses.
+	// Strings are immutable values: the accumulator is RETURNED per frame.
+	// render(keys): apply EVERY hint of the accepted groups to the ORIGINAL
+	// source in one descending-offset sweep. Splicing group by group (or
+	// half by half) used stale offsets once an earlier group shifted the
+	// text — an import-position insert at 0 moved a later import-destructure
+	// splice into a comment, deleting bindings while still parsing.
+	// Ties: the wider span first, so a zero-width insert at the same offset
+	// is never swallowed by a deletion applied after it.
+	fn render(keys) {
+		hs := []
+		keys |> with each() fn(k) groupMap.(k) |> with each() fn(h) hs << h
+		ord := hs |> with sorted() fn(a, b) if true {
+			a.start != b.start -> a.start > b.start
+			_ -> a.end > b.end
+		}
+		o := source
+		ord |> with each() fn(h) o <- slice(o, 0, h.start) + h.replacement + slice(o, h.end, len(o))
+		o
+	}
+	fn logGroups(gs, into, withRep?) each(gs, fn(g) groupMap.(g.key) |> with each() fn(h) into << if withRep? {
+		true -> { rule: h.rule, line: h.line, col: h.col, replacement: h.replacement }
+		_ -> { rule: h.rule, line: h.line, col: h.col }
+	})
+	// Bisect: accept the largest parse-clean set of groups. Each probe
+	// renders accepted + candidates from the original source.
+	fn applyGroups(gs, accepted) if len(gs) = 0 {
+		true -> accepted
+		_ -> {
+			keys := []
+			accepted |> with each() fn(k) keys << k
+			gs |> with each() fn(g) keys << g.key
+			if true {
+				type(syntax.parse(render(keys))) = :list -> {
+					logGroups(gs, fixedLog, true)
+					keys
+				}
+				len(gs) = 1 -> {
+					logGroups(gs, skippedLog, false)
+					accepted
+				}
+				_ -> {
+					mid := int(len(gs) / 2)
+					applyGroups(slice(gs, mid, len(gs)), applyGroups(slice(gs, 0, mid), accepted))
+				}
+			}
+		}
+	}
+	out := render(applyGroups(groups, []))
+	hints |> with each() fn(h) {
+		inKept := false
+		kept |> with each() fn(k) if k.start = h.start & k.end = h.end -> inKept <- true
+		if !inKept -> skippedLog << {
+			rule: h.rule
+			line: h.line
+			col: h.col
+		}
+	}
+	{
+		source: out
+		applied: len(fixedLog)
+		skipped: len(skippedLog)
+		fixed: fixedLog
+		skippedHints: skippedLog
+	}
+}
+{
+	checkFile: checkFile
+	checkTokens: checkTokens
+	fixSource: fixSource
+	ruleImportPosFor: ruleImportPosFor
+	ruleLineLen: ruleLineLen
+	collectDefs: collectDefs
+	pieceHints: pieceHints
+	CANON: CANON
+	DUNDER: DUNDER
+}

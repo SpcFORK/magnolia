@@ -43,7 +43,7 @@ source array; `Component.createImage(ImageProducer)` makes a metered,
 independent ARGB snapshot, with offset/stride bounds checked before copying.
 The older 8-bit `IndexColorModel`/`byte[]` Fliplay route remains distinct.
 A **later, separate** [JDK-checked five-argument `int[]`/default-model and
-`Image.getWidth/getHeight` fixture](jvm-ds-memory-rgb-next.md) now admits only
+`Image.getWidth/getHeight` fixture](archive/jvm-ds-memory-rgb-next.md) now admits only
 that additional bounded path; it does not retroactively make this historical
 Flash 2 checkpoint an original DS worker/image result.
 Existing per-array (default 65,536 cells), cumulative image (4,194,304 cells),
@@ -116,7 +116,7 @@ MAGNOLIA=/path/to/magnolia FLASH_ZIP=/path/to/FlashApi.ZIP \
   bash applet-flash-preflight-regression.sh
 ```
 
-The 2020 Adobe [ActiveX CAB review](adobe-swflash-cab.md) is a **separate,
+The 2020 Adobe [ActiveX CAB review](archive/adobe-swflash-cab.md) is a **separate,
 offline Windows installer lead**; no CAB member or installer is loaded by this
 JVM test. The once-next `Component.getGraphics()` call is window/peer-dependent:
 [returning JDK's detached null](jvm-peerless-graphics-preflight.md) is valid

@@ -43,7 +43,7 @@ assignment := (
 propertyAccess := identifier ('.' identifier)+
 
 unaryExpr := ('!' | '-') expr
-binaryExpr := expr (+ - * / % ^ & | > < = >= <= <<) binaryExpr
+binaryExpr := expr (+ - * / % ** ^ & | > < = == != >= <= << >>) binaryExpr
 
 prefixCall := expr '(' (expr ',')* ')'
 infixCall := expr '|>' prefixCall
@@ -55,6 +55,26 @@ withExpr := 'with' prefixCall fnLiteral
 
 block := '{' expr+ '}' | '(' expr* ')'
 ```
+
+### Operator precedence
+
+Binary operators, tightest first. All are left-associative.
+
+| Precedence | Operators | Notes |
+|---|---|---|
+| 80 | `%` | **binds tighter than `*` and `/`** (inherited from Oak): `i * i % 7` is `i * (i % 7)`; write `(i * i) % 7` |
+| 75 | `**` | power |
+| 50 | `*` `/` | `int / int` yields a float unless exact |
+| 40 | `+` `-` | `+` also concatenates strings |
+| 30 | `=` `==` `!=` `<` `>` `<=` `>=` | `=` is shallow (identity for lists/objects), `==` deep with the `_` wildcard; `!=` is deep negation (`x != {}` tests emptiness); `_` on either side of `=`/`==` matches |
+| 20 | `&` | logical and on booleans (short-circuits: `false & f()` never calls `f`), bitwise on ints |
+| 15 | `^` | bitwise xor |
+| 10 | `\|` | logical or on booleans (short-circuits: `true \| f()` never calls `f`), bitwise on ints |
+| 1 | `<<` `>>` | `<<` appends to a list or string in place, and is a left shift on ints; `>>` is a right shift |
+
+The pipe `|>` binds tighter than every binary operator
+(`xs |> len() + 1` is `(xs |> len()) + 1`); assignment (`:=`, `<-`) binds
+looser. Assigning `_` to an object key (`o.k := _`) deletes the key.
 
 ### AST node types
 

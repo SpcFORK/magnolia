@@ -61,10 +61,14 @@ Configures the build system with compilation options.
 - `ts?` - Compile to TypeScript (boolean)
 - `lua?` - Transpile to Lua 5.4 (boolean)
 - `java?` - Transpile to Java 17+ (boolean)
+- `go?` - Transpile to Go source (boolean)
+- `c?` / `cc?` - Transpile to C11 source; `cc?` also compiles it with the system `gcc` (boolean)
+- `native?` - Native executable via the IR compiler and linker for the host OS/arch (boolean)
+- `graph?` - Mermaid dependency graph of the import tree (boolean)
 - `includes` - List of additional modules to include
 - `includeVFS` - Files to embed in virtual filesystem
 - `optimize?` - Enable constant-fold optimizer (boolean, default: `true`)
-- `transpile?` - Enable transpiler middleware (boolean, default: `true`)
+- `transpile?` - Enable transpiler middleware, including the build-time hint fixes (boolean, default: `true`)
 - `transpileVerbose?` - Verbose transpiler logging (boolean, default: `false`)
 - `transpilers` - List of extra transpiler objects to register
 - `log` - Logging function (default: `printf`)
@@ -203,6 +207,52 @@ configure({
     java?: true
 })
 ```
+
+### Go, C, native and graph
+
+> **Native machine-code target is experimental:** `--native` is not yet a
+> general Oak compiler or a reliable Windows EXE workflow. For example, a
+> simple `print('hello')` probe on Linux did not preserve its output, and the
+> output may require execute permissions. Use [`pack`](pack.md) for the tested
+> interpreter-based standalone path; it is not native compilation.
+
+
+```oak
+configure({ entry: 'main.oak', output: 'main.go', go?: true })      // Go source
+configure({ entry: 'main.oak', output: 'main.c', c?: true })        // C11 source
+configure({ entry: 'main.oak', output: 'main.c', cc?: true })       // C11 + gcc -O3 -> ./main
+configure({ entry: 'main.oak', output: 'main', native?: true })     // native executable
+configure({ entry: 'main.oak', output: 'deps.mmd', graph?: true })  // Mermaid import graph
+```
+
+Exactly one target flag may be set per build.
+
+## Command line
+
+`magnolia build` maps flags one-to-one onto the config above; `magnolia build help`
+prints the full reference.
+
+```sh
+magnolia build --entry src/main.oak --output dist/bundle.oak     # Magnolia bundle
+magnolia build --web --entry src/app.oak --output dist/app.js    # or: build --web src/app.oak -o dist/app.js
+magnolia build src/main.oak -o dist/main.c --c --no-optimize
+```
+
+| Flag | Config |
+| --- | --- |
+| `--entry FILE` or first positional argument | `entry` |
+| `--output FILE`, `-o FILE` | `output` |
+| `--web` `--ts` `--wasm` `--bin` `--ast` `--doc` `--graph` `--lua` `--java` `--go` `--c` `--cc` `--native` | the matching `<target>?` |
+| `--include a,b` | `includes` |
+| `--includeVFS PATH` (also `--include-vfs`) | `includeVFS` |
+| `--no-optimize` | `optimize?: false` |
+| `--no-transpile` | `transpile?: false` |
+| `--transpile-verbose` | `transpileVerbose?: true` |
+
+The JVM/applet subcommands (`inspect`, `coverage`, `build`, `run`, `transpile`,
+`restore`, `recompile`) only run when named explicitly as the first argument,
+for example `magnolia build inspect --entry Counter.html --check`; an ordinary
+build never loads the applet tooling or prints its text.
 
 ## Include Patterns
 

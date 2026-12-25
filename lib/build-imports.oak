@@ -1,83 +1,264 @@
 // build-imports -- parsing and static import graph traversal helpers
 
 std := import('std')
+audit := import('audit')
+endsWith? := import('str').endsWith?
+buildIncludes := import('build-includes')
 each := std.each
 len := std.len
 reduce := std.reduce
+map := std.map
+filter := std.filter
+range := std.range
+default := std.default
+string := std.string
+type := std.type
+slice := std.slice
 
-buildIncludes := import('build-includes')
 SupportedExts := buildIncludes.SupportedExts
 hasOakExt? := buildIncludes.hasOakExt?
 
-fn cachedParse(path, text, moduleNodes, log, abort, syntax, format) if cached := moduleNodes.(path) {
+// expandModuleMacros — bundle-time macro pass (compile-time metaprogramming
+// surfaced from Virtual.oak's interpreter to the language proper). Top-level
+// `mc name(args) body` declarations in a module are macros: they are NOT shipped — they run
+// in the Virtual interpreter at bundle time, and their call sites expand
+// through syntax-macros (the ONE walker the interpreter uses too). Arguments
+// reach the macro two ways: __macroArg(i) is the argument evaluated to a
+// VALUE in the interpreter (literals and pure expressions over the
+// registered builtins); __macroArgAst(i) is the raw AST node object for
+// introspective macros. A macro returns Oak SOURCE TEXT (parsed at the
+// expansion site; a parse error aborts the build — no unverified output
+// ever ships) or a single ready AST node, e.g. assembled with the
+// VirtualToken constructors. Macro defs are stripped from the program
+// afterwards.
+// Builtin syntactic forms are installed after user/API macros, allowing an
+// explicit mc declaration or registered API macro to override the default.
+fn builtinMacros(syntax, macros) {
+	macros := std.clone(default(macros, {}))
+	if macros.comprehend = ? -> macros.comprehend <- syntax.Macro(fn(args, call) if call.restArg != ? {
+		true -> { type: :error, kind: :macro, error: 'spread arguments are not supported in comprehend calls' }
+		_ -> import('comprehensions').expand(args)
+	})
+	if macros.foreign = ? -> macros.foreign <- syntax.Macro(fn(args, call) if call.restArg != ? {
+		true -> { type: :error, kind: :macro, error: 'spread arguments are not supported in foreign calls' }
+		_ -> import('foreign-macros').expand(args)
+	})
+	macros
+}
+
+fn expandModuleMacros(path, nodes, log, syntax, format, extraMacros) {
+	mdefs := syntax.macroDefs(nodes)
+	if len(mdefs) = 0 {
+		true -> {
+			macros := builtinMacros(syntax, extraMacros)
+			if syntax.hasMacroCall(nodes, macros) { true -> syntax.expandMacros(nodes, macros), _ -> nodes }
+		}
+		_ -> {
+			Virtual := import('Virtual')
+			vm := Virtual.createVM()
+			// Selected core helpers; standard-library imports remain available.
+			// Compile-time execution is not a security sandbox.
+			vm.registerBuiltin('len', len)
+			vm.registerBuiltin('string', string)
+			vm.registerBuiltin('int', int)
+			vm.registerBuiltin('float', float)
+			vm.registerBuiltin('type', type)
+			vm.registerBuiltin('keys', keys)
+			vm.registerBuiltin('slice', slice)
+			macroMap := std.clone(default(extraMacros, {}))
+			state := { error: ? }
+			mdefs |> with each() fn(d) {
+				if macroMap.(d.name) != ? -> state.error <- format('[macro] {{0}}: duplicate macro declaration {{1}}', path, d.name)
+				pnames := d.node.args |> map(fn(p) if type(p) = :object {
+					true -> p.val
+					_ -> p
+				})
+				// bind the macro fn directly as a Virtual function value over
+				// the VM's global scope (closure = globalScope: bodies see the
+				// registered builtins; module runtime bindings are not captured)
+				vm.globalScope.(d.name) <- {
+					type: :function
+					params: pnames
+					body: d.node.body
+					restArg: default(d.node.restArg, '')
+					closure: vm.globalScope
+				}
+				macroMap.(d.name) <- syntax.Macro(fn(args, call) if call.restArg != ? {
+					true -> { type: :error, kind: :macro, error: 'spread arguments are not supported in build-time macro calls' }
+					_ -> {
+						vm.registerBuiltin('__macroArg', fn(i) vm.evalAst(args.(i), vm.globalScope))
+						vm.registerBuiltin('__macroArgAst', fn(i) args.(i))
+						vm.registerBuiltin('__macroArgsAst', fn() args)
+						parts := ''
+						range(len(args)) |> with each() fn(i) {
+							sep := if i = 0 {
+								true -> ''
+								_ -> ', '
+							}
+							// `_` parameters deliberately ignore their value. Preserve the
+							// raw syntax for __macroArgAst without executing it here.
+							param := if i < len(pnames) { true -> pnames.(i), _ -> ? }
+							arg := if param = '_' | param = '' { true -> '?', _ -> '__macroArg(' + string(i) + ')' }
+							parts <- parts + sep + arg
+						}
+						// An indirect call avoids re-expanding an explicitly declared
+						// comprehend as the builtin, without reserving an alias name.
+						ret := vm.run('[' + d.name + '].(0)(' + parts + ')')
+						rt := type(ret)
+						// two return forms: source text (parsed here — no unverified
+						// output ships) or a ready AST node (e.g. built with
+						// VirtualToken constructors), passed through verbatim
+						exp := if true {
+							rt = :string -> {
+								e := syntax.parse(ret)
+								if type(e) = :object & e.type = :error {
+									true -> { type: :error, kind: :macro, error: format('[macro {{0}}] {{1}}: expansion does not parse: {{2}}', d.name, path, e.error) }
+									_ -> e
+								}
+							}
+							rt = :list | rt = :object -> ret
+							_ -> { type: :error, kind: :macro, error: format('[macro {{0}}] {{1}}: macro must return source text or AST, got {{2}}', d.name, path, rt) }
+						}
+						if type(exp) = :list {
+							true -> if len(exp) = 1 {
+								true -> exp.(0)
+								_ -> exp
+							}
+							_ -> exp
+						}
+					}
+				})
+			}
+			log(format('[magnolia build] {{0}}: {{1}} macro(s) expanded at bundle time', path, len(mdefs)))
+			audit.emit('macro', {
+				path: path
+				count: len(mdefs)
+			})
+			// Macro bodies run only in Virtual. Do not expand their internal
+			// calls as runtime call sites: parameters there have no values yet.
+			runtimeNodes := nodes |>
+				filter(fn(n) !(type(n) = :object & n.type = :macroDef))
+			if state.error != ? {
+				true -> { type: :error, kind: :macro, error: state.error }
+				_ -> syntax.expandMacros(runtimeNodes, builtinMacros(syntax, macroMap))
+			}
+		}
+	}
+}
+
+fn cachedParse(path, text, moduleNodes, log, abort, syntax, format) if cached :=
+	moduleNodes.(path) {
 	? -> {
-		log(format('[oak build] Parsing {{0}}...', path))
+		log(format('[magnolia build] Parsing {{0}}...', path))
+		audit.emit('parse', {
+			path: path
+			text: text
+		})
 		if nodes := text |> syntax.parse() {
 			{ type: :error, error: _, pos: _ } -> {
-				abort(format('[oak build] Parse error at {{0}}:{{1}}:{{2}}: {{3}}', path, nodes.pos.1, nodes.pos.2, nodes.error))
+				abort(format('[magnolia build] Parse error at {{0}}:{{1}}:{{2}}: {{3}}', path, nodes.pos.1
+					nodes.pos.2, nodes.error))
 			}
 			_ -> {
-				moduleNodes.(path) := nodes
-				nodes
+				expanded := expandModuleMacros(path, nodes, log, syntax, format)
+				if type(expanded) = :object & expanded.type = :error -> abort(format('[macro] {{0}}: {{1}}', path, expanded.error))
+				moduleNodes.(path) <- expanded
+				expanded
 			}
 		}
 	}
 	_ -> cached
 }
 
-fn addImportsFromSource(path, file, moduleNodes, importAssignmentNode, web?, runtimeLibQ, runtimeLib, resolve, dir, addImportsFromFile, cachedParseFn) {
-	fn staticImportName(node) if {
-		type(node) != :object -> ?
-		node.type != :assignment -> ?
-		node.local? != true -> ?
-		type(node.right) != :object -> ?
-		node.right.type != :fnCall -> ?
-		type(node.right.function) != :object -> ?
-		node.right.function.type != :identifier -> ?
-		node.right.function.val != 'import' -> ?
-		len(node.right.args) != 1 -> ?
-		type(node.right.args.(0)) != :object -> ?
-		node.right.args.(0).type != :string -> ?
-		_ -> node.right.args.(0).val
+fn addImportsFromSource(path, file, moduleNodes, importAssignmentNode, web?, runtimeLibQ
+	runtimeLib, resolve, dir, addImportsFromFile, cachedParseFn) {
+	// importCall? matches a static import('literal') call ANYWHERE in the
+	// module, not only top-level `x := import(..)`: lazy imports inside
+	// function bodies (wasm.compileWat -> wat, Virtual -> fs/path, build ->
+	// codegen-*) were never collected, so on bundled targets they threw
+	// "Could not import Oak module" the first time the function ran.
+	fn importCall?(node) if {
+		node.type != :fnCall, type(node.function) != :object, node.function.type != :identifier -> false
+		node.function.val != 'import', len(node.args) != 1, type(node.args.(0)) != :object -> false
+		_ -> node.args.(0).type = :string
+	}
+	fn collectImportCalls(node, acc) if type(node) {
+		:list -> {
+			node |> each(fn(n) collectImportCalls(n, acc))
+			acc
+		}
+		:object -> {
+			if importCall?(node) -> acc << node
+			node |> keys() |> each(fn(k) if k != 'tok' -> collectImportCalls(node.(k), acc))
+			acc
+		}
+		_ -> acc
 	}
 
-	cachedParseFn(path, file) |> with each() fn(node) if importName := staticImportName(node) {
-		? -> ?
-		_ -> {
-			isRtLib := runtimeLibQ(importName)
-			if isRtLib {
-				true -> if moduleNodes.(importName) = ? -> addImportsFromSource(importName, runtimeLib(importName), moduleNodes, importAssignmentNode, web?, runtimeLibQ, runtimeLib, resolve, dir, addImportsFromFile, cachedParseFn)
-				_ -> {
-					basePath := resolve(importName, dir(path))
-					// Check if already imported under any extension
-					alreadyImported := SupportedExts |> reduce(false, fn(found, ext) found | moduleNodes.(basePath + ext) != ?)
-					if !alreadyImported -> addImportsFromFile(basePath)
+	// stdlib modules may import siblings with an explicit extension
+	// (lib/wasm.oak: import('wat.oak')); the engine accepts that, but the
+	// bundle registers stdlib modules by bare name, so the import node is
+	// canonicalized in place (the parse is cached, so compilation sees it).
+	// Only inside stdlib modules: a user's local ./json.oak must never be
+	// redirected to the stdlib.
+	fn canonicalImport(call) {
+		importName := call.args.(0).val
+		if runtimeLibQ(path) & !runtimeLibQ(importName) {
+			true -> {
+				// Embedded libraries also use ./sibling.oak. Resolve only a
+				// recognized embedded sibling, never user filesystem imports.
+				local := if import('str').startsWith?(importName, './') { true -> slice(importName, 2), _ -> importName }
+				stem := SupportedExts |> reduce(?, fn(found, ext) if found = ? & endsWith?(local, ext) {
+					true -> slice(local, 0, len(local) - len(ext))
+					_ -> found
+				})
+				if stem != ? & runtimeLibQ(stem) {
+					true -> {
+						call.args.(0).val <- stem
+						stem
+					}
+					_ -> importName
 				}
+			}
+			_ -> importName
+		}
+	}
+
+	cachedParseFn(path, file) |> collectImportCalls([]) |> with each() fn(call) {
+		importName := canonicalImport(call)
+		if runtimeLibQ(importName) {
+			true -> if moduleNodes.(importName) = ? -> addImportsFromSource(importName
+				runtimeLib(importName), moduleNodes, importAssignmentNode, web?, runtimeLibQ, runtimeLib
+				resolve, dir, addImportsFromFile, cachedParseFn)
+			_ -> {
+				basePath := resolve(importName, dir(path))
+				// Check if already imported under any extension
+				alreadyImported := SupportedExts |>
+					reduce(false, fn(found, ext) found | moduleNodes.(basePath + ext) != ?)
+				if !alreadyImported -> addImportsFromFile(basePath)
 			}
 		}
 	}
 }
 
-fn addImportsFromFile(basePath, readFile, printf, addImportsFromSource) {
-	if hasOakExt?(basePath) {
-		// Path already has a recognized extension — try it directly
-		true -> if file := readFile(basePath) {
-			? -> printf('[oak build] Import {{0}} does not exist.', basePath)
-			_ -> addImportsFromSource(basePath, file)
-		}
-		// No extension — try each supported extension in order
-		_ -> {
-			fn tryExts(i) if i >= len(SupportedExts) {
-				true -> printf('[oak build] Import {{0}} does not exist.', basePath)
-				_ -> {
-					candidate := basePath + SupportedExts.(i)
-					if file := readFile(candidate) {
-						? -> tryExts(i + 1)
-						_ -> addImportsFromSource(candidate, file)
-					}
+fn addImportsFromFile(basePath, readFile, printf, addImportsFromSource) if hasOakExt?(basePath) {
+	// Path already has a recognized extension — try it directly
+	true -> if file := readFile(basePath) {
+		? -> printf('[magnolia build] Import {{0}} does not exist.', basePath)
+		_ -> addImportsFromSource(basePath, file)
+	}
+	// No extension — try each supported extension in order
+	_ -> {
+		fn tryExts(i) if i >= len(SupportedExts) {
+			true -> printf('[magnolia build] Import {{0}} does not exist.', basePath)
+			_ -> {
+				candidate := basePath + SupportedExts.(i)
+				if file := readFile(candidate) {
+					? -> tryExts(i + 1)
+					_ -> addImportsFromSource(candidate, file)
 				}
 			}
-			tryExts(0)
 		}
+		tryExts(0)
 	}
 }

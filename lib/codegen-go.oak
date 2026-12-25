@@ -8,7 +8,7 @@
 //   - __oak_push for list append
 //   - __oak_acc for safe property access
 //   - map[string]interface{} for Oak objects
-//   - []interface{} for Oak lists
+//   - *OakListT (a shared slice cell) for Oak lists, so aliases see appends
 //   - closures via func(...interface{}) interface{}
 //
 // Module system: Oak modules become Go init-once functions stored in a
@@ -25,6 +25,7 @@
 	append: append
 	len: len
 	indexOf: indexOf
+	keys: keys
 } := import('std')
 {
 	replace: replace
@@ -32,10 +33,15 @@
 	join: join
 	split: split
 	trim: trim
+	startsWith?: startsWith?
+	trimStart: trimStart
 } := import('str')
 {
 	format: format
 } := import('fmt')
+
+mir := import('mir')
+synx := import('syntax')
 
 // ---------------------------------------------------------------------------
 // Go reserved words — identifiers matching these are mangled
@@ -49,27 +55,35 @@ GoReserved := [
 	'append', 'cap', 'close', 'complex', 'copy', 'delete', 'imag'
 	'len', 'make', 'new', 'panic', 'print', 'println', 'real', 'recover'
 	'error', 'string', 'bool', 'int', 'float64', 'byte', 'rune'
-	'any', 'comparable', 'rand'
+	'any', 'comparable', 'rand', 'min', 'max', 'clear'
+	// package-level names Go reserves for itself
+	'init', 'main'
+	// package names imported by the runtime preamble
+	'bufio', 'crand', 'fmt', 'io', 'math', 'sort', 'http', 'os', 'osexec'
+	'fpath', 'reflect', 'strconv', 'strings', 'time', 'runtime', 'sync'
+	'satomic', 'unsafe'
 ]
+
+GoReservedSet := GoReserved |> reduce({}, fn(acc, kw) acc.(kw) <- true)
 
 fn goIdent(name) {
 	clean := name |> clone()
 	clean <- clean |> replace('?', '_qm') |> replace('!', '_bang')
 	// import is special-cased to __oak_module_import before GoReserved check
 	if clean = 'import' -> clean <- '__oak_module_import'
-	GoReserved |> each(fn(kw) if clean = kw {
-		true -> clean <- '__oak_go_' + clean
-	})
+	if GoReservedSet.(clean) = true -> clean <- '__oak_go_' + clean
 	clean
 }
 
 fn goStr(s) {
-	'"' + s |> map(fn(c) if c {
-		'\\' -> '\\\\'
-		'"' -> '\\"'
-		'\n' -> '\\n'
-		'\r' -> '\\r'
-		'\t' -> '\\t'
+	'"' + s |> map(fn(c) if true {
+		c == '\\' -> '\\\\'
+		c == '"' -> '\\"'
+		c == '\n' -> '\\n'
+		c == '\r' -> '\\r'
+		c == '\t' -> '\\t'
+		// other control bytes (NUL, ESC, DEL...) are invalid raw in Go source
+		codepoint(c) < 32 | codepoint(c) = 127 -> '\\x' + '0123456789abcdef'.(int(codepoint(c) / 16)) + '0123456789abcdef'.(codepoint(c) % 16)
 		_ -> c
 	}) + '"'
 }
@@ -83,16 +97,25 @@ GoRuntimePreamble := '// oak build --go
 package main
 
 import (
+	"bufio"
+	crand "crypto/rand"
 	"fmt"
 	"io"
 	"math"
+	"sort"
 	"math/rand"
 	"net/http"
 	"os"
+	osexec "os/exec"
+	fpath "path/filepath"
 	"reflect"
 	"strconv"
 	"strings"
 	"time"
+	"runtime"
+	"sync"
+	satomic "sync/atomic"
+	"unsafe"
 )
 
 // Ensure imports are used
@@ -106,35 +129,232 @@ var _ = strconv.Itoa
 var _ = strings.Contains
 var _ = time.Now
 var _ = rand.Intn
+var _ = sort.Strings
+var _ = bufio.NewReader
+var _ = crand.Read
+var _ = osexec.Command
+var _ = fpath.Abs
+var _ = satomic.LoadInt32
+var _ unsafe.Pointer
 
 // Oak value type aliases
 type OakValue = interface{}
 type OakFn = func(...OakValue) OakValue
-type OakList = []OakValue
+// Oak lists are shared mutable references (aliases observe `<<` appends
+// and index writes, as on every other backend), so the slice lives behind
+// a pointer. S() is the nil-safe read view; writes go through .V.
+type OakListT struct{ V []OakValue }
+type OakList = *OakListT
+// __oakTailCall is the self-tail-call sentinel: a named fn whose body
+// tail-calls itself returns one instead of recursing, and its trampoline
+// loop rebinds the args (Oak loops ARE tail recursion; Go has no TCO, so
+// deep loops used to overflow the 1 GB goroutine stack).
+type __oakTailCall struct{ args []OakValue }
+
+func (l *OakListT) S() []OakValue {
+	if l == nil {
+		return nil
+	}
+	return l.V
+}
+
+// __mgL builds a list from elements (a fresh backing array per call site)
+func __mgL(xs ...OakValue) OakList {
+	if xs == nil {
+		xs = []OakValue{}
+	}
+	return &OakListT{V: xs}
+}
+
+// __mgLW wraps an existing slice (the caller gives up ownership)
+func __mgLW(xs []OakValue) OakList {
+	if xs == nil {
+		xs = []OakValue{}
+	}
+	return &OakListT{V: xs}
+}
+
+// __mgLn makes a list of n nil elements (capacity c when given)
+func __mgLn(n int, c ...int) OakList {
+	if len(c) > 0 && c[0] > n {
+		return &OakListT{V: make([]OakValue, n, c[0])}
+	}
+	return &OakListT{V: make([]OakValue, n)}
+}
 type OakObject = map[string]OakValue
+
+// atoms are a distinct type so they print, compare and type() like native
+type OakAtom string
+
+// OakEmpty is the runtime _ value: equal to everything, and assigning it
+// to an object key deletes the key (engine parity: o.k := _)
+type OakEmpty struct{}
+
+var __oak_empty OakValue = OakEmpty{}
+
+// OakBuf is a mutable byte buffer (buf()); Shared marks worker.sharedBuf
+type OakBuf struct {
+	Data   []byte
+	Shared bool
+}
 
 // Module registry
 var __Oak_Modules = map[string]OakValue{}
 var __Oak_Import_Aliases OakObject
 
+// __oak_ideq is `=`: identity for lists and objects, value equality
+// otherwise (`==` and match arms use the deep __oak_eq), as on the engine
+func __oak_ideq(a, b OakValue) bool {
+	switch x := a.(type) {
+	case OakList:
+		if _, ok := b.(OakEmpty); ok {
+			return true
+		}
+		y, ok := b.(OakList)
+		return ok && x == y
+	case OakObject:
+		if _, ok := b.(OakEmpty); ok {
+			return true
+		}
+		y, ok := b.(OakObject)
+		return ok && reflect.ValueOf(x).Pointer() == reflect.ValueOf(y).Pointer()
+	}
+	switch b.(type) {
+	case OakList, OakObject:
+		_, ok := a.(OakEmpty)
+		return ok
+	}
+	return __oak_eq(a, b)
+}
+
 func __oak_eq(a, b OakValue) bool {
 	if a == nil && b == nil {
+		return true
+	}
+	if _, ok := a.(OakEmpty); ok {
+		return true
+	}
+	if _, ok := b.(OakEmpty); ok {
 		return true
 	}
 	if a == nil || b == nil {
 		return false
 	}
+	// scalar fast paths: identical semantics to DeepEqual for like
+	// scalar types (mixed int/int64 falls through to DeepEqual, which
+	// also reports false)
+	switch x := a.(type) {
+	case int:
+		if y, ok := b.(int); ok {
+			return x == y
+		}
+	case int64:
+		if y, ok := b.(int64); ok {
+			return x == y
+		}
+	case bool:
+		if y, ok := b.(bool); ok {
+			return x == y
+		}
+	case string:
+		if y, ok := b.(string); ok {
+			return x == y
+		}
+	case OakAtom:
+		if y, ok := b.(OakAtom); ok {
+			return x == y
+		}
+		return false
+	case float64:
+		switch y := b.(type) {
+		case float64:
+			return x == y
+		case int:
+			return x == float64(y)
+		}
+		return false
+	case *OakBuf:
+		return a == b
+	case OakFn:
+		// functions compare by reference (the closure record)
+		y, ok := b.(OakFn)
+		return ok && x != nil && y != nil && __oak_fn_key(x) == __oak_fn_key(y)
+	case OakList:
+		// element-wise through __oak_eq: _ is a wildcard at any depth and
+		// int/float mix like scalars (reflect.DeepEqual did neither, so
+		// patterns such as [0, _] never matched)
+		y, ok := b.(OakList)
+		if !ok {
+			return false
+		}
+		if x == y {
+			return true
+		}
+		xs, ys := x.S(), y.S()
+		if len(xs) != len(ys) {
+			return false
+		}
+		for i := range xs {
+			if !__oak_eq(xs[i], ys[i]) {
+				return false
+			}
+		}
+		return true
+	case OakObject:
+		y, ok := b.(OakObject)
+		if !ok || len(x) != len(y) {
+			return false
+		}
+		for k, xv := range x {
+			yv, has := y[k]
+			if !has || !__oak_eq(xv, yv) {
+				return false
+			}
+		}
+		return true
+	}
+	if x, ok := a.(int); ok {
+		if y, ok := b.(float64); ok {
+			return float64(x) == y
+		}
+	}
 	return reflect.DeepEqual(a, b)
 }
 
 func __oak_push(listVal OakValue, val OakValue) OakValue {
-	if list, ok := listVal.(OakList); ok {
-		return OakValue(append(list, val))
+	if list, ok := listVal.(OakList); ok && list != nil {
+		// in place: every alias of the list sees the append
+		list.V = append(list.V, val)
+		return listVal
 	}
 	if s, ok := listVal.(string); ok {
-		return s + __as_oak_string(val)
+		return __oak_str_append(s, __as_oak_string(val))
 	}
 	return listVal
+}
+
+// __oak_str_append is the amortized builder behind string <<: the most
+// recent result keeps spare capacity, so appending to exactly that string
+// (same data pointer AND length) extends it in place instead of copying the
+// whole buffer every time (s + t made a 300k-append loop O(n^2)). Bytes are
+// only ever written past the length of the last result, which no live string
+// covers, so Go string immutability holds for every existing value.
+var __oak_sb_mu sync.Mutex
+var __oak_sb_buf []byte
+
+func __oak_str_append(s, t string) string {
+	__oak_sb_mu.Lock()
+	defer __oak_sb_mu.Unlock()
+	n := len(s)
+	if n > 0 && len(__oak_sb_buf) == n && cap(__oak_sb_buf)-n >= len(t) && unsafe.StringData(s) == unsafe.SliceData(__oak_sb_buf) {
+		__oak_sb_buf = append(__oak_sb_buf, t...)
+		return unsafe.String(unsafe.SliceData(__oak_sb_buf), len(__oak_sb_buf))
+	}
+	nb := make([]byte, n, (n+len(t))*2+16)
+	copy(nb, s)
+	nb = append(nb, t...)
+	__oak_sb_buf = nb
+	return unsafe.String(unsafe.SliceData(nb), len(nb))
 }
 
 func __oak_acc(obj OakValue, key OakValue) OakValue {
@@ -143,20 +363,27 @@ func __oak_acc(obj OakValue, key OakValue) OakValue {
 	}
 	switch o := obj.(type) {
 	case OakObject:
-		if k, ok := key.(string); ok {
-			return o[k]
+		switch kk := key.(type) {
+		case int:
+			return o[mgIntStr(kk)]
+		}
+		return o[__as_oak_string(key)]
+	case OakFn:
+		if info := __oak_class_of(o); info != nil {
+			return info.static[__as_oak_string(key)]
 		}
 		return nil
 	case OakList:
+		ov := o.S()
 		switch k := key.(type) {
 		case int:
-			if k >= 0 && k < len(o) {
-				return o[k]
+			if k >= 0 && k < len(ov) {
+				return ov[k]
 			}
 		case float64:
 			i := int(k)
-			if i >= 0 && i < len(o) {
-				return o[i]
+			if i >= 0 && i < len(ov) {
+				return ov[i]
 			}
 		}
 		return nil
@@ -164,12 +391,12 @@ func __oak_acc(obj OakValue, key OakValue) OakValue {
 		switch k := key.(type) {
 		case int:
 			if k >= 0 && k < len(o) {
-				return string(o[k])
+				return o[k:k+1]
 			}
 		case float64:
 			i := int(k)
 			if i >= 0 && i < len(o) {
-				return string(o[i])
+				return o[i:i+1]
 			}
 		}
 		return nil
@@ -177,10 +404,19 @@ func __oak_acc(obj OakValue, key OakValue) OakValue {
 	return nil
 }
 
+// property assignment evaluates to the container, like the engine
 func __oak_set(obj OakValue, key string, val OakValue) OakValue {
 	if o, ok := obj.(OakObject); ok {
+		if _, del := val.(OakEmpty); del {
+			delete(o, key)
+			return obj
+		}
 		o[key] = val
-		return val
+		return obj
+	}
+	if info := __oak_class_of(obj); info != nil {
+		info.static[key] = val
+		return obj
 	}
 	return nil
 }
@@ -194,16 +430,129 @@ func __as_oak_string(v OakValue) string {
 		return s
 	case int:
 		return strconv.Itoa(s)
+	case OakAtom:
+		return string(s)
 	case float64:
-		return strconv.FormatFloat(s, 102, -1, 64)
+		return strconv.FormatFloat(s, 103, -1, 64)
 	case bool:
 		if s { return "true" }
 		return "false"
 	default:
-		return fmt.Sprint(v)
+		return __oak_repr(v, 0)
 	}
 }
 
+// Immutable small-key table: no allocation on repeated int-keyed object
+// access and no lazy writes racing with concurrent generated callbacks.
+var mgIntStrC = func() [8192]string {
+	var keys [8192]string
+	for k := range keys {
+		keys[k] = strconv.Itoa(k)
+	}
+	return keys
+}()
+
+func mgIntStr(k int) string {
+	if k >= 0 && k < len(mgIntStrC) {
+		return mgIntStrC[k]
+	}
+	return strconv.Itoa(k)
+}
+
+// ordering: numbers by value (int/float mix), strings byte-wise like the
+// native engine; anything else keeps the old float coercion
+func __oak_lt(a, b OakValue) bool {
+	switch x := a.(type) {
+	case int:
+		switch y := b.(type) {
+		case int:
+			return x < y
+		case float64:
+			return float64(x) < y
+		}
+	case float64:
+		switch y := b.(type) {
+		case float64:
+			return x < y
+		case int:
+			return x < float64(y)
+		}
+	case string:
+		if y, ok := b.(string); ok {
+			return x < y
+		}
+	}
+	return __oak_to_float(a) < __oak_to_float(b)
+}
+func __oak_gt(a, b OakValue) bool {
+	switch x := a.(type) {
+	case int:
+		switch y := b.(type) {
+		case int:
+			return x > y
+		case float64:
+			return float64(x) > y
+		}
+	case float64:
+		switch y := b.(type) {
+		case float64:
+			return x > y
+		case int:
+			return x > float64(y)
+		}
+	case string:
+		if y, ok := b.(string); ok {
+			return x > y
+		}
+	}
+	return __oak_to_float(a) > __oak_to_float(b)
+}
+func __oak_le(a, b OakValue) bool {
+	switch x := a.(type) {
+	case int:
+		switch y := b.(type) {
+		case int:
+			return x <= y
+		case float64:
+			return float64(x) <= y
+		}
+	case float64:
+		switch y := b.(type) {
+		case float64:
+			return x <= y
+		case int:
+			return x <= float64(y)
+		}
+	case string:
+		if y, ok := b.(string); ok {
+			return x <= y
+		}
+	}
+	return __oak_to_float(a) <= __oak_to_float(b)
+}
+func __oak_ge(a, b OakValue) bool {
+	switch x := a.(type) {
+	case int:
+		switch y := b.(type) {
+		case int:
+			return x >= y
+		case float64:
+			return float64(x) >= y
+		}
+	case float64:
+		switch y := b.(type) {
+		case float64:
+			return x >= y
+		case int:
+			return x >= float64(y)
+		}
+	case string:
+		if y, ok := b.(string); ok {
+			return x >= y
+		}
+	}
+	return __oak_to_float(a) >= __oak_to_float(b)
+}
 func __oak_to_float(v OakValue) float64 {
 	switch n := v.(type) {
 	case int:
@@ -290,7 +639,7 @@ var __oak_go_len OakValue = OakFn(func(__oak_args ...OakValue) OakValue {
 	case string:
 		return int(len(v))
 	case OakList:
-		return int(len(v))
+		return int(len(v.S()))
 	case OakObject:
 		return int(len(v))
 	default:
@@ -300,8 +649,8 @@ var __oak_go_len OakValue = OakFn(func(__oak_args ...OakValue) OakValue {
 
 // Oak builtin: string()
 var __oak_go_string OakValue = OakFn(func(__oak_args ...OakValue) OakValue {
-	if len(__oak_args) < 1 {
-		return ""
+	if len(__oak_args) < 1 || __oak_args[0] == nil {
+		return "?"
 	}
 	return __as_oak_string(__oak_args[0])
 })
@@ -309,51 +658,50 @@ var __oak_go_string OakValue = OakFn(func(__oak_args ...OakValue) OakValue {
 // Oak builtin: type()
 var __oak_go_type OakValue = OakFn(func(__oak_args ...OakValue) OakValue {
 	if len(__oak_args) < 1 || __oak_args[0] == nil {
-		return "null"
+		return OakAtom("null")
 	}
 	switch __oak_args[0].(type) {
+	case OakEmpty:
+		return OakAtom("empty")
+	case OakAtom:
+		return OakAtom("atom")
+	case *OakBuf:
+		return OakAtom("buf")
 	case string:
-		return "string"
+		return OakAtom("string")
 	case int:
-		return "int"
+		return OakAtom("int")
 	case float64:
-		return "float"
+		return OakAtom("float")
 	case bool:
-		return "bool"
+		return OakAtom("bool")
 	case OakList:
-		return "list"
+		return OakAtom("list")
 	case OakObject:
-		return "object"
+		return OakAtom("object")
 	case OakFn:
-		return "function"
+		return OakAtom("function")
 	default:
-		return "unknown"
+		return OakAtom("unknown")
 	}
 })
 
 // Oak builtin: int()
 var __oak_go_int OakValue = OakFn(func(__oak_args ...OakValue) OakValue {
 	if len(__oak_args) < 1 {
-		return int(0)
+		return nil
 	}
 	switch v := __oak_args[0].(type) {
 	case int:
 		return v
 	case float64:
-		return int(v)
+		return int(math.Floor(v))
 	case string:
-		i, err := strconv.Atoi(v)
-		if err != nil {
-			f, ferr := strconv.ParseFloat(v, 64)
-			if ferr != nil { return nil }
-			return int(f)
-		}
-		return i
-	case bool:
-		if v { return int(1) }
-		return int(0)
+		i, err := strconv.ParseInt(v, 10, 64)
+		if err != nil { return nil }
+		return int(i)
 	default:
-		return int(0)
+		return nil
 	}
 })
 
@@ -393,16 +741,17 @@ var slice OakValue = OakFn(func(__oak_args ...OakValue) OakValue {
 		if start >= end { return "" }
 		return v[start:end]
 	case OakList:
-		end := len(v)
+		vs := v.S()
+		end := len(vs)
 		if len(__oak_args) > 2 && __oak_args[2] != nil {
 			end = int(__oak_to_float(__oak_args[2]))
 		}
 		if start < 0 { start = 0 }
-		if end > len(v) { end = len(v) }
-		if start >= end { return OakList{} }
-		result := make(OakList, end-start)
-		copy(result, v[start:end])
-		return result
+		if end > len(vs) { end = len(vs) }
+		if start >= end { return __mgL() }
+		result := make([]OakValue, end-start)
+		copy(result, vs[start:end])
+		return __mgLW(result)
 	}
 	return nil
 })
@@ -410,31 +759,41 @@ var slice OakValue = OakFn(func(__oak_args ...OakValue) OakValue {
 // Oak builtin: keys()
 var keys OakValue = OakFn(func(__oak_args ...OakValue) OakValue {
 	if len(__oak_args) < 1 || __oak_args[0] == nil {
-		return OakList{}
+		return __mgL()
 	}
-	if obj, ok := __oak_args[0].(OakObject); ok {
-		result := OakList{}
-		for k := range obj {
+	n := 0
+	switch v := __oak_args[0].(type) {
+	case OakObject:
+		result := make([]OakValue, 0, len(v))
+		for k := range v {
 			result = append(result, k)
 		}
-		return result
+		return __mgLW(result)
+	case string:
+		n = len(v)
+	case OakList:
+		n = len(v.S())
 	}
-	return OakList{}
+	result := make([]OakValue, n)
+	for i := range result {
+		result[i] = i
+	}
+	return __mgLW(result)
 })
 
 // Oak builtin: values()
 var values OakValue = OakFn(func(__oak_args ...OakValue) OakValue {
 	if len(__oak_args) < 1 || __oak_args[0] == nil {
-		return OakList{}
+		return __mgL()
 	}
 	if obj, ok := __oak_args[0].(OakObject); ok {
-		result := OakList{}
+		result := []OakValue{}
 		for _, v := range obj {
 			result = append(result, v)
 		}
-		return result
+		return __mgLW(result)
 	}
-	return OakList{}
+	return __mgL()
 })
 
 // Oak builtin: codepoint()
@@ -442,26 +801,27 @@ var codepoint OakValue = OakFn(func(__oak_args ...OakValue) OakValue {
 	if len(__oak_args) < 1 {
 		return nil
 	}
-	s := __as_oak_string(__oak_args[0])
-	if len(s) == 0 { return nil }
+	s, ok := __oak_args[0].(string)
+	if !ok || len(s) != 1 { return nil }
 	return int(s[0])
 })
 
-// Oak builtin: char()
+// Oak strings are byte strings, not UTF-8 code-point strings.
 var char OakValue = OakFn(func(__oak_args ...OakValue) OakValue {
-	if len(__oak_args) < 1 {
-		return ""
-	}
-	return string(rune(int(__oak_to_float(__oak_args[0]))))
+	if len(__oak_args) < 1 { return nil }
+	n, ok := __oak_args[0].(int)
+	if !ok { return nil }
+	if n < 0 { n = 0 }; if n > 255 { n = 255 }
+	return string([]byte{byte(n)})
 })
 
 // Oak builtin: args()
 var args OakValue = OakFn(func(__oak_args ...OakValue) OakValue {
-	result := OakList{}
+	result := []OakValue{}
 	for _, a := range os.Args {
 		result = append(result, a)
 	}
-	return result
+	return __mgLW(result)
 })
 
 // Oak builtin: rand()
@@ -471,7 +831,7 @@ var __oak_go_rand OakValue = OakFn(func(__oak_args ...OakValue) OakValue {
 
 // Oak builtin: nanotime()
 var nanotime OakValue = OakFn(func(__oak_args ...OakValue) OakValue {
-	return float64(time.Now().UnixNano())
+	return int(time.Now().UnixNano())
 })
 
 // Oak builtin: req() — synchronous HTTP
@@ -493,7 +853,7 @@ var req OakValue = OakFn(func(__oak_args ...OakValue) OakValue {
 	}
 	httpReq, err := http.NewRequest(method, url, bodyReader)
 	if err != nil {
-		return OakObject{"type": "error", "error": err.Error()}
+		return OakObject{"type": OakAtom("error"), "error": err.Error()}
 	}
 	if headers, ok := data["headers"].(OakObject); ok {
 		for k, v := range headers {
@@ -502,7 +862,7 @@ var req OakValue = OakFn(func(__oak_args ...OakValue) OakValue {
 	}
 	resp, err := http.DefaultClient.Do(httpReq)
 	if err != nil {
-		return OakObject{"type": "error", "error": err.Error()}
+		return OakObject{"type": OakAtom("error"), "error": err.Error()}
 	}
 	defer resp.Body.Close()
 	respBody, _ := io.ReadAll(resp.Body)
@@ -513,7 +873,7 @@ var req OakValue = OakFn(func(__oak_args ...OakValue) OakValue {
 		}
 	}
 	return OakObject{
-		"type": "resp",
+		"type": OakAtom("resp"),
 		"resp": OakObject{
 			"status":  int(resp.StatusCode),
 			"headers": respHeaders,
@@ -525,33 +885,4020 @@ var req OakValue = OakFn(func(__oak_args ...OakValue) OakValue {
 // Oak builtin: filter() — not a real builtin but commonly used from std
 var filter OakValue = OakFn(func(__oak_args ...OakValue) OakValue {
 	if len(__oak_args) < 2 {
-		return OakList{}
+		return __mgL()
 	}
 	list, ok := __oak_args[0].(OakList)
 	if !ok {
-		return OakList{}
+		return __mgL()
 	}
 	pred, ok := __oak_args[1].(OakFn)
 	if !ok {
-		return OakList{}
+		return __mgL()
 	}
-	result := OakList{}
-	for i, v := range list {
+	result := []OakValue{}
+	for i, v := range list.S() {
 		if __oak_to_bool(pred(v, int(i))) {
 			result = append(result, v)
 		}
 	}
-	return result
+	return __mgLW(result)
 })
 
 '
 
 // ---------------------------------------------------------------------------
+// TODO-15 v1.5: dynamic numeric ops (int-preserving) + native std stub
+// ---------------------------------------------------------------------------
+
+GoStdNatives := [
+	'func __oak_num2(a, b OakValue) (int64, int64, float64, float64, bool) {'
+	'\tai, ok1 := a.(int)'
+	'\tbi, ok2 := b.(int)'
+	'\tif ok1 && ok2 { return int64(ai), int64(bi), 0, 0, true }'
+	'\treturn 0, 0, __oak_to_float(a), __oak_to_float(b), false'
+	'}'
+	'func __oak_add(a, b OakValue) OakValue {'
+	'\tif x, y, _, _, isInt := __oak_num2(a, b); isInt { return int(x + y) }'
+	'\tif sa, ok := a.(string); ok { return sa + __as_oak_string(b) }'
+	'\tif sb, ok := b.(string); ok { return __as_oak_string(a) + sb }'
+	'\tla, okl := a.(OakList)'
+	'\tlb, okr := b.(OakList)'
+	'\tif okl && okr { return __mgLW(append(append([]OakValue{}, la.S()...), lb.S()...)) }'
+	'\treturn __oak_to_float(a) + __oak_to_float(b)'
+	'}'
+	'func __oak_sub(a, b OakValue) OakValue {'
+	'\tif x, y, _, _, isInt := __oak_num2(a, b); isInt { return int(x - y) }'
+	'\treturn __oak_to_float(a) - __oak_to_float(b)'
+	'}'
+	'func __oak_mul(a, b OakValue) OakValue {'
+	'\tif x, y, _, _, isInt := __oak_num2(a, b); isInt { return int(x * y) }'
+	'\treturn __oak_to_float(a) * __oak_to_float(b)'
+	'}'
+	'func __oak_div(a, b OakValue) OakValue {'
+	'\tif x, y, _, _, isInt := __oak_num2(a, b); isInt {'
+	'\t\tif y == 0 { return int(0) }'
+	'\t\treturn int(x / y)'
+	'\t}'
+	'\treturn __oak_to_float(a) / __oak_to_float(b)'
+	'}'
+	'func __oak_mod(a, b OakValue) OakValue {'
+	'\tif x, y, _, _, isInt := __oak_num2(a, b); isInt {'
+	'\t\tif y == 0 { return int(0) }'
+	'\t\treturn int(x % y)'
+	'\t}'
+	'\td := __oak_to_float(b)'
+	'\treturn __oak_to_float(a) - d*float64(int(__oak_to_float(a)/d))'
+	'}'
+	'func __oak_neg(a OakValue) OakValue {'
+	'\tif x, ok := a.(int); ok { return int(-x) }'
+	'\treturn -__oak_to_float(a)'
+	'}'
+	'var __oak_go_range OakValue = OakFn(func(__oak_args ...OakValue) OakValue {'
+	'\ta, b, c := 0, 0, 1'
+	'\tif len(__oak_args) == 1 {'
+	'\t\tb = int(__oak_to_float(__oak_args[0]))'
+	'\t} else {'
+	'\t\tif len(__oak_args) > 0 { a = int(__oak_to_float(__oak_args[0])) }'
+	'\t\tif len(__oak_args) > 1 { b = int(__oak_to_float(__oak_args[1])) }'
+	'\t\tif len(__oak_args) > 2 { c = int(__oak_to_float(__oak_args[2])) }'
+	'\t}'
+	'\tif c == 0 { c = 1 }'
+	'\tout := []OakValue{}'
+	'\tif c > 0 { for i := a; i < b; i += c { out = append(out, int(i)) } }'
+	'\tif c < 0 { for i := a; i > b; i += c { out = append(out, int(i)) } }'
+	'\treturn __mgLW(out)'
+	'})'
+	'var __oak_sortedKeys = func(m OakObject) []string {'
+	'\tks := make([]string, 0, len(m))'
+	'\tfor k := range m { ks = append(ks, k) }'
+	'\tsort.Strings(ks)'
+	'\treturn ks'
+	'}'
+	'var __oak_go_each OakValue = OakFn(func(__oak_args ...OakValue) OakValue {'
+	'\tif len(__oak_args) < 2 { return nil }'
+	'\tf, _ := __oak_args[1].(OakFn)'
+	'\tswitch xs := __oak_args[0].(type) {'
+	'\tcase OakList:'
+	'\t\tfor i, v := range xs.S() { if f != nil { f(v, int(i)) } }'
+	'\tcase OakObject:'
+	'\t\tfor _, k := range __oak_sortedKeys(xs) { if f != nil { f(xs[k], k) } }'
+	'\tcase string:'
+	'\t\tfor i, r := range xs { if f != nil { f(string(r), int(i)) } }'
+	'\t}'
+	'\treturn nil'
+	'})'
+	'var __oak_go_map OakValue = OakFn(func(__oak_args ...OakValue) OakValue {'
+	'\tif len(__oak_args) < 2 { return __mgL() }'
+	'\tf, _ := __oak_args[1].(OakFn)'
+	'\tout := []OakValue{}'
+	'\tif f == nil { return __mgLW(out) }'
+	'\tswitch xs := __oak_args[0].(type) {'
+	'\tcase OakList:'
+	'\t\tfor i, v := range xs.S() { out = append(out, f(v, int(i))) }'
+	'\tcase OakObject:'
+	'\t\tfor _, k := range __oak_sortedKeys(xs) { out = append(out, f(xs[k], k)) }'
+	'\tcase string:'
+	'\t\tfor i, r := range xs { out = append(out, f(string(r), int(i))) }'
+	'\t}'
+	'\treturn __mgLW(out)'
+	'})'
+	'var __oak_go_reduce OakValue = OakFn(func(__oak_args ...OakValue) OakValue {'
+	'\tif len(__oak_args) < 3 { return nil }'
+	'\tacc := __oak_args[1]'
+	'\tf, _ := __oak_args[2].(OakFn)'
+	'\tif f == nil { return acc }'
+	'\tswitch xs := __oak_args[0].(type) {'
+	'\tcase OakList:'
+	'\t\tfor i, v := range xs.S() { acc = f(acc, v, int(i)) }'
+	'\tcase OakObject:'
+	'\t\tfor _, k := range __oak_sortedKeys(xs) { acc = f(acc, xs[k], k) }'
+	'\tcase string:'
+	'\t\tfor i, r := range xs { acc = f(acc, string(r), int(i)) }'
+	'\t}'
+	'\treturn acc'
+	'})'
+	'var __oak_go_append OakValue = OakFn(func(__oak_args ...OakValue) OakValue {'
+	'\tif len(__oak_args) < 2 { return __oak_args[0] }'
+	'\tif l, ok := __oak_args[0].(OakList); ok && l != nil {'
+	'\t\tif ys, ok2 := __oak_args[1].(OakList); ok2 { l.V = append(l.V, ys.S()...); return l }'
+	'\t\tl.V = append(l.V, __oak_args[1])'
+	'\t\treturn l'
+	'\t}'
+	'\treturn __oak_push(__oak_args[0], __oak_args[1])'
+	'})'
+	'var __oak_go_clone OakValue = OakFn(func(__oak_args ...OakValue) OakValue {'
+	'\tif len(__oak_args) < 1 { return nil }'
+	'\tswitch v := __oak_args[0].(type) {'
+	'\tcase OakList:'
+	'\t\tout := make([]OakValue, len(v.S()))'
+	'\t\tcopy(out, v.S())'
+	'\t\treturn __mgLW(out)'
+	'\tcase OakObject:'
+	'\t\tout := OakObject{}'
+	'\t\tfor k, x := range v { out[k] = x }'
+	'\t\treturn out'
+	'\t}'
+	'\treturn __oak_args[0]'
+	'})'
+	'var __oak_go_default OakValue = OakFn(func(__oak_args ...OakValue) OakValue {'
+	'\tif len(__oak_args) < 1 { return nil }'
+	'\tif __oak_args[0] == nil {'
+	'\t\tif len(__oak_args) > 1 { return __oak_args[1] }'
+	'\t\treturn nil'
+	'\t}'
+	'\treturn __oak_args[0]'
+	'})'
+	'var __oak_go_contains OakValue = OakFn(func(__oak_args ...OakValue) OakValue {'
+	'\tif len(__oak_args) < 2 { return false }'
+	'\tswitch xs := __oak_args[0].(type) {'
+	'\tcase OakList:'
+	'\t\tfor _, v := range xs.S() { if __oak_eq(v, __oak_args[1]) { return true } }'
+	'\tcase string:'
+	'\t\treturn strings.Contains(xs, __as_oak_string(__oak_args[1]))'
+	'\tcase OakObject:'
+	'\t\t_, ok := xs[__as_oak_string(__oak_args[1])]'
+	'\t\treturn ok'
+	'\t}'
+	'\treturn false'
+	'})'
+	'var __oak_go_indexOf OakValue = OakFn(func(__oak_args ...OakValue) OakValue {'
+	'\tif len(__oak_args) < 2 { return int(-1) }'
+	'\tswitch xs := __oak_args[0].(type) {'
+	'\tcase OakList:'
+	'\t\tfor i, v := range xs.S() { if __oak_eq(v, __oak_args[1]) { return int(i) } }'
+	'\tcase string:'
+	'\t\treturn int(strings.Index(xs, __as_oak_string(__oak_args[1])))'
+	'\t}'
+	'\treturn int(-1)'
+	'})'
+	'var __oak_go_join OakValue = OakFn(func(__oak_args ...OakValue) OakValue {'
+	'\tif len(__oak_args) < 2 { return "" }'
+	'\tlo, _ := __oak_args[0].(OakList)'
+	'\tl := lo.S()'
+	'\tparts := make([]string, len(l))'
+	'\tfor i, v := range l { parts[i] = __as_oak_string(v) }'
+	'\treturn strings.Join(parts, __as_oak_string(__oak_args[1]))'
+	'})'
+	'var __oak_go_first OakValue = OakFn(func(__oak_args ...OakValue) OakValue {'
+	'\tif len(__oak_args) < 1 { return nil }'
+	'\tif lo, ok := __oak_args[0].(OakList); ok && len(lo.S()) > 0 { return lo.V[0] }'
+	'\treturn nil'
+	'})'
+	'var __oak_go_last OakValue = OakFn(func(__oak_args ...OakValue) OakValue {'
+	'\tif len(__oak_args) < 1 { return nil }'
+	'\tif lo, ok := __oak_args[0].(OakList); ok && len(lo.S()) > 0 { return lo.V[len(lo.V)-1] }'
+	'\treturn nil'
+	'})'
+	'var __oak_go_take OakValue = OakFn(func(__oak_args ...OakValue) OakValue {'
+	'\tif len(__oak_args) < 2 { return __mgL() }'
+	'\tlo, _ := __oak_args[0].(OakList)'
+	'\tl := lo.S()'
+	'\tn := int(__oak_to_float(__oak_args[1]))'
+	'\tif n > len(l) { n = len(l) }'
+	'\tif n < 0 { n = 0 }'
+	'\tout := make([]OakValue, n)'
+	'\tcopy(out, l[:n])'
+	'\treturn __mgLW(out)'
+	'})'
+	'var __oak_go_reverse OakValue = OakFn(func(__oak_args ...OakValue) OakValue {'
+	'\tif len(__oak_args) < 1 { return __mgL() }'
+	'\tlo, _ := __oak_args[0].(OakList)'
+	'\tl := lo.S()'
+	'\tout := make([]OakValue, len(l))'
+	'\tfor i, v := range l { out[len(l)-1-i] = v }'
+	'\treturn __mgLW(out)'
+	'})'
+	'var __oak_go_identity OakValue = OakFn(func(__oak_args ...OakValue) OakValue {'
+	'\tif len(__oak_args) < 1 { return nil }'
+	'\treturn __oak_args[0]'
+	'})'
+	'var __oak_go_error OakValue = OakFn(func(__oak_args ...OakValue) OakValue {'
+	'\tmsg := ""'
+	'\tif len(__oak_args) > 0 { msg = __as_oak_string(__oak_args[0]) }'
+	'\treturn OakObject{"type": OakAtom("error"), "message": msg}'
+	'})'
+	'var __oak_go_println OakValue = OakFn(func(__oak_args ...OakValue) OakValue {'
+	'\tparts := make([]string, len(__oak_args))'
+	'\tfor i, v := range __oak_args { parts[i] = __as_oak_string(v) }'
+	'\tfmt.Println(strings.Join(parts, " "))'
+	'\treturn nil'
+	'})'
+	'var __oak_go_sin OakValue = OakFn(func(__oak_args ...OakValue) OakValue {'
+	'\tif len(__oak_args) < 1 { return float64(0) }'
+	'\treturn math.Sin(__oak_to_float(__oak_args[0]))'
+	'})'
+	'var __oak_go_cos OakValue = OakFn(func(__oak_args ...OakValue) OakValue {'
+	'\tif len(__oak_args) < 1 { return float64(0) }'
+	'\treturn math.Cos(__oak_to_float(__oak_args[0]))'
+	'})'
+	'var __oak_go_pow OakValue = OakFn(func(__oak_args ...OakValue) OakValue {'
+	'\tif len(__oak_args) < 2 { return float64(0) }'
+	'\treturn math.Pow(__oak_to_float(__oak_args[0]), __oak_to_float(__oak_args[1]))'
+	'})'
+	'var __oak_go_time OakValue = OakFn(func(__oak_args ...OakValue) OakValue {'
+	'\treturn float64(time.Now().UnixNano()) / 1e9'
+	'})'
+	'var __oak_go_wait OakValue = OakFn(func(__oak_args ...OakValue) OakValue {'
+	'\tif len(__oak_args) < 2 { return nil }'
+	'\td := time.Duration(__oak_to_float(__oak_args[0]) * float64(time.Second))'
+	'\tif f, ok := __oak_args[1].(OakFn); ok {'
+	'\t\t__oak_pending.Add(1)'
+	'\t\ttime.AfterFunc(d, func() { defer __oak_pending.Done(); f() })'
+	'\t} else {'
+	'\t\ttime.Sleep(d)'
+	'\t}'
+	'\treturn nil'
+	'})'
+	'// __oak_same reports whether a binding still holds the container a'
+	'// dynamic-key write captured (identity for lists/objects): the write'
+	'// may only rebind the variable when evaluating the key left it alone'
+	'func __oak_same(a, b OakValue) bool {'
+	'\tswitch x := a.(type) {'
+	'\tcase OakList:'
+	'\t\ty, ok := b.(OakList)'
+	'\t\treturn ok && x == y'
+	'\tcase OakObject:'
+	'\t\ty, ok := b.(OakObject)'
+	'\t\treturn ok && reflect.ValueOf(x).Pointer() == reflect.ValueOf(y).Pointer()'
+	'\tcase string:'
+	'\t\ty, ok := b.(string)'
+	'\t\treturn ok && x == y'
+	'\t}'
+	'\treturn __oak_eq(a, b)'
+	'}'
+	'func __oak_setv(obj OakValue, key OakValue, val OakValue) OakValue {'
+	'\tif _, ok := obj.(OakFn); ok { return __oak_set(obj, __as_oak_string(key), val) }'
+	'\tswitch o := obj.(type) {'
+	'\tcase OakObject:'
+	'\t\tks := __as_oak_string(key)'
+	'\t\tif kk, isInt := key.(int); isInt { ks = mgIntStr(kk) }'
+	'\t\t// o.k := _ deletes the key (engine parity)'
+	'\t\tif _, del := val.(OakEmpty); del { delete(o, ks); return obj }'
+	'\t\to[ks] = val'
+	'\t\treturn obj'
+	'\tcase OakList:'
+	'\t\ti, ok := key.(int)'
+	'\t\tif f, fok := key.(float64); fok { i, ok = int(f), true }'
+	'\t\tif o == nil { return nil }'
+	'\t\tif ok && i >= 0 && i < len(o.V) { o.V[i] = val; return obj }'
+	'\t\t// index == len appends in place (aliases see the growth)'
+	'\t\tif ok && i == len(o.V) { o.V = append(o.V, val); return obj }'
+	'\tcase string:'
+	'\t\t// writes the string bytes at i, growing the string as needed'
+	'\t\tif i, ok := key.(int); ok && i >= 0 && i <= len(o) {'
+	'\t\t\tvs := __as_oak_string(val)'
+	'\t\t\tb := []byte(o)'
+	'\t\t\tif i+len(vs) > len(b) { b = append(b, make([]byte, i+len(vs)-len(b))...) }'
+	'\t\t\tcopy(b[i:], vs)'
+	'\t\t\treturn string(b)'
+	'\t\t}'
+	'}'
+	'\treturn nil'
+	'}'
+	'func __oak_fast_int_args(args []OakValue, k int) ([]int64, bool) {'
+	'\tif len(args) < k { return nil, false }'
+	'\tout := make([]int64, k)'
+	'\tfor i := 0; i < k; i++ {'
+	'\t\tv, ok := args[i].(int)'
+	'\t\tif !ok { return nil, false }'
+	'\t\tout[i] = int64(v)'
+	'\t}'
+	'\treturn out, true'
+	'}'
+	// --- host builtins referenced by library modules (TODO-28e) ---
+	'var __oak_chan_mu sync.Mutex'
+	'var __oak_chan_reg = map[int](chan OakValue){}'
+	'var __oak_chan_next = 0'
+	'func __oak_chan_get(v OakValue) (chan OakValue, bool) {'
+	'\to, ok := v.(OakObject)'
+	'\tif !ok { return nil, false }'
+	'\tidv, ok := o["id"]'
+	'\tif !ok { return nil, false }'
+	'\tid, ok := idv.(int)'
+	'\tif !ok { return nil, false }'
+	'\t__oak_chan_mu.Lock()'
+	'\tch, ok := __oak_chan_reg[id]'
+	'\t__oak_chan_mu.Unlock()'
+	'\treturn ch, ok'
+	'}'
+	'var make_chan OakValue = OakFn(func(__oak_args ...OakValue) OakValue {'
+	'\tcap0 := 0'
+	'\tif len(__oak_args) > 0 { if f, ok := __oak_args[0].(int); ok { cap0 = f } }'
+	'\t__oak_chan_mu.Lock()'
+	'\tid := __oak_chan_next'
+	'\t__oak_chan_next++'
+	'\t__oak_chan_reg[id] = make(chan OakValue, cap0)'
+	'\t__oak_chan_mu.Unlock()'
+	'\treturn OakObject{"type": OakAtom("channel"), "id": id, "cap": cap0}'
+	'})'
+	'var chan_send OakValue = OakFn(func(__oak_args ...OakValue) OakValue {'
+	'\tif len(__oak_args) < 2 { return nil }'
+	'\tif ch, ok := __oak_chan_get(__oak_args[0]); ok { ch <- __oak_args[1] }'
+	'\treturn OakObject{"type": OakAtom("sent")}'
+	'})'
+	'var chan_recv OakValue = OakFn(func(__oak_args ...OakValue) OakValue {'
+	'\tif len(__oak_args) < 1 { return nil }'
+	'\tif ch, ok := __oak_chan_get(__oak_args[0]); ok {'
+	'\t\tv := <-ch'
+	'\t\treturn OakObject{"type": OakAtom("data"), "data": v}'
+	'\t}'
+	'\treturn nil'
+	'})'
+	'var __oak_go_go OakValue = OakFn(func(__oak_args ...OakValue) OakValue {'
+	'\tif len(__oak_args) > 0 { if f, ok := __oak_args[0].(OakFn); ok { __oak_pending.Add(1); go func() { defer __oak_pending.Done(); f() }() } }'
+	'\treturn nil'
+	'})'
+	'var pow OakValue = OakFn(func(__oak_args ...OakValue) OakValue {'
+	'\tif len(__oak_args) < 2 { return float64(0) }'
+	'\treturn math.Pow(__oak_to_float(__oak_args[0]), __oak_to_float(__oak_args[1]))'
+	'})'
+	'var bits OakValue = OakFn(func(__oak_args ...OakValue) OakValue {'
+	'\tif len(__oak_args) < 1 { return nil }'
+	'\tswitch a := __oak_args[0].(type) {'
+	'\tcase OakList:'
+	'\t\tbuf := make([]byte, len(a.S()))'
+	'\t\tfor i, v := range a.S() {'
+	'\t\t\tb2, ok := v.(int)'
+	'\t\t\tif !ok || b2 < 0 || b2 > 255 { return nil }'
+	'\t\t\tbuf[i] = byte(b2)'
+	'\t\t}'
+	'\t\treturn string(buf)'
+	'\tcase string:'
+	'\t\tout := make([]OakValue, len(a))'
+	'\t\tfor i := 0; i < len(a); i++ { out[i] = int(a[i]) }'
+	'\t\treturn __mgLW(out)'
+	'\t}'
+	'\treturn nil'
+	'})'
+	'var ___runtime_sys_info OakValue = OakFn(func(__oak_args ...OakValue) OakValue {'
+	'\treturn OakObject{"os": runtime.GOOS, "cpus": runtime.NumCPU()}'
+	'})'
+	'var ___runtime_sockets OakValue = OakFn(func(__oak_args ...OakValue) OakValue { return OakObject{"sockets": __mgL(), "websockets": __mgL()} })'
+	'var ___runtime_close_all OakValue = OakFn(func(__oak_args ...OakValue) OakValue { return OakObject{"sockets": 0, "websockets": 0} })'
+	'// ___runtime_chans lists live channels (id order) with capacity and queue depth'
+	'var ___runtime_chans OakValue = OakFn(func(__oak_args ...OakValue) OakValue {'
+	'\t__oak_chan_mu.Lock()'
+	'\tdefer __oak_chan_mu.Unlock()'
+	'\tids := make([]int, 0, len(__oak_chan_reg))'
+	'\tfor id := range __oak_chan_reg { ids = append(ids, id) }'
+	'\tsort.Ints(ids)'
+	'\tchans := []OakValue{}'
+	'\tfor _, id := range ids {'
+	'\t\tch := __oak_chan_reg[id]'
+	'\t\tchans = append(chans, OakObject{"id": id, "cap": cap(ch), "queued": len(ch)})'
+	'\t}'
+	'\treturn OakObject{"channels": __mgLW(chans)}'
+	'})'
+	'var ___runtime_drop_chans OakValue = OakFn(func(__oak_args ...OakValue) OakValue {'
+	'\t__oak_chan_mu.Lock()'
+	'\tdefer __oak_chan_mu.Unlock()'
+	'\tdropped := len(__oak_chan_reg)'
+	'\t__oak_chan_reg = map[int]chan OakValue{}'
+	'\treturn dropped'
+	'})'
+	'var ___runtime_files OakValue = OakFn(func(__oak_args ...OakValue) OakValue { return OakObject{"files": __mgL()} })'
+	'var ___runtime_close_files OakValue = OakFn(func(__oak_args ...OakValue) OakValue { return 0 })'
+	'var ___wasm_compile OakValue = OakFn(func(__oak_args ...OakValue) OakValue { return OakObject{"type": OakAtom("error"), "error": "native wasm host unavailable in --go bundles"} })'
+	'var ___wasm_state OakValue = OakFn(func(__oak_args ...OakValue) OakValue { return OakObject{"modules": 0} })'
+	'var ___wasm_free OakValue = OakFn(func(__oak_args ...OakValue) OakValue { return nil })'
+	'var ___wasm_exports OakValue = OakFn(func(__oak_args ...OakValue) OakValue { return __mgL() })'
+	'var ___wasm_call OakValue = OakFn(func(__oak_args ...OakValue) OakValue { return OakObject{"type": OakAtom("error"), "error": "native wasm host unavailable in --go bundles"} })'
+	'var ___wasm_instantiate OakValue = OakFn(func(__oak_args ...OakValue) OakValue { return OakObject{"type": OakAtom("error"), "error": "native wasm host unavailable in --go bundles"} })'
+	'var ___wasm_free_instance OakValue = OakFn(func(__oak_args ...OakValue) OakValue { return nil })'
+	'var ___wasm_mem_read OakValue = OakFn(func(__oak_args ...OakValue) OakValue { return nil })'
+	'var ___wasm_mem_write OakValue = OakFn(func(__oak_args ...OakValue) OakValue { return nil })'
+	// FFI-probing builtins: the C bundle resolves these through
+	// mg_std_fn + mg_callguard, which degrade to null when no native is
+	// registered; mirror that so GPU probing fails gracefully to the CPU path.
+	'var syscall OakValue = OakFn(func(__oak_args ...OakValue) OakValue { return nil })'
+	'var pointer OakValue = OakFn(func(__oak_args ...OakValue) OakValue { if len(__oak_args) > 0 { return __oak_args[0] }; return nil })'
+	'var sysproc OakValue = OakFn(func(__oak_args ...OakValue) OakValue { return nil })'
+	// jit bridge stubs: build-time lowering removes the specialize sites in
+	// lowered bundles; if a dynamic site survives, specialize degrades to a
+	// proper error object instead of a missing symbol
+	'var ___runtime_jit_compile OakValue = OakFn(func(__oak_args ...OakValue) OakValue { return OakObject{"type": OakAtom("error"), "error": "jit bridge unavailable in --go bundles"} })'
+	'var ___runtime_jit_call OakValue = OakFn(func(__oak_args ...OakValue) OakValue { return nil })'
+	'var ___runtime_jit_call_many OakValue = OakFn(func(__oak_args ...OakValue) OakValue { return nil })'
+	'var ___runtime_jit_free OakValue = OakFn(func(__oak_args ...OakValue) OakValue { return nil })'
+	// --- bitwise ops (TODO-28e): oak & | ^ << >> are bitwise on ints,
+	// logical on bools, bytewise on strings — mirror mg_band/mg_shl/mg_shr ---
+	'func __oak_band(a, b OakValue) OakValue {'
+	'\tab, aok := a.(bool)'
+	'\tbb, bok := b.(bool)'
+	'\tif aok && bok { return ab && bb }'
+	'\tai, aiok := a.(int)'
+	'\tbi, biok := b.(int)'
+	'\tif aiok && biok { return ai & bi }'
+	'\tas, asok := a.(string)'
+	'\tbs, bsok := b.(string)'
+	'\tif asok && bsok {'
+	'\t\tm := len(as)'
+	'\t\tif len(bs) > m { m = len(bs) }'
+	'\t\tbuf := make([]byte, m)'
+	'\t\tfor i := 0; i < m; i++ {'
+	'\t\t\tvar x, y byte'
+	'\t\t\tif i < len(as) { x = as[i] }'
+	'\t\t\tif i < len(bs) { y = bs[i] }'
+	'\t\t\tbuf[i] = x & y'
+	'\t\t}'
+	'\t\treturn string(buf)'
+	'\t}'
+	'\treturn nil'
+	'}'
+	'func __oak_bor(a, b OakValue) OakValue {'
+	'\tab, aok := a.(bool)'
+	'\tbb, bok := b.(bool)'
+	'\tif aok && bok { return ab || bb }'
+	'\tai, aiok := a.(int)'
+	'\tbi, biok := b.(int)'
+	'\tif aiok && biok { return ai | bi }'
+	'\tas, asok := a.(string)'
+	'\tbs, bsok := b.(string)'
+	'\tif asok && bsok {'
+	'\t\tm := len(as)'
+	'\t\tif len(bs) > m { m = len(bs) }'
+	'\t\tbuf := make([]byte, m)'
+	'\t\tfor i := 0; i < m; i++ {'
+	'\t\t\tvar x, y byte'
+	'\t\t\tif i < len(as) { x = as[i] }'
+	'\t\t\tif i < len(bs) { y = bs[i] }'
+	'\t\t\tbuf[i] = x | y'
+	'\t\t}'
+	'\t\treturn string(buf)'
+	'\t}'
+	'\treturn nil'
+	'}'
+	'func __oak_bxor(a, b OakValue) OakValue {'
+	'\tab, aok := a.(bool)'
+	'\tbb, bok := b.(bool)'
+	'\tif aok && bok { return ab != bb }'
+	'\tai, aiok := a.(int)'
+	'\tbi, biok := b.(int)'
+	'\tif aiok && biok { return ai ^ bi }'
+	'\tas, asok := a.(string)'
+	'\tbs, bsok := b.(string)'
+	'\tif asok && bsok {'
+	'\t\tm := len(as)'
+	'\t\tif len(bs) > m { m = len(bs) }'
+	'\t\tbuf := make([]byte, m)'
+	'\t\tfor i := 0; i < m; i++ {'
+	'\t\t\tvar x, y byte'
+	'\t\t\tif i < len(as) { x = as[i] }'
+	'\t\t\tif i < len(bs) { y = bs[i] }'
+	'\t\t\tbuf[i] = x ^ y'
+	'\t\t}'
+	'\t\treturn string(buf)'
+	'\t}'
+	'\treturn nil'
+	'}'
+	'func __oak_shl(a, b OakValue) OakValue {'
+	'\tai, aok := a.(int)'
+	'\tbi, bok := b.(int)'
+	'\tif aok && bok {'
+	'\t\tif bi < 0 { return nil }'
+	'\t\tif bi >= 64 { return int(0) }'
+	'\t\treturn int(ai << uint(bi))'
+	'\t}'
+	'\treturn __oak_push(a, b)'
+	'}'
+	'func __oak_shr(a, b OakValue) OakValue {'
+	'\tai, aok := a.(int)'
+	'\tbi, bok := b.(int)'
+	'\tif aok && bok {'
+	'\t\tif bi < 0 { return nil }'
+	'\t\tif bi >= 64 { if ai < 0 { return int(-1) }; return int(0) }'
+	'\t\treturn int(ai >> uint(bi))'
+	'\t}'
+	'\treturn nil'
+	'}'
+]
+
+// GoHostNatives: the remaining engine builtins (env.go parity), so every
+// native builtin name resolves in a --go bundle.
+GoHostNatives := '// --- host builtins (parity with the native interpreter env.go) ---
+
+// __oak_pending tracks callbacks, timers and goroutines that are still
+// running; main waits for them before exiting, like the native engine.
+var __oak_pending sync.WaitGroup
+
+func __oak_atom(s string) OakValue { return OakAtom(s) }
+
+func __oak_err(msg string, kind string) OakValue {
+	o := OakObject{"type": OakAtom("error"), "error": msg}
+	if kind != "" {
+		o["kind"] = OakAtom(kind)
+	}
+	return o
+}
+
+// __oak_unavailable is the result of builtins whose host facility a --go
+// bundle does not carry (workers, wasm host, sockets, raw memory).
+func __oak_unavailable(name string) OakValue {
+	return __oak_err(name+" is unavailable in --go bundles", "unsupported")
+}
+
+func __oak_arg(args []OakValue, i int) OakValue {
+	if i < len(args) {
+		return args[i]
+	}
+	return nil
+}
+
+func __oak_int_arg(args []OakValue, i int) (int, bool) {
+	switch v := __oak_arg(args, i).(type) {
+	case int:
+		return v, true
+	case float64:
+		return int(v), true
+	}
+	return 0, false
+}
+
+func __oak_str_arg(args []OakValue, i int) (string, bool) {
+	s, ok := __oak_arg(args, i).(string)
+	return s, ok
+}
+
+// __oak_cbify mirrors the engine callbackify: with a trailing function
+// argument the call runs asynchronously and passes its result to it.
+func __oak_cbify(f func(args []OakValue) OakValue) OakValue {
+	return OakFn(func(args ...OakValue) OakValue {
+		if n := len(args); n > 0 {
+			if cb, ok := args[n-1].(OakFn); ok {
+				rest := append([]OakValue(nil), args[:n-1]...)
+				__oak_pending.Add(1)
+				go func() {
+					defer __oak_pending.Done()
+					cb(f(rest))
+				}()
+				return nil
+			}
+		}
+		return f(args)
+	})
+}
+
+func __oak_fmt_float(f float64) string { return strconv.FormatFloat(f, 103, -1, 64) }
+
+// __oak_repr renders a value the way the native String() methods do:
+// nested strings quoted verbatim, atoms as :name, null as ?, object keys
+// sorted.
+func __oak_repr(v OakValue, depth int) string {
+	if depth > 64 {
+		return "..."
+	}
+	switch x := v.(type) {
+	case nil:
+		return "?"
+	case OakEmpty:
+		return "_"
+	case string:
+		return "\'" + x + "\'"
+	case OakAtom:
+		return ":" + string(x)
+	case int:
+		return strconv.Itoa(x)
+	case float64:
+		return __oak_fmt_float(x)
+	case bool:
+		if x {
+			return "true"
+		}
+		return "false"
+	case OakList:
+		parts := make([]string, len(x.S()))
+		for i, e := range x.S() {
+			parts[i] = __oak_repr(e, depth+1)
+		}
+		return "[" + strings.Join(parts, ", ") + "]"
+	case OakObject:
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		parts := make([]string, len(keys))
+		for i, k := range keys {
+			parts[i] = k + ": " + __oak_repr(x[k], depth+1)
+		}
+		return "{" + strings.Join(parts, ", ") + "}"
+	case OakFn:
+		return "fn { ... }"
+	case *OakBuf:
+		return "buf(" + strconv.Itoa(len(x.Data)) + ")"
+	}
+	return fmt.Sprint(v)
+}
+
+var float OakValue = __oak_go_float64
+var sin OakValue = __oak_go_sin
+var cos OakValue = __oak_go_cos
+
+func __oak_math1(f func(float64) float64) OakValue {
+	return OakFn(func(args ...OakValue) OakValue {
+		return f(__oak_to_float(__oak_arg(args, 0)))
+	})
+}
+
+var tan OakValue = __oak_math1(math.Tan)
+var asin OakValue = __oak_math1(math.Asin)
+var acos OakValue = __oak_math1(math.Acos)
+var atan OakValue = __oak_math1(math.Atan)
+
+// log(base, x) is the base-`base` logarithm of x
+var log OakValue = OakFn(func(args ...OakValue) OakValue {
+	return math.Log(__oak_to_float(__oak_arg(args, 1))) / math.Log(__oak_to_float(__oak_arg(args, 0)))
+})
+
+var atom OakValue = OakFn(func(args ...OakValue) OakValue {
+	switch v := __oak_arg(args, 0).(type) {
+	case OakAtom:
+		return v
+	case string:
+		return OakAtom(v)
+	default:
+		return OakAtom(__oak_repr(v, 0))
+	}
+})
+
+var name OakValue = OakFn(func(args ...OakValue) OakValue {
+	switch v := __oak_arg(args, 0).(type) {
+	case OakAtom:
+		return v
+	case string:
+		return OakAtom(v)
+	}
+	return nil
+})
+
+// srand(n) returns n cryptographically random bytes
+var srand OakValue = OakFn(func(args ...OakValue) OakValue {
+	n, _ := __oak_int_arg(args, 0)
+	if n < 0 {
+		n = 0
+	}
+	b := make([]byte, n)
+	if _, err := crand.Read(b); err != nil {
+		return nil
+	}
+	return string(b)
+})
+
+var env OakValue = OakFn(func(args ...OakValue) OakValue {
+	o := OakObject{}
+	for _, kv := range os.Environ() {
+		if i := strings.IndexByte(kv, 61); i >= 0 {
+			o[kv[:i]] = kv[i+1:]
+		}
+	}
+	return o
+})
+
+var exit OakValue = OakFn(func(args ...OakValue) OakValue {
+	code, _ := __oak_int_arg(args, 0)
+	os.Exit(code)
+	return nil
+})
+
+// utf16(s) encodes s as little-endian UTF-16 with a terminating NUL word
+var utf16 OakValue = OakFn(func(args ...OakValue) OakValue {
+	s, _ := __oak_str_arg(args, 0)
+	out := make([]byte, 0, len(s)*2+2)
+	for _, r := range s {
+		if r >= 65536 {
+			r -= 65536
+			hi, lo := 55296+(r>>10), 56320+(r&1023)
+			out = append(out, byte(hi), byte(hi>>8), byte(lo), byte(lo>>8))
+		} else {
+			out = append(out, byte(r), byte(r>>8))
+		}
+	}
+	return string(append(out, 0, 0))
+})
+
+func __oak_buf_arg(args []OakValue, fn string) *OakBuf {
+	b, ok := __oak_arg(args, 0).(*OakBuf)
+	if !ok {
+		panic(fn + " argument 1 must be a buf")
+	}
+	return b
+}
+
+var buf OakValue = OakFn(func(args ...OakValue) OakValue {
+	n, ok := __oak_int_arg(args, 0)
+	if !ok || n < 0 {
+		panic("buf size must be a non-negative int")
+	}
+	return &OakBuf{Data: make([]byte, n)}
+})
+
+var buflen OakValue = OakFn(func(args ...OakValue) OakValue {
+	return len(__oak_buf_arg(args, "buflen").Data)
+})
+
+var bufget OakValue = OakFn(func(args ...OakValue) OakValue {
+	b := __oak_buf_arg(args, "bufget")
+	i, _ := __oak_int_arg(args, 1)
+	if i < 0 || i >= len(b.Data) {
+		panic(fmt.Sprintf("bufget index %d out of range (len %d)", i, len(b.Data)))
+	}
+	return int(b.Data[i])
+})
+
+var bufset OakValue = OakFn(func(args ...OakValue) OakValue {
+	b := __oak_buf_arg(args, "bufset")
+	i, _ := __oak_int_arg(args, 1)
+	v, _ := __oak_int_arg(args, 2)
+	if i < 0 || i >= len(b.Data) {
+		panic(fmt.Sprintf("bufset index %d out of range (len %d)", i, len(b.Data)))
+	}
+	b.Data[i] = byte(v % 256)
+	return b
+})
+
+var ___buf_shared OakValue = OakFn(func(args ...OakValue) OakValue {
+	n, ok := __oak_int_arg(args, 0)
+	if !ok || n < 0 {
+		panic("shared buf size must be a non-negative int")
+	}
+	words := make([]uint32, (n+3)/4)
+	data := make([]byte, n)
+	if n > 0 {
+		data = unsafe.Slice((*byte)(unsafe.Pointer(&words[0])), n)
+	}
+	return &OakBuf{Data: data, Shared: true}
+})
+
+// ___atomic(op, buf, lane, a, b): sequentially consistent ops on 32-bit lane
+var ___atomic OakValue = OakFn(func(args ...OakValue) OakValue {
+	op, _ := __oak_arg(args, 0).(OakAtom)
+	b := __oak_buf_arg(args[1:], "___atomic")
+	lane, _ := __oak_int_arg(args, 2)
+	if lane < 0 || lane*4+4 > len(b.Data) {
+		panic(fmt.Sprintf("___atomic lane %d out of range (%d lanes)", lane, len(b.Data)/4))
+	}
+	addr := unsafe.Pointer(&b.Data[lane*4])
+	if uintptr(addr)%4 != 0 {
+		panic("___atomic needs a 4-byte aligned buf (use worker.sharedBuf)")
+	}
+	p := (*int32)(addr)
+	a, _ := __oak_int_arg(args, 3)
+	rmw := func(f func(o int32) int32) OakValue {
+		for {
+			o := satomic.LoadInt32(p)
+			if satomic.CompareAndSwapInt32(p, o, f(o)) {
+				return int(o)
+			}
+		}
+	}
+	switch op {
+	case "load":
+		return int(satomic.LoadInt32(p))
+	case "store":
+		satomic.StoreInt32(p, int32(a))
+		return int(int32(a))
+	case "add":
+		return rmw(func(o int32) int32 { return o + int32(a) })
+	case "sub":
+		return rmw(func(o int32) int32 { return o - int32(a) })
+	case "and":
+		return rmw(func(o int32) int32 { return o & int32(a) })
+	case "or":
+		return rmw(func(o int32) int32 { return o | int32(a) })
+	case "xor":
+		return rmw(func(o int32) int32 { return o ^ int32(a) })
+	case "exchange":
+		return rmw(func(o int32) int32 { return int32(a) })
+	case "cas":
+		v, _ := __oak_int_arg(args, 4)
+		for {
+			o := satomic.LoadInt32(p)
+			if o != int32(a) {
+				return int(o)
+			}
+			if satomic.CompareAndSwapInt32(p, o, int32(v)) {
+				return int(o)
+			}
+		}
+	}
+	panic("___atomic: unknown op " + string(op))
+})
+
+var chan_try_recv OakValue = OakFn(func(args ...OakValue) OakValue {
+	ch, ok := __oak_chan_get(__oak_arg(args, 0))
+	if !ok {
+		panic("chan_try_recv expects a channel")
+	}
+	select {
+	case v := <-ch:
+		return OakObject{"ok": true, "data": v}
+	default:
+		return OakObject{"ok": false}
+	}
+})
+
+var chan_try_send OakValue = OakFn(func(args ...OakValue) OakValue {
+	ch, ok := __oak_chan_get(__oak_arg(args, 0))
+	if !ok {
+		panic("chan_try_send expects a channel")
+	}
+	select {
+	case ch <- __oak_arg(args, 1):
+		return OakObject{"ok": true}
+	default:
+		return OakObject{"ok": false}
+	}
+})
+
+var go_future OakValue = OakFn(func(args ...OakValue) OakValue {
+	f, ok := __oak_arg(args, 0).(OakFn)
+	if !ok {
+		panic("go_future argument 1 must be a function")
+	}
+	ch, ok := __oak_chan_get(__oak_arg(args, 1))
+	if !ok {
+		panic("go_future expects a channel")
+	}
+	__oak_pending.Add(1)
+	go func() {
+		defer __oak_pending.Done()
+		ch <- OakObject{"type": OakAtom("success"), "value": f()}
+	}()
+	return nil
+})
+
+var lock_thread OakValue = OakFn(func(args ...OakValue) OakValue {
+	runtime.LockOSThread()
+	return nil
+})
+
+var unlock_thread OakValue = OakFn(func(args ...OakValue) OakValue {
+	runtime.UnlockOSThread()
+	return nil
+})
+
+// --- files ---
+
+var __oak_fd_mu sync.Mutex
+var __oak_fds = map[int]*os.File{}
+
+var open OakValue = __oak_cbify(func(args []OakValue) OakValue {
+	path, ok := __oak_str_arg(args, 0)
+	if !ok {
+		panic("open expects a path string")
+	}
+	mode := "readwrite"
+	if a, ok := __oak_arg(args, 1).(OakAtom); ok {
+		mode = string(a)
+	}
+	perm := 420
+	if p, ok := __oak_int_arg(args, 2); ok {
+		perm = p
+	}
+	var flags int
+	switch mode {
+	case "readonly":
+		flags = os.O_RDONLY
+	case "readwrite":
+		flags = os.O_RDWR | os.O_CREATE
+	case "append":
+		flags = os.O_RDWR | os.O_CREATE | os.O_APPEND
+	case "truncate":
+		flags = os.O_RDWR | os.O_CREATE | os.O_TRUNC
+	default:
+		panic("Invalid flag for open(): " + mode)
+	}
+	f, err := os.OpenFile(path, flags, os.FileMode(perm))
+	if err != nil {
+		return __oak_err("Could not open file: "+err.Error(), "io")
+	}
+	fd := int(f.Fd())
+	__oak_fd_mu.Lock()
+	__oak_fds[fd] = f
+	__oak_fd_mu.Unlock()
+	return OakObject{"type": OakAtom("file"), "fd": fd}
+})
+
+func __oak_fd_file(args []OakValue) (*os.File, int) {
+	fd, _ := __oak_int_arg(args, 0)
+	__oak_fd_mu.Lock()
+	defer __oak_fd_mu.Unlock()
+	return __oak_fds[fd], fd
+}
+
+var read OakValue = __oak_cbify(func(args []OakValue) OakValue {
+	f, fd := __oak_fd_file(args)
+	if f == nil {
+		return __oak_err(fmt.Sprintf("Unknown fd %d", fd), "")
+	}
+	off, _ := __oak_int_arg(args, 1)
+	n, _ := __oak_int_arg(args, 2)
+	if _, err := f.Seek(int64(off), 0); err != nil {
+		return __oak_err("Error reading file during seek: "+err.Error(), "")
+	}
+	data := make([]byte, n)
+	k, err := f.Read(data)
+	if err != nil && err != io.EOF {
+		return __oak_err("Error reading file: "+err.Error(), "")
+	}
+	return OakObject{"type": OakAtom("data"), "data": string(data[:k])}
+})
+
+var write OakValue = __oak_cbify(func(args []OakValue) OakValue {
+	f, fd := __oak_fd_file(args)
+	if f == nil {
+		return __oak_err(fmt.Sprintf("Unknown fd %d", fd), "")
+	}
+	off, _ := __oak_int_arg(args, 1)
+	data, _ := __oak_str_arg(args, 2)
+	if off == -1 {
+		if _, err := f.Seek(0, 2); err != nil {
+			return __oak_err("Error writing file during seek: "+err.Error(), "")
+		}
+	} else if _, err := f.Seek(int64(off), 0); err != nil {
+		return __oak_err("Error writing file during seek: "+err.Error(), "")
+	}
+	if _, err := f.Write([]byte(data)); err != nil {
+		return __oak_err("Error writing file: "+err.Error(), "")
+	}
+	return OakObject{"type": OakAtom("end")}
+})
+
+var __oak_go_close OakValue = __oak_cbify(func(args []OakValue) OakValue {
+	f, fd := __oak_fd_file(args)
+	if f == nil {
+		return __oak_err(fmt.Sprintf("Unknown fd %d", fd), "")
+	}
+	__oak_fd_mu.Lock()
+	delete(__oak_fds, fd)
+	__oak_fd_mu.Unlock()
+	if err := f.Close(); err != nil {
+		return __oak_err("Could not close file: "+err.Error(), "io")
+	}
+	return OakObject{"type": OakAtom("end")}
+})
+
+func __oak_file_info(fi os.FileInfo) OakObject {
+	return OakObject{"name": fi.Name(), "len": int(fi.Size()), "dir": fi.IsDir(), "mod": int(fi.ModTime().Unix())}
+}
+
+var stat OakValue = __oak_cbify(func(args []OakValue) OakValue {
+	path, _ := __oak_str_arg(args, 0)
+	fi, err := os.Stat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return OakObject{"type": OakAtom("data"), "data": nil}
+		}
+		return __oak_err("Could not stat file "+path+": "+err.Error(), "io")
+	}
+	return OakObject{"type": OakAtom("data"), "data": __oak_file_info(fi)}
+})
+
+var ls OakValue = __oak_cbify(func(args []OakValue) OakValue {
+	path, _ := __oak_str_arg(args, 0)
+	entries, err := os.ReadDir(path)
+	if err != nil {
+		return __oak_err("Could not list directory "+path+": "+err.Error(), "io")
+	}
+	out := []OakValue{}
+	for _, e := range entries {
+		if fi, err := e.Info(); err == nil {
+			out = append(out, __oak_file_info(fi))
+		}
+	}
+	return OakObject{"type": OakAtom("data"), "data": __mgLW(out)}
+})
+
+var mkdir OakValue = __oak_cbify(func(args []OakValue) OakValue {
+	path, _ := __oak_str_arg(args, 0)
+	if err := os.MkdirAll(path, 493); err != nil {
+		return __oak_err("Could not make a new directory "+path+": "+err.Error(), "io")
+	}
+	return OakObject{"type": OakAtom("end")}
+})
+
+var rm OakValue = __oak_cbify(func(args []OakValue) OakValue {
+	path, _ := __oak_str_arg(args, 0)
+	if err := os.RemoveAll(path); err != nil {
+		return __oak_err("Could not remove "+path+": "+err.Error(), "io")
+	}
+	return OakObject{"type": OakAtom("end")}
+})
+
+var exec OakValue = __oak_cbify(func(args []OakValue) OakValue {
+	path, _ := __oak_str_arg(args, 0)
+	list, _ := __oak_arg(args, 1).(OakList)
+	stdin, _ := __oak_str_arg(args, 2)
+	argv := make([]string, len(list.S()))
+	for i, a := range list.S() {
+		argv[i] = __as_oak_string(a)
+	}
+	cmd := osexec.Command(path, argv...)
+	var stdout, stderr strings.Builder
+	cmd.Stdin = strings.NewReader(stdin)
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		return __oak_err("Could not start command in exec(): "+err.Error(), "")
+	}
+	status := 0
+	if err := cmd.Wait(); err != nil {
+		if ee, ok := err.(*osexec.ExitError); ok {
+			status = ee.ExitCode()
+		}
+	}
+	return OakObject{"type": OakAtom("end"), "status": status, "stdout": stdout.String(), "stderr": stderr.String()}
+})
+
+var __oak_stdin = bufio.NewReader(os.Stdin)
+
+var input OakValue = __oak_cbify(func(args []OakValue) OakValue {
+	s, err := __oak_stdin.ReadString(10)
+	if err == io.EOF {
+		return OakObject{"type": OakAtom("error"), "error": "EOF", "kind": OakAtom("io"), "data": s}
+	} else if err != nil {
+		return __oak_err("Could not read input: "+err.Error(), "io")
+	}
+	return OakObject{"type": OakAtom("data"), "data": strings.TrimSuffix(s, string(byte(10)))}
+})
+
+// --- string primitives (byte semantics, like the engine ___s_* natives) ---
+
+var ___s_contains OakValue = OakFn(func(args ...OakValue) OakValue {
+	s, _ := __oak_str_arg(args, 0)
+	t, _ := __oak_str_arg(args, 1)
+	return strings.Contains(s, t)
+})
+
+var ___s_indexof OakValue = OakFn(func(args ...OakValue) OakValue {
+	s, _ := __oak_str_arg(args, 0)
+	t, _ := __oak_str_arg(args, 1)
+	return strings.Index(s, t)
+})
+
+var ___s_replace OakValue = OakFn(func(args ...OakValue) OakValue {
+	s, _ := __oak_str_arg(args, 0)
+	old, _ := __oak_str_arg(args, 1)
+	nw, _ := __oak_str_arg(args, 2)
+	if old == "" {
+		return s
+	}
+	return strings.ReplaceAll(s, old, nw)
+})
+
+var ___s_split OakValue = OakFn(func(args ...OakValue) OakValue {
+	s, _ := __oak_str_arg(args, 0)
+	sep, _ := __oak_str_arg(args, 1)
+	var parts []string
+	if sep == "" {
+		for _, r := range s {
+			parts = append(parts, string(r))
+		}
+	} else {
+		parts = strings.Split(s, sep)
+	}
+	out := make([]OakValue, len(parts))
+	for i, p := range parts {
+		out[i] = p
+	}
+	return __mgLW(out)
+})
+
+// ___sort_by: native fast path for lib/sort.oak sort! (engine oakSortBy)
+var ___sort_by OakValue = OakFn(func(args ...OakValue) OakValue {
+	xl, ok1 := __oak_arg(args, 0).(OakList)
+	kl, ok2 := __oak_arg(args, 1).(OakList)
+	if !ok1 || !ok2 || len(xl.S()) != len(kl.S()) {
+		return nil
+	}
+	xs, ks := xl.S(), kl.S()
+	n := len(ks)
+	if n < 2 {
+		return xl
+	}
+	for _, k := range ks {
+		switch k.(type) {
+		case int:
+			if _, same := ks[0].(int); !same {
+				return nil
+			}
+		case float64:
+			if _, same := ks[0].(float64); !same || k.(float64) != k.(float64) {
+				return nil
+			}
+		case string:
+			if _, same := ks[0].(string); !same {
+				return nil
+			}
+		default:
+			return nil
+		}
+	}
+	perm := make([]int, n)
+	for i := range perm {
+		perm[i] = i
+	}
+	sort.SliceStable(perm, func(a, b int) bool { return __oak_lt(ks[perm[a]], ks[perm[b]]) })
+	sx := make([]OakValue, n)
+	sk := make([]OakValue, n)
+	for i, j := range perm {
+		sx[i], sk[i] = xs[j], ks[j]
+	}
+	copy(xs, sx)
+	if kl != xl {
+		copy(ks, sk)
+	}
+	return xl
+})
+
+var ___s_join OakValue = OakFn(func(args ...OakValue) OakValue {
+	list, _ := __oak_arg(args, 0).(OakList)
+	sep, _ := __oak_str_arg(args, 1)
+	parts := make([]string, len(list.S()))
+	for i, p := range list.S() {
+		parts[i] = __as_oak_string(p)
+	}
+	return strings.Join(parts, sep)
+})
+
+var ___s_slice OakValue = OakFn(func(args ...OakValue) OakValue {
+	s, _ := __oak_str_arg(args, 0)
+	lo, ok := __oak_int_arg(args, 1)
+	if !ok {
+		lo = 0
+	}
+	hi, ok := __oak_int_arg(args, 2)
+	if !ok {
+		hi = len(s)
+	}
+	if lo < 0 {
+		lo = 0
+	}
+	if hi > len(s) {
+		hi = len(s)
+	}
+	if lo >= hi {
+		return ""
+	}
+	return s[lo:hi]
+})
+
+// ___s_idents lists the distinct identifier tokens of JS source s,
+// skipping property names and numeric literals (mirrors identTokens)
+var ___s_idents OakValue = OakFn(func(args ...OakValue) OakValue {
+	s, _ := __oak_str_arg(args, 0)
+	start := func(c byte) bool {
+		return c == 95 || c == 36 || (c >= 97 && c <= 122) || (c >= 65 && c <= 90)
+	}
+	part := func(c byte) bool { return start(c) || (c >= 48 && c <= 57) }
+	seen := map[string]bool{}
+	out := []OakValue{}
+	for i := 0; i < len(s); {
+		c := s[i]
+		if start(c) || (c >= 48 && c <= 57) {
+			j := i + 1
+			for j < len(s) && part(s[j]) {
+				j++
+			}
+			prop := i > 0 && s[i-1] == 46 && !(i > 1 && s[i-2] == 46)
+			if start(c) && !prop && !seen[s[i:j]] {
+				seen[s[i:j]] = true
+				out = append(out, s[i:j])
+			}
+			i = j
+			continue
+		}
+		i++
+	}
+	return __mgLW(out)
+})
+
+// --- runtime introspection ---
+
+var ___runtime_go_version OakValue = OakFn(func(args ...OakValue) OakValue { return runtime.Version() })
+var ___runtime_gc OakValue = OakFn(func(args ...OakValue) OakValue { runtime.GC(); return nil })
+
+var ___runtime_mem OakValue = OakFn(func(args ...OakValue) OakValue {
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	return OakObject{"allocs": int(m.Mallocs), "frees": int(m.Frees), "live": int(m.Mallocs - m.Frees), "heap": int(m.HeapAlloc), "virt": int(m.HeapSys), "gcs": int(m.NumGC)}
+})
+
+var ___runtime_proc OakValue = OakFn(func(args ...OakValue) OakValue {
+	var exe OakValue
+	if p, err := os.Executable(); err == nil {
+		exe = p
+	}
+	return OakObject{"pid": os.Getpid(), "exe": exe}
+})
+
+var ___runtime_selfexe OakValue = OakFn(func(args ...OakValue) OakValue {
+	p, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	return p
+})
+
+var ___runtime_realpath OakValue = OakFn(func(args ...OakValue) OakValue {
+	p, _ := __oak_str_arg(args, 0)
+	abs, err := fpath.Abs(p)
+	if err != nil {
+		return ""
+	}
+	if rp, err := fpath.EvalSymlinks(abs); err == nil {
+		return rp
+	}
+	return abs
+})
+
+var ___runtime_chmod OakValue = OakFn(func(args ...OakValue) OakValue {
+	p, _ := __oak_str_arg(args, 0)
+	mode, _ := __oak_int_arg(args, 1)
+	return os.Chmod(p, os.FileMode(uint32(mode))) == nil
+})
+
+var ___runtime_move OakValue = OakFn(func(args ...OakValue) OakValue {
+	src, _ := __oak_str_arg(args, 0)
+	dst, _ := __oak_str_arg(args, 1)
+	return os.Rename(src, dst) == nil
+})
+
+// the standard library is compiled into the bundle, not shipped as source
+var ___runtime_lib OakValue = OakFn(func(args ...OakValue) OakValue { return nil })
+var ___runtime_lib_qm OakValue = OakFn(func(args ...OakValue) OakValue { return false })
+var ___stdlibs OakValue = OakFn(func(args ...OakValue) OakValue { return OakObject{} })
+var ___packed_vfs OakValue = OakFn(func(args ...OakValue) OakValue { return nil })
+var ___c10_hoist OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_arg(args, 0) })
+
+var ___runtime_context OakValue = OakFn(func(args ...OakValue) OakValue {
+	entry := ""
+	if len(os.Args) > 0 {
+		entry = os.Args[0]
+	}
+	return OakObject{
+		"context": OakAtom("go"), "host": OakAtom("go"), "main": true, "worker": false,
+		"worklet": false, "spawn": false, "sharedMemory": true, "cores": runtime.NumCPU(),
+		"entry": entry, "name": "",
+	}
+})
+
+// --- workers: a --go bundle is a single main context ---
+
+var ___worker_spawn OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("worker spawn") })
+var ___worker_send OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("worker send") })
+var ___worker_listen OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("worker listen") })
+var ___worker_poll OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("worker poll") })
+var ___worker_terminate OakValue = OakFn(func(args ...OakValue) OakValue { return nil })
+var ___worker_list OakValue = OakFn(func(args ...OakValue) OakValue { return __mgL() })
+var ___worker_data OakValue = OakFn(func(args ...OakValue) OakValue { return nil })
+var ___worker_close OakValue = OakFn(func(args ...OakValue) OakValue { return nil })
+var ___worker_self_post OakValue = OakFn(func(args ...OakValue) OakValue {
+	panic("___worker_self_post: not running in a worker context")
+})
+var ___worker_self_listen OakValue = OakFn(func(args ...OakValue) OakValue { return nil })
+
+var ___worker_yield OakValue = OakFn(func(args ...OakValue) OakValue {
+	if cb, ok := __oak_arg(args, 0).(OakFn); ok {
+		__oak_pending.Add(1)
+		go func() {
+			defer __oak_pending.Done()
+			cb()
+		}()
+	}
+	return nil
+})
+
+// named locks: FIFO per name, held until release() is called
+var __oak_locks_mu sync.Mutex
+var __oak_locks = map[string][]chan struct{}{}
+
+var ___worker_lock OakValue = OakFn(func(args ...OakValue) OakValue {
+	lockName := __as_oak_string(__oak_arg(args, 0))
+	f, ok := __oak_arg(args, 1).(OakFn)
+	if !ok {
+		panic("___worker_lock callback must be a function")
+	}
+	turn := make(chan struct{}, 1)
+	__oak_locks_mu.Lock()
+	q := append(__oak_locks[lockName], turn)
+	__oak_locks[lockName] = q
+	if len(q) == 1 {
+		turn <- struct{}{}
+	}
+	__oak_locks_mu.Unlock()
+	__oak_pending.Add(1)
+	go func() {
+		defer __oak_pending.Done()
+		<-turn
+		var once sync.Once
+		release := OakFn(func(a ...OakValue) OakValue {
+			done := false
+			once.Do(func() {
+				done = true
+				__oak_locks_mu.Lock()
+				rest := __oak_locks[lockName][1:]
+				if len(rest) == 0 {
+					delete(__oak_locks, lockName)
+				} else {
+					__oak_locks[lockName] = rest
+					rest[0] <- struct{}{}
+				}
+				__oak_locks_mu.Unlock()
+			})
+			return done
+		})
+		f(release)
+	}()
+	return nil
+})
+
+// --- host facilities a --go bundle does not carry ---
+
+var ___wasm_exports_detail OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("wasm") })
+var ___wasm_global_read OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("wasm") })
+var ___wasm_global_write OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("wasm") })
+var ___wasm_table_read OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("wasm") })
+var ___wasm_table_write OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("wasm") })
+var listen OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("listen") })
+var socket_connect OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("sockets") })
+var socket_listen OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("sockets") })
+var socket_send OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("sockets") })
+var socket_recv OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("sockets") })
+var socket_recv_exact OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("sockets") })
+var socket_recv_line OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("sockets") })
+var socket_close OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("sockets") })
+var socket_starttls OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("sockets") })
+var ws_dial OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("websockets") })
+var ws_listen OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("websockets") })
+var ws_send OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("websockets") })
+var ws_recv OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("websockets") })
+var ws_close OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("websockets") })
+var memread OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("memread") })
+var memwrite OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("memwrite") })
+var addr OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("addr") })
+// csof(x) reports whether x is a class; csof(a, b) matches classes by
+// identity, or a class against a class-name atom (engine oakClassMatch)
+var csof OakValue = OakFn(func(args ...OakValue) OakValue {
+	if len(args) == 0 {
+		return false
+	}
+	li := __oak_class_of(args[0])
+	if len(args) == 1 {
+		return li != nil
+	}
+	ri := __oak_class_of(args[1])
+	la, laok := args[0].(OakAtom)
+	ra, raok := args[1].(OakAtom)
+	switch {
+	case li != nil && ri != nil:
+		return li == ri
+	case li != nil && raok:
+		return li.name == string(ra)
+	case laok && ri != nil:
+		return string(la) == ri.name
+	}
+	return false
+})
+var win_msg_loop OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("win_msg_loop") })
+var bytecode OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("bytecode") })
+var interpreter OakValue = OakFn(func(args ...OakValue) OakValue { return OakAtom("go") })
+var depOrder OakValue = OakFn(func(args ...OakValue) OakValue { return __oak_unavailable("depOrder") })
+
+// --- classes: a class is its constructor OakFn (so ordinary calls
+// construct instances); its name and static members live in a registry
+// keyed by the closure, mirroring the engine ClassValue ---
+
+type __oak_class_info struct {
+	name   string
+	static OakObject
+}
+
+var __oak_class_mu sync.RWMutex
+var __oak_classes = map[unsafe.Pointer]*__oak_class_info{}
+
+// a func value is a pointer to its closure record, unique per evaluation
+func __oak_fn_key(f OakFn) unsafe.Pointer { return *(*unsafe.Pointer)(unsafe.Pointer(&f)) }
+
+func __oak_class_of(v OakValue) *__oak_class_info {
+	f, ok := v.(OakFn)
+	if !ok || f == nil {
+		return nil
+	}
+	__oak_class_mu.RLock()
+	defer __oak_class_mu.RUnlock()
+	return __oak_classes[__oak_fn_key(f)]
+}
+
+func __oak_class_new(name string, ctor OakFn) (OakValue, OakObject) {
+	info := &__oak_class_info{name: name, static: OakObject{}}
+	__oak_class_mu.Lock()
+	__oak_classes[__oak_fn_key(ctor)] = info
+	__oak_class_mu.Unlock()
+	return ctor, info.static
+}
+
+// __oak_class_build(parents, ctorArgs, body) constructs an inheriting
+// instance: each parent (an object, or a class called with the same
+// arguments) is merged in order, then the class body thunk\'s own object.
+var __oak_class_build OakValue = OakFn(func(args ...OakValue) OakValue {
+	parents, _ := __oak_arg(args, 0).(OakList)
+	// ctor args arrive as the raw variadic slice (or a list)
+	var cargs []OakValue
+	switch c := __oak_arg(args, 1).(type) {
+	case []OakValue:
+		cargs = c
+	case OakList:
+		cargs = c.S()
+	}
+	inst := OakObject{}
+	for _, p := range parents.S() {
+		if f, ok := p.(OakFn); ok {
+			p = f(cargs...)
+		}
+		o, ok := p.(OakObject)
+		if !ok {
+			panic("Parent class must construct an object, got " + __oak_repr(p, 0))
+		}
+		for k, v := range o {
+			inst[k] = v
+		}
+	}
+	body, _ := __oak_arg(args, 2).(OakFn)
+	own := body()
+	if own == nil {
+		return inst
+	}
+	o, ok := own.(OakObject)
+	if !ok {
+		panic("Inherited class body must construct an object, got " + __oak_repr(own, 0))
+	}
+	for k, v := range o {
+		inst[k] = v
+	}
+	return inst
+})
+
+var wait OakValue = __oak_go_wait
+'
+
+GoRuntimePreambleFull := GoRuntimePreamble + (GoStdNatives |> join('\n')) + '\n' + GoHostNatives
+
+// GoGlobalNames: package-level OakValue vars of the preamble (builtins).
+// Oak resolves a name to the builtin until a local of that name is bound
+// (std.oak: `__std_builtin_len := len` ... `len := __std_builtin_len`), but
+// Go hoisting would shadow the builtin with nil from the top of the scope.
+// Such hoisted locals start out holding the builtin instead.
+GoGlobalNames := {
+	names := {}
+	GoRuntimePreambleFull |> split('\nvar ') |> each(fn(chunk, i) if i > 0 -> {
+		parts := chunk |> split(' ')
+		if len(parts) > 1 & parts.1 = 'OakValue' -> names.(parts.0) <- true
+	})
+	names
+}
+
+// GoNoTCO (env MGO_NO_TCO) disables self-tail-call elimination, for A/B checks.
+GoNoTCO := env().('MGO_NO_TCO') != ?
+
+// goRebinds? reports whether node (any depth, nested fns included) binds
+// or redefines `name`: a := / <- to it, a fn named it, or a param of it.
+// Conservative guard for self-tail-call elimination: a rebound name may
+// not refer to the enclosing fn any more.
+fn goRebinds?(node, name) if type(node) {
+	:list -> len(node |> filter(fn(c) goRebinds?(c, name))) > 0
+	:object -> if node.type {
+		:assignment -> if node.left.type = :identifier & node.left.val = name {
+			true -> true
+			_ -> goRebinds?(node.left, name) | goRebinds?(node.right, name)
+		}
+		:function -> if node.name = name | node.restArg = name | len(node.args |> filter(fn(a) a = name)) > 0 {
+			true -> true
+			_ -> goRebinds?(node.body, name)
+		}
+		_ -> len(keys(node) |> filter(fn(k) if k {
+			'tok', 'type' -> false
+			_ -> goRebinds?(node.(k), name)
+		})) > 0
+	}
+	_ -> false
+}
+
+// goTailMark flags self-calls of `name` in TAIL position (fn body, last
+// expr of a block, if-branch bodies) with __goTail and returns how many it
+// flagged. It never descends into conditions, operands or nested fns, so
+// every flagged call sits in a Go `return` position of this fn.
+fn goTailMark(node, name) if type(node) = :object {
+	true -> if node.type {
+		:fnCall -> if node.function.type = :identifier & node.function.val = name & node.restArg = ? {
+			true -> {
+				node.__goTail := true
+				1
+			}
+			_ -> 0
+		}
+		:block -> if len(node.exprs) {
+			0 -> 0
+			_ -> goTailMark(node.exprs.(len(node.exprs) - 1), name)
+		}
+		:ifExpr -> node.branches |> reduce(0, fn(acc, br) acc + goTailMark(br.body, name))
+		_ -> 0
+	}
+	_ -> 0
+}
+
+// goLocalDecl declares a hoisted Oak local as a Go var
+fn goLocalDecl(name) {
+	id := goIdent(name)
+	if GoGlobalNames.(id) {
+		true -> 'var ' + id + ' OakValue = ' + id + '; _ = ' + id + '; '
+		_ -> 'var ' + id + ' OakValue; _ = ' + id + '; '
+	}
+}
+
+// ---------------------------------------------------------------------------
+// TODO-15 v2: MIR-typed fast companions (plan §8.2)
+//
+// For every named function whose MIR lattice proves int-only params, locals,
+// and return type, emit a monomorphized Go companion
+//   func __mg_fast_<name>(p0 int64, ...) int64
+// with direct scalar operators, Go-native if/else arms, self-tail-recursion
+// lowered to a for loop (param rebind + continue), and direct calls between
+// typed companions. The dynamic OakFn keeps its original body but tries the
+// fast path first when every actual argument is an Oak int. Untyped code
+// falls back to the dynamic path unchanged.
+// ---------------------------------------------------------------------------
+
+// _tvTailBody admits tail-position bodies for the ifExpr gate: self-calls,
+// int values, nested ifExpr chains, and blocks of int assignments ending in
+// a tail body (call statements are rejected — renderTStmt drops them).
+fn _tvTailBody(node, rec, tnames) if true {
+	node.type == :ifExpr -> _tvOK(node, rec, tnames, false)
+	node.type == :block -> {
+		n := if node.exprs {
+			? -> 0
+			_ -> len(node.exprs)
+		}
+		ok := n > 0
+		fn scan(i) if true {
+			ok == false -> ?
+			i < n -> {
+				e := node.exprs.(i)
+				if true {
+					i = n - 1 -> if !_tvTailBody(e, rec, tnames) {
+						true -> ok <- false
+					}
+					_ -> if true {
+						e.type = :function -> if tnames.(e.name) {
+							? -> ok <- false
+						}
+						!_tstmtOK(e, rec, tnames) -> ok <- false
+					}
+					!_tstmtOK(e, rec, tnames) -> ok <- false
+				}
+			}
+		}
+		scan(0)
+		ok
+	}
+	node.type == :null, node.type == :empty -> true
+	_isSelfCall(node, rec) -> _tvArgsOK(node.args, rec, tnames)
+	_ -> _tvOK(node, rec, tnames, false)
+}
+// g12Set: depth-1 cell mutator (host-VM write discipline, plan §19.22)
+fn g12Set(cell, v) cell.(0) <- v
+// _tvBr checks every ifExpr branch: target int-renderable (or :empty),
+// body a valid tail body.
+fn _tvBr(brs, rec, tnames, ok, i) if i < len(brs) {
+	true -> {
+		br := brs.(i)
+		if true {
+			br.target.type == :empty -> ?
+			!_tvOK(br.target, rec, tnames, true) -> g12Set(ok, false)
+		}
+		if !_tvTailBody(br.body, rec, tnames) {
+			true -> g12Set(ok, false)
+		}
+		_tvBr(brs, rec, tnames, ok, i + 1)
+	}
+}
+// _tvOK reports whether node fits the typed int subset. cmp?=true marks
+// cond position (comparisons and bool literals allowed there only).
+// tnames is the set of functions with typed companions (calls to them are
+// direct); rec supplies the binding-type lattice for identifier checks.
+fn _tvOK(node, rec, tnames, cmp?) if node.type {
+	:int -> !cmp?
+	:bool -> cmp?
+	:identifier -> if true {
+		(rec.bindings.(node.val)) == ? -> if true {
+			rec.cm.(node.val) != ? -> true
+			rec.gv == ? -> false
+			_ -> rec.gv.(node.val) != ?
+		}
+		rec.bindings.(node.val).type = :int -> true
+		_ -> rec.bindings.(node.val).kind = :param & rec.bindings.(node.val).type = :unknown
+	}
+	:binary -> if node.op {
+		:plus, :minus, :times, :divide, :modulus, :rshift, :and, :or, :xor -> !cmp? & _tvOK(node.left, rec, tnames, false) & _tvOK(node.right, rec, tnames, false)
+		:eq, :neq, :less, :greater, :leq, :geq -> cmp? & _tvOK(node.left, rec, tnames, false) & _tvOK(node.right, rec, tnames, false)
+		_ -> false
+	}
+	:ifExpr -> {
+		cOK := _tvOK(node.cond, rec, tnames, true)
+		brOK := [true]
+		_tvBr(node.branches, rec, tnames, brOK, 0)
+		cOK & brOK.(0)
+	}
+	:unary -> node.op = :minus & !cmp? & _tvOK(node.right, rec, tnames, false)
+	:fnCall -> if true {
+		node.function.type = :identifier & node.function.val != ? -> if tnames.(node.function.val) {
+			? -> if node.function.val = rec.name {
+				true -> _tvArgsOK(node.args, rec, tnames)
+				_ -> false
+			}
+			_ -> _tvArgsOK(node.args, rec, tnames)
+		}
+		node.function.type = :propertyAccess & node.function.left.type = :identifier & node.function.right.type = :identifier -> if tnames.(node.function.left.val + '__' + node.function.right.val) {
+			? -> false
+			_ -> _tvArgsOK(node.args, rec, tnames)
+		}
+		_ -> false
+	}
+	:propertyAccess -> if node.left.type = :identifier {
+		true -> if rec.mir {
+			? -> false
+			_ -> if rec.mir.(node.left.val) {
+				? -> false
+				'bool' -> cmp? & _tvOK(node.right, rec, tnames, false)
+				'int' -> !cmp? & _tvOK(node.right, rec, tnames, false)
+				_ -> false
+			}
+		}
+		_ -> false
+	}
+	:ifExpr -> !cmp? & _tifOK(node, rec, tnames)
+	:block -> !cmp? & _tblkOK(node, rec, tnames)
+	_ -> false
+}
+
+fn _tvArgsOK(args, rec, tnames) if args {
+	? -> true
+	_ -> {
+		ok := true
+		fn scan(i) if true {
+			ok == false -> ?
+			i < len(args) -> {
+				if !_tvOK(args.(i), rec, tnames, false) {
+					true -> ok <- false
+				}
+				scan(i + 1)
+			}
+		}
+		scan(0)
+		ok
+	}
+}
+
+fn _tifOK(node, rec, tnames) {
+	ok := _tvOK(node.cond, rec, tnames, true)
+	fn arms(i) if true {
+		ok == false -> ?
+		i < len(node.branches) -> {
+			br := node.branches.(i)
+			if br.target.type {
+				:empty, :int, :bool -> ?
+				_ -> {
+					ok <- false
+				}
+			}
+			if ok {
+				true -> if !_tvOK(br.body, rec, tnames, false) {
+					true -> {
+						ok <- false
+					}
+				}
+			}
+			arms(i + 1)
+		}
+	}
+	arms(0)
+	ok
+}
+
+fn _tblkOK(node, rec, tnames) {
+	n := if node.exprs {
+		? -> 0
+		_ -> len(node.exprs)
+	}
+	if n = 0 {
+		true -> false
+		_ -> {
+			ok := true
+			fn scan(i) if true {
+				ok == false -> ?
+				i < n -> {
+					if true {
+						i < n - 1 -> if !_tstmtOK(node.exprs.(i), rec, tnames) {
+							true -> ok <- false
+						}
+						!_tvOK(node.exprs.(i), rec, tnames, false) -> ok <- false
+					}
+					scan(i + 1)
+				}
+			}
+			scan(0)
+			ok
+		}
+	}
+}
+
+fn g12WrOK(e, rec, tnames) if e.type {
+	:bool -> true
+	:block -> if len(e.exprs) = 1 {
+		true -> g12WrOK(e.exprs.(0), rec, tnames)
+		_ -> false
+	}
+	:binary -> if e.op {
+		:eq, :neq, :less -> _tvOK(e.left, rec, tnames, true) & _tvOK(e.right, rec, tnames, false)
+		:greater, :leq, :geq -> _tvOK(e.left, rec, tnames, true) & _tvOK(e.right, rec, tnames, false)
+		_ -> false
+	}
+	_ -> false
+}
+
+fn _tstmtOK(node, rec, tnames) if node.type {
+	:assignment -> if node.left.type {
+		:identifier -> if node.local? {
+			true -> if rec.bindings.(node.left.val) {
+				? -> false
+				_ -> rec.bindings.(node.left.val).type = :int & _tvOK(node.right, rec, tnames, false)
+			}
+			_ -> false
+		}
+		:propertyAccess -> if node.left.left.type = :identifier & node.left.right.type != :identifier {
+			true -> if rec.mir {
+				? -> false
+				_ -> if rec.mir.(node.left.left.val) {
+					? -> false
+					'bool' -> g12WrOK(node.right, rec, tnames) & _tvOK(node.left.right, rec, tnames, false)
+					'int' -> _tvOK(node.right, rec, tnames, false) & _tvOK(node.left.right, rec, tnames, false)
+					_ -> false
+				}
+			}
+			_ -> false
+		}
+		_ -> false
+	}
+	:fnCall -> _tvOK(node, rec, tnames, false)
+	_ -> false
+}
+
+// _typedFnOK decides full eligibility of a MIR fn record against the current
+// typed set (fixpoint input).
+fn _typedFnOK(rec, tnames) {
+	// wave C12: unknown returns admitted — param-unknown bindings render
+	// int64 in the companion (the _tvOK param provision), and any body the
+	// typed renderer cannot express fails the go build visibly (all-or-
+	// nothing), never silently mis-types
+	ok := (rec.returns = :int) | (rec.returns = :unknown) | (rec.returns = :null)
+	if rec.node.restArg {
+		?, '' -> ?
+		_ -> {
+			ok <- false
+		}
+	}
+	if ok {
+		true -> if rec.params {
+			? -> ?
+			_ -> {
+				fn ps(i) if true {
+					ok == false -> ?
+					i < len(rec.params) -> {
+						if true {
+							(rec.bindings.(rec.params.(i))) == ? -> ok <- false
+							rec.bindings.(rec.params.(i)).type != :int -> if rec.bindings.(rec.params.(i)).kind = :param & rec.bindings.(rec.params.(i)).type = :unknown {
+								true -> ?
+								_ -> ok <- false
+							}
+						}
+						ps(i + 1)
+					}
+				}
+				ps(0)
+			}
+		}
+	}
+	if ok {
+		true -> {
+			names := rec.bindings |> keys()
+			fn bs(i) if true {
+				ok == false -> ?
+				i < len(names) -> {
+					if rec.bindings.(names.(i)).type != :int {
+						true -> if rec.bindings.(names.(i)).kind = :param & rec.bindings.(names.(i)).type = :unknown {
+							true -> ?
+							_ -> ok <- false
+						}
+					}
+					bs(i + 1)
+				}
+			}
+			bs(0)
+		}
+	}
+	if ok {
+		true -> if !_tvOK(rec.node.body, rec, tnames, false) {
+			true -> {
+				ok <- false
+			}
+		}
+	}
+	ok
+}
+
+// computeTypedSet runs the fixpoint: repeatedly admit fns whose bodies only
+// call already-typed fns. Returns {names: {}, recs: {}}.
+// ---------------------------------------------------------------------------
+// wave C13: list-global mirror runtime (sync-on-write, bounds-checked reads)
+G12MirrorHelpers := [
+	'func __oak_go_mi_ix(v OakValue) int {'
+	'\tswitch t := v.(type) {'
+	'\tcase int:'
+	'\t\treturn t'
+	'\tcase int64:'
+	'\t\treturn int(t)'
+	'\tcase float64:'
+	'\t\treturn int(t)'
+	'\t}'
+	'\treturn -1'
+	'}'
+	'func __oak_go_mi_gisync(v OakValue) int64 {'
+	'\tswitch t := v.(type) {'
+	'\tcase int:'
+	'\t\treturn int64(t)'
+	'\tcase int64:'
+	'\t\treturn t'
+	'\tcase float64:'
+	'\t\treturn int64(t)'
+	'\t}'
+	'\treturn 0'
+	'}'
+	'func __oak_go_mi_bsync(v OakValue) []bool {'
+	'\tif lo, ok := v.(OakList); ok {'
+	'\t\tl := lo.S()'
+	'\t\tm := make([]bool, len(l))'
+	'\t\tfor i, e := range l {'
+	'\t\t\tif b, ok2 := e.(bool); ok2 { m[i] = b }'
+	'\t\t}'
+	'\t\treturn m'
+	'\t}'
+	'\treturn nil'
+	'}'
+	'func __oak_go_mi_isync(v OakValue) []int64 {'
+	'\tif lo, ok := v.(OakList); ok {'
+	'\t\tl := lo.S()'
+	'\t\tm := make([]int64, len(l))'
+	'\t\tfor i, e := range l {'
+	'\t\t\tswitch t := e.(type) {'
+	'\t\t\tcase int:'
+	'\t\t\t\tm[i] = int64(t)'
+	'\t\t\tcase int64:'
+	'\t\t\t\tm[i] = t'
+	'\t\t\t}'
+	'\t\t}'
+	'\t\treturn m'
+	'\t}'
+	'\treturn nil'
+	'}'
+	'func __oak_go_mi_bat(m []bool, i OakValue) OakValue {'
+	'\tif ii := __oak_go_mi_ix(i); ii >= 0 && ii < len(m) {'
+	'\t\treturn m[ii]'
+	'\t}'
+	'\treturn nil'
+	'}'
+	'func __oak_go_mi_iat(m []int64, i OakValue) OakValue {'
+	'\tif ii := __oak_go_mi_ix(i); ii >= 0 && ii < len(m) {'
+	'\t\treturn int(m[ii])'
+	'\t}'
+	'\treturn nil'
+	'}'
+	'func __oak_go_mi_bset(m []bool, i OakValue, v OakValue, box OakValue) OakValue {'
+	'\tif ii := __oak_go_mi_ix(i); ii >= 0 && ii < len(m) {'
+	'\t\tif b, ok := v.(bool); ok {'
+	'\t\t\tm[ii] = b'
+	'\t\t}'
+	'\t}'
+	'\treturn __oak_setv(box, i, v)'
+	'}'
+	'func __oak_go_mi_iset(m []int64, i OakValue, v OakValue, box OakValue) OakValue {'
+	'\tif ii := __oak_go_mi_ix(i); ii >= 0 && ii < len(m) {'
+	'\t\tswitch t := v.(type) {'
+	'\t\tcase int:'
+	'\t\t\tm[ii] = int64(t)'
+	'\t\tcase int64:'
+	'\t\t\tm[ii] = t'
+	'\t\t}'
+	'\t}'
+	'\treturn __oak_setv(box, i, v)'
+	'}'
+]
+
+// wave C13: typed list-global mirrors — Go port of the C12a C-mirror proof.
+// A module-global list whose builder threads one param through `<<` appends
+// of a single literal element type (or a std.range|>std.map int chain) gets
+// a native Go slice mirror __mg_gm_<name>: writes keep mirror + boxed list
+// in sync, reads index the mirror, companions access it natively.
+// ---------------------------------------------------------------------------
+
+fn g12Inc(cell) cell.(0) <- cell.(0) + 1
+
+fn g12CmpTy(e) if g12ElTy(e.left) = 'int' {
+	true -> if g12ElTy(e.right) = 'int' {
+		true -> 'bool'
+		_ -> ''
+	}
+	_ -> ''
+}
+
+fn g12ArithTy(e) if g12ElTy(e.left) = 'int' {
+	true -> if g12ElTy(e.right) = 'int' {
+		true -> 'int'
+		_ -> ''
+	}
+	_ -> ''
+}
+
+fn g12ElTy(e) if e.type {
+	:int -> 'int'
+	:bool -> 'bool'
+	:block -> if len(e.exprs) = 1 {
+		true -> g12ElTy(e.exprs.(0))
+		_ -> ''
+	}
+	:binary -> if e.op {
+		:eq, :neq, :less -> g12CmpTy(e)
+		:greater, :leq, :geq -> g12CmpTy(e)
+		:plus, :minus, :times -> g12ArithTy(e)
+		:divide, :modulus -> g12ArithTy(e)
+		_ -> ''
+	}
+	_ -> ''
+}
+
+fn g12ArgsP(args, p, extN, ty, ok, i) if true {
+	args == ? -> ?
+	i < len(args) -> {
+		g12ScanP(args.(i), p, extN, ty, ok)
+		g12ArgsP(args, p, extN, ty, ok, i + 1)
+	}
+}
+
+fn g12ElemsP(es, p, extN, ty, ok, i) if true {
+	es == ? -> ?
+	i < len(es) -> {
+		g12ScanP(es.(i), p, extN, ty, ok)
+		g12ElemsP(es, p, extN, ty, ok, i + 1)
+	}
+}
+
+fn g12ExprsP(es, p, extN, ty, ok, i) if true {
+	es == ? -> ?
+	i < len(es) -> {
+		g12ScanP(es.(i), p, extN, ty, ok)
+		g12ExprsP(es, p, extN, ty, ok, i + 1)
+	}
+}
+
+fn g12BrP(brs, p, extN, ty, ok, i) if i < len(brs) {
+	true -> {
+		br := brs.(i)
+		if br.body.type = :identifier {
+			true -> if br.body.val != p {
+				true -> g12Set(ok, false)
+			}
+			_ -> g12ScanP(br.body, p, extN, ty, ok)
+		}
+		g12ScanP(br.target, p, extN, ty, ok)
+		g12BrP(brs, p, extN, ty, ok, i + 1)
+	}
+}
+
+// g12ScanP walks a builder-fn body for one param p: every use must be a
+// `p << elem` append (consistent elem type), a pass-through arg, or the
+// bare base-case return of a match-arm body. Anything else kills admission.
+fn g12ScanP(node, p, extN, ty, ok) if node.type {
+	:function, :class -> ?
+	:binary -> if node.op = :pushArrow {
+		true -> if node.left.type = :identifier {
+			true -> if node.left.val = p {
+				true -> {
+					et := g12ElTy(node.right)
+					if et = '' {
+						true -> g12Set(ok, false)
+					}
+					if true {
+						(ty.(0)) == ? -> g12Set(ty, et)
+						ty.(0) != et -> g12Set(ok, false)
+					}
+					g12Inc(extN)
+					g12ScanP(node.right, p, extN, ty, ok)
+				}
+				_ -> {
+					g12ScanP(node.left, p, extN, ty, ok)
+					g12ScanP(node.right, p, extN, ty, ok)
+				}
+			}
+			_ -> {
+				g12ScanP(node.left, p, extN, ty, ok)
+				g12ScanP(node.right, p, extN, ty, ok)
+			}
+		}
+		_ -> {
+			g12ScanP(node.left, p, extN, ty, ok)
+			g12ScanP(node.right, p, extN, ty, ok)
+		}
+	}
+	:ifExpr -> {
+		g12ScanP(node.cond, p, extN, ty, ok)
+		g12BrP(node.branches, p, extN, ty, ok, 0)
+	}
+	:assignment -> {
+		g12ScanP(node.left, p, extN, ty, ok)
+		g12ScanP(node.right, p, extN, ty, ok)
+	}
+	:propertyAccess -> {
+		g12ScanP(node.left, p, extN, ty, ok)
+		g12ScanP(node.right, p, extN, ty, ok)
+	}
+	:fnCall -> if node.function {
+		? -> ?
+		_ -> {
+			g12ScanP(node.function, p, extN, ty, ok)
+			g12ArgsP(node.args, p, extN, ty, ok, 0)
+		}
+	}
+	:block -> g12ExprsP(node.exprs, p, extN, ty, ok, 0)
+	:list -> g12ElemsP(node.elems, p, extN, ty, ok, 0)
+	:identifier -> if node.val = p {
+		true -> g12Set(ok, false)
+	}
+}
+
+// g12Bad reports a use of global g that would break mirror sync: a rebind
+// (assignment left / pushArrow left), an alias escape (bare identifier in
+// any position except the container slot of a propertyAccess), or a shadow.
+fn g12HbE(es, g, i) if true {
+	es == ? -> false
+	i < len(es) -> g12HasBare(es.(i), g) | g12HbE(es, g, i + 1)
+	_ -> false
+}
+
+fn g12HbA(as, g, i) if true {
+	as == ? -> false
+	i < len(as) -> g12HasBare(as.(i), g) | g12HbA(as, g, i + 1)
+	_ -> false
+}
+
+fn g12HbBr(brs, g, i) if true {
+	brs == ? -> false
+	i < len(brs) -> g12HasBare(brs.(i).target, g) | g12HasBare(brs.(i).body, g) | g12HbBr(brs, g, i + 1)
+	_ -> false
+}
+
+fn g12HbO(es, g, i) if true {
+	es == ? -> false
+	i < len(es) -> g12HasBare(es.(i).val, g) | g12HbO(es, g, i + 1)
+	_ -> false
+}
+
+// g12HasBare: any bare identifier g in the subtree (alias search for
+// assignment rights — x := sieve would let writes bypass the mirror)
+fn g12HasBare(node, g) if true {
+	node == ? -> false
+	node.type == :identifier -> node.val = g
+	node.type == :propertyAccess -> if node.left.type = :identifier & node.left.val = g {
+		true -> g12HasBare(node.right, g)
+		_ -> g12HasBare(node.left, g) | g12HasBare(node.right, g)
+	}
+	node.type == :function -> false
+	node.type == :block -> g12HbE(node.exprs, g, 0)
+	node.type == :ifExpr -> g12HasBare(node.cond, g) | g12HbBr(node.branches, g, 0)
+	node.type == :assignment, node.type == :binary -> g12HasBare(node.left, g) | g12HasBare(node.right, g)
+	node.type == :unary -> g12HasBare(node.right, g)
+	node.type == :fnCall -> if node.function {
+		? -> g12HbA(node.args, g, 0)
+		_ -> g12HasBare(node.function, g) | g12HbA(node.args, g, 0)
+	}
+	node.type == :list -> g12HbE(node.elems, g, 0)
+	node.type == :object -> g12HbO(node.entries, g, 0)
+	_ -> false
+}
+
+fn g12BadE(es, g, i) if true {
+	es == ? -> false
+	i < len(es) -> g12Bad(es.(i), g) | g12BadE(es, g, i + 1)
+	_ -> false
+}
+
+fn g12BadBr(brs, g, i) if true {
+	brs == ? -> false
+	i < len(brs) -> g12Bad(brs.(i).target, g) | g12Bad(brs.(i).body, g) | g12BadBr(brs, g, i + 1)
+	_ -> false
+}
+
+fn g12BadO(es, g, i) if true {
+	es == ? -> false
+	i < len(es) -> g12Bad(es.(i).val, g) | g12BadO(es, g, i + 1)
+	_ -> false
+}
+
+// g12Bad: structural escape sites only — bare reads (incl. the module
+// export object's name: name entries) are safe because the boxed list
+// stays synced; rebinds, pushes, direct call args, and shadows are not.
+fn g12Bad(node, g) if true {
+	node == ?, node.type == :identifier -> false
+	node.type == :propertyAccess -> if node.left.type = :identifier & node.left.val = g {
+		true -> g12Bad(node.right, g)
+		_ -> g12Bad(node.left, g) | g12Bad(node.right, g)
+	}
+	node.type == :function -> if node.name = g {
+		true -> true
+		_ -> g12Bad(node.body, g)
+	}
+	node.type == :block -> g12BadE(node.exprs, g, 0)
+	node.type == :ifExpr -> g12Bad(node.cond, g) | g12BadBr(node.branches, g, 0)
+	node.type == :assignment -> if node.left.type = :identifier {
+		true -> node.left.val = g
+		_ -> g12Bad(node.left, g) | g12HasBare(node.right, g)
+	}
+	node.type == :binary -> if node.op = :pushArrow {
+		true -> if node.left.type = :identifier {
+			true -> node.left.val = g
+			_ -> g12Bad(node.left, g) | g12Bad(node.right, g)
+		}
+		_ -> g12Bad(node.left, g) | g12Bad(node.right, g)
+	}
+	node.type = :unary -> g12Bad(node.right, g)
+	node.type = :fnCall -> if node.function {
+		? -> g12HbA(node.args, g, 0)
+		_ -> g12Bad(node.function, g) | g12HbA(node.args, g, 0)
+	}
+	node.type = :list -> g12BadE(node.elems, g, 0)
+	_ -> false
+}
+
+fn g12Intish(e, mm) if e.type {
+	:int, :identifier -> true
+	:block -> if len(e.exprs) = 1 {
+		true -> g12Intish(e.exprs.(0), mm)
+		_ -> false
+	}
+	:propertyAccess -> if node13mmOK(e.left, mm) {
+		true -> g12Intish(e.right, mm)
+		_ -> false
+	}
+	:binary -> if e.op {
+		:plus, :minus, :times -> g12Intish(e.left, mm) & g12Intish(e.right, mm)
+		:divide, :modulus -> g12Intish(e.left, mm) & g12Intish(e.right, mm)
+		_ -> false
+	}
+	_ -> false
+}
+
+// node13mmOK: container is a registered int mirror
+fn node13mmOK(left, mm) if left.type = :identifier {
+	true -> if mm {
+		? -> false
+		_ -> mm.(left.val) = 'int'
+	}
+	_ -> false
+}
+
+// g12ElTyP: element typer where the map fn's own param is the chain
+// element (int by construction — the subject is std.range). Other
+// identifiers stay untyped (conservative).
+fn g12CmpTyP(e, pm) if g12ElTyP(e.left, pm) = 'int' {
+	true -> if g12ElTyP(e.right, pm) = 'int' {
+		true -> 'bool'
+		_ -> ''
+	}
+	_ -> ''
+}
+
+fn g12ArithTyP(e, pm) if g12ElTyP(e.left, pm) = 'int' {
+	true -> if g12ElTyP(e.right, pm) = 'int' {
+		true -> 'int'
+		_ -> ''
+	}
+	_ -> ''
+}
+
+fn g12ElTyP(e, pm) if e.type {
+	:identifier -> if e.val = pm {
+		true -> 'int'
+		_ -> ''
+	}
+	:int -> 'int'
+	:bool -> 'bool'
+	:block -> if len(e.exprs) = 1 {
+		true -> g12ElTyP(e.exprs.(0), pm)
+		_ -> ''
+	}
+	:binary -> if e.op {
+		:eq, :neq, :less -> g12CmpTyP(e, pm)
+		:greater, :leq, :geq -> g12CmpTyP(e, pm)
+		:plus, :minus, :times -> g12ArithTyP(e, pm)
+		:divide, :modulus -> g12ArithTyP(e, pm)
+		_ -> ''
+	}
+	_ -> ''
+}
+
+fn g12StdNm(node) if node.type = :fnCall {
+	true -> if node.function.type = :propertyAccess & node.function.left.type = :identifier & node.function.left.val = 'std' & node.function.right.type = :identifier {
+		true -> node.function.right.val
+		_ -> ''
+	}
+	_ -> ''
+}
+
+// g12LinkTy types a chain tail over the DESUGARED pipe form (x |> f(g)
+// parses as f(x, g)): std.range base or std.map/std.filter nesting.
+fn g12LinkTy(node) if true {
+	node.type == :fnCall -> if true {
+		g12StdNm(node) = 'range' -> {
+			ok := [true]
+			fn ra(cell, i) if i < len(node.args) {
+				true -> {
+					if !g12Intish(node.args.(i), {}) {
+						true -> g12Set(cell, false)
+						_ -> ?
+					}
+					ra(cell, i + 1)
+				}
+			}
+			ra(ok, 0)
+			if ok.(0) {
+				true -> 'int'
+				_ -> ''
+			}
+		}
+		g12StdNm(node) = 'map' & len(node.args) > 1 & node.args.(0).type = :fnCall & node.args.(1).type = :function -> if true {
+			(node.args.(1).args) == ? -> ''
+			g12LinkTy(node.args.(0)) != '' -> if g12ElTyP(node.args.(1).body, node.args.(1).args.(0)) = 'int' {
+				true -> 'int'
+				_ -> ''
+			}
+			_ -> ''
+		}
+		_ -> ''
+	}
+	node.type = :fnCall & g12StdNm(node) = 'filter' & len(node.args) > 0 -> g12LinkTy(node.args.(0))
+	_ -> ''
+}
+
+fn g12BadSBr(brs, g, i) if true {
+	brs == ? -> false
+	i < len(brs) -> g12BadS(brs.(i).target, g) | g12BadS(brs.(i).body, g) | g12BadSBr(brs, g, i + 1)
+	_ -> false
+}
+
+// g12BadS: scalar escape sites only — value semantics make bare reads
+// (incl. call args) safe; rebinds, pushes, and name shadows do not.
+fn g12BadS(node, g) if true {
+	node == ?, node.type == :identifier -> false
+	node.type == :propertyAccess -> g12BadS(node.left, g) | g12BadS(node.right, g)
+	node.type == :function -> if node.name = g {
+		true -> true
+		_ -> g12BadS(node.body, g)
+	}
+	node.type == :block -> g12BadE(node.exprs, g, 0)
+	node.type == :ifExpr -> g12BadS(node.cond, g) | g12BadSBr(node.branches, g, 0)
+	node.type == :assignment -> if node.left.type = :identifier {
+		true -> node.left.val = g
+		_ -> g12BadS(node.left, g) | g12BadS(node.right, g)
+	}
+	node.type == :binary -> g12BadS(node.left, g) | g12BadS(node.right, g)
+	node.type == :unary -> g12BadS(node.right, g)
+	node.type == :fnCall -> if node.function {
+		? -> false
+		_ -> g12BadS(node.function, g) | g12BadSA(node.args, g, 0)
+	}
+	node.type == :list -> g12BadE(node.elems, g, 0)
+	node.type == :object -> g12BadO(node.entries, g, 0)
+	_ -> false
+}
+
+// g12BadA for scalars: plain structural walk (bare identifiers safe)
+fn g12BadSA(as, g, i) if true {
+	as == ? -> false
+	i < len(as) -> g12BadS(as.(i), g) | g12BadSA(as, g, i + 1)
+	_ -> false
+}
+
+// g12Scalars: non-constant int module globals — single init whose value is
+// int-derivable (literal/arith over ints/mirror reads), never rebound.
+// Companions read the promoted package var __mg_gv_<name> (synced at init).
+fn g12Scalars(topAll, mm) {
+	gv := {}
+	if topAll {
+		? -> ?
+		_ -> {
+			stg := { cnts: {}, inits: {} }
+			fn scanG(s2, i) if i < len(topAll) {
+				true -> {
+					e := topAll.(i)
+					if e.type = :assignment & e.left.type = :identifier {
+						true -> {
+							if s2.cnts.(e.left.val) {
+								? -> s2.cnts.(e.left.val) <- 1
+								_ -> s2.cnts.(e.left.val) <- s2.cnts.(e.left.val) + 1
+							}
+							if e.right.type != :fnCall {
+								true -> s2.inits.(e.left.val) <- e
+							}
+						}
+					}
+					scanG(s2, i + 1)
+				}
+			}
+			scanG(stg, 0)
+			fn badG(nm, initNode) {
+				bad := [false]
+				fn dbg(node13, d13) if node13 {
+					? -> ?
+					_ -> {
+						if g12BadS(node13, nm) {
+							_ -> ?
+						}
+						if true {
+							node13.type = :block -> {
+								fn dbg13(es, i) if i < len(es) {
+									true -> {
+										dbg(es.(i), d13 + 1)
+										dbg13(es, i + 1)
+									}
+								}
+								dbg13(node13.exprs, 0)
+							}
+							node13.type = :function -> dbg(node13.body, d13 + 1)
+							node13.type = :ifExpr -> {
+								dbg(node13.cond, d13 + 1)
+								fn dbg14(brs, i) if i < len(brs) {
+									true -> {
+										dbg(brs.(i).body, d13 + 1)
+										dbg14(brs, i + 1)
+									}
+								}
+								dbg14(node13.branches, 0)
+							}
+							node13.type = :fnCall -> {
+								fn dbg15(as, i) if i < len(as) {
+									true -> {
+										dbg(as.(i), d13 + 1)
+										dbg15(as, i + 1)
+									}
+								}
+								dbg15(node13.args, 0)
+							}
+							node13.type = :binary -> {
+								dbg(node13.left, d13 + 1)
+								dbg(node13.right, d13 + 1)
+							}
+						}
+					}
+				}
+				fn wt(i) if i < len(topAll) {
+					true -> {
+						e := topAll.(i)
+						if true {
+							e = initNode -> ?
+							g12BadS(e, nm) -> g12Set(bad, true)
+						}
+						wt(i + 1)
+					}
+				}
+				wt(0)
+				if bad.(0) {
+					true -> {
+						fn wt2(i) if i < len(topAll) {
+							true -> {
+								e := topAll.(i)
+								if e = initNode {
+									true -> ?
+									_ -> dbg(e, 0)
+								}
+								wt2(i + 1)
+							}
+						}
+						wt2(0)
+					}
+				}
+				bad.(0)
+			}
+			fn wireG(t, i, ks) if i < len(ks) {
+				true -> {
+					nm := ks.(i)
+					if stg.cnts.(nm) = 1 {
+						true -> {
+							initN := stg.inits.(nm)
+							if true {
+								initN == ? -> ?
+								(mm.(nm)) == ? -> if g12Intish(initN.right, mm) {
+									true -> if !badG(nm, initN) {
+										true -> t.(nm) <- true
+									}
+								}
+							}
+						}
+					}
+					wireG(t, i + 1, ks)
+				}
+			}
+			wireG(gv, 0, stg.inits |> keys())
+		}
+	}
+	gv
+}
+
+// Constants used by package-scope companions must not have nested bindings
+// or writes of the same name. Name-only MIR records cannot distinguish them.
+fn g20ConstSafe(es, name, i) if i < len(es) {
+	true -> {
+		n := es.(i)
+		if n.type = :assignment & n.left.type = :identifier & n.left.val = name & n.right.type = :int {
+			true -> g20ConstSafe(es, name, i + 1)
+			_ -> g18NameFree([n], name) & g20ConstSafe(es, name, i + 1)
+		}
+	}
+	_ -> true
+}
+
+// Effect-free expressions may be evaluated directly in Go call arguments.
+// Calls/assignments/pushes must not delay a prior variable read.
+fn g20Pure(n) if n.type {
+	:int, :float, :string, :bool, :atom, :null, :identifier -> true
+	:unary -> g20Pure(n.right)
+	:binary -> n.op != :pushArrow & g20Pure(n.left) & g20Pure(n.right)
+	:block -> len(n.exprs) = 1 & g20Pure(n.exprs.(0))
+	_ -> false
+}
+
+// g12Consts: integer module globals with no nested shadowing or writes.
+fn g12Consts(topAll) {
+	cm := {}
+	if topAll {
+		? -> ?
+		_ -> {
+			stc := { cnts: {}, vals: {} }
+			fn scanC(s2, i) if i < len(topAll) {
+				true -> {
+					e := topAll.(i)
+					if e.type = :assignment & e.left.type = :identifier {
+						true -> {
+							if s2.cnts.(e.left.val) {
+								? -> s2.cnts.(e.left.val) <- 1
+								_ -> s2.cnts.(e.left.val) <- s2.cnts.(e.left.val) + 1
+							}
+							if e.right.type = :int {
+								true -> s2.vals.(e.left.val) <- e.right.val
+							}
+						}
+					}
+					scanC(s2, i + 1)
+				}
+			}
+			scanC(stc, 0)
+			fn wireC(t, i, ks) if i < len(ks) {
+				true -> {
+					if stc.cnts.(ks.(i)) = 1 & g20ConstSafe(topAll, ks.(i), 0) {
+						true -> t.(ks.(i)) <- stc.vals.(ks.(i))
+					}
+					wireC(t, i + 1, ks)
+				}
+			}
+			wireC(cm, 0, stc.vals |> keys())
+		}
+	}
+	cm
+}
+
+fn g12CalleeNm(c) if c.type = :fnCall {
+	true -> if c.function.type = :identifier {
+		true -> c.function.val
+		_ -> ''
+	}
+	_ -> ''
+}
+
+// g12Proof computes {globalName: 'int'|'bool'} for mirrorable list globals.
+fn g12Proof(topAll) {
+	mm := {}
+	if topAll {
+		? -> ?
+		_ -> {
+			st13 := { cnts: {}, inits: {} }
+			fn scanTop(st2, i) if i < len(topAll) {
+				true -> {
+					e := topAll.(i)
+					if e.type = :assignment & e.left.type = :identifier {
+						true -> {
+							if st2.cnts.(e.left.val) {
+								? -> st2.cnts.(e.left.val) <- 1
+								_ -> st2.cnts.(e.left.val) <- st2.cnts.(e.left.val) + 1
+							}
+							if e.right.type = :fnCall {
+								true -> {
+									st2.inits.(e.left.val) <- e
+								}
+							}
+						}
+					}
+					scanTop(st2, i + 1)
+				}
+			}
+			scanTop(st13, 0)
+			fn findFn(exs, fname, hit, i) if i < len(exs) {
+				true -> {
+					e := exs.(i)
+					if e.type = :function {
+						true -> if e.name = fname {
+							true -> hit.(0) <- e
+						}
+					}
+					findFn(exs, fname, hit, i + 1)
+				}
+			}
+			fn tryP(fnode, callNode, j, found, outTy) if j < len(fnode.args) {
+				true -> {
+					if j < len(callNode.args) {
+						true -> if callNode.args.(j).type = :list {
+							true -> if len(callNode.args.(j).elems) = 0 {
+								true -> {
+									ok := [true]
+									extN := [0]
+									ty := [?]
+									g12ScanP(fnode.body, fnode.args.(j), extN, ty, ok)
+									if ok.(0) {
+										true -> if extN.(0) > 0 {
+											true -> if ty.(0) {
+												?, '' -> ?
+												_ -> {
+													g12Set(found, true)
+													g12Set(outTy, ty.(0))
+												}
+											}
+										}
+									}
+								}
+							}
+						}
+					}
+					tryP(fnode, callNode, j + 1, found, outTy)
+				}
+			}
+			fn qual(nm, initNode, outTy) {
+				cn := g12CalleeNm(initNode.right)
+				if cn != '' {
+					true -> {
+						hit := [?]
+						findFn(topAll, cn, hit, 0)
+						if true {
+							(hit.(0)) == ?, (hit.(0).args) == ? -> ?
+							_ -> tryP(hit.(0), initNode.right, 0, [false], outTy)
+						}
+					}
+				}
+				if outTy.(0) = '' {
+					true -> if g12LinkTy(initNode.right) != '' {
+						true -> g12Set(outTy, g12LinkTy(initNode.right))
+					}
+				}
+			}
+			fn badTop(nm, initNode) {
+				bad := [false]
+				fn wt(i) if i < len(topAll) {
+					true -> {
+						e := topAll.(i)
+						if true {
+							e = initNode -> ?
+							g12Bad(e, nm) -> {
+								g12Set(bad, true)
+							}
+						}
+						wt(i + 1)
+					}
+				}
+				wt(0)
+				bad.(0)
+			}
+			fn wire(target, i, ks) if i < len(ks) {
+				true -> {
+					nm := ks.(i)
+					if st13.cnts.(nm) = 1 {
+						true -> {
+							outTy := ['']
+							qual(nm, st13.inits.(nm), outTy)
+							if outTy.(0) != '' {
+								true -> if !badTop(nm, st13.inits.(nm)) {
+									true -> target.(nm) <- outTy.(0)
+								}
+							}
+						}
+					}
+					wire(target, i + 1, ks)
+				}
+			}
+			wire(mm, 0, st13.inits |> keys())
+		}
+	}
+	mm
+}
+
+fn computeTypedSet(mirOut, mm, cm, gv, methods) {
+	res := { names: {}, recs: {} }
+	// wave C16: object-method companions (e.g. spec.call) seed the set so
+	// propertyAccess-fn calls gate against them during the fixpoint
+	fn seed16(i, ks) if i < len(ks) {
+		true -> {
+			res.names.(ks.(i)) <- true
+			res.recs.(ks.(i)) <- methods.(ks.(i))
+			seed16(i + 1, ks)
+		}
+	}
+	seed16(0, methods |> keys())
+	if mirOut {
+		? -> res
+		_ -> {
+			// 1-deep helpers with explicit state params — nested captured
+			// member stores are silently dropped by the host VM
+			fn admit(st, nm) {
+				r := mirOut.functions.(nm)
+				w := { name: r.name, params: r.params, bindings: r.bindings, node: r.node, returns: r.returns, mir: mm, cm: cm, gv: gv }
+				if _typedFnOK(w, st.names) {
+					true -> {
+						st.names.(nm) <- true
+						st.recs.(nm) <- w
+						true
+					}
+					_ -> false
+				}
+			}
+			fn scan(st, names, i, changed) if i < len(names) {
+				true -> {
+					nc := changed
+					if names.(i) {
+						?, '' -> ?
+						_ -> if st.names.(names.(i)) {
+							? -> if admit(st, names.(i)) {
+								true -> nc <- true
+							}
+						}
+					}
+					scan(st, names, i + 1, nc)
+				}
+				_ -> changed
+			}
+			fn loop(st, i) if i < 16 {
+				true -> {
+					if scan(st, mirOut.functions |> keys(), 0, false) {
+						true -> loop(st, i + 1)
+					}
+				}
+			}
+			loop(res, 0)
+		}
+	}
+	res
+}
+
+// renderTVal renders a typed int64 value expression.
+fn renderTVal(node, rec) if node.type {
+	:int -> 'int64(' + string(node.val) + ')'
+	:identifier -> if rec.bindings.(node.val) {
+		? -> if true {
+			rec.cm.(node.val) != ? -> 'int64(' + string(rec.cm.(node.val)) + ')'
+			rec.gv == ? -> '0'
+			rec.gv.(node.val) != ? -> '__mg_gv_' + goIdent(node.val)
+			_ -> '0'
+		}
+		_ -> goIdent(node.val)
+	}
+	:binary -> if node.op {
+		:plus -> '(' + renderTVal(node.left, rec) + ' + ' + renderTVal(node.right, rec) + ')'
+		:minus -> '(' + renderTVal(node.left, rec) + ' - ' + renderTVal(node.right, rec) + ')'
+		:times -> '(' + renderTVal(node.left, rec) + ' * ' + renderTVal(node.right, rec) + ')'
+		:divide -> if node.right.type = :int {
+			true -> if node.right.val != 0 {
+				true -> '(' + renderTVal(node.left, rec) + ' / ' + string(node.right.val) + ')'
+				_ -> '0'
+			}
+			_ -> '(' + renderTVal(node.left, rec) + ' / ' + renderTVal(node.right, rec) + ')'
+		}
+		:modulus -> if node.right.type = :int {
+			true -> if node.right.val != 0 {
+				true -> '(' + renderTVal(node.left, rec) + ' % ' + string(node.right.val) + ')'
+				_ -> '0'
+			}
+			_ -> '(' + renderTVal(node.left, rec) + ' % ' + renderTVal(node.right, rec) + ')'
+		}
+		:rshift -> '(' + renderTVal(node.left, rec) + ' >> ' + renderTVal(node.right, rec) + ')'
+		:and -> '(' + renderTVal(node.left, rec) + ' & ' + renderTVal(node.right, rec) + ')'
+		:or -> '(' + renderTVal(node.left, rec) + ' | ' + renderTVal(node.right, rec) + ')'
+		:xor -> '(' + renderTVal(node.left, rec) + ' ^ ' + renderTVal(node.right, rec) + ')'
+		_ -> '0'
+	}
+	// wave C13: int-mirror global reads index the native slice directly
+	:propertyAccess -> if node.left.type = :identifier {
+		true -> if true {
+			rec.mir == ? -> '0'
+			rec.mir.(node.left.val) = 'int' -> '__mg_gm_' + goIdent(node.left.val) + '[' + renderTVal(node.right, rec) + ']'
+			_ -> '0'
+		}
+		_ -> '0'
+	}
+	// parenthesized exprs arrive as 1-expr :block nodes (Oak AST); multi-stmt
+	// value blocks render as an immediately-invoked closure over int64
+	:block -> {
+		n := if node.exprs {
+			? -> 0
+			_ -> len(node.exprs)
+		}
+		if n = 1 {
+			true -> renderTVal(node.exprs.(0), rec)
+			_ -> 'func() int64 { ' + tb12stmts(node.exprs, rec, n - 1, 0, '') + 'return ' + renderTVal(node.exprs.(n - 1), rec) + ' }()'
+		}
+	}
+	:unary -> if node.op {
+		:minus -> '(-' + renderTVal(node.right, rec) + ')'
+		_ -> '0'
+	}
+	:fnCall -> if true {
+		node.function.type = :identifier & node.function.val != ? -> '__mg_fast_' + goIdent(node.function.val) + '(' + (node.args |> map(fn(a) renderTVal(a, rec)) |> join(', ')) + ')'
+		node.function.type = :propertyAccess & node.function.left.type = :identifier & node.function.right.type = :identifier -> '__mg_fast_' + goIdent(node.function.left.val + '__' + node.function.right.val) + '(' + (node.args |> map(fn(a) renderTVal(a, rec)) |> join(', ')) + ')'
+		_ -> '0'
+	}
+	_ -> '0'
+}
+
+// renderTCond renders a typed bool (cond-position) expression.
+// tb12stmts renders the leading assignment statements of a value-position
+// block (gate _tstmtOK admits int assignments only)
+fn tb12stmts(xs, rec, stop, i, acc) if i < stop {
+	true -> {
+		e := xs.(i)
+		next := acc + goIdent(e.left.val) + ' = ' + renderTVal(e.right, rec) + '; '
+		tb12stmts(xs, rec, stop, i + 1, next)
+	}
+	_ -> acc
+}
+
+fn renderTCond(node, rec) if node.type {
+	:binary -> if node.op {
+		:eq -> '(' + renderTVal(node.left, rec) + ' == ' + renderTVal(node.right, rec) + ')'
+		:neq -> '(' + renderTVal(node.left, rec) + ' != ' + renderTVal(node.right, rec) + ')'
+		:less -> '(' + renderTVal(node.left, rec) + ' < ' + renderTVal(node.right, rec) + ')'
+		:greater -> '(' + renderTVal(node.left, rec) + ' > ' + renderTVal(node.right, rec) + ')'
+		:leq -> '(' + renderTVal(node.left, rec) + ' <= ' + renderTVal(node.right, rec) + ')'
+		:geq -> '(' + renderTVal(node.left, rec) + ' >= ' + renderTVal(node.right, rec) + ')'
+		_ -> 'false'
+	}
+	:bool -> if node.val {
+		true -> 'true'
+		_ -> 'false'
+	}
+	:propertyAccess -> if node.left.type = :identifier {
+		true -> if true {
+			rec.mir == ? -> 'false'
+			rec.mir.(node.left.val) = 'bool' -> '__mg_gm_' + goIdent(node.left.val) + '[' + renderTVal(node.right, rec) + ']'
+			_ -> 'false'
+		}
+		_ -> 'false'
+	}
+	_ -> 'false'
+}
+
+// _isSelfCall reports a bare self-call f(...). Null names (anonymous MIR
+// fns) never count — ? = ? would true-match and crash goIdent downstream.
+fn _isSelfCall(node, rec) node.type = :fnCall & node.function.type = :identifier & rec.name != ? & node.function.val != ? & node.function.val = rec.name
+
+// renderTTail renders a tail-position value: self-call -> param rebind +
+// continue; otherwise -> return expr. Block bodies recurse as stmt lists.
+fn renderTTail(node, rec, out) if true {
+	node.type == :block -> {
+		n := if node.exprs {
+			? -> 0
+			_ -> len(node.exprs)
+		}
+		fn scan(i) if i < n {
+			true -> {
+				if i = n - 1 {
+					true -> renderTTail(node.exprs.(i), rec, out)
+					_ -> renderTStmt(node.exprs.(i), rec, out)
+				}
+				scan(i + 1)
+			}
+		}
+		scan(0)
+	}
+	node.type == :ifExpr -> {
+		// if/else-if/else chain over ordered equality arms.
+		// First-match-wins: arms after a catch-all (:empty) are unreachable
+		// and dropped — a second bare `else` is invalid Go.
+		opened := false
+		seenElse := false
+		fn arms(i) if i < len(node.branches) {
+			true -> {
+				br := node.branches.(i)
+				if true {
+					seenElse -> ? // unreachable arm
+					br.target.type == :empty -> {
+						seenElse <- true
+						if opened {
+							true -> out << '} else {'
+							// no header yet: bare body below
+						}
+						renderTTail(br.body, rec, out)
+					}
+					_ -> {
+						if opened {
+							true -> out << '} else if ' + renderTCond(br.target, rec) + ' {'
+							_ -> out << 'if ' + renderTCond(node.cond, rec) + ' == ' + renderTCond(br.target, rec) + ' {'
+						}
+						opened <- true
+						renderTTail(br.body, rec, out)
+					}
+				}
+				arms(i + 1)
+			}
+		}
+		arms(0)
+		// the embedded `} else` / `} else if` closed every block but the last
+		if opened {
+			true -> out << '}'
+		}
+	}
+	_isSelfCall(node, rec) -> {
+		// evaluate ALL args into temps first (pre-call values), then
+		// rebind — later args must see the OLD param values
+		fn eval(i) if i < len(rec.params) {
+			true -> {
+				if i < len(node.args) {
+					true -> out << '__mg_tmp' + string(i) + ' := ' + renderTVal(node.args.(i), rec)
+					_ -> out << '__mg_tmp' + string(i) + ' := 0'
+				}
+				eval(i + 1)
+			}
+		}
+		eval(0)
+		fn bind(i) if i < len(rec.params) {
+			true -> {
+				out << goIdent(rec.params.(i)) + ' = __mg_tmp' + string(i)
+				bind(i + 1)
+			}
+		}
+		bind(0)
+		out << 'continue'
+	}
+	_ -> out << 'return ' + renderTVal(node, rec)
+}
+
+// g12BoolR renders a bool-mirror write RHS (bool literal or int comparison)
+fn g12BoolR(e, rec) if e.type {
+	:bool -> if e.val {
+		true -> 'true'
+		_ -> 'false'
+	}
+	:block -> if len(e.exprs) = 1 {
+		true -> g12BoolR(e.exprs.(0), rec)
+		_ -> 'false'
+	}
+	:binary -> renderTCond(e, rec)
+	_ -> 'false'
+}
+
+// renderTStmt renders a non-tail statement: int assignments, mirror writes,
+// and calls to admitted companions (value discarded, effects kept).
+fn renderTStmt(node, rec, out) if node.type {
+	:assignment -> if node.left.type {
+		:identifier -> out << goIdent(node.left.val) + ' = ' + renderTVal(node.right, rec)
+		:propertyAccess -> if node.left.left.type = :identifier {
+			true -> if rec.mir {
+				? -> out << goIdent(node.left.val) + ' = ' + renderTVal(node.right, rec)
+				_ -> if rec.mir.(node.left.left.val) {
+					? -> out << goIdent(node.left.val) + ' = ' + renderTVal(node.right, rec)
+					'int' -> out << '__mg_gm_' + goIdent(node.left.left.val) + '[' + renderTVal(node.left.right, rec) + '] = ' + renderTVal(node.right, rec)
+					'bool' -> out << '__mg_gm_' + goIdent(node.left.left.val) + '[' + renderTVal(node.left.right, rec) + '] = ' + g12BoolR(node.right, rec)
+					_ -> out << goIdent(node.left.val) + ' = ' + renderTVal(node.right, rec)
+				}
+			}
+			_ -> out << goIdent(node.left.val) + ' = ' + renderTVal(node.right, rec)
+		}
+	}
+	:fnCall -> if node.function.type = :identifier & node.function.val != ? {
+		true -> out << '__mg_fast_' + goIdent(node.function.val) + '(' + (node.args |> map(fn(a) renderTVal(a, rec)) |> join(', ')) + ')'
+	}
+}
+
+// renderTypedCompanion emits the monomorphized Go function for one rec.
+fn renderTypedCompanion(rec) {
+	out := []
+	sig := []
+	if rec.params {
+		? -> ?
+		_ -> {
+			fn ps(i) if i < len(rec.params) {
+				true -> {
+					sig << goIdent(rec.params.(i)) + ' int64'
+					ps(i + 1)
+				}
+			}
+			ps(0)
+		}
+	}
+	header := 'func __mg_fast_' + goIdent(rec.name) + '(' + (sig |> join(', ')) + ') int64 {'
+	out << header
+	out << '\tfor {'
+	// prologue: non-param int locals
+	paramSet := {}
+	if rec.params {
+		? -> ?
+		_ -> {
+			fn pset(i) if i < len(rec.params) {
+				true -> {
+					paramSet.(rec.params.(i)) <- true
+					pset(i + 1)
+				}
+			}
+			pset(0)
+		}
+	}
+	bnames := rec.bindings |> keys()
+	fn locals(i) if i < len(bnames) {
+		true -> {
+			if paramSet.(bnames.(i)) {
+				? -> {
+					out << '\tvar ' + goIdent(bnames.(i)) + ' int64'
+					out << '\t_ = ' + goIdent(bnames.(i))
+				}
+			}
+			locals(i + 1)
+		}
+	}
+	locals(0)
+	renderTTail(rec.node.body, rec, out)
+	out << '\t}'
+	out << '}'
+	out |> join('\n')
+}
+
+// ---------------------------------------------------------------------------
 // renderGoBundle -- main entry point called by the build system
 // ---------------------------------------------------------------------------
 
+// C18: deforestation of a closed, pure record producer/fold composition.
+// This is intentionally not a general record representation change. Only
+// direct fold(build(depth)) sites are rewritten; escaped trees stay boxed.
+fn g18Un(n) if n.type = :block & len(n.exprs) = 1 {
+	true -> g18Un(n.exprs.(0))
+	_ -> n
+}
+fn g18Call(n, name) n.type = :fnCall & n.function.type = :identifier & n.function.val = name & len(n.args) = 1 & (n.restArg = ? | n.restArg = '')
+fn g18Key(n) if n.type {
+	:identifier, :string -> n.val
+}
+fn g18Fields(es, name, param, seen, i) if i < len(es) {
+	true -> {
+		k := g18Key(es.(i).key)
+		v := g18Un(es.(i).val)
+		if true {
+			k = ? | seen.(k) != ? -> false
+			g18Call(v, name) -> {
+				a := g18Un(v.args.(0))
+				if a.type = :binary & a.op = :minus & a.left.type = :identifier & a.left.val = param & a.right.type = :int & a.right.val = 1 {
+					true -> {
+						seen.(k) <- true
+						g18Fields(es, name, param, seen, i + 1)
+					}
+					_ -> false
+				}
+			}
+			_ -> false
+		}
+	}
+	_ -> true
+}
+fn g18Builder(n) if n.type = :function & n.name != '' & len(n.args) = 1 & (n.restArg = '' | n.restArg = ?) {
+	true -> {
+		b := g18Un(n.body)
+		if b.type = :ifExpr & len(b.branches) = 2 {
+			true -> {
+				c := g18Un(b.cond)
+				x := b.branches.(0)
+				y := b.branches.(1)
+				obj := g18Un(y.body)
+				if c.type = :binary & c.op = :eq & c.left.type = :identifier & c.left.val = n.args.(0) & c.right.type = :int & c.right.val = 0 & x.target.type = :bool & x.target.val = true & g18Un(x.body).type = :null & y.target.type = :empty & obj.type = :object {
+					true -> {
+						ks := {}
+						if len(obj.entries) > 0 & len(obj.entries) <= 8 & g18Fields(obj.entries, n.name, n.args.(0), ks, 0) {
+							true -> { name: n.name, fields: ks }
+						}
+					}
+				}
+			}
+		}
+	}
+}
+// Returns Go text only for closed integer expressions over recursive field
+// folds; there are no globals, arbitrary calls, mutations or bare tree uses.
+fn g18Expr(n, name, param, fields, helper) {
+	n <- g18Un(n)
+	if n.type {
+		:int -> 'int(' + string(n.val) + ')'
+		:binary -> if n.op = :plus | n.op = :minus | n.op = :times {
+			true -> {
+				l := g18Expr(n.left, name, param, fields, helper)
+				r := g18Expr(n.right, name, param, fields, helper)
+				if l != ? & r != ? {
+					true -> '(' + l + if n.op { :plus -> ' + ', :minus -> ' - ', _ -> ' * ' } + r + ')'
+				}
+			}
+		}
+		:fnCall -> if g18Call(n, name) {
+			true -> {
+				a := g18Un(n.args.(0))
+				if a.type = :propertyAccess & a.left.type = :identifier & a.left.val = param & a.right.type = :identifier {
+					true -> if fields.(a.right.val) {
+						true -> helper + '(depth - 1)'
+					}
+				}
+			}
+		}
+	}
+}
+fn g18Folder(n, fields, helper) if n.type = :function & n.name != '' & len(n.args) = 1 & (n.restArg = '' | n.restArg = ?) {
+	true -> {
+		b := g18Un(n.body)
+		if b.type = :ifExpr & len(b.branches) = 2 & b.cond.type = :identifier & b.cond.val = n.args.(0) {
+			true -> {
+				x := b.branches.(0)
+				y := b.branches.(1)
+				base := g18Un(x.body)
+				if x.target.type = :null & base.type = :int & y.target.type = :empty {
+					true -> {
+						text := g18Expr(y.body, n.name, n.args.(0), fields, helper)
+						if text {
+							? -> ?
+							_ -> 'func ' + helper + '(depth int) int {\nif depth == 0 { return int(' + string(base.val) + ') }; return ' + text + '\n}\n'
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// Shared walker includes assignment LHSs, branch targets, object values,
+// rest args and nested functions. Keys are syntax, not lexical bindings.
+fn g18BrKids(bs, out, i) if i < len(bs) {
+	true -> {
+		out << bs.(i).target
+		out << bs.(i).body
+		g18BrKids(bs, out, i + 1)
+	}
+	_ -> out
+}
+fn g18ObjKids(es, out, i) if i < len(es) {
+	true -> {
+		out << es.(i).val
+		g18ObjKids(es, out, i + 1)
+	}
+	_ -> out
+}
+fn g18Kids(n) if n.type {
+	:block -> n.exprs
+	:function -> [n.body]
+	:assignment, :binary, :propertyAccess -> [n.left, n.right]
+	:unary -> [n.right]
+	:ifExpr -> g18BrKids(n.branches, [n.cond], 0)
+	:object -> g18ObjKids(n.entries, [], 0)
+	:list -> n.elems
+	:fnCall -> append([n.function, n.restArg], n.args)
+	_ -> []
+}
+fn g18Params(as, name, i) if i < len(as) {
+	true -> as.(i) = name | g18Params(as, name, i + 1)
+	_ -> false
+}
+fn g18Stable(n, name, st) if n {
+	?, '' -> ?
+	_ -> {
+		if n.type {
+			:function -> {
+				if n.name = name -> st.defs <- st.defs + 1
+				if n.restArg = name | g18Params(n.args, name, 0) -> st.bad <- true
+			}
+			:assignment -> if g12HasBare(n.left, name) -> st.bad <- true
+			:fnCall -> if n.function.type = :identifier & (n.function.val = 'eval' | n.function.val = 'exec') -> st.bad <- true
+		}
+		g18StableList(g18Kids(n), name, st, 0)
+	}
+}
+fn g18StableList(es, name, st, i) if i < len(es) {
+	true -> {
+		g18Stable(es.(i), name, st)
+		g18StableList(es, name, st, i + 1)
+	}
+}
+fn g18IsStable(es, name) {
+	st := { defs: 0, bad: false }
+	g18StableList(es, name, st, 0)
+	st.defs = 1 & !st.bad
+}
+// Generated top-level helper names must not be shadowed in any lexical
+// scope containing a rewritten call (conservatively check the whole module).
+fn g18NameFree(es, name) {
+	st := { defs: 0, bad: false }
+	g18StableList(es, name, st, 0)
+	st.defs = 0 & !st.bad
+}
+// Only effect-free argument expressions: fallback evaluates them once too.
+fn g18Arg(n) {
+	n <- g18Un(n)
+	if n.type {
+		:int, :identifier -> true
+		:binary -> (n.op = :plus | n.op = :minus | n.op = :times) & g18Arg(n.left) & g18Arg(n.right)
+		_ -> false
+	}
+}
+fn g18Rewrite(n, build, fold, helper, st) if n {
+	? -> ?
+	_ -> {
+		if g18Call(n, fold) {
+			true -> {
+				inner := g18Un(n.args.(0))
+				if g18Call(inner, build) {
+					true -> if g18Arg(inner.args.(0)) {
+						true -> {
+							n.type <- :g18Fold
+							n.g18arg <- inner.args.(0)
+							n.g18build <- build
+							n.g18fold <- fold
+							n.g18helper <- helper
+							st.n <- st.n + 1
+						}
+					}
+				}
+			}
+		}
+		g18RewriteList(g18Kids(n), build, fold, helper, st, 0)
+	}
+}
+fn g18RewriteList(es, build, fold, helper, st, i) if i < len(es) {
+	true -> {
+		g18Rewrite(es.(i), build, fold, helper, st)
+		g18RewriteList(es, build, fold, helper, st, i + 1)
+	}
+}
+fn g18Pairs(es, b, i, j, out) if j < len(es) {
+	true -> {
+		helper := '__mg_deforest_' + string(i) + '_' + string(j)
+		f := es.(j)
+		text := g18Folder(f, b.fields, helper)
+		if text != ? & g18IsStable(es, f.name) & g18NameFree(es, helper) {
+			true -> {
+				st := { n: 0 }
+				g18RewriteList(es, b.name, f.name, helper, st, 0)
+				if st.n > 0 -> out << text
+			}
+		}
+		g18Pairs(es, b, i, j + 1, out)
+	}
+}
+fn g18Pass(es, i, out) if i < len(es) {
+	true -> {
+		b := g18Builder(es.(i))
+		if b {
+			? -> ?
+			_ -> if g18IsStable(es, b.name) -> g18Pairs(es, b, i, 0, out)
+		}
+		g18Pass(es, i + 1, out)
+	}
+	_ -> out |> join('\n')
+}
+
+// C19: fixed-field record-list storage with sticky boxed fallback. Bare
+// list/record escapes materialize the CURRENT list; its aliases then share
+// the ordinary backing slice/maps. Only a fresh literal [] enables native
+// storage again, so empty aliases are never incorrectly detached.
+fn g19Pure(n) {
+	n <- g18Un(n)
+	if n.type {
+		:int, :float, :bool, :null, :string, :atom, :identifier -> true
+		:unary -> g19Pure(n.right)
+		:binary -> if n.op = :pushArrow | n.op = :pipe {
+			true -> false
+			_ -> g19Pure(n.left) & g19Pure(n.right)
+		}
+		:propertyAccess -> g19Pure(n.left) & g19Pure(n.right)
+		_ -> false
+	}
+}
+fn g19Row(es, ks, seen, i) if i < len(es) {
+	true -> {
+		k := g18Key(es.(i).key)
+		if k = ? | seen.(k) != ? | !g19Pure(es.(i).val) {
+			true -> false
+			_ -> {
+				seen.(k) <- true
+				ks << k
+				g19Row(es, ks, seen, i + 1)
+			}
+		}
+	}
+	_ -> len(es) > 0 & len(es) <= 8
+}
+fn g19Keys(n) if n.type = :object {
+	true -> {
+		ks := []
+		if g19Row(n.entries, ks, {}, 0) {
+			true -> ks
+			_ -> ?
+		}
+	}
+}
+fn g19Kids(n) if n.type {
+	:g19Read, :g19Empty, :g19Len -> []
+	:g19Reset, :g19DynamicPush -> [n.g19inner]
+	:g19Push -> n.g19values
+	:g19Get -> [n.g19index]
+	:g19Set -> [n.g19index, n.g19value]
+	:g18Fold -> [n.g18arg]
+	_ -> g18Kids(n)
+}
+fn g19Root(n, name) {
+	n <- g18Un(n)
+	if n.type {
+		:identifier -> n.val = name
+		:propertyAccess -> g19Root(n.left, name)
+		_ -> false
+	}
+}
+fn g19Scan(n, name, st) if n {
+	?, '' -> ?
+	_ -> {
+		if n.type {
+			:function -> if n.name = name | n.restArg = name | g18Params(n.args, name, 0) -> st.bad <- true
+			:assignment -> {
+				if g19Root(n.left, name) & !g19Pure(n.right) & g19Keys(g18Un(n.right)) = ? & n.left.type = :propertyAccess -> st.bad <- true
+				if true {
+					n.left.type = :identifier -> if n.left.val = name {
+						true -> {
+							if n.local? = true -> st.locals <- st.locals + 1
+							if !(n.right.type = :list & len(n.right.elems) = 0) -> st.bad <- true
+						}
+					}
+					n.left.type = :object | n.left.type = :list -> if g12HasBare(n.left, name) -> st.bad <- true
+				}
+			}
+			:propertyAccess -> if g19Root(n.left, name) & !g19Pure(n.right) -> st.bad <- true
+			:identifier -> if n.val = 'eval' | n.val = 'exec' -> st.bad <- true
+			:binary -> if n.op = :pushArrow & g19Root(n.left, name) {
+				true -> {
+					if n.left.type != :identifier -> st.bad <- true
+					ks := g19Keys(g18Un(n.right))
+					if ks = ? & !g19Pure(n.right) -> st.bad <- true
+					if st.ks = ? -> st.ks <- ks
+				}
+			}
+		}
+		g19ScanList(g19Kids(n), name, st, 0)
+	}
+}
+fn g19ScanList(es, name, st, i) if i < len(es) {
+	true -> {
+		g19Scan(es.(i), name, st)
+		g19ScanList(es, name, st, i + 1)
+	}
+}
+// Existing Go emission rebinds push targets only in statement/tail
+// position. Do not change expression-position push behavior in this pass.
+fn g19PushSafe(n, name, allowed) if true {
+	n == ?, n == '' -> true
+	n.type == :binary -> if n.op = :pushArrow & n.left.type = :identifier & n.left.val = name {
+		true -> allowed & g19PushSafe(n.right, name, false)
+		_ -> g19PushSafeList(g19Kids(n), name, false, 0)
+	}
+	n.type == :block -> g19PushSafeList(n.exprs, name, true, 0)
+	n.type == :function -> g19PushSafe(n.body, name, true)
+	n.type == :ifExpr -> g19PushSafe(n.cond, name, false) & g19PushBranches(n.branches, name, 0)
+	_ -> g19PushSafeList(g19Kids(n), name, false, 0)
+}
+fn g19PushBranches(bs, name, i) if i < len(bs) {
+	true -> g19PushSafe(bs.(i).target, name, false) & g19PushSafe(bs.(i).body, name, true) & g19PushBranches(bs, name, i + 1)
+	_ -> true
+}
+fn g19PushSafeList(es, name, allowed, i) if i < len(es) {
+	true -> g19PushSafe(es.(i), name, allowed) & g19PushSafeList(es, name, allowed, i + 1)
+	_ -> true
+}
+fn g19Free(es, p, i) if i < 9 {
+	true -> {
+		suf := ['state', 'keys', 'box', 'reset', 'empty', 'push', 'get', 'set', 'len']
+		g18NameFree(es, p + suf.(i)) & g19Free(es, p, i + 1)
+	}
+	_ -> true
+}
+fn g19Collect(es, mm, i, out) if i < len(es) {
+	true -> {
+		n := es.(i)
+		if n.type = :assignment & n.left.type = :identifier & n.local? = true & n.right.type = :list & len(n.right.elems) = 0 {
+			true -> {
+				name := n.left.val
+				p := '__mg_records_' + string(i) + '_'
+				st := { bad: false, locals: 0, ks: ? }
+				g19ScanList(es, name, st, 0)
+				if !st.bad & st.locals = 1 & st.ks != ? & mm.(name) = ? & g19Free(es, p, 0) & g19PushSafeList(es, name, true, 0) {
+					true -> out << { name: name, p: p, ks: st.ks }
+				}
+			}
+		}
+		g19Collect(es, mm, i + 1, out)
+	}
+	_ -> out
+}
+fn g19Col(ks, k, i) if i < len(ks) {
+	true -> if ks.(i) = k {
+		true -> i
+		_ -> g19Col(ks, k, i + 1)
+	}
+}
+fn g19MatchRow(n, ks) {
+	rks := g19Keys(n)
+	if true {
+		rks = ? -> false
+		len(rks) = len(ks) -> g19SameKeys(rks, ks, 0)
+		_ -> false
+	}
+}
+fn g19SameKeys(a, b, i) if i < len(a) {
+	true -> g19Col(b, a.(i), 0) != ? & g19SameKeys(a, b, i + 1)
+	_ -> true
+}
+fn g19Values(es, ks, vals, i) if i < len(ks) {
+	true -> {
+		j := g19FindKey(es, ks.(i), 0)
+		vals << es.(j).val
+		g19Values(es, ks, vals, i + 1)
+	}
+	_ -> vals
+}
+fn g19FindKey(es, k, i) if g18Key(es.(i).key) = k {
+	true -> i
+	_ -> g19FindKey(es, k, i + 1)
+}
+fn g19Field(n, d) if n.type = :propertyAccess & n.right.type = :identifier {
+	true -> {
+		inner := g18Un(n.left)
+		if inner.type = :propertyAccess & inner.left.type = :identifier & inner.left.val = d.name & inner.right.type != :identifier {
+			true -> if g19Pure(inner.right) {
+				true -> if g19Col(d.ks, n.right.val, 0) != ? {
+					true -> { index: inner.right, col: g19Col(d.ks, n.right.val, 0) }
+				}
+			}
+		}
+	}
+}
+fn g19Rewrite(n, d) if n {
+	?, '' -> ?
+	_ -> {
+		if n.type {
+			:identifier -> if n.val = d.name {
+				true -> {
+					n.type <- :g19Read
+					n.g19p <- d.p
+					n.g19name <- d.name
+				}
+			}
+			:assignment -> if n.left.type = :identifier {
+				true -> {
+					g19Rewrite(n.right, d)
+					if n.left.val = d.name {
+						true -> {
+							r := n.right
+							n.right <- { type: if r.type = :list & len(r.elems) = 0 { true -> :g19Empty, _ -> :g19Reset }, tok: r.tok, g19inner: r, g19p: d.p, g19name: d.name }
+						}
+					}
+				}
+				_ -> {
+					f := g19Field(n.left, d)
+					if f != ? & g19Pure(n.right) {
+						true -> {
+							n.type <- :g19Set
+							n.g19index <- f.index
+							n.g19col <- f.col
+							n.g19value <- n.right
+							n.g19p <- d.p
+							n.g19name <- d.name
+							g19RewriteList(g19Kids(n), d, 0)
+						}
+						_ -> {
+							g19RewriteLHS(n.left, d)
+							g19Rewrite(n.right, d)
+						}
+					}
+				}
+			}
+			:propertyAccess -> {
+				f := g19Field(n, d)
+				if f {
+					? -> {
+						g19Rewrite(n.left, d)
+						if n.right.type != :identifier -> g19Rewrite(n.right, d)
+					}
+					_ -> {
+						n.type <- :g19Get
+						n.g19index <- f.index
+						n.g19col <- f.col
+						n.g19p <- d.p
+						n.g19name <- d.name
+						g19Rewrite(n.g19index, d)
+					}
+				}
+			}
+			:binary -> if n.op = :pushArrow & n.left.type = :identifier & n.left.val = d.name {
+				true -> {
+					r := g18Un(n.right)
+					if g19MatchRow(r, d.ks) {
+						true -> {
+							n.type <- :g19Push
+							n.g19values <- g19Values(r.entries, d.ks, [], 0)
+							n.g19width <- len(d.ks)
+						}
+						_ -> {
+							n.type <- :g19DynamicPush
+							n.g19inner <- n.right
+						}
+					}
+					n.g19p <- d.p
+					n.g19name <- d.name
+					g19RewriteList(g19Kids(n), d, 0)
+				}
+				_ -> g19RewriteList(g19Kids(n), d, 0)
+			}
+			:fnCall -> if g18Call(n, 'len') & g18Un(n.args.(0)).type = :identifier & g18Un(n.args.(0)).val = d.name {
+				true -> {
+					n.type <- :g19Len
+					n.g19p <- d.p
+					n.g19name <- d.name
+				}
+				_ -> g19RewriteList(g19Kids(n), d, 0)
+			}
+			_ -> g19RewriteList(g19Kids(n), d, 0)
+		}
+	}
+}
+fn g19RewriteLHS(n, d) if n.type = :propertyAccess {
+	true -> {
+		g19Rewrite(n.left, d)
+		if n.right.type != :identifier -> g19Rewrite(n.right, d)
+	}
+}
+fn g19RewriteList(es, d, i) if i < len(es) {
+	true -> {
+		g19Rewrite(es.(i), d)
+		g19RewriteList(es, d, i + 1)
+	}
+}
+fn g19Apply(es, ds, i, out) if i < len(ds) {
+	true -> {
+		d := ds.(i)
+		g19RewriteList(es, d, 0)
+		out << g19Helpers(d)
+		g19Apply(es, ds, i + 1, out)
+	}
+	_ -> out |> join('\n')
+}
+fn g19Pass(es, mm) if g18NameFree(es, 'len') & g18NameFree(es, '__oak_go_len') {
+	true -> g19Apply(es, g19Collect(es, mm, 0, []), 0, [])
+	_ -> ''
+}
+fn g19KeyText(ks, i, out) if i < len(ks) {
+	true -> {
+		out << goStr(ks.(i))
+		g19KeyText(ks, i + 1, out)
+	}
+	_ -> out |> join(', ')
+}
+fn g19Helpers(d) {
+	template := '
+var $Pstate struct { rows [][$N]OakValue; boxed OakValue; native bool }
+var $Pkeys = [$N]string{$KEYS}
+func $Pbox() OakValue {
+ if $Pstate.native {
+  xs := make([]OakValue, len($Pstate.rows))
+  for i, row := range $Pstate.rows {
+   obj := OakObject{}
+   for j, key := range $Pkeys { obj[key] = row[j] }
+   xs[i] = obj
+  }
+  $Pstate.boxed = __mgLW(xs); $Pstate.rows = nil; $Pstate.native = false
+ }
+ return $Pstate.boxed
+}
+func $Preset(v OakValue) OakValue {
+ $Pstate.rows = nil; $Pstate.boxed = v; $Pstate.native = false; return v
+}
+func $Pempty() OakValue {
+ $Pstate.rows = nil; $Pstate.boxed = nil; $Pstate.native = true; return __mgL()
+}
+func $Ppush(row [$N]OakValue) {
+ if $Pstate.native { $Pstate.rows = append($Pstate.rows, row); return }
+ obj := OakObject{}
+ for j, key := range $Pkeys { obj[key] = row[j] }
+ $Pstate.boxed = __oak_push($Pstate.boxed, obj)
+}
+func $Pget(key OakValue, col int) OakValue {
+ if !$Pstate.native { return __oak_acc(__oak_acc($Pstate.boxed, key), $Pkeys[col]) }
+ i := -1
+ switch k := key.(type) { case int: i = k; case float64: i = int(k) }
+ if i < 0 || i >= len($Pstate.rows) { return nil }
+ return $Pstate.rows[i][col]
+}
+func $Pset(key OakValue, col int, v OakValue) OakValue {
+ if !$Pstate.native { return __oak_set(__oak_acc($Pstate.boxed, key), $Pkeys[col], v) }
+ i := -1
+ switch k := key.(type) { case int: i = k; case float64: i = int(k) }
+ if i < 0 || i >= len($Pstate.rows) { return nil }
+ $Pstate.rows[i][col] = v; return v
+}
+func $Plen() OakValue {
+ if $Pstate.native { return int(len($Pstate.rows)) }
+ return __oak_go_len.(OakFn)($Pstate.boxed)
+}
+'
+	template |> replace('$P', d.p) |> replace('$N', string(len(d.ks))) |> replace('$KEYS', g19KeyText(d.ks, 0, []))
+}
+
+// wave C15/C16 shared proof context — module-level so nested renderer
+// fns never capture renderGoBundle locals (host-VM capture drops deep
+// reads of shifted local slots)
+mgET12 := []
+mgMM12 := {}
+mgCM12 := {}
+mgGV12 := {}
+mgTypedNames := {}
+mgTypedRecs := {}
+mgStdAls15 := []
+mgInits15 := {}
+mgM16 := {}
+
 fn renderGoBundle(bundleNode) {
-	output := GoRuntimePreamble
+	output := GoRuntimePreambleFull + (G12MirrorHelpers |> join('\n')) + '\n'
+
+	// --- TODO-15 v2: MIR-typed fast companions -----------------------------
+	// Collect user-module body nodes (runtime libs are native stubs) and run
+	// the MIR analysis to find int-only functions worth monomorphizing.
+	// ---- build-time jit.specialize lowering (TODO-28e; mirrors the C
+	// backend's TODO-26 pre-pass) ------------------------------------------
+	// X.specialize(srcString, bindsObjectLiteral) with a single-fn source
+	// becomes an object literal {call, call_many, compileNs, free, addr}
+	// over the SUBSTITUTED kernel AST — the bundle needs no ___runtime_jit_*
+	// host builtins. Top-level module statements only; deeper sites keep
+	// the dynamic path (the bridge stub returns a proper error object).
+	fn specSub(n2, binds) if true {
+		n2 == ? -> n2
+		n2.type == :identifier -> if binds.(n2.val) != ? {
+			true -> binds.(n2.val)
+			_ -> n2
+		}
+		n2.type == :binary -> { type: :binary, tok: n2.tok, op: n2.op, left: specSub(n2.left, binds), right: specSub(n2.right, binds) }
+		n2.type == :unary -> { type: :unary, tok: n2.tok, op: n2.op, right: specSub(n2.right, binds) }
+		n2.type == :propertyAccess -> { type: :propertyAccess, tok: n2.tok, left: specSub(n2.left, binds), right: if n2.right.type {
+			:block -> specSub(n2.right, binds)
+			_ -> n2.right
+		} }
+		n2.type == :block -> { type: :block, tok: n2.tok, exprs: n2.exprs |> map(fn(e) specSub(e, binds)) }
+		n2.type == :list -> { type: :list, tok: n2.tok, elems: n2.elems |> map(fn(e) specSub(e, binds)) }
+		n2.type == :object -> { type: :object, tok: n2.tok, entries: n2.entries |> map(fn(en) { key: en.key, val: specSub(en.val, binds) }) }
+		n2.type == :ifExpr -> { type: :ifExpr, tok: n2.tok, cond: specSub(n2.cond, binds), branches: n2.branches |> map(fn(br) { target: br.target, body: specSub(br.body, binds) }) }
+		n2.type == :assignment -> { type: :assignment, tok: n2.tok, local?: n2.local?, left: specSub(n2.left, binds), right: specSub(n2.right, binds) }
+		n2.type == :fnCall -> { type: :fnCall, tok: n2.tok, function: n2.function, args: n2.args |> map(fn(a) specSub(a, binds)), restArg: n2.restArg }
+		_ -> n2
+	}
+	fn specRewrite(node) {
+		specSt := { kf: ?, n: 0 }
+		nodes := synx.parse(node.args.0.val)
+		nodes |> each(fn(x) if x.type {
+			:function -> specSt.kf <- x
+			_ -> specSt.n <- specSt.n + 1
+		})
+		if true {
+			specSt.kf == ?, specSt.n != 0 -> ?
+			_ -> {
+				kern := specSt.kf
+				binds := {}
+				ents := if node.args.1.entries {
+					? -> []
+					_ -> node.args.1.entries
+				}
+				ents |> each(fn(en) binds.(en.key.val) <- en.val)
+				kparams := if kern.args {
+					? -> []
+					_ -> kern.args
+				}
+				unbound := []
+				kparams |> each(fn(p) if binds.(p) = ? {
+					true -> unbound << p
+				})
+				litCall := { type: :function, tok: kern.tok, name: '', args: unbound, body: specSub(kern.body, binds), restArg: '' }
+				// call_many: pre-sized range(len(xs)) + indexed writes
+				// (append is immutable concat in every backend)
+				mn := {}
+				keys(binds) |> each(fn(k) mn.(k) <- binds.(k))
+				elemName := if len(unbound) > 0 {
+					true -> unbound.0
+					_ -> '?'
+				}
+				mn.(elemName) <- { type: :propertyAccess, tok: kern.tok, left: { type: :identifier, tok: kern.tok, val: 'xs' }, right: { type: :block, tok: kern.tok, exprs: [{ type: :identifier, tok: kern.tok, val: 'i' }] } }
+				elemBody := specSub(kern.body, mn)
+				outDecl := { type: :assignment, tok: kern.tok, left: { type: :identifier, tok: kern.tok, val: 'specAccOut' }, right: { type: :fnCall, tok: kern.tok, function: { type: :identifier, tok: kern.tok, val: 'range' }, args: [{ type: :fnCall, tok: kern.tok, function: { type: :identifier, tok: kern.tok, val: 'len' }, args: [{ type: :identifier, tok: kern.tok, val: 'xs' }], restArg: ? }], restArg: ? } }
+				outDecl.local? <- true
+				outPush := { type: :assignment, tok: kern.tok, left: { type: :propertyAccess, tok: kern.tok, left: { type: :identifier, tok: kern.tok, val: 'specAccOut' }, right: { type: :block, tok: kern.tok, exprs: [{ type: :identifier, tok: kern.tok, val: 'i' }] } }, right: elemBody }
+				lpCall := { type: :fnCall, tok: kern.tok, function: { type: :identifier, tok: kern.tok, val: 'lp' }, args: [{ type: :binary, tok: kern.tok, op: :plus, left: { type: :identifier, tok: kern.tok, val: 'i' }, right: { type: :int, tok: kern.tok, val: 1 } }], restArg: ? }
+				lpFn := { type: :function, tok: kern.tok, name: 'lp', args: ['i'], body: { type: :ifExpr, tok: kern.tok, cond: { type: :binary, tok: kern.tok, op: :less, left: { type: :identifier, tok: kern.tok, val: 'i' }, right: { type: :fnCall, tok: kern.tok, function: { type: :identifier, tok: kern.tok, val: 'len' }, args: [{ type: :identifier, tok: kern.tok, val: 'xs' }], restArg: ? } }, branches: [
+					{ target: { type: :bool, tok: kern.tok, val: true }, body: { type: :block, tok: kern.tok, exprs: [outPush, lpCall] } }
+					{ target: { type: :empty, tok: kern.tok }, body: { type: :null, tok: kern.tok } }
+				] }, restArg: '' }
+				manyBody := { type: :block, tok: kern.tok, exprs: [outDecl, lpFn, { type: :fnCall, tok: kern.tok, function: { type: :identifier, tok: kern.tok, val: 'lp' }, args: [{ type: :int, tok: kern.tok, val: 0 }], restArg: ? }, { type: :identifier, tok: kern.tok, val: 'specAccOut' }] }
+				litMany := { type: :function, tok: kern.tok, name: '', args: ['xs'], body: manyBody, restArg: '' }
+				litFree := { type: :function, tok: kern.tok, name: '', args: [], body: { type: :int, tok: kern.tok, val: 0 }, restArg: '' }
+				node.type <- :object
+				node.entries <- [
+					{ key: { type: :identifier, tok: kern.tok, val: 'call' }, val: litCall }
+					{ key: { type: :identifier, tok: kern.tok, val: 'call_many' }, val: litMany }
+					{ key: { type: :identifier, tok: kern.tok, val: 'compileNs' }, val: { type: :int, tok: kern.tok, val: 0 } }
+					{ key: { type: :identifier, tok: kern.tok, val: 'free' }, val: litFree }
+					{ key: { type: :identifier, tok: kern.tok, val: 'addr' }, val: { type: :int, tok: kern.tok, val: 0 } }
+				]
+				node
+			}
+		}
+	}
+	fn specTryLowerG(node) {
+		ok := node.function.type = :propertyAccess & node.function.right.type = :identifier & node.function.right.val = 'specialize' & len(node.args) = 2
+		if ok {
+			true -> if node.args.0.type = :string {
+				true -> if node.args.1.type = :object {
+					true -> specRewrite(node)
+				}
+			}
+		}
+		?
+	}
+	if bundleNode.type = :block & bundleNode.exprs != ? {
+		true -> {
+			bundleNode.exprs |> each(fn(e) if e.type = :fnCall & e.function.type = :identifier & e.function.val = '__oak_modularize' {
+				true -> if len(e.args) > 1 & e.args.1.type = :function & e.args.1.body.type = :block & e.args.1.body.exprs != ? {
+					true -> e.args.1.body.exprs |> each(fn(stmt) {
+						target := if stmt.type = :assignment {
+							true -> stmt.right
+							_ -> stmt
+						}
+						if target.type = :fnCall & target.function.type = :propertyAccess {
+							true -> specTryLowerG(target)
+						}
+					})
+				}
+			})
+			mirNodes := []
+			topAll := []
+			fn appendAll(dst, xs, i) if true {
+				xs == ? -> ?
+				i < len(xs) -> {
+					dst.(len(dst)) <- xs.(i)
+					appendAll(dst, xs, i + 1)
+				}
+			}
+			fn gatherInto(exprs, i) if true {
+				exprs == ? -> ?
+				i < len(exprs) -> {
+					e := exprs.(i)
+					if e.type = :fnCall & e.function.type = :identifier & e.function.val = '__oak_modularize' {
+						true -> if len(e.args) > 1 & e.args.(0).type = :string {
+							true -> if e.args.(1).type = :function & e.args.(1).body.type = :block & e.args.(1).body.exprs != ? {
+								true -> {
+									appendAll(mirNodes, e.args.(1).body.exprs, 0)
+									appendAll(topAll, e.args.(1).body.exprs, 0)
+								}
+							}
+							_ -> appendAll(topAll, [e], 0)
+						}
+						_ -> appendAll(topAll, [e], 0)
+					}
+					gatherInto(exprs, i + 1)
+				}
+			}
+			if bundleNode.type = :block & bundleNode.exprs != ? {
+				true -> gatherInto(bundleNode.exprs, 0)
+			}
+			mirOut12 := mir.analyze(mirNodes)
+			// global proofs scope to the ENTRY module body only — foreign module
+			// globals/fn-names must not poison the candidate scans (cross-module
+			// name collisions are normal)
+			fn entryTop(i) if bundleNode.type = :block & i < len(bundleNode.exprs) {
+				true -> {
+					e := bundleNode.exprs.(i)
+					if e.type = :fnCall & e.function.type = :identifier & e.function.val = '__oak_modularize' {
+						true -> if len(e.args) > 1 & e.args.(0).type = :string & strContains?(e.args.(0).val, '/') {
+							true -> if e.args.(1).type = :function & e.args.(1).body.type = :block & e.args.(1).body.exprs != ? {
+								true -> e.args.(1).body.exprs
+								_ -> entryTop(i + 1)
+							}
+							_ -> entryTop(i + 1)
+						}
+						_ -> entryTop(i + 1)
+					}
+				}
+				_ -> []
+			}
+			mgET12 <- entryTop(0)
+			mgMM12 <- g12Proof(mgET12)
+			mgCM12 <- g12Consts(mgET12)
+			mgGV12 <- g12Scalars(mgET12, mgMM12)
+			// wave C16: object-literal methods with literal single-expr int-pure
+			// bodies become typed companions (spec.call). Key = obj + '__' + key.
+			mgM16 <- {}
+			fn g16Scan(i, m16) if i < len(mgET12) {
+				true -> {
+					e16 := mgET12.(i)
+					if e16.type = :assignment & e16.left.type = :identifier & e16.right.type = :object {
+						true -> {
+							fn ent(j) if j < len(e16.right.entries) {
+								true -> {
+									en16 := e16.right.entries.(j)
+									if en16.key.type = :identifier & en16.val.type = :function & len(en16.val.args) = 1 {
+										true -> {
+											mk := e16.left.val + '__' + en16.key.val
+											b16 := {}
+											b16.(en16.val.args.(0)) <- { type: :int, kind: :param }
+											w16 := { name: mk, params: [en16.val.args.(0)], bindings: b16, node: en16.val, returns: :int, mir: mgMM12, cm: mgCM12, gv: mgGV12 }
+											if _tvOK(en16.val.body, w16, {}, false) {
+												true -> m16.(mk) <- w16
+												_ -> ?
+											}
+										}
+									}
+									ent(j + 1)
+								}
+							}
+							ent(0)
+						}
+					}
+					g16Scan(i + 1, m16)
+				}
+			}
+			g16Scan(0, mgM16)
+			typedSet := computeTypedSet(mirOut12, mgMM12, mgCM12, mgGV12, mgM16)
+			mgTypedNames <- typedSet.names
+			mgTypedRecs <- typedSet.recs
+			// emit the monomorphized companions right after the preamble
+			fn companion(i, ns, acc) if i < len(ns) {
+				true -> companion(i + 1, ns, acc + renderTypedCompanion(mgTypedRecs.(ns.(i))) + '\n')
+				_ -> acc
+			}
+			if env().('MGO_NO_FAST') = ? {
+				true -> output <- output + companion(0, keys(mgTypedRecs), '')
+			}
+			// C18 runs after MIR/typed proof so its private nodes do not enter MIR.
+			if env().('MGO_NO_DEFOREST') = ? {
+				true -> output <- output + g18Pass(mgET12, 0, [])
+			}
+			if env().('MGO_NO_RECORDS') = ? {
+				true -> output <- output + g19Pass(mgET12, mgMM12)
+			}
+			// wave C13: native slice mirrors for proven list globals
+			fn mdecl(i, ks, acc) if i < len(ks) {
+				true -> {
+					nm := goIdent(ks.(i))
+					mt := mgMM12.(ks.(i))
+					if mt = 'int' {
+						true -> mdecl(i + 1, ks, acc + 'var __mg_gm_' + nm + ' []int64\n')
+						_ -> mdecl(i + 1, ks, acc + 'var __mg_gm_' + nm + ' []bool\n')
+					}
+				}
+				_ -> acc
+			}
+			output <- output + mdecl(0, mgMM12 |> keys(), '')
+			fn gdecl(i, ks, acc) if i < len(ks) {
+				true -> gdecl(i + 1, ks, acc + 'var __mg_gv_' + goIdent(ks.(i)) + ' int64\n')
+				_ -> acc
+			}
+			output <- output + gdecl(0, mgGV12 |> keys(), '')
+
+			// scanIdents collects identifier names reachable in an expression tree
+			// (flat arms only — deep-arm walkers silently drop in the host VM)
+			fn scanIdents(n2, acc) if true {
+				n2 == ? -> ?
+				n2.type == :identifier -> acc << n2.val
+				n2.type == :binary -> {
+					scanIdents(n2.left, acc)
+					scanIdents(n2.right, acc)
+				}
+				n2.type == :unary -> scanIdents(n2.right, acc)
+				n2.type == :propertyAccess -> if n2.right.type = :block {
+					true -> {
+						scanIdents(n2.left, acc)
+						scanIdents(n2.right, acc)
+					}
+					_ -> scanIdents(n2.left, acc)
+				}
+				n2.type == :block -> n2.exprs |> each(fn(e) scanIdents(e, acc))
+				n2.type == :list -> n2.elems |> each(fn(e) scanIdents(e, acc))
+				n2.type == :object -> n2.entries |> each(fn(en) scanIdents(en.val, acc))
+				n2.type == :ifExpr -> {
+					scanIdents(n2.cond, acc)
+					n2.branches |> each(fn(br) {
+						scanIdents(br.target, acc)
+						scanIdents(br.body, acc)
+					})
+				}
+				n2.type == :assignment -> {
+					scanIdents(n2.left, acc)
+					scanIdents(n2.right, acc)
+				}
+				n2.type == :g19Read, n2.type == :g19Empty, n2.type == :g19Reset, n2.type == :g19Len, n2.type == :g19Get, n2.type == :g19Set, n2.type == :g19Push, n2.type == :g19DynamicPush -> {
+					acc << n2.g19name
+					g19Kids(n2) |> each(fn(k) scanIdents(k, acc))
+				}
+				n2.type == :g18Fold -> {
+					acc << n2.g18build
+					acc << n2.g18fold
+					scanIdents(n2.g18arg, acc)
+				}
+				n2.type == :fnCall -> {
+					scanIdents(n2.function, acc)
+					n2.args |> each(fn(a) scanIdents(a, acc))
+				}
+				n2.type == :function -> if n2.body.type = :block {
+					true -> n2.body.exprs |> each(fn(e) scanIdents(e, acc))
+					_ -> scanIdents(n2.body, acc)
+				}
+			}
+			// A static import can occur inside a call, closure or other expression
+			// (including macro-generated code). It has no top-level binding whose
+			// liveness can be tested, so conservatively retain that module.
+			fn nestedImports(n, imp) if type(n) {
+				:list -> n |> each(fn(child) nestedImports(child, imp))
+				:object -> {
+					if n.type = :fnCall & n.function.type = :identifier & n.function.val = 'import' & len(n.args) = 1 & n.args.(0).type = :string -> imp << { var: '', name: n.args.(0).val, idx: -1 }
+					n |> keys() |> each(fn(k) if k != 'tok' -> nestedImports(n.(k), imp))
+				}
+			}
+			// moduleImports: the `x := import('name')` statements of one module body
+			fn moduleImports(bodyExprs) {
+				imp := []
+				bodyExprs |> each(fn(stmt, si) if stmt.type = :assignment & stmt.right.type = :fnCall & stmt.right.function.type = :identifier & stmt.right.function.val = 'import' & len(stmt.right.args) = 1 & stmt.right.args.0.type = :string {
+					true -> imp << { var: if stmt.left.type = :identifier { true -> stmt.left.val, _ -> '' }, name: stmt.right.args.0.val, idx: si }
+					_ -> nestedImports(stmt, imp)
+				})
+				imp
+			}
+			// moduleLiveImports: imports whose bound var is actually read elsewhere
+			// in the body (a dead `x := import(...)` must not keep its module —
+			// the build-time lowering leaves jit imports dead by design)
+			fn isImpIdx(si, imp, i) if i < len(imp) {
+				true -> if imp.(i).idx = si {
+					true -> true
+					_ -> isImpIdx(si, imp, i + 1)
+				}
+				_ -> false
+			}
+			fn moduleLiveImports(bodyExprs, imp) {
+				used := []
+				lastIdx := len(bodyExprs) - 1
+				bodyExprs |> each(fn(stmt, si) if true {
+					isImpIdx(si, imp, 0) -> ?
+					// the bundler's implicit trailing exports object references
+					// every module var — not a real use (mirror of the C
+					// backend's refScanModExprs skip)
+					si = lastIdx & stmt.type = :object -> ?
+					_ -> scanIdents(stmt, used)
+				})
+				live := []
+				imp |> each(fn(rec) if true {
+					rec.var == '' -> live << rec.name
+					(used |> indexOf(rec.var)) == -1 -> ?
+					_ -> live << rec.name
+				})
+				live
+			}
+			// pre-pass over every module body: lower specialize sites, then prune
+			// modules unreachable from the entry (the modularize whose name is a
+			// file path). Unknown imports resolve to nil at runtime, so dropping a
+			// dead-imported module is safe.
+			mods := {}
+			order := []
+			bundleNode.exprs |> each(fn(e) if e.type = :fnCall & e.function.type = :identifier & e.function.val = '__oak_modularize' {
+				true -> if len(e.args) > 0 & e.args.0.type = :string {
+					true -> {
+						mods.(e.args.0.val) <- e
+						order << e.args.0.val
+					}
+				}
+			})
+			// entry = first modularize whose name is a file path; the
+			// scan returns the value (captured-var writes from nested
+			// closures are silently lost in the host VM)
+			fn firstPath(i) if i < len(order) {
+				true -> if strContains?(order.(i), '/') {
+					true -> order.(i)
+					_ -> firstPath(i + 1)
+				}
+				_ -> ''
+			}
+			entry := firstPath(0)
+			if entry != '' {
+				true -> {
+					reach := {}
+					reach.(entry) <- true
+					// transitive closure over live imports; len(order)
+					// fixed passes suffice (each adds a module or saturates)
+					fn pass(i) if i < len(order) {
+						true -> {
+							order |> each(fn(nm) if reach.(nm) {
+								true -> {
+									mn := mods.(nm)
+									if len(mn.args) > 1 & mn.args.1.type = :function & mn.args.1.body.type = :block & mn.args.1.body.exprs != ? {
+										true -> {
+											live := moduleLiveImports(mn.args.1.body.exprs, moduleImports(mn.args.1.body.exprs))
+											live |> each(fn(t) if mods.(t) != ? {
+												true -> if reach.(t) != true {
+													true -> reach.(t) <- true
+												}
+											})
+										}
+									}
+								}
+							})
+							pass(i + 1)
+						}
+					}
+					pass(0)
+					kept := []
+					bundleNode.exprs |> each(fn(e) if e.type = :fnCall & e.function.type = :identifier & e.function.val = '__oak_modularize' {
+						true -> if reach.(e.args.0.val) {
+							true -> kept << e
+						}
+						// non-modularize tail nodes (the entry invocation)
+						// are harness wiring — always kept
+						_ -> kept << e
+					})
+					bundleNode.exprs <- kept
+				}
+			}
+		}
+	}
 
 	// renderReturnExpr renders "return OakValue(expr)" but handles
 	// assignments specially since Go assignments are statements, not expressions.
@@ -561,10 +4908,80 @@ fn renderGoBundle(bundleNode) {
 	// declarations and named functions, returning a list of identifier names.
 	// Used to hoist var declarations to the top of Go blocks/function bodies
 	// since Oak hoists all locals but Go does not.
-	fn collectBlockLocals(exprs) {
+	fn collectBlockLocals(exprs, skip) {
 		names := []
+		// Oak binds a `:=` nested anywhere inside an expression (call args
+		// from the `with` desugar, if conditions, if-branch bodies, operands,
+		// `a := b := 3`) in the ENCLOSING scope; only fn bodies and {} blocks
+		// open a new one. Hoist those names here too, and flag identifier
+		// assignments in operand position (g21e) so they render as Go
+		// expressions, and hoisted locals (g21h) so they assign, not declare.
+		fn hoistNested(n) if n.local? = true -> if n.left.type {
+			:identifier -> {
+				names << n.left.val
+				n.g21h <- true
+			}
+			// nested destructuring (`{a: a} := {b: b} := o`): hoist every
+			// bound name; the renderer must not declare in an expression
+			:object -> {
+				n.left.entries |> each(fn(entry) names << if entry.val.type {
+					:identifier -> entry.val.val
+					_ -> entry.key.val
+				})
+				n.g21h <- true
+			}
+			:list -> {
+				n.left.elems |> each(fn(elem) if elem.type = :identifier -> names << elem.val)
+				n.g21h <- true
+			}
+		}
+		fn deepEach(xs, operand?) if xs {
+			? -> ?
+			_ -> xs |> each(fn(x) deepScan(x, operand?))
+		}
+		fn deepScan(n, operand?) if type(n) = :object {
+			true -> if n.type {
+				// a named fn binds its name in the enclosing scope (its body
+				// is its own scope); {} blocks open a new scope
+				:function -> if n.name != ? & n.name != '' -> names << n.name
+				:block -> ?
+				// a class binds its name in the enclosing scope wherever it sits
+				:class -> names << n.name
+				:assignment -> {
+					hoistNested(n)
+					if operand? & n.left.type = :identifier -> n.g21e <- true
+					if n.left.type = :propertyAccess -> {
+						deepScan(n.left.left, true)
+						deepScan(n.left.right, true)
+					}
+					deepScan(n.right, true)
+				}
+				:ifExpr -> {
+					deepScan(n.cond, true)
+					deepEach(n.branches, false)
+				}
+				:ifBranch -> {
+					deepScan(n.target, true)
+					deepScan(n.body, false)
+				}
+				:fnCall -> {
+					deepScan(n.function, true)
+					deepEach(n.args, true)
+				}
+				:list -> deepEach(n.elems, true)
+				:object -> n.entries |> each(fn(e) {
+					deepScan(e.key, true)
+					deepScan(e.val, true)
+				})
+				:unary -> deepScan(n.right, true)
+				:binary, :propertyAccess -> {
+					deepScan(n.left, true)
+					deepScan(n.right, true)
+				}
+			}
+		}
 		exprs |> each(fn(expr) if {
-			expr.type = :assignment & expr.local? -> if expr.left.type {
+			expr.type = :assignment & (expr.local? = true) -> if expr.left.type {
 				:identifier -> names << expr.left.val
 				:object -> expr.left.entries |> each(fn(entry) {
 					{ key: k, val: v } := entry
@@ -575,247 +4992,709 @@ fn renderGoBundle(bundleNode) {
 					:identifier -> names << elem.val
 				})
 			}
-			expr.type = :function & expr.name != ? & expr.name != '' ->
-				names << expr.name
+			expr.type = :function & expr.name != ? & expr.name != '', expr.type = :class -> names << expr.name
 		})
-		names
+		// top-level statements are not operands; their own := is handled
+		// above (and by renderHoistedBlockExprs), so only scan beneath them
+		exprs |> each(fn(expr) if expr.type {
+			:assignment -> {
+				if expr.left.type = :propertyAccess -> {
+					deepScan(expr.left.left, true)
+					deepScan(expr.left.right, true)
+				}
+				deepScan(expr.right, true)
+			}
+			_ -> deepScan(expr, false)
+		})
+		// names already bound by the enclosing function's parameters (or
+		// rest arg) are REBINDINGS, not new locals — Go rejects the
+		// duplicate `var`
+		kept := []
+		seenNames := {}
+		names |> each(fn(nm) if skip |> indexOf(nm) {
+			-1 -> if seenNames.(nm) {
+				? -> {
+					seenNames.(nm) <- true
+					kept << nm
+				}
+			}
+		})
+		kept
 	}
 
 	// renderHoistedBlockExprs renders a list of block expressions with
 	// variable hoisting: emits var declarations at top, then renders exprs
 	// with local? cleared (so := becomes =).
-	fn renderHoistedBlockExprs(exprs) {
-		result := ''
-		locals := collectBlockLocals(exprs)
+	// goScopes: names bound by the enclosing hoisted blocks / fn params.
+	// Oak resolves a name to the OUTER binding until the inner `:=` runs
+	// (`f := wrap(f)` in a nested block reads the outer f), but a hoisted Go
+	// `var f OakValue` would shadow it with nil from the top of the block.
+	// A shadowing local therefore starts out as the outer value; Go scopes a
+	// var only after its spec, so `var f OakValue = f` reads the outer f.
+	goScopes := [{}]
+	fn goInScope?(name) len(goScopes |> filter(fn(sc) sc.(name) = true)) > 0
+	fn renderHoistedBlockExprs(exprs, skip) {
+		result := if len(exprs) = 0 {
+			true -> 'return OakValue(nil)'
+			_ -> ''
+		}
+		locals := collectBlockLocals(exprs, skip)
 		locals |> each(fn(name) {
-			result <- result + 'var ' + goIdent(name) + ' OakValue; '
+			result <- result + if goInScope?(name) {
+				true -> 'var ' + goIdent(name) + ' OakValue = ' + goIdent(name) + '; _ = ' + goIdent(name) + '; '
+				_ -> goLocalDecl(name)
+			}
 		})
+		frame := {}
+		skip |> each(fn(nm) frame.(nm) <- true)
+		locals |> each(fn(nm) frame.(nm) <- true)
+		goScopes << frame
 		lastIdx := len(exprs) - 1
 		exprs |> each(fn(expr, i) {
 			wasLocal := expr.local?
-			if expr.type = :assignment & expr.local? -> expr.local? <- false
+			if expr.type = :assignment & (expr.local? = true) -> expr.local? <- false
 			if i = lastIdx {
 				true -> result <- result + renderReturnExpr(expr)
-				_ -> result <- result + renderNode(expr) + '; '
+				_ -> result <- result + renderStatement(expr) + '; '
 			}
 			if wasLocal != ? -> expr.local? <- wasLocal
 		})
+		goScopes <- goScopes |> slice(0, len(goScopes) - 1)
 		result
 	}
 
-	fn renderNode(node) if node {
-		? -> 'nil'
-		_ -> if node.type {
-
-			:null -> 'nil'
-			:empty -> 'nil'
-
-			:string -> goStr(node.val)
-
-			:int -> 'int(' + string(node.val) + ')'
-
-			:float -> {
-				s := string(node.val)
-				if strContains?(s, '.') {
-					true -> 'float64(' + s + ')'
-					_ -> 'float64(' + s + '.0)'
-				}
-			}
-
-			:bool -> if node.val {
-				true -> 'true'
-				_ -> 'false'
-			}
-
-			:identifier -> goIdent(node.val)
-
-			:atom -> '"' + node.val + '"'
-
-			:list -> 'OakList{' + (node.elems |> map(renderNode) |> join(', ')) + '}'
-
-			:object -> 'OakObject{' + (node.entries |> map(fn(entry) {
-				{ key: k, val: v } := entry
-				if k.type {
-					:identifier -> goStr(k.val) + ': ' + renderNode(v)
-					:string -> goStr(k.val) + ': ' + renderNode(v)
-					:int -> goStr(string(k.val)) + ': ' + renderNode(v)
-					_ -> '__as_oak_string(' + renderNode(k) + '): ' + renderNode(v)
-				}
-			}) |> join(', ')) + '}'
-
-			:unary -> if node.op {
-				:minus -> '(-__oak_to_float(' + renderNode(node.right) + '))'
-				:exclam -> '(!__oak_to_bool(' + renderNode(node.right) + '))'
-			}
-
-			:binary -> if node.op {
-				:plus -> '(__as_oak_string(' + renderNode(node.left) + ') + __as_oak_string(' + renderNode(node.right) + '))'
-				:minus -> '(__oak_to_float(' + renderNode(node.left) + ') - __oak_to_float(' + renderNode(node.right) + '))'
-				:times -> '(__oak_to_float(' + renderNode(node.left) + ') * __oak_to_float(' + renderNode(node.right) + '))'
-				:divide -> '(__oak_to_float(' + renderNode(node.left) + ') / __oak_to_float(' + renderNode(node.right) + '))'
-				:modulus -> '(int(__oak_to_float(' + renderNode(node.left) + ')) % int(__oak_to_float(' + renderNode(node.right) + ')))'
-				:exponent -> 'math.Pow(__oak_to_float(' + renderNode(node.left) + '), __oak_to_float(' + renderNode(node.right) + '))'
-				:rshift -> '(int(__oak_to_float(' + renderNode(node.left) + ')) >> int(__oak_to_float(' + renderNode(node.right) + ')))'
-				:pushArrow -> '__oak_push(' + renderNode(node.left) + ', ' + renderNode(node.right) + ')'
-				:and -> '__oak_and(' + renderNode(node.left) + ', ' + renderNode(node.right) + ')'
-				:or -> '__oak_or(' + renderNode(node.left) + ', ' + renderNode(node.right) + ')'
-				:xor -> '(int(__oak_to_float(' + renderNode(node.left) + ')) ^ int(__oak_to_float(' + renderNode(node.right) + ')))'
-				:eq -> '__oak_eq(' + renderNode(node.left) + ', ' + renderNode(node.right) + ')'
-				:neq -> '!__oak_eq(' + renderNode(node.left) + ', ' + renderNode(node.right) + ')'
-				:greater -> '(__oak_to_float(' + renderNode(node.left) + ') > __oak_to_float(' + renderNode(node.right) + '))'
-				:less -> '(__oak_to_float(' + renderNode(node.left) + ') < __oak_to_float(' + renderNode(node.right) + '))'
-				:geq -> '(__oak_to_float(' + renderNode(node.left) + ') >= __oak_to_float(' + renderNode(node.right) + '))'
-				:leq -> '(__oak_to_float(' + renderNode(node.left) + ') <= __oak_to_float(' + renderNode(node.right) + '))'
-				:pipe -> {
-					// a |> f(b, c) → f(a, b, c)
-					fnNode := node.right
-					if fnNode.type = :fnCall {
-						true -> renderNode(fnNode.function) + '(' + ([renderNode(node.left)] |> append(fnNode.args |> map(renderNode)) |> join(', ')) + ')'
-						_ -> renderNode(node.right) + '(' + renderNode(node.left) + ')'
-					}
-				}
-			}
-
-			:assignment -> if node.left.type {
-				:propertyAccess -> {
-					container := renderNode(node.left.left)
-					key := if node.left.right.type {
-						:identifier -> goStr(node.left.right.val)
-						_ -> renderNode(node.left.right)
-					}
-					'__oak_set(' + container + ', ' + key + ', ' + renderNode(node.right) + ')'
-				}
-				:object -> {
-					prefix := ''
-					if node.local? {
-						true -> node.left.entries |> each(fn(entry) {
-							{ key: k, val: v } := entry
-							name := if v.type {
-								:identifier -> v.val
-								_ -> k.val
-							}
-							prefix <- prefix + 'var ' + goIdent(name) + ' OakValue; '
-						})
-					}
-					prefix + 'func() OakValue {' + {
-						result := '__oak_assgn := ' + renderNode(node.right) + '; '
-						node.left.entries |> each(fn(entry) {
-							{ key: k, val: v } := entry
-							name := if v.type {
-								:identifier -> v.val
-								_ -> k.val
-							}
-							result <- result + goIdent(name) + ' = __oak_acc(__oak_assgn, ' + goStr(k.val) + '); '
-						})
-						result
-					} + 'return __oak_assgn}()'
-				}
-				:list -> {
-					prefix := ''
-					if node.local? {
-						true -> node.left.elems |> each(fn(elem, i) if elem.type {
-							:identifier -> prefix <- prefix + 'var ' + goIdent(elem.val) + ' OakValue; '
-							:empty -> ?
-						})
-					}
-					prefix + 'func() OakValue {' + {
-						result := '__oak_assgn := ' + renderNode(node.right) + '; '
-						node.left.elems |> each(fn(elem, i) if elem.type {
-							:identifier -> result <- result + goIdent(elem.val) + ' = __oak_acc(__oak_assgn, ' + string(i) + '); '
-							:empty -> ?
-						})
-						result
-					} + 'return __oak_assgn}()'
-				}
-				_ -> {
-					leftStr := renderNode(node.left)
-					rightStr := renderNode(node.right)
-					if node.local? {
-						true -> leftStr + ' := ' + rightStr
-						_ -> leftStr + ' = ' + rightStr
-					}
-				}
-			}
-
-			:propertyAccess -> if node.right.type {
-				:identifier -> '__oak_acc(' + renderNode(node.left) + ', ' + goStr(node.right.val) + ')'
-				_ -> '__oak_acc(' + renderNode(node.left) + ', ' + renderNode(node.right) + ')'
-			}
-
-			:ifExpr -> 'func() OakValue {' + {
-				result := ''
-				result <- result + '__oak_cond := ' + renderNode(node.cond) + '; '
-				hasElse := false
-				node.branches |> each(fn(br, i) {
-					prefix := if i { 0 -> 'if ', _ -> ' else if ' }
-					if br.target.type = :empty {
-						true -> {
-							hasElse <- true
-							result <- result + ' else { ' + renderReturnExpr(br.body) + ' }'
-						}
-						_ -> result <- result + prefix + '__oak_eq(__oak_cond, ' + renderNode(br.target) + ') { ' + renderReturnExpr(br.body) + ' }'
-					}
-				})
-				if hasElse {
-					true -> result
-					_ -> result + '; return nil'
-				}
-			} + '}()'
-
-			:block -> 'func() OakValue {' + renderHoistedBlockExprs(node.exprs) + '}()'
-
-			:function -> {
-				args := node.args
-				fnExpr := 'OakFn(func(__oak_args ...OakValue) OakValue {' + {
-					argBindings := args |> map(fn(a, i) {
-						'var ' + goIdent(a) + ' OakValue; if len(__oak_args) > ' + string(i) + ' { ' + goIdent(a) + ' = __oak_args[' + string(i) + '] }; _ = ' + goIdent(a) + '; '
-					}) |> join('')
-
-					restBinding := if node.restArg {
-						?, '' -> ''
-						_ -> 'var ' + goIdent(node.restArg) + ' OakValue = OakList{}; if len(__oak_args) > ' + string(len(args)) + ' { ' + goIdent(node.restArg) + ' = OakList(__oak_args[' + string(len(args)) + ':]) }; '
-					}
-
-					bodyStr := if node.body.type = :block {
-						true -> renderHoistedBlockExprs(node.body.exprs)
-						_ -> renderReturnExpr(node.body)
-					}
-					argBindings + restBinding + bodyStr
-				} + '})'
-				// Named functions: just assignment (var is hoisted by block)
-				if node.name {
-					?, '' -> fnExpr
-					_ -> goIdent(node.name) + ' = ' + fnExpr
-				}
-			}
-
-			:fnCall -> {
-				fnStr := renderNode(node.function)
-				argsStr := node.args |> map(renderNode) |> join(', ')
-				fnStr + '.(' + 'OakFn' + ')(' + argsStr + ')'
-			}
-
-			_ -> 'nil /* unhandled: ' + string(node.type) + ' */'
+	// renderStatement renders a statement-position expression. `xs << v`
+	// must rebind xs (Go append can reallocate), mirroring the C backend's
+	// `l = mg_push(l, r);` emission.
+	// fnStmt: one-shot flag set by statement renderers right before a
+	// named fn renders; consumed first thing in renderNode's :function arm
+	// so nested fns render in expression form (`x.k := fn e() ..` needs
+	// a value, not the statement `e = OakFn(..)`)
+	fnStmt := [false]
+	// pushRoot: the identifier at the root of a left-nested `<<` chain
+	// (`buf << '{' << c`), or ? — the chain must rebind it, since string
+	// pushes produce a new Go string
+	fn pushRoot(n) if n.type = :binary & n.op = :pushArrow {
+		true -> if n.left.type {
+			:identifier -> n.left.val
+			_ -> pushRoot(n.left)
 		}
 	}
+	fn renderStatement(node) if node.type {
+		:function -> {
+			fnStmt.0 := node.name != ? & node.name != ''
+			renderNode(node)
+		}
+		:g19Push -> node.g19p + 'push([' + string(node.g19width) + ']OakValue{' + (node.g19values |> map(renderNode) |> join(', ')) + '})'
+		:binary -> if node.op {
+			:pushArrow -> if r := pushRoot(node) {
+				? -> '_ = ' + renderNode(node)
+				_ -> '_ = func() OakValue { __oak_old := ' + goIdent(r) + '; __oak_result := ' + renderNode(node) + '; if _, __oak_is_int := __oak_old.(int); !__oak_is_int { ' + goIdent(r) + ' = __oak_result }; return __oak_result }()'
+			}
+			// arithmetic/comparison binaries render as parenthesized
+			// Go expressions — invalid as bare statements
+			_ -> '_ = ' + renderNode(node)
+		}
+		// dead value statements (e.g. a trailing `{...}` literal the
+		// host evaluates and discards) — Go rejects unused expression
+		// statements, so discard explicitly
+		:object, :list, :string -> '_ = ' + renderNode(node)
+		:int, :float, :bool -> '_ = ' + renderNode(node)
+		:atom, :null, :empty -> '_ = ' + renderNode(node)
+		:identifier, :unary -> '_ = ' + renderNode(node)
+		_ -> renderNode(node)
+	}
 
-	renderReturnExpr <- fn(node) if {
-		// Named functions: declare + assign, then return the name
-		node.type = :function & node.name != ? & node.name != '' ->
-			renderNode(node) + '; return OakValue(' + goIdent(node.name) + ')'
-		// Object destructuring: emit var decls + assignments + return
-		node.type = :assignment & node.left.type = :object -> {
-			prefix := ''
-			if node.local? {
-				true -> node.left.entries |> each(fn(entry) {
+	// ---- wave C15: fused std HOF chains ----
+	// std.map/filter/reduce calls with literal single-expression int-pure
+	// callbacks fuse into ONE unboxed Go loop over the source (int-mirror
+	// globals or literal std.range), mirroring codegen-c's fused chains;
+	// every other shape keeps the boxed std-module call. Rejection is
+	// silent (?): the dynamic path stays semantically identical.
+	mgStdAls15 <- []
+	fn g15Als(i) if i < len(mgET12) {
+		true -> {
+			e15 := mgET12.(i)
+			if e15.type = :assignment & e15.left.type = :identifier & e15.right.type = :fnCall & e15.right.function.type = :identifier & e15.right.function.val = 'import' & len(e15.right.args) > 0 & e15.right.args.(0).type = :string {
+				true -> if e15.right.args.(0).val = 'std' {
+					true -> mgStdAls15 << e15.left.val
+				}
+			}
+			g15Als(i + 1)
+		}
+	}
+	g15Als(0)
+	fn g15IsStd(nm, i) if i < len(mgStdAls15) {
+		true -> if mgStdAls15.(i) = nm {
+			true -> true
+			_ -> g15IsStd(nm, i + 1)
+		}
+		_ -> false
+	}
+	mgInits15 <- {}
+	fn g15In(m, i) if i < len(mgET12) {
+		true -> {
+			e15 := mgET12.(i)
+			if e15.type = :assignment & e15.left.type = :identifier {
+				true -> m.(e15.left.val) <- e15.right
+			}
+			g15In(m, i + 1)
+		}
+	}
+	g15In(mgInits15, 0)
+	fn g15HofOp(node) if node.type {
+		:fnCall -> if node.function.type = :propertyAccess & node.function.left.type = :identifier & node.function.right.type = :identifier {
+			true -> if g15IsStd(node.function.left.val, 0) {
+				true -> if node.function.right.val = 'map' | node.function.right.val = 'filter' | node.function.right.val = 'reduce' {
+					true -> node.function.right.val
+					_ -> ''
+				}
+				_ -> ''
+			}
+			_ -> ''
+		}
+		_ -> ''
+	}
+	cs g15Rec(params) {
+		b15 := {}
+		if len(params) > 0 {
+			true -> b15.(params.(0)) <- { type: :int, kind: :param }
+		}
+		if len(params) > 1 {
+			true -> b15.(params.(1)) <- { type: :int, kind: :param }
+		}
+		{ name: '', params: params, bindings: b15, returns: :int, mir: mgMM12, cm: mgCM12, gv: mgGV12 }
+	}
+	fn g15CbOK(cb, params, tnames, cmp?) if cb.body.type {
+		:binary, :identifier, :int -> _tvOK(cb.body, g15Rec(params), tnames, cmp?)
+		_ -> false
+	}
+	fn g15Pnam(nm) !(nm = 'g15x' | nm = 'g15i' | nm = 'g15n' | nm = 'g15out')
+	fn g15Pdup(pn, i, nm) if i < len(pn) {
+		true -> if pn.(i) = nm {
+			true -> true
+			_ -> g15Pdup(pn, i + 1, nm)
+		}
+		_ -> false
+	}
+	fn g15Collect(node, ops, pn, tnames) if g15HofOp(node) {
+		'' -> node
+		'map' -> if len(node.args) = 2 {
+			true -> if node.args.(1).type = :function & len(node.args.(1).args) = 1 {
+				true -> if g15Pnam(node.args.(1).args.(0)) & !g15Pdup(pn, 0, node.args.(1).args.(0)) {
+					true -> if g15CbOK(node.args.(1), [node.args.(1).args.(0)], tnames, false) {
+						true -> {
+							ops << { op: 'map', cb: node.args.(1), rec: g15Rec([node.args.(1).args.(0)]) }
+							pn << node.args.(1).args.(0)
+							g15Collect(node.args.(0), ops, pn, tnames)
+						}
+					}
+				}
+			}
+		}
+		'filter' -> if len(node.args) = 2 {
+			true -> if node.args.(1).type = :function & len(node.args.(1).args) = 1 {
+				true -> if g15Pnam(node.args.(1).args.(0)) & !g15Pdup(pn, 0, node.args.(1).args.(0)) {
+					true -> if g15CbOK(node.args.(1), [node.args.(1).args.(0)], tnames, true) {
+						true -> {
+							ops << { op: 'filter', cb: node.args.(1), rec: g15Rec([node.args.(1).args.(0)]) }
+							pn << node.args.(1).args.(0)
+							g15Collect(node.args.(0), ops, pn, tnames)
+						}
+					}
+				}
+			}
+		}
+		'reduce' -> if len(ops) = 0 {
+			true -> if len(node.args) = 3 {
+				true -> if node.args.(2).type = :function & len(node.args.(2).args) = 2 {
+					true -> if g15Pnam(node.args.(2).args.(0)) & g15Pnam(node.args.(2).args.(1)) & !g15Pdup(pn, 0, node.args.(2).args.(0)) & !g15Pdup(pn, 0, node.args.(2).args.(1)) & node.args.(2).args.(0) != node.args.(2).args.(1) {
+						true -> if _tvOK(node.args.(1), g15Rec([]), tnames, false) & g15CbOK(node.args.(2), [node.args.(2).args.(0), node.args.(2).args.(1)], tnames, false) {
+							true -> {
+								ops << { op: 'reduce', cb: node.args.(2), rec: g15Rec([node.args.(2).args.(0), node.args.(2).args.(1)]), init: node.args.(1) }
+								pn << node.args.(2).args.(0)
+								pn << node.args.(2).args.(1)
+								g15Collect(node.args.(0), ops, pn, tnames)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	fn g15RangeHead(rn) if rn.type = :fnCall & rn.function.type = :propertyAccess & rn.function.left.type = :identifier & g15IsStd(rn.function.left.val, 0) & rn.function.right.type = :identifier & rn.function.right.val = 'range' & len(rn.args) = 3 & rn.args.(0).type = :int & rn.args.(1).type = :int & rn.args.(2).type = :int & rn.args.(2).val > 0 {
+		true -> 'for g15i := ' + string(rn.args.(0).val) + '; g15i < ' + string(rn.args.(1).val) + '; g15i += ' + string(rn.args.(2).val) + ' {\n\tg15x := int64(g15i)\n'
+	}
+	fn g15Src(src) if src.type {
+		:identifier -> if true {
+			mgMM12.(src.val) = 'int' -> 'g15n := len(__mg_gm_' + goIdent(src.val) + ')\nfor g15i := 0; g15i < g15n; g15i++ {\n\tg15x := __mg_gm_' + goIdent(src.val) + '[g15i]\n'
+			(mgInits15.(src.val)) == ? -> ?
+			_ -> g15RangeHead(mgInits15.(src.val))
+		}
+		:fnCall -> g15RangeHead(src)
+	}
+	fn g15Emit(ops, srchead) {
+		n15 := len(ops)
+		hasRed := n15 > 0 & ops.(0).op = 'reduce'
+		pre := if hasRed {
+			true -> goIdent(ops.(0).cb.args.(0)) + ' := int64(' + renderTVal(ops.(0).init, g15Rec([])) + ')\n'
+			_ -> 'g15out := make([]OakValue, 0)\n'
+		}
+		body := ''
+		fn em(k) if k >= 0 {
+			true -> {
+				opn := ops.(k)
+				if true {
+					opn.op = 'map' -> body <- body + '\t' + goIdent(opn.cb.args.(0)) + ' := g15x\n\tg15x = ' + renderTVal(opn.cb.body, opn.rec) + '\n'
+					opn.op = 'filter' -> body <- body + '\t' + goIdent(opn.cb.args.(0)) + ' := g15x\n\tif !(' + renderTCond(opn.cb.body, opn.rec) + ') { continue }\n'
+					_ -> body <- body + '\t' + goIdent(opn.cb.args.(1)) + ' := g15x\n\t' + goIdent(opn.cb.args.(0)) + ' = ' + renderTVal(opn.cb.body, opn.rec) + '\n'
+				}
+				em(k - 1)
+			}
+		}
+		em(n15 - 1)
+		if hasRed {
+			true -> 'func() OakValue {\n' + pre + srchead + body + '}\n\treturn OakValue(int(' + goIdent(ops.(0).cb.args.(0)) + '))\n}()'
+			_ -> 'func() OakValue {\n' + pre + srchead + body + '\tg15out = append(g15out, OakValue(int(g15x)))\n}\n\treturn OakValue(__mgLW(g15out))\n}()'
+		}
+	}
+	fn g15Fuse(node, tnames) if g15HofOp(node) {
+		'' -> ?
+		_ -> {
+			ops := []
+			src := g15Collect(node, ops, [], tnames)
+			if true {
+				src == ? -> ?
+				len(ops) > 0 -> {
+					sh := g15Src(src)
+					if sh {
+						? -> ?
+						_ -> g15Emit(ops, sh)
+					}
+				}
+			}
+		}
+	}
+	fn renderObjKey(k) if k.type {
+		:identifier -> goStr(k.val)
+		_ -> renderNode(k)
+	}
+	fn renderNode(node) if true {
+		node == ? -> 'nil'
+		node.type == :g18Fold -> 'func(g18f, g18b, g18v OakValue) OakValue { if g18d, ok := g18v.(int); ok && g18d >= 0 && g18d <= 20 { if g18bf, ok := g18b.(OakFn); ok && g18bf != nil { if g18ff, ok := g18f.(OakFn); ok && g18ff != nil { return ' + node.g18helper + '(g18d) } } }; return g18f.(OakFn)(g18b.(OakFn)(g18v)) }(' + goIdent(node.g18fold) + ', ' + goIdent(node.g18build) + ', ' + renderNode(node.g18arg) + ')'
+		node.type == :g19Read -> node.g19p + 'box()'
+		node.type == :g19Empty -> node.g19p + 'empty()'
+		node.type == :g19Reset -> node.g19p + 'reset(' + renderNode(node.g19inner) + ')'
+		node.type == :g19Len -> node.g19p + 'len()'
+		node.type == :g19Get -> node.g19p + 'get(' + renderNode(node.g19index) + ', ' + string(node.g19col) + ')'
+		node.type == :g19Set -> node.g19p + 'set(' + renderNode(node.g19index) + ', ' + string(node.g19col) + ', ' + renderNode(node.g19value) + ')'
+		node.type == :g19Push -> 'func() OakValue { ' + node.g19p + 'push([' + string(node.g19width) + ']OakValue{' + (node.g19values |> map(renderNode) |> join(', ')) + '}); return ' + node.g19p + 'box() }()'
+		node.type == :g19DynamicPush -> node.g19p + 'reset(__oak_push(' + node.g19p + 'box(), ' + renderNode(node.g19inner) + '))'
+		node.type == :null -> 'nil'
+		// the runtime _ value (deletes keys on property assignment)
+		node.type == :empty -> '__oak_empty'
+		node.type == :string -> goStr(node.val)
+		node.type == :int -> 'int(' + string(node.val) + ')'
+		node.type == :float -> if fs := string(node.val) {
+			// constant folding can produce non-finite literals
+			'+Inf', 'Inf', 'inf', 'Infinity' -> 'math.Inf(1)'
+			'-Inf', '-inf', '-Infinity' -> 'math.Inf(-1)'
+			'NaN', 'nan' -> 'math.NaN()'
+			_ -> 'float64(' + fs + ')'
+		}
+		node.type == :bool -> if node.val {
+			true -> 'true'
+			_ -> 'false'
+		}
+		node.type == :identifier -> goIdent(node.val)
+		node.type == :atom -> 'OakAtom("' + node.val + '")'
+		node.type == :list -> '__mgL(' + (node.elems |> map(renderNode) |> join(', ')) + ')'
+		node.type == :object -> {
+			// Sequential stores accept duplicate and computed keys, retaining
+			// every value's side effects and source-order last-write-wins.
+			seen := {}
+			sequential? := false
+			pairs := node.entries |> map(fn(entry) {
+				{ key: k, val: v } := entry
+				key := if k.type {
+					:identifier, :string -> goStr(k.val)
+					:int -> goStr(string(k.val))
+					_ -> {
+						sequential? <- true
+						'__as_oak_string(' + renderNode(k) + ')'
+					}
+				}
+				if seen.(key) = true -> sequential? <- true
+				seen.(key) <- true
+				{ key: key, val: renderNode(v) }
+			})
+			if sequential? {
+				true -> 'func() OakValue { __oak_obj := OakObject{}; ' + (pairs |> map(fn(p) '__oak_obj[' + p.key + '] = ' + p.val + '; ') |> join('')) + 'return __oak_obj }()'
+				_ -> 'OakObject{' + (pairs |> map(fn(p) p.key + ': ' + p.val) |> join(', ')) + '}'
+			}
+		}
+		node.type == :unary -> if node.op {
+			:minus -> '__oak_neg(' + renderNode(node.right) + ')'
+			:exclam -> '(!__oak_to_bool(' + renderNode(node.right) + '))'
+			:tilde -> '__oak_bxor(' + renderNode(node.right) + ', int(-1))'
+		}
+		node.type == :binary -> if node.op {
+			:plus -> '__oak_add(' + renderNode(node.left) + ', ' + renderNode(node.right) + ')'
+			:minus -> '__oak_sub(' + renderNode(node.left) + ', ' + renderNode(node.right) + ')'
+			:times -> '__oak_mul(' + renderNode(node.left) + ', ' + renderNode(node.right) + ')'
+			:divide -> '__oak_div(' + renderNode(node.left) + ', ' + renderNode(node.right) + ')'
+			:modulus -> '__oak_mod(' + renderNode(node.left) + ', ' + renderNode(node.right) + ')'
+			:exponent -> 'math.Pow(__oak_to_float(' + renderNode(node.left) + '), __oak_to_float(' + renderNode(node.right) + '))'
+			:rshift -> '__oak_shr(' + renderNode(node.left) + ', ' + renderNode(node.right) + ')'
+			:pushArrow -> '__oak_shl(' + renderNode(node.left) + ', ' + renderNode(node.right) + ')'
+			:and -> 'func() OakValue { __sl := OakValue(' + renderNode(node.left) + '); if __sb, ok := __sl.(bool); ok && !__sb { return false }; return __oak_band(__sl, ' + renderNode(node.right) + ') }()'
+			:or -> 'func() OakValue { __sl := OakValue(' + renderNode(node.left) + '); if __sb, ok := __sl.(bool); ok && __sb { return true }; return __oak_bor(__sl, ' + renderNode(node.right) + ') }()'
+			:xor -> '__oak_bxor(' + renderNode(node.left) + ', ' + renderNode(node.right) + ')'
+			:eq -> '__oak_ideq(' + renderNode(node.left) + ', ' + renderNode(node.right) + ')'
+			:deepEq -> '__oak_eq(' + renderNode(node.left) + ', ' + renderNode(node.right) + ')'
+			:neq -> '!__oak_eq(' + renderNode(node.left) + ', ' + renderNode(node.right) + ')'
+			:greater -> '__oak_gt(' + renderNode(node.left) + ', ' + renderNode(node.right) + ')'
+			:less -> '__oak_lt(' + renderNode(node.left) + ', ' + renderNode(node.right) + ')'
+			:geq -> '__oak_ge(' + renderNode(node.left) + ', ' + renderNode(node.right) + ')'
+			:leq -> '__oak_le(' + renderNode(node.left) + ', ' + renderNode(node.right) + ')'
+			:pipe -> {
+				// a |> f(b, c) → f(a, b, c)
+				fnNode := node.right
+				if fnNode.type = :fnCall {
+					true -> renderNode(fnNode.function) + '(' + ([renderNode(node.left)] |> append(fnNode.args |> map(renderArg)) |> join(', ')) + ')'
+					_ -> renderNode(node.right) + '(' + renderNode(node.left) + ')'
+				}
+			}
+		}
+		node.type == :assignment -> if true {
+			node.left.type == :propertyAccess -> {
+				container := renderNode(node.left.left)
+				rhs := renderNode(node.right)
+				ordered? := !g20Pure(node.right) | !g20Pure(node.left.left) | (node.left.right.type != :identifier & !g20Pure(node.left.right))
+				value := if ordered? { true -> '__oak_rhs', _ -> rhs }
+				base := if ordered? { true -> '__oak_target', _ -> container }
+				store := if node.left.right.type = :identifier {
+					true -> '__oak_set(' + base + ', ' + goStr(node.left.right.val) + ', ' + value + ')'
+					_ -> if node.left.left.type = :identifier {
+						true -> if mgMM12.(node.left.left.val) {
+							? -> '__oak_setv(' + base + ', ' + renderNode(node.left.right) + ', ' + value + ')'
+							'bool' -> '__oak_go_mi_bset(__mg_gm_' + goIdent(node.left.left.val) + ', ' + renderNode(node.left.right) + ', ' + value + ', ' + base + ')'
+							'int' -> '__oak_go_mi_iset(__mg_gm_' + goIdent(node.left.left.val) + ', ' + renderNode(node.left.right) + ', ' + value + ', ' + base + ')'
+							_ -> '__oak_setv(' + base + ', ' + renderNode(node.left.right) + ', ' + value + ')'
+						}
+						_ -> '__oak_setv(' + base + ', ' + renderNode(node.left.right) + ', ' + value + ')'
+					}
+					_ -> '__oak_setv(' + base + ', ' + renderNode(node.left.right) + ', ' + value + ')'
+				}
+				// dynamic-key writes may grow a list/string (index == len),
+				// which a Go slice cannot do in place: rebind the variable
+				rebind? := node.left.right.type != :identifier & node.left.left.type = :identifier & mgMM12.(node.left.left.val) = ?
+				if {
+					// the key expression may itself rebind the variable; keep that
+					// binding unless it still names the written container
+					rebind? & ordered? -> 'func() OakValue { __oak_rhs := OakValue(' + rhs + '); __oak_target := OakValue(' + container + '); __oak_res := ' + store + '; if __oak_same(' + container + ', __oak_target) { ' + container + ' = __oak_res }; return __oak_res }()'
+					rebind? -> 'func() OakValue { ' + container + ' = ' + store + '; return ' + container + ' }()'
+					ordered? -> 'func() OakValue { __oak_rhs := OakValue(' + rhs + '); __oak_target := OakValue(' + container + '); return ' + store + ' }()'
+					_ -> store
+				}
+			}
+			node.left.type == :object -> {
+				prefix := ''
+				if node.local? = true & node.g21h != true -> node.left.entries |> each(fn(entry) {
 					{ key: k, val: v } := entry
 					name := if v.type {
 						:identifier -> v.val
 						_ -> k.val
 					}
-					prefix <- prefix + 'var ' + goIdent(name) + ' OakValue; '
+					prefix <- prefix + goLocalDecl(name)
 				})
+				prefix + 'func() OakValue {' + {
+					result := '__oak_assgn := ' + renderNode(node.right) + '; '
+					node.left.entries |> each(fn(entry) {
+						{ key: k, val: v } := entry
+						name := if v.type {
+							:identifier -> v.val
+							_ -> k.val
+						}
+						result <- result + goIdent(name) + ' = __oak_acc(__oak_assgn, ' + renderObjKey(k) + '); '
+					})
+					result
+				} + 'return __oak_assgn}()'
 			}
+			node.left.type == :list -> {
+				prefix := ''
+				if node.local? = true & node.g21h != true {
+					true -> node.left.elems |> each(fn(elem) if elem.type {
+						:identifier -> prefix <- prefix + goLocalDecl(elem.val)
+						:empty -> ?
+					})
+				}
+				prefix + 'func() OakValue {' + {
+					result := '__oak_assgn := ' + renderNode(node.right) + '; '
+					node.left.elems |> each(fn(elem, i) if elem.type {
+						:identifier -> result <- result + goIdent(elem.val) + ' = __oak_acc(__oak_assgn, ' + string(i) + '); '
+						:empty -> ?
+					})
+					result
+				} + 'return __oak_assgn}()'
+			}
+			// operand position: assign the (hoisted) var, yield its value
+			node.g21e = true -> {
+				node.g21e <- false
+				wasLocal := node.local?
+				node.local? <- false
+				stmt := renderNode(node)
+				node.local? <- wasLocal
+				node.g21e <- true
+				'func() OakValue { ' + stmt + '; return ' + renderNode(node.left) + ' }()'
+			}
+			_ -> {
+				leftStr := renderNode(node.left)
+				rightStr := renderNode(node.right)
+				if node.local? = true & node.g21h != true {
+					true -> leftStr + ' := ' + rightStr
+					_ -> if node.left.type = :identifier {
+						true -> if mgMM12.(node.left.val) {
+							? -> if mgGV12.(node.left.val) != ? {
+								true -> 'func() OakValue { ' + leftStr + ' = ' + rightStr + '; __mg_gv_' + goIdent(node.left.val) + ' = __oak_go_mi_gisync(' + leftStr + '); return ' + leftStr + ' }()'
+								_ -> leftStr + ' = ' + rightStr
+							}
+							'bool' -> 'func() OakValue { ' + leftStr + ' = ' + rightStr + '; __mg_gm_' + goIdent(node.left.val) + ' = __oak_go_mi_bsync(' + leftStr + '); return ' + leftStr + ' }()'
+							'int' -> 'func() OakValue { ' + leftStr + ' = ' + rightStr + '; __mg_gm_' + goIdent(node.left.val) + ' = __oak_go_mi_isync(' + leftStr + '); return ' + leftStr + ' }()'
+							_ -> leftStr + ' = ' + rightStr
+						}
+						_ -> leftStr + ' = ' + rightStr
+					}
+					_ -> leftStr + ' = ' + rightStr
+				}
+			}
+		}
+		node.type == :propertyAccess -> if true {
+			node.right.type != :identifier & !g20Pure(node.right) -> 'func() OakValue { __oak_base := OakValue(' + renderNode(node.left) + '); return __oak_acc(__oak_base, ' + renderNode(node.right) + ') }()'
+			node.right.type == :identifier -> '__oak_acc(' + renderNode(node.left) + ', ' + goStr(node.right.val) + ')'
+			_ -> if node.left.type = :identifier {
+				true -> if mgMM12.(node.left.val) {
+					? -> '__oak_acc(' + renderNode(node.left) + ', ' + renderNode(node.right) + ')'
+					'bool' -> '__oak_go_mi_bat(__mg_gm_' + goIdent(node.left.val) + ', ' + renderNode(node.right) + ')'
+					'int' -> '__oak_go_mi_iat(__mg_gm_' + goIdent(node.left.val) + ', ' + renderNode(node.right) + ')'
+					_ -> '__oak_acc(' + renderNode(node.left) + ', ' + renderNode(node.right) + ')'
+				}
+				_ -> '__oak_acc(' + renderNode(node.left) + ', ' + renderNode(node.right) + ')'
+			}
+			_ -> '__oak_acc(' + renderNode(node.left) + ', ' + renderNode(node.right) + ')'
+		}
+		node.type == :ifExpr -> 'func() OakValue {' + {
+			result := ''
+			condExpr := renderNode(node.cond)
+			// `if x := e { ... }` — assignments in cond position are not
+			// valid Go expressions; hoist to a statement and use the var
+			fn hoistCondAssign() if node.cond.type = :assignment & node.cond.left.type = :identifier {
+				true -> {
+					cname := goIdent(node.cond.left.val)
+					if node.cond.local? = true & node.cond.g21h != true {
+						true -> result <- result + 'var ' + cname + ' OakValue; _ = ' + cname + '; '
+					}
+					result <- result + cname + ' = ' + renderNode(node.cond.right) + '; '
+					condExpr <- cname
+				}
+			}
+			hoistCondAssign()
+			// typed decl: `if ? {..}` renders the subject as untyped nil
+			result <- result + 'var __oak_cond OakValue = ' + condExpr + '; '
+			hasIf := false
+			hasElse := false
+			node.branches |> each(fn(br, i) {
+				prefix := if i { 0 -> 'if ', _ -> ' else if ' }
+				if true {
+					// first-match-wins: arms after a catch-all are
+					// unreachable, and `else if` after `else` is invalid
+					// Go — drop them
+					hasElse -> ?
+					br.target.type = :empty -> if hasIf {
+						true -> {
+							hasElse <- true
+							result <- result + ' else { ' + renderReturnExpr(br.body) + ' }'
+						}
+						// leading catch-all: the body IS the whole
+						// expression; consume __oak_cond so Go does
+						// not reject the unused :=
+						_ -> {
+							hasElse <- true
+							result <- result + '_ = __oak_cond; ' + renderReturnExpr(br.body)
+						}
+					}
+					_ -> {
+						hasIf <- true
+						result <- result + prefix + '__oak_eq(__oak_cond, ' + renderNode(br.target) + ') { ' + renderReturnExpr(br.body) + ' }'
+					}
+				}
+			})
+			if hasElse {
+				true -> result
+				_ -> result + '; return nil'
+			}
+		} + '}()'
+		node.type == :block -> if true {
+			node.exprs == ? -> 'func() OakValue {' + renderHoistedBlockExprs(node.exprs, []) + '}()'
+			// Keep the hoisting scope when nested expressions bind locals.
+			len(node.exprs) = 1 & len(collectBlockLocals(node.exprs, [])) = 0 -> if node.exprs.(0).type {
+				:assignment, :function -> 'func() OakValue {' + renderHoistedBlockExprs(node.exprs, []) + '}()'
+				_ -> if node.exprs.(0).type = :binary & node.exprs.(0).op = :pushArrow {
+					true -> 'func() OakValue {' + renderHoistedBlockExprs(node.exprs, []) + '}()'
+					_ -> 'OakValue(' + renderNode(node.exprs.(0)) + ')'
+				}
+			}
+			_ -> 'func() OakValue {' + renderHoistedBlockExprs(node.exprs, []) + '}()'
+		}
+		// cs Name(args) { statics, (parents) -> body }: the class value is
+		// its constructor fn, registered with its name and static members
+		// (__oak_class_new); inheriting bodies build via __oak_class_build.
+		node.type == :class -> {
+			name := goIdent(node.name)
+			ident := fn(v) { type: :identifier, tok: node.tok, val: v }
+			ctorBody := if len(node.parents) {
+				0 -> node.body
+				_ -> {
+					type: :fnCall
+					tok: node.tok
+					function: ident('__oak_class_build')
+					args: [
+						{ type: :list, tok: node.tok, elems: node.parents }
+						ident('__oak_args')
+						{ type: :function, tok: node.tok, name: '', args: [], restArg: '', body: node.body }
+					]
+				}
+			}
+			ctor := renderNode({ type: :function, tok: node.tok, name: '', args: node.args, restArg: node.restArg, body: ctorBody })
+			statics := node.staticExprs |> default([])
+			staticNames := collectBlockLocals(statics, [node.name])
+			staticCode := staticNames |> map(goLocalDecl) |> join('')
+			statics |> each(fn(expr) {
+				wasLocal := expr.local?
+				if expr.type = :assignment & (expr.local? = true) -> expr.local? <- false
+				staticCode <- staticCode + renderStatement(expr) + '; '
+				if wasLocal != ? -> expr.local? <- wasLocal
+			})
+			staticCode <- staticCode + (staticNames |> map(fn(nm) '__oak_static[' + goStr(nm) + '] = ' + goIdent(nm) + '; ') |> join(''))
+			name + ' = func() OakValue { __oak_cls, __oak_static := __oak_class_new(' + goStr(node.name) + ', ' + ctor + '); _ = __oak_static; ' + name + ' = __oak_cls; ' + staticCode + 'return __oak_cls }()'
+		}
+		node.type == :function -> {
+			asStmt := fnStmt.0
+			fnStmt.0 := false
+			args := node.args
+			// self-tail-call elimination (named fns that never rebind their
+			// own name); marks must exist before the body renders
+			if node.name != ? & node.name != '' & node.__goTailN = ? & !GoNoTCO {
+				true -> node.__goTailN := if goRebinds?(node.body, node.name) | len(args |> filter(fn(a) a = node.name)) > 0 | node.restArg = node.name {
+					true -> 0
+					_ -> goTailMark(node.body, node.name)
+				}
+			}
+			fnExpr := 'OakFn(func(__oak_args ...OakValue) OakValue {' + {
+				argBindings := args |> map(fn(a, i) if a {
+					'', '_' -> ''
+					_ -> 'var ' + goIdent(a) + ' OakValue; if len(__oak_args) > ' + string(i) + ' { ' + goIdent(a) + ' = __oak_args[' + string(i) + '] }; _ = ' + goIdent(a) + '; '
+				}) |> join('')
+
+				restBinding := if node.restArg {
+					?, '' -> ''
+					_ -> 'var ' + goIdent(node.restArg) + ' OakValue = __mgL(); if len(__oak_args) > ' + string(len(args)) + ' { ' + goIdent(node.restArg) + ' = __mgLW(append([]OakValue(nil), __oak_args[' + string(len(args)) + ':]...)) }; _ = ' + goIdent(node.restArg) + '; '
+				}
+
+				skip := []
+				args |> each(fn(a) skip << a)
+				if node.restArg {
+					?, '' -> ?
+					_ -> skip << node.restArg
+				}
+				// an expression body is a one-statement block: locals it
+				// binds (`fn f(x) if ? != y := g(x) {..}`) are hoisted too
+				bodyStr := if node.body.type = :block {
+					true -> renderHoistedBlockExprs(node.body.exprs, skip)
+					_ -> renderHoistedBlockExprs([node.body], skip)
+				}
+				// typed fn: try the monomorphized companion first when
+				// every actual argument is an Oak int
+				if true {
+					node.name == ?, node.name == '' -> ?
+					(mgTypedNames.(node.name) != ?) & (env().('MGO_NO_FAST') = ?) -> {
+						k := len(node.args)
+						fn ivs(i, acc) if i < k {
+							true -> ivs(i + 1, acc + 'iv[' + string(i) + ']' + if i < k - 1 {
+								true -> ', '
+								_ -> ''
+							})
+							_ -> acc
+						}
+						fastCall := '__mg_fast_' + goIdent(node.name) + '(' + ivs(0, '') + ')'
+						// k=0 companions bind no ivs — `_` keeps Go's
+						// declared-and-not-used check happy
+						ivDecl := if k { 0 -> 'if _, ok := ', _ -> 'if iv, ok := ' }
+						bodyStr <- ivDecl + '__oak_fast_int_args(__oak_args, ' + string(k) + '); ok { return int(' + fastCall + ') }; ' + bodyStr
+					}
+				}
+				// self-tail-recursive named fn: run the body in a trampoline
+				// loop; tail self-calls return an __oakTailCall sentinel
+				if node.__goTailN != ? & node.__goTailN > 0 {
+					true -> '__oak_self_body := func(__oak_args ...OakValue) OakValue { ' + argBindings + restBinding + bodyStr + ' }; for { __oak_r := __oak_self_body(__oak_args...); if __oak_tc, ok := __oak_r.(*__oakTailCall); ok { __oak_args = __oak_tc.args; continue }; return __oak_r }'
+					_ -> argBindings + restBinding + bodyStr
+				}
+			} + '})'
+			// Named functions: assignment to the hoisted var; in value
+			// position the assignment is wrapped so it yields the fn
+			if true {
+				node.name == ?, node.name == '' -> fnExpr
+				asStmt -> goIdent(node.name) + ' = ' + fnExpr
+				_ -> 'func() OakValue { ' + goIdent(node.name) + ' = ' + fnExpr + '; return ' + goIdent(node.name) + ' }()'
+			}
+		}
+		node.type == :fnCall -> if g15Fuse(node, mgTypedNames) {
+			? -> {
+				fnStr := renderNode(node.function)
+				// Anonymous function literals are already concrete OakFn values;
+				// convert to OakValue before the common interface assertion.
+				if node.function.type = :function & (node.function.name = ? | node.function.name = '') -> fnStr <- 'OakValue(' + fnStr + ')'
+				argsStr := node.args |> map(renderArg) |> join(', ')
+				if true {
+					node.__goTail = true -> 'OakValue(&__oakTailCall{args: []OakValue{' + argsStr + '}})'
+					node.restArg == ? -> fnStr + '.(' + 'OakFn' + ')(' + argsStr + ')'
+					_ -> 'func() OakValue { __oak_fn := ' + fnStr + '.(OakFn); __oak_args := []OakValue{' + argsStr + '}; __oak_rest := OakValue(' + renderNode(node.restArg) + '); __oak_args = append(__oak_args, __oak_rest.(OakList).S()...); return __oak_fn(__oak_args...) }()'
+				}
+			}
+			_ -> g15Fuse(node, mgTypedNames)
+		}
+		_ -> 'nil /* unhandled: ' + string(node.type) + ' */'
+	}
+
+	// renderArg renders a call argument. Oak allows `x := e` in ARG
+	// position (the `with` desugar produces it); the host binds x as a
+	// local of the enclosing block (collectBlockLocals hoists the var)
+	// and the arg value is e. Go forbids := inside argument lists, so
+	// perform the assignment in an IIFE over the hoisted var.
+	fn renderArg(a2) if a2.type = :assignment {
+		true -> if a2.left.type = :identifier {
+			true -> 'func() OakValue { ' + goIdent(a2.left.val) + ' = ' + renderNode(a2.right) + '; return ' + goIdent(a2.left.val) + ' }()'
+			_ -> renderNode(a2)
+		}
+		_ -> renderNode(a2)
+	}
+
+	renderReturnExpr <- fn(node) if {
+		// Named functions: declare + assign, then return the name
+		node.type = :function & node.name != ? & node.name != '' ->
+			renderStatement(node) + '; return OakValue(' + goIdent(node.name) + ')'
+		node.type = :class -> renderNode(node) + '; return OakValue(' + goIdent(node.name) + ')'
+		// Object destructuring: emit var decls + assignments + return
+		node.type = :assignment & node.left.type = :object -> {
+			prefix := ''
+			if node.local? -> node.left.entries |> each(fn(entry) {
+				{ key: k, val: v } := entry
+				name := if v.type {
+					:identifier -> v.val
+					_ -> k.val
+				}
+				prefix <- prefix + goLocalDecl(name)
+			})
 			body := '__oak_assgn := ' + renderNode(node.right) + '; '
 			node.left.entries |> each(fn(entry) {
 				{ key: k, val: v } := entry
@@ -823,7 +5702,7 @@ fn renderGoBundle(bundleNode) {
 					:identifier -> v.val
 					_ -> k.val
 				}
-				body <- body + goIdent(name) + ' = __oak_acc(__oak_assgn, ' + goStr(k.val) + '); '
+				body <- body + goIdent(name) + ' = __oak_acc(__oak_assgn, ' + renderObjKey(k) + '); '
 			})
 			prefix + body + 'return OakValue(__oak_assgn)'
 		}
@@ -831,8 +5710,8 @@ fn renderGoBundle(bundleNode) {
 		node.type = :assignment & node.left.type = :list -> {
 			prefix := ''
 			if node.local? {
-				true -> node.left.elems |> each(fn(elem, i) if elem.type {
-					:identifier -> prefix <- prefix + 'var ' + goIdent(elem.val) + ' OakValue; '
+				true -> node.left.elems |> each(fn(elem) if elem.type {
+					:identifier -> prefix <- prefix + goLocalDecl(elem.val)
 					:empty -> ?
 				})
 			}
@@ -846,11 +5725,61 @@ fn renderGoBundle(bundleNode) {
 		// Regular assignments: assign then return the left-hand side
 		node.type = :assignment & !(node.left.type = :propertyAccess) ->
 			renderNode(node) + '; return OakValue(' + renderNode(node.left) + ')'
+		// Numeric << is a pure shift. Only strings/lists write back the root.
+		pushRoot(node) != ? -> {
+			r := goIdent(pushRoot(node))
+			'__oak_old := ' + r + '; __oak_result := ' + renderNode(node) + '; if _, __oak_is_int := __oak_old.(int); !__oak_is_int { ' + r + ' = __oak_result }; return OakValue(__oak_result)'
+		}
 		_ -> 'return OakValue(' + renderNode(node) + ')'
 	}
 
+	mainBody := renderNode(bundleNode)
+	output <- output + goFreeDecls(bundleNode, output)
 	output <- output + 'func main() {\n'
-	output <- output + '\t_ = ' + renderNode(bundleNode) + '\n'
+	output <- output + '\t_ = ' + mainBody + '\n'
+	output <- output + '\t__oak_pending.Wait()\n'
 	output <- output + '}\n'
 	output
+}
+
+// goFreeDecls declares every identifier the program references but no
+// scope binds (JS-host probes like `Reflect`, a static fn naming a ctor
+// param, dead references) as a nil package-level var. Native Oak resolves
+// names lazily and only fails if such code runs; Go rejects undeclared
+// names at compile time. Bound names shadow these in their Go scopes, so
+// over-approximating (every identifier) is safe; names the runtime
+// already declares at package level are skipped.
+fn goFreeDecls(bundleNode, preamble) {
+	declared := {}
+	preamble |> split('\n') |> each(fn(line) {
+		word := if {
+			startsWith?(line, 'var ') -> trimStart(line, 'var ')
+			startsWith?(line, 'func ') -> trimStart(line, 'func ')
+			startsWith?(line, 'type ') -> trimStart(line, 'type ')
+			startsWith?(line, 'const ') -> trimStart(line, 'const ')
+			_ -> ''
+		}
+		fn nameEnd(i) if i < len(word) & word.(i) != ' ' & word.(i) != '(' & word.(i) != '=' & word.(i) != '[' {
+			true -> nameEnd(i + 1)
+			_ -> i
+		}
+		if word != '' -> declared.(slice(word, 0, nameEnd(0))) <- true
+	})
+	seen := {}
+	names := []
+	fn walk(n) if type(n) {
+		:list -> n |> each(walk)
+		:object -> {
+			if n.type = :identifier & type(n.val) = :string -> {
+				g := goIdent(n.val)
+				if seen.(g) = ? & declared.(g) = ? & n.val != '_' -> {
+					seen.(g) <- true
+					names << g
+				}
+			}
+			keys(n) |> each(fn(k) if k != 'tok' -> walk(n.(k)))
+		}
+	}
+	walk(bundleNode)
+	names |> map(fn(g) 'var ' + g + ' OakValue\n') |> join('')
 }

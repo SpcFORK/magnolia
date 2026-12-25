@@ -3,7 +3,6 @@ package main
 import (
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 	"testing"
@@ -42,64 +41,41 @@ func TestPerformCommandIfExistsUnknownCommand(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestStdlibRegistryCoversLibDirectory(t *testing.T) {
-	entries, err := os.ReadDir("lib")
-	if err != nil {
-		t.Fatalf("failed to read lib directory: %v", err)
-	}
-
-	libFiles := make(map[string]struct{})
-	for _, entry := range entries {
-		if entry.IsDir() {
-			continue
+	// The registry is derived from the embedded lib/ tree at init; this test
+	// pins the invariant from the DISK side: every lib/*.oak on disk must be
+	// present in stdlibs under its path-derived name, and the compat aliases
+	// must resolve.
+	onDisk := make(map[string]struct{})
+	err := filepath.WalkDir("lib", func(path string, d os.DirEntry, werr error) error {
+		if werr != nil || d.IsDir() || !strings.HasSuffix(path, ".oak") {
+			return werr
 		}
-		name := entry.Name()
-		if filepath.Ext(name) != ".oak" {
-			continue
-		}
-		base := strings.TrimSuffix(name, ".oak")
-		libFiles[base] = struct{}{}
-	}
-
-	contentBytes, err := os.ReadFile("lib.go")
+		name := strings.TrimPrefix(strings.TrimSuffix(path, ".oak"), "lib/")
+		onDisk[name] = struct{}{}
+		return nil
+	})
 	if err != nil {
-		t.Fatalf("failed to read lib.go: %v", err)
-	}
-	content := string(contentBytes)
-
-	embedByVar := map[string]string{}
-	embedPairs := regexp.MustCompile(`(?m)^//go:embed\s+lib/([^\r\n]+)\.oak\s*\r?\nvar\s+(lib[a-zA-Z0-9_]+)\s+string\s*$`).FindAllStringSubmatch(content, -1)
-	for _, match := range embedPairs {
-		embedByVar[match[2]] = match[1]
+		t.Fatalf("failed to walk lib directory: %v", err)
 	}
 
-	mapEntries := regexp.MustCompile(`(?m)^\s*"([^"]+)"\s*:\s*(lib[a-zA-Z0-9_]+),\s*$`).FindAllStringSubmatch(content, -1)
-	mapKeys := map[string]string{}
-	for _, match := range mapEntries {
-		mapKeys[match[1]] = match[2]
-	}
-
-	embeddedFiles := map[string]struct{}{}
-	for _, file := range embedByVar {
-		embeddedFiles[file] = struct{}{}
-	}
-
-	mappedFiles := map[string]struct{}{}
-	for key, varName := range mapKeys {
-		file, ok := embedByVar[varName]
+	for name := range onDisk {
+		program, ok := stdlibSource(name)
 		if !ok {
-			t.Fatalf("stdlib key %q references non-embedded variable %q", key, varName)
+			t.Fatalf("lib file lib/%s.oak missing from stdlibs registry", name)
 		}
-		mappedFiles[file] = struct{}{}
+		if len(program) == 0 {
+			t.Fatalf("stdlib source %q is empty", name)
+		}
 	}
 
-	missingEmbed := missingKeys(libFiles, embeddedFiles)
-	if len(missingEmbed) > 0 {
-		t.Fatalf("lib files missing //go:embed in lib.go: %s", strings.Join(missingEmbed, ", "))
+	for _, alias := range []string{"bmp", "ico", "ppm", "tga", "qoi", "gui", "linux", "async/event-bus"} {
+		if !stdlibExists(alias) {
+			t.Fatalf("compat alias %q missing from stdlibs registry", alias)
+		}
 	}
 
-	missingMap := missingKeys(embeddedFiles, mappedFiles)
-	if len(missingMap) > 0 {
-		t.Fatalf("embedded lib files missing stdlibs map entries: %s", strings.Join(missingMap, ", "))
+	if stdlibExists("definitely-not-a-lib") {
+		t.Fatalf("isStdLib reported true for a nonexistent library")
 	}
 }
 

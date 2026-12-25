@@ -1,7 +1,340 @@
+std := import('std')
 gui := import('GUI')
 common := import('gui-common')
 
 fn run(t) {
+	// native Linux without an X11/Wayland display cannot open windows; the
+	// window-dependent checks below are reported as skipped there
+	headless? := ___runtime_go_version() != 'js' & ___runtime_sys_info().os = 'linux' & if env() {
+		? -> true
+		_ -> (env().DISPLAY = ? | env().DISPLAY = '') & (env().WAYLAND_DISPLAY = ? |
+			env().WAYLAND_DISPLAY = '')
+	}
+	{
+		guiLoop := import('gui-loop')
+		now := nanotime()
+		guiLoop.sleepUntilNextFrame({ backend: :web, _nextFrameNt: now + 2000000000 })
+		'web frame wait returns to host without spinning' |> t.eq(nanotime() - now < 1000000000, true)
+	}
+
+	{
+		web := import('gui-web')
+		state := { ops: [], frames: [] }
+		window := web.createWindowState('bridge', 40, 30, 16, false, {
+			webBridge: fn(op) state.ops <- state.ops << op.type
+			webFrameBridge: fn(commands) state.frames <- state.frames << commands
+		})
+		gui.beginFrame(window)
+		gui.fillRect(window, 1, 2, 3, 4, gui.rgb(10, 20, 30), ?, true)
+		gui.endFrame(window)
+		firstFrame := state.frames.0
+		'web frame bridge includes immediate drawing and frame markers' |> t.eq(
+			[state.ops, len(state.frames), firstFrame.0.type, firstFrame.1.type, firstFrame.2.type]
+			[[:frame_begin, :frame_end], 1, :frame_begin, :rect, :frame_end]
+		)
+		window.messages << { type: :later }
+		'web frame bridge receives a separate command list' |> t.eq(len(state.frames.0), 3)
+		gui.beginFrame(window)
+		gui.endFrame(window)
+		'web frame bridge runs once per completed frame' |> t.eq([len(state.frames), len(state.frames.1)], [2, 2])
+	}
+
+	{
+		adapter := { events: ?, calls: [], reject: false }
+		backend := {
+			listen: fn(cb) { adapter.events <- cb, { type: :ok } }
+			command: fn(op, value) {
+				adapter.calls <- adapter.calls << [op, value]
+				if adapter.reject { true -> { type: :error, error: 'backend rejected' }, _ -> { type: :ok } }
+			}
+		}
+		'sound rejects missing adapter' |> t.eq(gui.soundControl(?).type, :error)
+		'sound propagates adapter registration failure' |> t.eq(gui.soundControl({ listen: fn(_) { type: :error, error: 'no audio' }, command: fn(_, _) { type: :ok } }).type, :error)
+		sound := gui.soundControl(backend)
+		'sound validates source, volume, mute and position' |> t.eq(
+			[sound.load(?).type, sound.load('').type, sound.setVolume(-1).type, sound.setVolume(2).type, sound.setMuted(1).type, sound.seek(-1).type, sound.play().type]
+			[:error, :error, :error, :error, :error, :error, :error]
+		)
+		seen := { states: [] }
+		sound.onChange(fn(s) seen.states <- seen.states << s.status)
+		source := 'tone.wav'
+		'sound accepts load without claiming playback' |> t.eq([sound.load(source).type, sound.state().status], [:ok, :loading])
+		source.0 <- 'z'
+		copy := sound.state()
+		copy.source.0 <- 'q'
+		'sound snapshots isolate mutable source strings' |> t.eq(sound.state().source, 'tone.wav')
+		adapter.events({ type: :ready, duration: 2.5 })
+		'sound reacts to backend readiness' |> t.eq([sound.state().status, sound.state().duration], [:ready, 2.5])
+		sound.play()
+		'sound does not claim playing before backend confirmation' |> t.eq(sound.state().status, :ready)
+		adapter.events({ type: :playing, position: 0.2 })
+		'sound adopts playing and position events' |> t.eq([sound.state().status, sound.state().position], [:playing, 0.2])
+		sound.setVolume(0.25)
+		sound.setMuted(true)
+		'sound mute preserves chosen per-player volume' |> t.eq([sound.state().volume, sound.state().muted], [0.25, true])
+		adapter.reject <- true
+		'sound backend failure preserves volume' |> t.eq([sound.setVolume(0.8).type, sound.state().volume], [:error, 0.25])
+		adapter.reject <- false
+		sound.seek(1)
+		sound.pause()
+		adapter.events({ type: :paused, position: 1 })
+		adapter.events({ type: :error, error: 'play blocked' })
+		'sound propagates asynchronous errors' |> t.eq([sound.state().status, sound.state().error], [:error, 'play blocked'])
+		adapter.events({ type: :playing })
+		'sound clears old errors on recovery' |> t.eq([sound.state().status, sound.state().error], [:playing, ?])
+		adapter.reject <- true
+		'sound rejected load preserves previous source' |> t.eq([sound.load('other.wav').type, sound.state().source, sound.state().status], [:error, 'tone.wav', :playing])
+		adapter.reject <- false
+		sound.close()
+		adapter.events({ type: :playing })
+		'sound close ignores late events and is idempotent' |> t.eq([sound.state().status, sound.state().closed, sound.close().type, sound.play().type, sound.onChange(fn(_) ?).type], [:closed, true, :ok, :error, :error])
+		'sound delivered state change snapshots' |> t.eq(len(seen.states) > 4, true)
+	}
+
+	{
+		adapter := { emit: ? }
+		backend := {
+			listen: fn(f) { adapter.emit <- f, { type: :ok } }
+			command: fn(op, value) {
+				if op = :load -> adapter.emit({ type: :ready, position: 0, duration: 7 })
+				{ type: :ok }
+			}
+		}
+		sound := gui.soundControl(backend)
+		sound.load('ready.wav')
+		'synchronous sound readiness retains source and duration' |> t.eq([sound.state().source, sound.state().status, sound.state().duration], ['ready.wav', :ready, 7])
+		sound.close()
+	}
+
+	{
+		backend := { listen: fn(_) { type: :ok }, command: fn(_, _) { type: :ok } }
+		sound := gui.soundControl(backend)
+		seen := { added: false, newCalls: 0 }
+		sound.onChange(fn(_) if !seen.added -> {
+			seen.added <- true
+			sound.onChange(fn(_) seen.newCalls <- seen.newCalls + 1)
+		})
+		sound.setVolume(0.5)
+		'sound listeners added during dispatch wait for next event' |> t.eq(seen.newCalls, 0)
+		sound.setMuted(true)
+		'sound new listener receives subsequent event' |> t.eq(seen.newCalls, 1)
+		sound.close()
+	}
+
+	{
+		adapter := { emit: ?, triggering: false }
+		backend := {
+			listen: fn(f) { adapter.emit <- f, { type: :ok } }
+			command: fn(op, _) {
+				if (op = :volume | op = :mute) & !adapter.triggering -> {
+					adapter.triggering <- true
+					adapter.emit({ type: :time })
+					adapter.triggering <- false
+				}
+				{ type: :ok }
+			}
+		}
+		sound := gui.soundControl(backend)
+		seen := { action: :volume }
+		sound.onChange(fn(_) if seen.action {
+			:volume -> { seen.action <- :none, sound.setVolume(0.8) }
+			:mute -> { seen.action <- :none, sound.setMuted(false) }
+			:close -> { seen.action <- :none, sound.close() }
+		})
+		sound.setVolume(0.2)
+		'sound reentrant newer volume is not overwritten' |> t.eq(sound.state().volume, 0.8)
+		seen.action <- :mute
+		sound.setMuted(true)
+		'sound reentrant newer mute is not overwritten' |> t.eq(sound.state().muted, false)
+		seen.action <- :close
+		sound.setVolume(0.3)
+		'sound close during command prevents later mutation' |> t.eq([sound.state().closed, sound.state().volume], [true, 0.8])
+	}
+
+	{
+		sdl := import('gui-sound-sdl')
+		audio := import('audio')
+		bytes := import('bytes')
+		wav := audio.wav([0.0, 0.5, -0.5], 16000, 1, 16)
+		parsed := sdl.parseWav(wav)
+		'sound PCM WAV parser accepts supported samples' |> t.eq([parsed.type, parsed.rate, parsed.channels, parsed.frames], [:ok, 16000, 1, 3])
+		'sound PCM WAV rejects truncated and malformed input' |> t.eq([sdl.parseWav('').type, sdl.parseWav(std.slice(wav, 0, len(wav) - 1)).type], [:error, :error])
+		// Unknown odd-sized chunks include one pad byte.
+		odd := 'JUNK' + bits(bytes._u32LE(1)) + 'x' + char(0)
+		withOdd := 'RIFF' + bits(bytes._u32LE(len(wav) - 8 + len(odd))) + std.slice(wav, 8, 12) + odd + std.slice(wav, 12)
+		'sound PCM WAV supports padded unknown chunks' |> t.eq(sdl.parseWav(withOdd).frames, 3)
+		badFormat := std.clone(wav)
+		badFormat.20 <- char(3)
+		'sound PCM WAV rejects float format' |> t.eq(sdl.parseWav(badFormat).type, :error)
+		'sound PCM WAV rejects excessive sample rate' |> t.eq(sdl.parseWav(audio.wav([0.0], 96000, 1, 16)).type, :error)
+		badRate := std.clone(wav)
+		badRate.29 <- char(0)
+		'sound PCM WAV rejects inconsistent byte rate' |> t.eq(sdl.parseWav(badRate).type, :error)
+		duplicate := 'RIFF' + bits(bytes._u32LE(len(wav) - 8 + 10)) + std.slice(wav, 8) + 'data' + bits(bytes._u32LE(2)) + bits([0, 0])
+		'sound PCM WAV rejects duplicate chunks' |> t.eq(sdl.parseWav(duplicate).type, :error)
+		'sound PCM software volume scales signed samples' |> t.eq(bits(sdl.scalePcm(bits([0, 128, 255, 127]), 0.5)), [0, 192, 255, 63])
+		'sound PCM mute outputs zero samples' |> t.eq(bits(sdl.scalePcm(bits([0, 128, 255, 127]), 0.0)), [0, 0, 0, 0])
+	}
+
+	{
+		window := { type: :ok, backend: :web, closed: false, messages: [] }
+		state := { count: 0, closed: false }
+		player := { state: fn() { closed: state.closed }, poll: fn() { state.count <- state.count + 1, { type: :ok } } }
+		id := gui.attachSoundPlayer(window, player)
+		'sound player duplicate attachment rejected' |> t.eq(gui.attachSoundPlayer(window, player).type, :error)
+		gui.poll(window)
+		'sound player pumped by GUI poll' |> t.eq(state.count, 1)
+		state.closed <- true
+		gui.poll(window)
+		'sound player auto detaches when closed' |> t.eq([state.count, gui.detachSoundPlayer(window, id)], [1, false])
+	}
+
+	// Pump integration can be tested without a platform window or threads.
+	{
+		window := { type: :ok, backend: :web, closed: false, messages: [] }
+		state := { left: 40, calls: 0 }
+		source := { manual: true, pump: fn(limit) if state.left > 0 {
+			true -> {
+				state.calls <- state.calls + 1
+				state.left <- state.left - 1
+				1
+			}
+			_ -> 0
+		} }
+		'GUI rejects automatic worker source' |> t.eq(gui.attachWorkerPump(window, { manual: false, pump: fn(_) 0 }).type, :error)
+		'GUI rejects null worker source' |> t.eq(gui.attachWorkerPump(window, ?).type, :error)
+		id := gui.attachWorkerPump(window, source)
+		'GUI refuses duplicate source attachment' |> t.eq(gui.attachWorkerPump(window, source).type, :error)
+		gui.poll(window)
+		'GUI poll bounds worker delivery per source' |> t.eq(state.calls, 16)
+		gui.poll(window)
+		'GUI poll drains subsequent batches' |> t.eq(state.calls, 32)
+		'GUI detach succeeds once' |> t.eq([gui.detachWorkerPump(window, id), gui.detachWorkerPump(window, id)], [true, false])
+		gui.poll(window)
+		'detached worker source stops receiving polls' |> t.eq(state.calls, 32)
+		id2 := gui.attachWorkerPump(window, source)
+		gui.close(window)
+		gui.poll(window)
+		'GUI close detaches without invoking source again' |> t.eq([source._guiPumpAttached, state.calls, gui.detachWorkerPump(window, id2)], [false, 32, false])
+		'closed GUI rejects attachments' |> t.eq(gui.attachWorkerPump(window, source).type, :error)
+	}
+
+	{
+		window := { type: :ok, backend: :web, closed: false, messages: [] }
+		state := { calls: 0, id: 0 }
+		source := { manual: true, pump: fn(_) {
+			state.calls <- state.calls + 1
+			gui.detachWorkerPump(window, state.id)
+			1
+		} }
+		state.id <- gui.attachWorkerPump(window, source)
+		gui.poll(window)
+		'detaching inside a worker callback stops the current drain' |> t.eq(state.calls, 1)
+	}
+
+	{
+		window := { type: :ok, backend: :web, closed: false, messages: [] }
+		state := { calls: 0 }
+		source := { manual: true, pump: fn(_) {
+			state.calls <- state.calls + 1
+			gui.close(window)
+			1
+		} }
+		gui.attachWorkerPump(window, source)
+		step := gui.poll(window)
+		'worker callback can close window without further polling' |> t.eq([step.type, state.calls, source._guiPumpAttached], [:closed, 1, false])
+	}
+
+	// Managed child trees and renderer queue behavior need no native window.
+	{
+		root := { type: :ok, backend: :web, width: 100, height: 100, messages: [] }
+		parent := gui.createChildWindow(root, { x: 10, y: 20, width: 60, height: 60 })
+		child := gui.createChildWindow(parent, { x: 3, y: 4, width: 20, height: 20 })
+		'nested windows attach and calculate depth' |> t.eq(
+			[gui.childWindowCount(root), gui.childWindowCount(parent), gui.childWindowDepth(parent), gui.childWindowDepth(child)]
+			[1, 1, 1, 2]
+		)
+		'nested coordinate conversion walks parents' |> t.eq(gui.childToWorldCoords(child, 2, 5), { x: 15, y: 29 })
+		'child tree avoids a parent back-reference' |> t.eq(parent._parentRef, ?)
+		'invalid parent is rejected' |> t.eq(gui.createChildWindow({ type: :error }, {}).type, :error)
+		'null child and parent are rejected' |> t.eq([gui.createChildWindow(?, {}).type, gui.reparentChild(?, root).type, gui.destroyChildWindow(?).type], [:error, :error, :error])
+		'cannot reparent a node under its descendant' |> t.eq(gui.reparentChild(parent, child).type, :error)
+		'failed reparent leaves tree intact' |> t.eq([gui.childWindowCount(root), gui.childWindowCount(parent)], [1, 1])
+		'unsupported nested compositing reports error' |> t.eq(gui.compositeChildWindows(root).type, :error)
+
+		second := gui.createChildWindow(root, { x: 10, y: 20, width: 60, height: 60, zIndex: 4 })
+		'nested hit test chooses highest z' |> t.eq(gui.childWindowAt(root, 15, 25)._childId, second._childId)
+		'child hit test rejects points outside parent bounds' |> t.eq(gui.childWindowAt(root, 105, 25), ?)
+		gui.bringChildToFront(parent)
+		'bring to front outranks existing positive z' |> t.eq(gui.childWindowAt(root, 15, 25)._childId, parent._childId)
+		gui.sendChildToBack(parent)
+		gui.sendChildToBack(second)
+		'send to back handles negative z values' |> t.eq(gui.childWindowAt(root, 15, 25)._childId, parent._childId)
+		gui.setChildZIndex(second, parent.zIndex)
+		'equal z uses insertion order' |> t.eq(gui.childWindowAt(root, 15, 25)._childId, second._childId)
+		gui.setChildVisible(second, false)
+		'hidden children do not receive hit tests' |> t.eq(gui.childWindowAt(root, 15, 25)._childId, parent._childId)
+
+		received := { values: [] }
+		gui.onChild(child, :click, fn(e) received.values <- [e.x, e.y, e.target._childId])
+		payload := { x: 15, y: 26 }
+		count := gui.routeChildInput(root, :click, payload)
+		'nested pointer reaches deepest child in local coordinates' |> t.eq([count, received.values], [1, [2, 2, child._childId]])
+		'routing does not mutate the caller payload' |> t.eq([payload.x, payload.y, payload.target], [15, 26, ?])
+		bubbled := { values: [] }
+		gui.onChild(parent, :hover, fn(e) bubbled.values <- [e.x, e.y, e.target._childId])
+		gui.routeChildInput(root, :hover, payload)
+		'pointer bubbles with recipient-local coordinates' |> t.eq(bubbled.values, [5, 6, child._childId])
+		'pointer event must have coordinates' |> t.eq(gui.routeChildInput(root, :click, {}).type, :error)
+		gui.destroyAllChildren(root)
+		'destroy cascades through child tree' |> t.eq([gui.childWindowCount(root), parent.closed, child.closed, second.closed], [0, true, true, true])
+		'closed child cannot be reparented' |> t.eq(gui.reparentChild(child, root).type, :error)
+		other := { type: :ok, backend: :web }
+		again := gui.createChildWindow(root, {})
+		'reparent moves child between parents' |> t.eq(
+			[gui.reparentChild(again, other).type, gui.childWindowCount(root), gui.childWindowCount(other), gui.childWindowDepth(again)]
+			[:ok, 0, 1, 1]
+		)
+		'cross-backend reparent is rejected without mutation' |> t.eq(
+			[gui.reparentChild(again, { type: :ok, backend: :linux }).type, gui.childWindowCount(other)]
+			[:error, 1]
+		)
+		gui.destroyAllChildren(other)
+	}
+
+	{
+		render := import('gui-render')
+		seen := { values: [] }
+		deps := {
+			rgb: fn(r, g, b) 0
+			drawMeshSolid: fn(window, mesh, transform, camera, color, light, border) seen.values <- seen.values << transform.tx
+			drawMeshWireframe: fn(window, mesh, transform, camera, color) seen.values <- seen.values << transform.tx
+		}
+		r := render.Renderer3D(deps, { width: 10, height: 10 }, { experimental: { instanceCache: true, maxInstanceCache: 0 } })
+		mesh := { vertices: [1, 2, 3] }
+		std.range(10) |> std.each(fn(i) r.enqueueMeshSolid(mesh, { tx: i }, 0))
+		result := r.flushQueueParallel(0)
+		'parallel queue safe fallback preserves order and handles zero workers' |> t.eq([result.type, seen.values], [:ok, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]])
+		seen.values <- []
+		transform := { tx: 1, _cachedHash: 42 }
+		r2 := render.Renderer3D(deps, { width: 10, height: 10 }, { experimental: { instanceCache: true, maxInstanceCache: 1 } })
+		r2.renderMeshSolid(mesh, transform, 0)
+		transform.tx <- 2
+		r2.renderMeshSolid(mesh, transform, 0)
+		r2.clearInstanceCache()
+		r2.renderMeshSolid(mesh, transform, 0)
+		'renderer observes mutable transforms without mutating cached hash' |> t.eq([seen.values, transform._cachedHash], [[1, 2, 2], 42])
+		future := r2.prepareMeshesAsync([
+			{ typeId: 1, param: 1, createFn: fn() { vertices: [1] }, kind: 'wire' }
+			{ typeId: 1, param: 1, createFn: fn() { vertices: [2] }, kind: 'solid' }
+		])
+		prepared := future.get()
+		'async mesh factories stay distinct instead of sharing marker keys' |> t.eq(
+			[prepared.0.mesh.vertices, prepared.1.mesh.vertices, prepared.0.kind, prepared.1.kind]
+			[[1], [2], 'wire', 'solid']
+		)
+	}
+
 	// color packing
 	'rgb packs channels as little-endian int' |> t.eq(
 		gui.rgb(255, 128, 64)
@@ -20,14 +353,17 @@ fn run(t) {
 						vulkanInit := window.layers.twoD.vulkanInit
 						vulkanInitOk := if type(vulkanInit) = :object {
 							true ->
-								((type(vulkanInit.physicalDeviceCount) = :int) | (type(vulkanInit.physicalDeviceCount) = :null)) &
+								((type(vulkanInit.physicalDeviceCount) = :int) | (type(vulkanInit.physicalDeviceCount) =
+								:null)) &
 								((type(vulkanInit.surfaceCreated) = :bool) | (type(vulkanInit.surfaceCreated) = :null)) &
-								((type(vulkanInit.selectedQueueFamily) = :int) | (type(vulkanInit.selectedQueueFamily) = :null))
+								((type(vulkanInit.selectedQueueFamily) = :int) | (type(vulkanInit.selectedQueueFamily) =
+								:null))
 							_ -> type(vulkanInit) = :null
 						}
 						twoDInit := window.layers.twoD.init
 						twoDInitOk := if type(twoDInit) = :object {
-							true -> (type(twoDInit.primarySurfaceCreated) = :bool) | (type(twoDInit.primarySurfaceCreated) = :null)
+							true -> (type(twoDInit.primarySurfaceCreated) = :bool) |
+								(type(twoDInit.primarySurfaceCreated) = :null)
 							_ -> type(twoDInit) = :null
 						}
 						ok :=
@@ -41,7 +377,8 @@ fn run(t) {
 							((type(window.layers.twoD.vulkan) = :object) | (type(window.layers.twoD.vulkan) = :null)) &
 							((type(window.layers.twoD.opengl) = :object) | (type(window.layers.twoD.opengl) = :null)) &
 							vulkanInitOk &
-							((type(window.layers.twoD.openglInit) = :object) | (type(window.layers.twoD.openglInit) = :null)) &
+							((type(window.layers.twoD.openglInit) = :object) | (type(window.layers.twoD.openglInit) =
+							:null)) &
 							(type(window.layers.threeD) = :object) &
 							twoDInitOk &
 							((type(window.layers.threeD.init) = :object) | (type(window.layers.threeD.init) = :null)) &
@@ -69,18 +406,20 @@ fn run(t) {
 						staged := window.layers.twoD.staged
 						stagedCheck := if type(staged) = :object {
 							true ->
-								if (staged.requested = :vulkan) & (type(staged.bootstrapped) = :bool) & staged.bootstrapped {
-									true ->
-										(window.layers.twoD.selected != :vulkan) &
-										(type(window.layers.twoD.fallback) = :object) &
-										(window.layers.twoD.fallback.from = :vulkan)
-									_ -> true
-								}
+								if (staged.requested = :vulkan) & (type(staged.bootstrapped) = :bool) &
+								staged.bootstrapped {
+								true ->
+									(window.layers.twoD.selected != :vulkan) &
+									(type(window.layers.twoD.fallback) = :object) &
+									(window.layers.twoD.fallback.from = :vulkan)
+								_ -> true
+							}
 							_ -> true
 						}
 						ok :=
 							(window.layers.twoD.requested = 'vulkan') &
-							((type(window.layers.twoD.vulkanInit) = :object) | (type(window.layers.twoD.vulkanInit) = :null)) &
+							((type(window.layers.twoD.vulkanInit) = :object) | (type(window.layers.twoD.vulkanInit) =
+							:null)) &
 							((type(window.layers.twoD.staged) = :object) | (type(window.layers.twoD.staged) = :null)) &
 							stagedCheck
 						gui.close(window)
@@ -234,7 +573,8 @@ fn run(t) {
 			{ key: :hoverA, x: 0, y: 0, w: 5, h: 5 }
 			{ key: :hoverB, x: 10, y: 10, w: 5, h: 5 }
 		])
-		'formSetHoverFromRects maps rect hits to booleans' |> t.eq([state.hoverA, state.hoverB], [true, false])
+		'formSetHoverFromRects maps rect hits to booleans' |>
+			t.eq([state.hoverA, state.hoverB], [true, false])
 
 		gui.formToggleKeysByHit(state, 2, 2, [
 			{ key: :a, x: 0, y: 0, w: 5, h: 5 }
@@ -491,20 +831,16 @@ fn run(t) {
 
 	// ─── Event bus helpers ──────────────────────────────────────────────
 	{
-		win := {type: :ok}
+		win := { type: :ok }
 		seen := []
 
-		persist := gui.on(win, :dispatch, fn(step, name) {
-			seen << (string(name) + ':' + string(step.type))
-		})
-		gui.once(win, :dispatch, fn(_, name) {
-			seen << (string(name) + ':once')
-		})
+		persist := gui.on(win, :dispatch, fn(step, name) seen << (string(name) + ':' + string(step.type)))
+		gui.once(win, :dispatch, fn(_, name) seen << (string(name) + ':once'))
 
-		first := gui.emit(win, :dispatch, {type: :dispatch})
-		second := gui.emit(win, :dispatch, {type: :dispatch})
+		first := gui.emit(win, :dispatch, { type: :dispatch })
+		second := gui.emit(win, :dispatch, { type: :dispatch })
 		removed := gui.off(win, :dispatch, persist)
-		third := gui.emit(win, :dispatch, {type: :dispatch})
+		third := gui.emit(win, :dispatch, { type: :dispatch })
 
 		'event bus on/once/off/emit flow' |> t.eq(
 			[seen, first, second, removed, third, gui.listenerCount(win, :dispatch)]
@@ -527,7 +863,7 @@ fn run(t) {
 		}
 
 		values := [2, 5, 9, 4, 7]
-		range := gui.graphRange(values, {padding: 1})
+		range := gui.graphRange(values, { padding: 1 })
 
 		'graphRange computes min/max/span' |> t.eq(
 			[range.min, range.max, range.span]
@@ -565,21 +901,25 @@ fn run(t) {
 	}
 
 	// ─── GUI safe surface: createWindow + backend + close ───────────────
-	{
-		window := gui.createWindow('GUI Smoke', 320, 220)
+	if headless? {
+		true -> ['gui.createWindow', 'gui backend and window backend match'] |>
+			std.each(fn(name) t.skip(name + ' (no display)', ?, ?))
+		_ -> {
+			window := gui.createWindow('GUI Smoke', 320, 220)
 
-		'gui.createWindow returns ok-typed object' |> t.eq(window.type, :ok)
+			'gui.createWindow returns ok-typed object' |> t.eq(window.type, :ok)
 
-		'gui backend and window backend match' |> t.eq(
-			if ___runtime_sys_info().os {
-				'windows' -> (gui.backend() = :windows) & (window.backend = :windows)
-				'linux' -> (gui.backend() = :linux) & (window.backend = :linux)
-				_ -> (gui.backend() = :web) | (gui.backend() = :unknown)
-			}
-			true
-		)
+			'gui backend and window backend match' |> t.eq(
+				if ___runtime_sys_info().os {
+					'windows' -> (gui.backend() = :windows) & (window.backend = :windows)
+					'linux' -> (gui.backend() = :linux) & (window.backend = :linux)
+					_ -> (gui.backend() = :web) | (gui.backend() = :unknown)
+				}
+				true
+			)
 
-		'gui.close returns without error' |> t.eq(type(gui.close(window)), :int)
+			'gui.close returns without error' |> t.eq(type(gui.close(window)), :int)
+		}
 	}
 
 	// ─── Easy window positioning ─────────────────────────────────────
@@ -599,125 +939,133 @@ fn run(t) {
 			gui.POSITION_LEFT_CENTER
 			gui.POSITION_RIGHT_CENTER
 		]
-		[:center, :primaryCenter, :monitorCenter, :topLeft, :topRight, :bottomLeft, :bottomRight, :topCenter, :bottomCenter, :leftCenter, :rightCenter]
+		[:center, :primaryCenter, :monitorCenter, :topLeft, :topRight, :bottomLeft, :bottomRight
+			:topCenter, :bottomCenter, :leftCenter, :rightCenter]
 	)
 
 	// Centering math is derived from getPrimaryScreenSize, so it adapts to
 	// whichever backend is active (windows / linux / web).
-	'getScreenCenter returns the primary-screen center for the window' |> t.eq(
-		if gui.backend() {
-			:web -> true
-			_ -> {
-				window := gui.createWindow('Screen Center Test', 240, 160, { layer2D: 'auto', layer3D: 'auto' })
-				if window.type {
-					:ok -> {
-						size := gui.getPrimaryScreenSize(window)
-						if size.type {
+	if headless? {
+		true -> ['getScreenCenter', 'centerWindow', 'positionWindow(:center)'
+			'positionWindow(:topLeft)'] |> std.each(fn(name) t.skip(name + ' (no display)', ?, ?))
+		_ -> {
+			'getScreenCenter returns the primary-screen center for the window' |> t.eq(
+				if gui.backend() {
+					:web -> true
+					_ -> {
+						window := gui.createWindow('Screen Center Test', 240, 160, { layer2D: 'auto', layer3D: 'auto' })
+						if window.type {
 							:ok -> {
-								ex := size.left + int((size.width - window.width) / 2)
-								ey := size.top + int((size.height - window.height) / 2)
-								got := gui.getScreenCenter(window)
-								ok := (got.type = :ok) & (got.x = ex) & (got.y = ey)
-								gui.close(window)
-								ok
+								size := gui.getPrimaryScreenSize(window)
+								if size.type {
+									:ok -> {
+										ex := size.left + int((size.width - window.width) / 2)
+										ey := size.top + int((size.height - window.height) / 2)
+										got := gui.getScreenCenter(window)
+										ok := (got.type = :ok) & (got.x = ex) & (got.y = ey)
+										gui.close(window)
+										ok
+									}
+									_ -> false
+								}
 							}
 							_ -> false
 						}
 					}
-					_ -> false
 				}
-			}
-		}
-		true
-	)
+				true
+			)
 
-	'centerWindow moves the window to the primary screen center' |> t.eq(
-		if gui.backend() {
-			:web -> true
-			_ -> {
-				window := gui.createWindow('Center Test', 240, 160, { layer2D: 'auto', layer3D: 'auto' })
-				if window.type {
-					:ok -> {
-						size := gui.getPrimaryScreenSize(window)
-						if size.type {
+			'centerWindow moves the window to the primary screen center' |> t.eq(
+				if gui.backend() {
+					:web -> true
+					_ -> {
+						window := gui.createWindow('Center Test', 240, 160, { layer2D: 'auto', layer3D: 'auto' })
+						if window.type {
 							:ok -> {
-								ex := size.left + int((size.width - window.width) / 2)
-								ey := size.top + int((size.height - window.height) / 2)
-								gui.centerWindow(window)
-								ok := (window.x = ex) & (window.y = ey)
-								gui.close(window)
-								ok
+								size := gui.getPrimaryScreenSize(window)
+								if size.type {
+									:ok -> {
+										ex := size.left + int((size.width - window.width) / 2)
+										ey := size.top + int((size.height - window.height) / 2)
+										gui.centerWindow(window)
+										ok := (window.x = ex) & (window.y = ey)
+										gui.close(window)
+										ok
+									}
+									_ -> false
+								}
 							}
 							_ -> false
 						}
 					}
-					_ -> false
 				}
-			}
-		}
-		true
-	)
+				true
+			)
 
-	// Omitting the options argument must still center (options defaults to
-	// null -> _default({}) -> margin 0).
-	'positionWindow(:center) centers with defaulted options (two args)' |> t.eq(
-		if gui.backend() {
-			:web -> true
-			_ -> {
-				window := gui.createWindow('Pos Center Test', 240, 160, { layer2D: 'auto', layer3D: 'auto' })
-				if window.type {
-					:ok -> {
-						size := gui.getPrimaryScreenSize(window)
-						if size.type {
+			// Omitting the options argument must still center (options defaults to
+			// null -> _default({}) -> margin 0).
+			'positionWindow(:center) centers with defaulted options (two args)' |> t.eq(
+				if gui.backend() {
+					:web -> true
+					_ -> {
+						window := gui.createWindow('Pos Center Test', 240, 160, { layer2D: 'auto', layer3D: 'auto' })
+						if window.type {
 							:ok -> {
-								ex := size.left + int((size.width - window.width) / 2)
-								ey := size.top + int((size.height - window.height) / 2)
-								gui.positionWindow(window, :center)
-								ok := (window.x = ex) & (window.y = ey)
-								gui.close(window)
-								ok
+								size := gui.getPrimaryScreenSize(window)
+								if size.type {
+									:ok -> {
+										ex := size.left + int((size.width - window.width) / 2)
+										ey := size.top + int((size.height - window.height) / 2)
+										gui.positionWindow(window, :center)
+										ok := (window.x = ex) & (window.y = ey)
+										gui.close(window)
+										ok
+									}
+									_ -> false
+								}
 							}
 							_ -> false
 						}
 					}
-					_ -> false
 				}
-			}
-		}
-		true
-	)
+				true
+			)
 
-	// A small window is strictly smaller than the screen, so the margin is
-	// applied verbatim (no clamping) at the top-left corner.
-	'positionWindow(:topLeft, {margin}) insets from the primary work area' |> t.eq(
-		if gui.backend() {
-			:web -> true
-			_ -> {
-				window := gui.createWindow('Pos TL Test', 200, 120, { layer2D: 'auto', layer3D: 'auto' })
-				if window.type {
-					:ok -> {
-						size := gui.getPrimaryScreenSize(window)
-						if size.type {
+			// A small window is strictly smaller than the screen, so the margin is
+			// applied verbatim (no clamping) at the top-left corner.
+			'positionWindow(:topLeft, {margin}) insets from the primary work area' |> t.eq(
+				if gui.backend() {
+					:web -> true
+					_ -> {
+						window := gui.createWindow('Pos TL Test', 200, 120, { layer2D: 'auto', layer3D: 'auto' })
+						if window.type {
 							:ok -> {
-								gui.positionWindow(window, :topLeft, { margin: 12 })
-								ok := (window.x = size.left + 12) & (window.y = size.top + 12)
-								gui.close(window)
-								ok
+								size := gui.getPrimaryScreenSize(window)
+								if size.type {
+									:ok -> {
+										gui.positionWindow(window, :topLeft, { margin: 12 })
+										ok := (window.x = size.left + 12) & (window.y = size.top + 12)
+										gui.close(window)
+										ok
+									}
+									_ -> false
+								}
 							}
 							_ -> false
 						}
 					}
-					_ -> false
 				}
-			}
+				true
+			)
 		}
-		true
-	)
+	}
 
 	'positionWindow(:monitorCenter) centers on the current monitor (windows)' |> t.eq(
 		if gui.backend() = :windows {
 			true -> {
-				window := gui.createWindow('Monitor Center Test', 200, 150, { layer2D: 'auto', layer3D: 'auto' })
+				window := gui.createWindow('Monitor Center Test', 200, 150, { layer2D: 'auto'
+					layer3D: 'auto' })
 				if window.type {
 					:ok -> {
 						info := gui.getWindowMonitor(window)
@@ -747,22 +1095,41 @@ fn run(t) {
 	// (clamping, origin offsets, margin, unknown/null fallback).
 	sz := { width: 1920, height: 1080, left: 0, top: 0 }
 
-	'screen math: center' |> t.eq(common._screenPositionFor(sz, 400, 200, :center, 0), { x: 760, y: 440 })
-	'screen math: primaryCenter is center' |> t.eq(common._screenPositionFor(sz, 400, 200, :primaryCenter, 0), { x: 760, y: 440 })
-	'screen math: monitorCenter is center' |> t.eq(common._screenPositionFor(sz, 400, 200, :monitorCenter, 0), { x: 760, y: 440 })
-	'screen math: topLeft' |> t.eq(common._screenPositionFor(sz, 400, 200, :topLeft, 0), { x: 0, y: 0 })
-	'screen math: topRight' |> t.eq(common._screenPositionFor(sz, 400, 200, :topRight, 0), { x: 1520, y: 0 })
-	'screen math: bottomLeft' |> t.eq(common._screenPositionFor(sz, 400, 200, :bottomLeft, 0), { x: 0, y: 880 })
-	'screen math: bottomRight' |> t.eq(common._screenPositionFor(sz, 400, 200, :bottomRight, 0), { x: 1520, y: 880 })
-	'screen math: topCenter' |> t.eq(common._screenPositionFor(sz, 400, 200, :topCenter, 0), { x: 760, y: 0 })
-	'screen math: bottomCenter' |> t.eq(common._screenPositionFor(sz, 400, 200, :bottomCenter, 0), { x: 760, y: 880 })
-	'screen math: leftCenter' |> t.eq(common._screenPositionFor(sz, 400, 200, :leftCenter, 0), { x: 0, y: 440 })
-	'screen math: rightCenter' |> t.eq(common._screenPositionFor(sz, 400, 200, :rightCenter, 0), { x: 1520, y: 440 })
-	'screen math: topLeft with margin insets from origin' |> t.eq(common._screenPositionFor(sz, 400, 200, :topLeft, 8), { x: 8, y: 8 })
-	'screen math: bottomRight with margin' |> t.eq(common._screenPositionFor(sz, 400, 200, :bottomRight, 8), { x: 1512, y: 872 })
-	'screen math: center clamps to origin when window larger than screen' |> t.eq(common._screenPositionFor(sz, 2000, 1200, :center, 0), { x: 0, y: 0 })
-	'screen math: topLeft clamps to origin when window larger than screen' |> t.eq(common._screenPositionFor(sz, 2000, 1200, :topLeft, 8), { x: 0, y: 0 })
-	'screen math: origin offset is respected' |> t.eq(common._screenPositionFor({ width: 1920, height: 1080, left: 100, top: 50 }, 400, 200, :center, 0), { x: 860, y: 490 })
-	'screen math: unknown position falls back to center' |> t.eq(common._screenPositionFor(sz, 400, 200, :bogus, 0), { x: 760, y: 440 })
-	'screen math: null position falls back to center' |> t.eq(common._screenPositionFor(sz, 400, 200, ?, 0), { x: 760, y: 440 })
+	'screen math: center' |>
+		t.eq(common._screenPositionFor(sz, 400, 200, :center, 0), { x: 760, y: 440 })
+	'screen math: primaryCenter is center' |>
+		t.eq(common._screenPositionFor(sz, 400, 200, :primaryCenter, 0), { x: 760, y: 440 })
+	'screen math: monitorCenter is center' |>
+		t.eq(common._screenPositionFor(sz, 400, 200, :monitorCenter, 0), { x: 760, y: 440 })
+	'screen math: topLeft' |>
+		t.eq(common._screenPositionFor(sz, 400, 200, :topLeft, 0), { x: 0, y: 0 })
+	'screen math: topRight' |>
+		t.eq(common._screenPositionFor(sz, 400, 200, :topRight, 0), { x: 1520, y: 0 })
+	'screen math: bottomLeft' |>
+		t.eq(common._screenPositionFor(sz, 400, 200, :bottomLeft, 0), { x: 0, y: 880 })
+	'screen math: bottomRight' |>
+		t.eq(common._screenPositionFor(sz, 400, 200, :bottomRight, 0), { x: 1520, y: 880 })
+	'screen math: topCenter' |>
+		t.eq(common._screenPositionFor(sz, 400, 200, :topCenter, 0), { x: 760, y: 0 })
+	'screen math: bottomCenter' |>
+		t.eq(common._screenPositionFor(sz, 400, 200, :bottomCenter, 0), { x: 760, y: 880 })
+	'screen math: leftCenter' |>
+		t.eq(common._screenPositionFor(sz, 400, 200, :leftCenter, 0), { x: 0, y: 440 })
+	'screen math: rightCenter' |>
+		t.eq(common._screenPositionFor(sz, 400, 200, :rightCenter, 0), { x: 1520, y: 440 })
+	'screen math: topLeft with margin insets from origin' |>
+		t.eq(common._screenPositionFor(sz, 400, 200, :topLeft, 8), { x: 8, y: 8 })
+	'screen math: bottomRight with margin' |>
+		t.eq(common._screenPositionFor(sz, 400, 200, :bottomRight, 8), { x: 1512, y: 872 })
+	'screen math: center clamps to origin when window larger than screen' |>
+		t.eq(common._screenPositionFor(sz, 2000, 1200, :center, 0), { x: 0, y: 0 })
+	'screen math: topLeft clamps to origin when window larger than screen' |>
+		t.eq(common._screenPositionFor(sz, 2000, 1200, :topLeft, 8), { x: 0, y: 0 })
+	'screen math: origin offset is respected' |>
+		t.eq(common._screenPositionFor({ width: 1920, height: 1080, left: 100, top: 50 }, 400, 200
+		:center, 0), { x: 860, y: 490 })
+	'screen math: unknown position falls back to center' |>
+		t.eq(common._screenPositionFor(sz, 400, 200, :bogus, 0), { x: 760, y: 440 })
+	'screen math: null position falls back to center' |>
+		t.eq(common._screenPositionFor(sz, 400, 200, ?, 0), { x: 760, y: 440 })
 }

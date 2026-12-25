@@ -1,0 +1,266 @@
+# Hints sweep — lib/ + cmd/ (per-file CLI, 25s cap)
+
+## Per-file findings (rule@line:col; depthN = suppressed depth hits)
+- lib/GUI.oak — depth:5 dunder@78:10 dunder@175:62 fn-brace@558:1 fn-brace@1399:1 fn-brace@1475:1 fn-brace@1496:1 fn-brace@1500:1 fn-brace@1547:1 sugar-if@1552:1 [dup-fn] getMonitorInfo defined in 2 places: 
+- lib/Virtual-Bytecode.oak — depth:5 string-push@49:63 string-push@58:35 fn-brace@80:1 fn-brace@100:1 fn-brace@107:1 fn-brace@307:1 fn-brace@329:1 fn-brace@493:1 fn-brace@503:1 sugar-if@533:2 fn-brace@546:1 fn-brace@566:1 fn-brace@588:1 fn-brace@638:1 fn-brace@733:1 fn-brace@761:18 fn-brace@829:1 fn-brace@848:1 sugar-if@1042:2 sugar-if@1055:2 fn-brace@1086:1 string-push@1106:47 string-push@1107:20 string-push@1108:18 string-push@1108:43 fn-brace@1144:1 string-push@1207:42 string-push@1208:16 string-push@1209:17 string-push@1210:18 fn-brace@1226:2 sugar-if@1227:3 string-push@1231:50 string-push@1231:84 string-push@1231:128 sugar-if@1240:4 string-push@1246:47 string-push@1490:46 string-push@1490:74 string-push@1490:103 sugar-if@1505:18 string-push@1639:48 string-push@1652:62 string-push@1671:36 sugar-if@1683:13 sugar-if@1694:18 sugar-if@1790:2 [dup-fn] findSlot defined in 2 places: [dup-fn] loop defined in 3 places: [dup-fn] readEntry defined in 3 places: 
+- lib/Virtual.oak — depth:5 dunder@38:13 fn-brace@122:29 idx-assign@127:38 sugar-if@181:6 fn-brace@194:23 fn-brace@204:17 fn-brace@219:45 fn-brace@312:20 fn-brace@317:18 fn-brace@362:45 dunder@363:8 dunder@500:48 dunder@501:49 dunder@502:43 dunder@503:44 dunder@504:45 dunder@505:51 dunder@506:49 fn-brace@535:11 fn-brace@540:19 fn-brace@564:12 fn-brace@575:21 fn-brace@600:23 fn-brace@831:2 
+- lib/VirtualToken.oak — depth:5
+- lib/WLAN.oak — depth:5 fn-brace@200:11 idx-assign@345:52 fn-brace@350:20 fn-brace@355:23 [dup-fn] find defined in 2 places: 
+- lib/ai-data.oak — depth:5 fn-brace@503:1 [dup-fn] build defined in 3 places: [dup-fn] count defined in 2 places: 
+- lib/ai-decode.oak — depth:5 [dup-fn] step defined in 2 places: 
+- lib/ai-linalg.oak — depth:5 fn-brace@181:1 [dup-fn] collect defined in 2 places: [dup-fn] dot defined in 2 places: [dup-fn] makeCol defined in 6 places: [dup-fn] makeCols defined in 2 places: [dup-fn] makeRow defined in 8 places: 
+- lib/ai-ml.oak — depth:5 fn-brace@223:1 fn-brace@240:1 [dup-fn] best defined in 2 places: [dup-fn] pool defined in 2 places: [dup-fn] roll defined in 2 places: [dup-fn] sum defined in 2 places: [dup-fn] sumProd defined in 2 places: 
+- lib/ai-nn.oak — depth:5 fn-brace@50:1 fn-brace@132:1 fn-brace@270:1 fn-brace@411:1 [dup-fn] makeCols defined in 2 places: [dup-fn] makeRow defined in 3 places: [dup-fn] sum defined in 2 places: 
+- lib/ai-optim.oak — depth:5 fn-brace@29:1 fn-brace@79:1 fn-brace@210:1 [dup-fn] step defined in 4 places: 
+- lib/ai-text.oak — depth:5 fn-brace@23:1 
+- lib/ai-vec.oak — depth:5 fn-brace@175:1 fn-brace@338:1 [dup-fn] makeCols defined in 2 places: [dup-fn] makeRow defined in 2 places: [dup-fn] sum defined in 4 places: 
+- lib/applet-api.oak — depth:5 sugar-if@30:63 sugar-if@53:13 fn-brace@133:58 sugar-if@248:56 sugar-if@255:50 sugar-if@259:37 sugar-if@270:59 sugar-if@389:13 
+- lib/applet-bytecode.oak — depth:5 sugar-if@384:26 sugar-if@392:9 sugar-if@398:17 sugar-if@410:68 sugar-if@412:41 sugar-if@457:13 sugar-if@466:21 sugar-if@482:13 sugar-if@487:21 sugar-if@508:13 sugar-if@514:21 sugar-if@543:6 sugar-if@553:6 sugar-if@568:6 sugar-if@587:6 sugar-if@749:35 sugar-if@780:13 fn-brace@847:1 fn-brace@852:60 sugar-if@856:32 sugar-if@870:21 sugar-if@933:13 sugar-if@940:35 sugar-if@972:53 sugar-if@993:47 sugar-if@1020:37 sugar-if@1050:42 sugar-if@1058:38 sugar-if@1066:41 sugar-if@1400:43 sugar-if@1465:21 sugar-if@1473:37 sugar-if@1487:41 sugar-if@1500:49 sugar-if@1519:57 sugar-if@1547:56 fn-brace@1612:52 sugar-if@1619:9 sugar-if@1672:64 sugar-if@1699:9 [dup-fn] edge defined in 2 places: [dup-fn] reject defined in 4 places: [dup-fn] visit defined in 2 places: 
+- lib/applet-class.oak — depth:5 fn-brace@26:1 sugar-if@227:13 sugar-if@356:25 sugar-if@361:33 sugar-if@420:6 [dup-fn] scan defined in 2 places: 
+- lib/applet-gui.oak — depth:5
+- lib/applet-host.oak — depth:5 sugar-if@54:51 sugar-if@116:41 
+- lib/applet-java.oak — depth:5 fn-brace@1374:1 fn-brace@1401:57 
+- lib/applet-js-host.oak — depth:1
+- lib/applet-manifest.oak — depth:5 sugar-if@190:30 sugar-if@304:41 [dup-fn] walk defined in 2 places: 
+- lib/applet-oak.oak — depth:5
+- lib/applet-recompile.oak — depth:5 sugar-if@41:54 fn-brace@57:1 sugar-if@78:51 sugar-if@134:5 sugar-if@153:5 sugar-if@171:5 sugar-if@184:50 sugar-if@277:51 sugar-if@395:41 sugar-if@598:40 sugar-if@614:49 sugar-if@634:71 sugar-if@691:25 sugar-if@705:58 sugar-if@719:5 sugar-if@727:89 
+- lib/applet-runtime.oak — depth:5 sugar-if@186:38 sugar-if@202:5 sugar-if@232:2 sugar-if@256:13 sugar-if@327:5 fn-brace@483:1 sugar-if@491:53 sugar-if@654:9 sugar-if@718:25 sugar-if@720:33 sugar-if@782:60 fn-brace@896:1 fn-brace@938:70 sugar-if@1317:16 sugar-if@1328:21 fn-brace@1541:65 fn-brace@1576:60 fn-brace@1639:63 fn-brace@1697:78 fn-brace@1698:82 sugar-if@2150:17 fn-brace@2153:62 fn-brace@2272:56 fn-brace@2285:56 sugar-if@2684:13 sugar-if@2863:21 sugar-if@3332:21 sugar-if@3362:33 sugar-if@3380:41 sugar-if@3512:18 sugar-if@3523:17 sugar-if@3966:37 sugar-if@4007:37 sugar-if@4172:61 sugar-if@4243:37 sugar-if@4279:37 sugar-if@4303:29 sugar-if@4312:37 sugar-if@4331:13 sugar-if@4401:5 sugar-if@4407:13 sugar-if@4524:29 sugar-if@4704:56 fn-brace@4732:13 sugar-if@4733:51 sugar-if@4774:52 sugar-if@4802:55 sugar-if@4817:5 sugar-if@4832:5 sugar-if@4848:21 sugar-if@4874:45 
+- lib/applet-zip.oak — depth:5 sugar-if@31:23 sugar-if@39:44 sugar-if@63:13 fn-brace@106:5 sugar-if@158:25 sugar-if@192:16 fn-brace@239:1 fn-brace@261:1 sugar-if@374:69 sugar-if@522:48 sugar-if@545:46 [dup-fn] copy defined in 2 places: [dup-fn] findEnd defined in 2 places: 
+- lib/applet.oak — depth:5 sugar-if@41:26 sugar-if@200:3 sugar-if@222:21 sugar-if@262:33 sugar-if@292:33 sugar-if@319:49 sugar-if@363:25 sugar-if@443:35 sugar-if@469:5 fn-brace@575:1 
+- lib/assembler.oak — depth:5 sugar-if@211:3 sugar-if@264:5 sugar-if@267:5 sugar-if@270:5 sugar-if@310:4 sugar-if@321:4 sugar-if@333:4 sugar-if@340:4 sugar-if@347:4 sugar-if@354:4 sugar-if@361:4 sugar-if@390:4 sugar-if@397:4 sugar-if@405:4 sugar-if@412:4 sugar-if@419:4 sugar-if@436:4 sugar-if@443:4 sugar-if@455:4 sugar-if@462:4 sugar-if@475:4 sugar-if@482:4 sugar-if@494:4 sugar-if@516:4 sugar-if@524:4 sugar-if@537:4 sugar-if@544:4 sugar-if@561:4 sugar-if@569:4 sugar-if@576:4 sugar-if@584:4 sugar-if@657:4 sugar-if@665:4 sugar-if@686:4 sugar-if@694:4 fn-brace@736:17 sugar-if@819:10 sugar-if@841:10 sugar-if@859:10 fn-brace@919:22 [dup-fn] assembleInstruction defined in 2 places: [dup-fn] assembleLoop defined in 2 places: [dup-fn] parseImm defined in 2 places: [dup-fn] regNum defined in 2 places: 
+- lib/ast-analyze.oak — depth:5 idx-assign@31:54 string-push@36:46 idx-assign@87:48 string-push@125:34 idx-assign@144:46 idx-assign@146:40 idx-assign@149:47 
+- lib/ast-go.oak — depth:5
+- lib/ast-ir.oak — depth:5
+- lib/ast-java.oak — depth:5 string-push@777:22 string-push@779:21 string-push@781:21 string-push@783:21 string-push@785:27 string-push@785:56 string-push@787:21 string-push@789:25 string-push@789:80 string-push@791:21 string-push@793:22 string-push@793:54 string-push@793:72 string-push@794:21 string-push@795:53 string-push@796:46 string-push@797:48 string-push@798:47 string-push@800:21 string-push@802:53 string-push@802:75 string-push@804:21 string-push@806:22 string-push@806:47 string-push@808:21 string-push@810:22 string-push@815:21 string-push@816:17 join-fold@817:36 string-push@817:101 string-push@817:121 string-push@820:20 string-push@821:28 string-push@825:21 string-push@826:14 string-push@827:40 string-push@829:15 string-push@831:28 string-push@832:23 string-push@832:55 join-fold@832:85 string-push@833:21 string-push@833:54 string-push@835:18 string-push@837:23 string-push@837:56 string-push@837:89 string-push@837:124 string-push@838:27 string-push@838:51 string-push@838:73 string-push@838:110 string-push@839:27 string-push@839:60 string-push@840:21 string-push@840:46 string-push@841:23 string-push@841:57 string-push@841:97 string-push@842:62 string-push@843:26 string-push@843:49 string-push@843:83 join-fold@843:113 
+- lib/ast-js.oak — depth:5 string-push@72:14 string-push@403:41 string-push@437:14 fn-brace@601:1 string-push@869:47 string-push@924:80 fn-brace@1027:23 sugar-if@1060:4 string-push@1440:43 string-push@1442:57 string-push@1528:21 string-push@1531:19 string-push@1533:21 string-push@1535:20 string-push@1535:73 string-push@1537:21 string-push@1539:20 string-push@1539:50 string-push@1539:68 string-push@1540:19 string-push@1541:47 string-push@1541:79 string-push@1542:47 string-push@1543:44 string-push@1544:43 string-push@1546:21 string-push@1548:30 string-push@1548:63 string-push@1553:21 string-push@1554:14 string-push@1555:27 string-push@1560:21 string-push@1561:17 string-push@1562:26 string-push@1563:21 join-fold@1563:73 string-push@1564:19 string-push@1564:50 string-push@1566:18 string-push@1568:30 string-push@1570:15 string-push@1572:21 string-push@1572:53 string-push@1572:91 string-push@1573:29 string-push@1575:14 join-fold@1576:9 string-push@1577:22 string-push@1578:27 string-push@1578:68 string-push@1579:46 string-push@1579:77 join-fold@1579:116 join-fold@1580:9 
+- lib/ast-lua.oak — depth:5 string-push@717:22 string-push@721:20 string-push@723:13 string-push@723:43 string-push@726:21 string-push@728:21 string-push@728:52 string-push@728:70 string-push@729:20 string-push@729:38 string-push@730:21 string-push@730:55 string-push@731:21 string-push@733:21 string-push@733:54 string-push@734:39 string-push@736:43 string-push@737:45 string-push@738:45 string-push@740:21 string-push@742:51 string-push@742:73 string-push@744:21 string-push@746:30 string-push@748:13 string-push@749:12 string-push@754:21 string-push@755:15 string-push@756:27 string-push@758:21 join-fold@760:65 string-push@761:19 string-push@761:56 string-push@761:127 string-push@761:161 join-fold@761:186 string-push@763:20 string-push@765:28 string-push@765:49 string-push@765:82 string-push@767:14 string-push@768:16 string-push@769:28 string-push@771:21 string-push@772:16 string-push@774:21 string-push@775:17 string-push@776:25 string-push@776:60 string-push@777:33 string-push@777:71 
+- lib/ast-optimize.oak — depth:5 sugar-if@274:3 sugar-if@367:13 string-push@428:52 string-push@428:82 
+- lib/ast-transform.oak — depth:3 string-push@32:29 string-push@39:25 
+- lib/ast-ts.oak — depth:5 string-push@210:22 string-push@214:22 string-push@216:42 string-push@218:21 string-push@220:26 fn-brace@220:52 string-push@221:19 string-push@224:21 string-push@225:17 string-push@394:29 string-push@399:22 string-push@403:22 string-push@405:38 string-push@407:21 string-push@409:32 string-push@411:21 string-push@413:22 string-push@415:15 string-push@415:49 join-fold@415:77 string-push@416:85 string-push@417:36 string-push@417:79 string-push@419:21 string-push@420:15 string-push@421:27 string-push@421:49 string-push@422:22 string-push@422:45 string-push@422:79 join-fold@422:107 string-push@425:15 string-push@427:46 string-push@429:35 string-push@429:56 string-push@431:15 string-push@433:35 string-push@433:68 fn-brace@433:90 string-push@434:19 string-push@437:21 string-push@438:15 string-push@438:53 
+- lib/ast-wat.oak — depth:5 join-fold@61:23 string-push@83:25 string-push@87:53 sugar-if@217:3 idx-assign@318:28 sugar-if@344:5 idx-assign@345:35 string-push@364:24 string-push@365:32 string-push@367:39 string-push@368:53 string-push@371:30 string-push@371:57 string-push@371:93 string-push@372:12 string-push@372:41 string-push@372:77 string-push@377:37 string-push@377:80 string-push@377:118 string-push@381:12 string-push@383:13 string-push@400:32 string-push@400:62 string-push@403:25 string-push@404:12 string-push@404:46 string-push@404:89 string-push@404:164 idx-assign@468:27 string-push@477:54 string-push@478:128 string-push@479:52 string-push@479:84 string-push@479:113 string-push@479:142 string-push@479:168 fn-brace@494:33 idx-assign@495:17 
+- lib/async-event-bus.oak — depth:5 sugar-if@98:6 fn-brace@105:46 fn-brace@130:8 
+- lib/audio-aiff.oak — depth:5 fn-brace@102:1 fn-brace@195:1 
+- lib/audio-au.oak — depth:5 fn-brace@63:1 fn-brace@147:1 
+- lib/audio-dsp.oak — depth:5 fn-brace@29:34 fn-brace@34:37 fn-brace@45:60 
+- lib/audio-fft.oak — depth:5 idx-assign@51:9 idx-assign@52:9 idx-assign@54:9 idx-assign@55:9 idx-assign@68:9 idx-assign@69:9 idx-assign@70:9 idx-assign@71:9 sugar-if@106:3 [dup-fn] sub defined in 3 places: 
+- lib/audio-ogg.oak — depth:5 fn-brace@51:1 fn-brace@105:18 fn-brace@175:1 [dup-fn] sub defined in 5 places: 
+- lib/audio-raw.oak — depth:5
+- lib/audio-ulaw.oak — depth:5
+- lib/audio-wav.oak — depth:5 fn-brace@31:1 fn-brace@114:1 
+- lib/audio.oak — depth:5 fn-brace@290:1 fn-brace@439:26 fn-brace@507:1 
+- lib/avm1-preloader.oak — depth:5 sugar-if@15:47 sugar-if@66:41 sugar-if@72:41 sugar-if@82:41 sugar-if@91:72 sugar-if@108:41 sugar-if@111:81 sugar-if@116:57 sugar-if@129:57 sugar-if@145:57 sugar-if@159:57 sugar-if@182:41 sugar-if@285:45 sugar-if@303:33 sugar-if@352:33 sugar-if@385:33 sugar-if@394:33 
+- lib/avm1-root-timeline.oak — depth:5 sugar-if@74:28 idx-assign@80:44 sugar-if@85:21 idx-assign@100:56 sugar-if@127:52 idx-assign@148:56 sugar-if@154:25 sugar-if@168:37 sugar-if@182:37 sugar-if@192:37 sugar-if@199:37 sugar-if@206:37 sugar-if@220:25 sugar-if@239:17 sugar-if@240:63 fn-brace@333:1 
+- lib/avm1-swf-button-prefix.oak — depth:5
+- lib/avm1-swf-timeline-prefix.oak — depth:5 sugar-if@68:45 sugar-if@128:53 sugar-if@147:37 sugar-if@211:77 sugar-if@223:77 sugar-if@226:45 sugar-if@232:45 
+- lib/b64.oak — depth:5
+- lib/bitwise.oak — depth:2
+- lib/build-analyze.oak — depth:5 idx-assign@33:54 string-push@38:46 idx-assign@89:48 string-push@128:34 idx-assign@147:46 idx-assign@149:40 idx-assign@152:47 idx-assign@168:55 idx-assign@177:26 
+- lib/build-applet.oak — depth:5 sugar-if@34:35 sugar-if@146:5 sugar-if@156:57 sugar-if@166:21 sugar-if@169:29 sugar-if@184:21 sugar-if@192:29 fn-brace@194:74 sugar-if@209:29 sugar-if@230:29 sugar-if@256:45 sugar-if@311:69 sugar-if@323:69 
+- lib/build-ast.oak — depth:5 dunder@81:25 idx-assign@86:45 dunder@104:4 dunder@124:27 
+- lib/build-config.oak — depth:5
+- lib/build-ident.oak — depth:5 string-push@17:30 string-push@24:34 
+- lib/build-imports.oak — depth:5 idx-assign@20:24 fn-brace@61:1 
+- lib/build-includes.oak — depth:5
+- lib/build-render-node.oak — depth:5 string-push@84:25 string-push@87:19 string-push@94:16 string-push@95:16 string-push@96:18 fn-brace@96:41 string-push@97:33 string-push@100:18 string-push@101:19 string-push@105:59 string-push@106:61 string-push@124:51 string-push@132:16 string-push@134:12 string-push@135:20 string-push@135:52 fn-brace@135:76 string-push@136:34 string-push@138:17 string-push@143:16 string-push@148:16 string-push@149:16 string-push@154:17 string-push@163:16 string-push@167:18 string-push@169:25 string-push@172:25 string-push@172:82 string-push@173:18 string-push@177:54 
+- lib/build-render.oak — depth:5 string-push@22:40 string-push@27:26 string-push@86:17 string-push@102:16 string-push@103:18 string-push@109:15 string-push@110:14 string-push@132:20 string-push@139:28 string-push@140:16 string-push@141:19 string-push@147:15 string-push@148:14 string-push@152:18 string-push@153:19 string-push@197:17 string-push@197:57 string-push@200:15 string-push@200:55 string-push@228:32 string-push@228:65 string-push@240:16 string-push@242:83 string-push@244:58 string-push@246:24 string-push@246:39 string-push@246:61 string-push@247:49 string-push@247:90 string-push@247:112 string-push@253:56 string-push@267:16 string-push@269:83 string-push@273:55 string-push@277:29 fn-brace@279:42 string-push@280:18 string-push@280:91 string-push@282:44 string-push@282:80 string-push@286:24 string-push@286:50 string-push@289:39 string-push@289:61 string-push@298:19 string-push@301:56 string-push@301:68 string-push@303:55 string-push@303:77 string-push@303:97 string-push@303:125 string-push@314:26 
+- lib/build.oak — depth:5 fn-brace@89:1 fn-brace@154:1 fn-brace@204:1 fn-brace@210:1 dunder@217:3 dunder@218:3 fn-brace@239:1 fn-brace@246:1 fn-brace@253:1 fn-brace@267:1 string-push@304:19 string-push@412:19 string-push@413:16 string-push@420:16 string-push@425:14 string-push@432:14 sugar-if@438:14 sugar-if@452:3 sugar-if@455:3 string-push@456:42 string-push@462:10 sugar-if@471:18 sugar-if@472:12 string-push@479:29 string-push@480:25 string-push@482:52 string-push@491:29 string-push@492:25 string-push@494:55 string-push@502:59 string-push@502:79 string-push@503:56 sugar-if@509:16 string-push@514:32 string-push@515:28 string-push@517:33 sugar-if@522:13 string-push@527:32 string-push@528:28 string-push@530:36 sugar-if@535:14 string-push@540:40 sugar-if@542:5 sugar-if@576:30 string-push@577:34 fn-brace@768:2 fn-brace@769:2 fn-brace@874:23 fn-brace@905:31 fn-brace@930:28 fn-brace@986:2 fn-brace@1018:17 fn-brace@1038:2     ⇒ fn _oakAssignmentPrefix(node) 'local ' + (_oakCollectAssignment(node, { names: [] }).names |> map(luaIdent) |> join(', ')) + ';\n' sugar-if@1068:31 string-push@1069:35 fn-brace@1075:2 string-push@1076:7 string-push@1155:16 string-push@1156:45 string-push@1157:38 string-push@1160:33 string-push@1160:51 string-push@1161:31 string-push@1161:57 string-push@1162:32 string-push@1166:29 string-push@1167:40 string-push@1170:33 string-push@1170:84 string-push@1171:28 string-push@1171:87 string-push@1172:28 string-push@1172:87 string-push@1173:29 string-push@1173:88 string-push@1174:30 string-push@1174:89 string-push@1175:36 string-push@1175:71 string-push@1176:35 string-push@1176:77 string-push@1177:23 string-push@1177:56 string-push@1178:46 string-push@1178:79 string-push@1179:34 string-push@1179:77 string-push@1180:31 string-push@1180:74 string-push@1181:30 string-push@1181:73 string-push@1182:30 string-push@1182:73 string-push@1183:47 string-push@1183:80 string-push@1189:25 string-push@1190:29 string-push@1192:35 string-push@1192:60 string-push@1192:75 string-push@1194:60 string-push@1195:39 string-push@1202:75 string-push@1206:58 string-push@1207:39 string-push@1209:103 string-push@1214:43 string-push@1217:32 string-push@1217:66 string-push@1218:22 string-push@1218:55 string-push@1220:59 string-push@1225:51 string-push@1226:86 string-push@1226:130 string-push@1229:27 string-push@1229:61 string-push@1231:58 fn-brace@1234:23 string-push@1236:54 fn-brace@1252:31 string-push@1268:62 string-push@1269:44 fn-brace@1270:55 string-push@1271:35 fn-brace@1273:28 string-push@1279:47 string-push@1279:103 string-push@1283:29 dunder@1313:13 fn-brace@1351:2 dunder@1407:13 dunder@1409:14 fn-brace@1440:29 fn-brace@1477:71 string-push@1511:44 fn-brace@1511:69 fn-brace@1520:85 fn-brace@1565:1 dunder@1595:38 dunder@1596:60 dunder@1623:20 [dup-fn] renderNode defined in 2 places: 
+- lib/bundle-ast.oak — depth:5
+- lib/bundle-utils.oak — depth:5 fn-brace@34:1 
+- lib/bytes.oak — depth:5 fn-brace@76:1 fn-brace@97:1 fn-brace@275:1 sugar-if@331:12 sugar-if@338:14 sugar-if@384:12 sugar-if@391:14 [dup-fn] fracc defined in 2 places: [dup-fn] go defined in 3 places: [dup-fn] goDown defined in 2 places: [dup-fn] goUp defined in 2 places: 
+- lib/cli.oak — depth:5 idx-assign@52:20 idx-assign@59:20 idx-assign@66:36 
+- lib/codecols.oak — depth:5 idx-assign@84:38 
+- lib/codegen-c.oak — depth:5 idx-assign@1139:12 fn-brace@1143:2 fn-brace@1149:2 fn-brace@1532:2 fn-brace@1538:2 fn-brace@1544:2 idx-assign@1616:23 idx-assign@1624:23 fn-brace@1772:2 sugar-if@3360:6 sugar-if@3373:10 fn-brace@4218:2 fn-brace@4449:2 fn-brace@4454:2 fn-brace@4459:2 fn-brace@4464:2 fn-brace@4469:2 fn-brace@4501:2 fn-brace@4506:2 fn-brace@4511:2 fn-brace@4516:2 fn-brace@4521:2 fn-brace@4553:2 fn-brace@4680:2 fn-brace@5482:2 fn-brace@5485:2 fn-brace@5488:2 fn-brace@5491:2 fn-brace@5494:2 sugar-if@6628:8 sugar-if@7315:4 sugar-if@7418:7 [dup-fn] arm defined in 2 places: [dup-fn] cp defined in 2 places: [dup-fn] fill defined in 2 places: [dup-fn] preT defined in 2 places: [dup-fn] ra defined in 2 places: [dup-fn] scan defined in 2 places: 
+- lib/codegen-common.oak — depth:5 string-push@20:24 string-push@24:18 string-push@25:15 string-push@28:15 string-push@29:17 fn-brace@30:23 string-push@31:34 string-push@35:36 string-push@37:41 string-push@41:8 string-push@41:48 string-push@42:8 string-push@43:41 string-push@44:9 sugar-if@53:14 
+- lib/codegen-go.oak — depth:5 sugar-if@64:28 fn-brace@70:1 fn-brace@1157:1 fn-brace@1548:1 fn-brace@3936:18 sugar-if@4312:6 sugar-if@4337:6 sugar-if@4560:4 sugar-if@4584:4 [dup-fn] arms defined in 2 places: [dup-fn] ps defined in 2 places: [dup-fn] scan defined in 5 places: [dup-fn] wt defined in 2 places: 
+- lib/codegen-native.oak — depth:5 fn-brace@174:2 fn-brace@563:2 [dup-fn] compileIR defined in 2 places: 
+- lib/collections.oak — depth:5 sugar-if@66:5 sugar-if@70:7 sugar-if@107:8 sugar-if@110:10 sugar-if@116:8 sugar-if@119:10 sugar-if@125:8 fn-brace@169:10 sugar-if@179:5 sugar-if@271:4 sugar-if@293:4 fn-brace@331:9 fn-brace@336:8 fn-brace@341:10 fn-brace@346:9 fn-brace@351:9 sugar-if@361:5 sugar-if@388:5 sugar-if@503:6 sugar-if@526:4 fn-brace@598:9 fn-brace@603:11 fn-brace@608:13 fn-brace@613:10 sugar-if@653:4 sugar-if@665:3 sugar-if@685:4 fn-brace@693:8 sugar-if@710:6 sugar-if@717:10 sugar-if@720:12 sugar-if@751:6 sugar-if@765:5 sugar-if@793:6 sugar-if@807:5 sugar-if@835:6 sugar-if@842:10 sugar-if@845:12 sugar-if@903:4 sugar-if@933:6 sugar-if@952:6 fn-brace@992:9 fn-brace@997:11 fn-brace@1002:13 fn-brace@1007:10 fn-brace@1063:13 fn-brace@1068:9 fn-brace@1073:12 fn-brace@1078:11 fn-brace@1083:9 fn-brace@1102:10 sugar-if@1151:5 						items <- before + [item] + after sugar-if@1165:4 fn-brace@1343:11 sugar-if@1352:5 sugar-if@1356:7 sugar-if@1359:9 sugar-if@1379:5 sugar-if@1383:7 sugar-if@1386:9 sugar-if@1406:5 sugar-if@1410:7 sugar-if@1428:5 sugar-if@1432:7 fn-brace@1446:10 fn-brace@1478:14 fn-brace@1486:8 fn-brace@1494:11 fn-brace@1502:14 fn-brace@1510:16 fn-brace@1519:8 fn-brace@1528:11 fn-brace@1543:12 fn-brace@1551:14 sugar-if@1552:4 fn-brace@1560:20 fn-brace@1570:11 fn-brace@1578:13 [dup-fn] drain defined in 3 places: [dup-fn] loop defined in 13 places: [dup-fn] search defined in 2 places: 
+- lib/compression-ans.oak — depth:5 fn-brace@124:1 fn-brace@166:1 idx-assign@167:11 idx-assign@184:38 idx-assign@216:11 idx-assign@220:29 fn-brace@238:1 idx-assign@259:54 fn-brace@323:28 idx-assign@334:24 fn-brace@391:27 idx-assign@413:40 fn-brace@432:1 idx-assign@437:24 idx-assign@462:15 fn-brace@486:1 idx-assign@498:17 idx-assign@564:20 sugar-if@586:4 sugar-if@603:2 join-fold@617:56 fn-brace@641:1 idx-assign@672:20 fn-brace@719:2 join-fold@767:24 [dup-fn] loop defined in 2 places: [dup-fn] sub defined in 3 places: [dup-fn] tablesFor defined in 2 places: 
+- lib/compression-huffman.oak — depth:5 idx-assign@31:32 idx-assign@78:26 join-fold@128:21 fn-brace@136:1 join-fold@167:19 [dup-fn] sub defined in 4 places: 
+- lib/compression-lzw.oak — depth:5 string-push@132:22 [dup-fn] sub defined in 3 places: 
+- lib/compression-rle.oak — depth:5 fn-brace@37:1 [dup-fn] sub defined in 7 places: 
+- lib/compression.oak — depth:5 join-fold@101:34 [dup-fn] anyError defined in 2 places: [dup-fn] sub defined in 2 places: 
+- lib/compute.oak — depth:5 sugar-if@224:2 sugar-if@227:2 join-fold@317:25 string-push@326:21 string-push@327:21 string-push@328:21 string-push@329:21 string-push@330:18 string-push@330:31 string-push@331:18 string-push@331:31 string-push@332:18 string-push@332:31 string-push@333:20 string-push@334:20 string-push@335:22 string-push@336:22 string-push@337:21 string-push@338:22 string-push@339:22 string-push@340:21 string-push@345:15 string-push@346:18 string-push@347:17 string-push@348:19 string-push@349:16 string-push@374:19 string-push@388:44 idx-assign@395:14 string-push@396:71 sugar-if@398:2 string-push@399:37 string-push@402:43 idx-assign@404:16 string-push@406:23 string-push@406:54 string-push@407:17 string-push@411:49 string-push@412:20 string-push@412:57 string-push@413:43 string-push@414:31 idx-assign@422:14 string-push@423:47 sugar-if@425:2 string-push@426:37 string-push@429:43 idx-assign@431:16 string-push@433:23 string-push@433:54 string-push@434:17 string-push@438:47 string-push@439:33 string-push@439:70 string-push@440:64 string-push@441:31 idx-assign@457:14 string-push@458:62 string-push@458:118 sugar-if@460:2 string-push@461:37 string-push@464:43 idx-assign@466:16 string-push@468:23 string-push@468:54 string-push@469:17 string-push@473:19 string-push@474:38 string-push@475:66 string-push@476:69 string-push@477:22 string-push@478:22 string-push@479:21 string-push@480:51 string-push@481:37 idx-assign@489:14 sugar-if@491:2 string-push@492:37 string-push@495:43 idx-assign@497:16 string-push@499:23 string-push@499:54 string-push@500:17 string-push@504:49 string-push@505:49 string-push@506:53 string-push@507:45 string-push@507:83 string-push@507:129 string-push@508:29 string-push@509:54 string-push@510:33 string-push@511:37 dunder@520:34 idx-assign@539:45 idx-assign@547:14 idx-assign@548:14 idx-assign@563:14 idx-assign@564:14 fn-brace@597:23 fn-brace@644:23 sugar-if@775:33 idx-assign@779:25 sugar-if@870:2 sugar-if@873:2 sugar-if@912:36 sugar-if@917:6 sugar-if@967:17 sugar-if@990:2 sugar-if@993:2 sugar-if@996:2 fn-brace@1105:23 fn-brace@1137:23 fn-brace@1163:1 [dup-fn] sub defined in 8 places: 
+- lib/crypto.oak — depth:5 string-push@95:38 string-push@96:23 string-push@97:23 string-push@98:23 
+- lib/data-csv.oak — depth:5 fn-brace@17:1 string-push@19:15 fn-brace@96:28 idx-assign@97:54 
+- lib/data-ini.oak — depth:5 string-push@49:15 string-push@58:76 string-push@60:18 string-push@61:52 idx-assign@134:37 idx-assign@141:30 idx-assign@141:67 [dup-fn] sub defined in 3 places: 
+- lib/data-toml.oak — depth:5 string-push@266:17 idx-assign@313:54 idx-assign@324:24 idx-assign@346:73 idx-assign@359:93 idx-assign@360:27 idx-assign@371:34 [dup-fn] sub defined in 5 places: 
+- lib/data-xml.oak — depth:5 string-push@45:24 string-push@46:21 string-push@51:46 string-push@51:61 string-push@54:13 string-push@55:13 string-push@55:30 string-push@55:66 sugar-if@76:10 idx-assign@107:67 sugar-if@131:10 sugar-if@142:10 sugar-if@179:17 [dup-fn] search defined in 2 places: [dup-fn] sub defined in 10 places: 
+- lib/data-yaml.oak — depth:5 string-push@57:16 string-push@57:54 string-push@58:36 string-push@65:24 string-push@78:44 fn-brace@85:29 string-push@87:46 string-push@88:44 idx-assign@207:62 idx-assign@276:22 idx-assign@283:28 string-push@318:60 [dup-fn] sub defined in 10 places: 
+- lib/dataprot.oak — depth:5 join-fold@161:21 [dup-fn] sub defined in 12 places: 
+- lib/datetime.oak — depth:5 string-push@229:20 string-push@243:24 string-push@247:13 
+- lib/debug.oak — depth:5 string-push@97:33 fn-brace@121:30 idx-assign@204:16 
+- lib/email-imap.oak — depth:5 [dup-fn] loop defined in 2 places: 
+- lib/email-pop.oak — depth:5 [dup-fn] loop defined in 2 places: 
+- lib/email-smtp.oak — depth:5 fn-brace@168:1 [dup-fn] loop defined in 3 places: 
+- lib/estree.oak — depth:5 string-push@39:44 fn-brace@50:1 fn-brace@51:29 string-push@67:54 string-push@71:47 fn-brace@82:1 string-push@168:59 string-push@174:53 string-push@193:52 string-push@276:35 fn-brace@280:1 fn-brace@293:1 string-push@309:56 string-push@429:51 fn-brace@489:1 string-push@510:57 
+- lib/fliplay-control.oak — depth:5 fn-brace@10:1 fn-brace@27:1 fn-brace@74:1 fn-brace@77:1 
+- lib/fmt.oak — depth:5 string-push@50:18 
+- lib/font-bake.oak — depth:5 idx-assign@34:21 idx-assign@44:25 [dup-fn] loop defined in 2 places: 
+- lib/fs.oak — depth:5 [dup-fn] sub defined in 2 places: 
+- lib/gpu.oak — depth:5 dunder@10:23 dunder@17:25 
+- lib/gpus.oak — depth:5
+- lib/gui-2d.oak — depth:5 fn-brace@432:1 sugar-if@436:4 sugar-if@472:3 sugar-if@490:5 sugar-if@493:7 sugar-if@524:5 sugar-if@594:5 sugar-if@650:18 sugar-if@656:18 sugar-if@669:21 sugar-if@675:21 sugar-if@707:3 sugar-if@726:5 sugar-if@729:7 sugar-if@753:20 fn-brace@801:1 sugar-if@854:4 sugar-if@857:6 sugar-if@937:21 sugar-if@983:19 sugar-if@992:6 sugar-if@1001:6 sugar-if@1155:33 sugar-if@1218:24 sugar-if@1284:3 [dup-fn] collect defined in 3 places: [dup-fn] fallback defined in 4 places: 
+- lib/gui-3dmath.oak — depth:5 fn-brace@566:1 fn-brace@732:1 [dup-fn] buildRanges defined in 3 places: [dup-fn] sub defined in 7 places: 
+- lib/gui-aa.oak — depth:5 sugar-if@54:2 sugar-if@160:8 sugar-if@166:8 sugar-if@172:8 sugar-if@215:10 sugar-if@218:12 sugar-if@255:6 sugar-if@263:8 sugar-if@268:8 sugar-if@273:8 sugar-if@319:6 sugar-if@324:6 sugar-if@329:6 sugar-if@334:6 sugar-if@338:8 sugar-if@343:6 sugar-if@346:8 sugar-if@401:6 sugar-if@404:8 sugar-if@453:5 [dup-fn] _scanX defined in 2 places: [dup-fn] _scanY defined in 5 places: 
+- lib/gui-accessibility.oak — depth:5 fn-brace@319:1 fn-brace@324:1 fn-brace@410:1 fn-brace@414:1 fn-brace@426:1 fn-brace@430:1 
+- lib/gui-audio.oak — depth:5 sugar-if@72:12 idx-assign@74:16 idx-assign@75:36 sugar-if@88:13 idx-assign@90:13 sugar-if@104:14 idx-assign@108:24 idx-assign@109:21 [dup-fn] sub defined in 3 places: 
+- lib/gui-bounded-input.oak — depth:5 fn-brace@10:1 fn-brace@11:1 fn-brace@98:1 dunder@103:20 dunder@104:21 sugar-if@110:25 
+- lib/gui-canvas.oak — depth:5 sugar-if@119:3 sugar-if@135:7 sugar-if@183:7 sugar-if@220:2 sugar-if@230:2 fn-brace@246:1 sugar-if@247:2 fn-brace@304:1 sugar-if@305:2 fn-brace@328:1 sugar-if@329:2 sugar-if@405:3 sugar-if@465:2 
+- lib/gui-clipboard.oak — depth:5
+- lib/gui-color.oak — depth:5
+- lib/gui-common.oak — depth:5
+- lib/gui-dialogs.oak — depth:5
+- lib/gui-draw-ops.oak — depth:5 fn-brace@40:1 fn-brace@405:1 fn-brace@474:1 [dup-fn] _merge defined in 3 places: 
+- lib/gui-draw.oak — depth:5 sugar-if@24:2 fn-brace@99:1 sugar-if@100:2 fn-brace@115:1 sugar-if@116:2 sugar-if@131:2 sugar-if@198:6 sugar-if@279:6 sugar-if@348:9 sugar-if@354:9 sugar-if@402:3 sugar-if@441:2 sugar-if@451:6 sugar-if@467:2 sugar-if@477:6 sugar-if@618:9 sugar-if@624:9 sugar-if@765:2 sugar-if@785:20 sugar-if@824:21 sugar-if@852:3 sugar-if@866:21 sugar-if@885:21 [dup-fn] packPt defined in 2 places: 
+- lib/gui-drawlist.oak — depth:5 sugar-if@23:5 sugar-if@34:8 sugar-if@44:8 sugar-if@52:7 fn-brace@68:1 
+- lib/gui-events.oak — depth:5 fn-brace@17:1 fn-brace@283:1 fn-brace@311:1 fn-brace@327:1 fn-brace@346:1 fn-brace@369:1 fn-brace@377:1 fn-brace@385:1 fn-brace@393:1 fn-brace@401:1 fn-brace@409:1 fn-brace@417:1 fn-brace@427:1 fn-brace@437:1 fn-brace@461:1 fn-brace@488:1 fn-brace@498:1 fn-brace@499:24 fn-brace@507:1 fn-brace@513:1 fn-brace@568:1 fn-brace@640:1 fn-brace@647:1 fn-brace@657:1 fn-brace@756:1 fn-brace@819:1 fn-brace@969:1 fn-brace@979:1 fn-brace@989:1 fn-brace@999:1 fn-brace@1009:1 fn-brace@1021:1 fn-brace@1182:1 fn-brace@1202:1 
+- lib/gui-filedrop.oak — depth:5 fn-brace@14:1 fn-brace@21:1 fn-brace@77:1 fn-brace@93:1 fn-brace@106:21 
+- lib/gui-fonts.oak — depth:5 dunder@23:19 fn-brace@35:1 fn-brace@45:1 fn-brace@115:1 fn-brace@137:1 fn-brace@163:1 fn-brace@186:1 fn-brace@200:1 fn-brace@217:1 fn-brace@236:1 fn-brace@259:1 
+- lib/gui-form.oak — depth:5 fn-brace@33:1 fn-brace@223:1 fn-brace@299:1 fn-brace@315:1 sugar-if@399:2 fn-brace@597:1 fn-brace@701:1 fn-brace@718:1 sugar-if@824:2 sugar-if@827:4 sugar-if@841:2 sugar-if@844:4 sugar-if@854:2 sugar-if@867:2 sugar-if@919:2 sugar-if@923:2 sugar-if@970:2 fn-brace@1396:1 sugar-if@1495:23 sugar-if@1510:28 fn-brace@1915:1 [dup-fn] build defined in 2 places: [dup-fn] check defined in 2 places: [dup-fn] drawCells defined in 2 places: [dup-fn] loop defined in 16 places: 
+- lib/gui-gamepad.oak — depth:5 fn-brace@271:1 fn-brace@276:1 
+- lib/gui-gpu-info.oak — depth:5 [dup-fn] subA defined in 2 places: 
+- lib/gui-graph.oak — depth:5 sugar-if@104:2 sugar-if@110:21 sugar-if@118:21 sugar-if@132:20 sugar-if@140:20 sugar-if@189:4 sugar-if@192:6 sugar-if@198:6 sugar-if@250:4 sugar-if@252:6 sugar-if@258:6 [dup-fn] drawSegments defined in 2 places: 
+- lib/gui-image.oak — depth:5 sugar-if@42:5 sugar-if@58:47 sugar-if@91:5 sugar-if@107:38 
+- lib/gui-leak-detect.oak — depth:5 fn-brace@29:1 fn-brace@36:1 fn-brace@41:1 fn-brace@46:1 fn-brace@51:1 fn-brace@265:23 
+- lib/gui-lighting.oak — depth:5 sugar-if@466:19 sugar-if@552:10 fn-brace@622:1 fn-brace@623:34 
+- lib/gui-loop.oak — depth:5 fn-brace@28:1 sugar-if@29:2 fn-brace@39:1 sugar-if@45:4 sugar-if@49:4 sugar-if@53:4 fn-brace@93:1 sugar-if@100:4 sugar-if@107:6 
+- lib/gui-menus.oak — depth:5 fn-brace@57:1 fn-brace@148:24 fn-brace@273:1 
+- lib/gui-mesh.oak — depth:5 sugar-if@276:5 sugar-if@279:5 sugar-if@660:13 fn-brace@1142:1 [dup-fn] buildBaseFace defined in 2 places: [dup-fn] buildBotEdges defined in 2 places: [dup-fn] buildCapFace defined in 2 places: [dup-fn] buildEdges defined in 6 places: [dup-fn] buildFaces defined in 3 places: [dup-fn] buildMidEdges defined in 2 places: [dup-fn] buildMidFaces defined in 2 places: [dup-fn] buildRingVerts defined in 2 places: [dup-fn] buildSegVerts defined in 2 places: [dup-fn] buildSideFaces defined in 3 places: [dup-fn] buildTopEdges defined in 2 places: [dup-fn] buildTopFaces defined in 2 places: [dup-fn] buildVerts defined in 3 places: [dup-fn] ringBaseIdx defined in 2 places: [dup-fn] sub defined in 2 places: 
+- lib/gui-native-linux.oak — depth:5 fn-brace@92:1 sugar-if@95:4 sugar-if@116:4 
+- lib/gui-native-win-close.oak — depth:5 sugar-if@7:2 sugar-if@9:4 sugar-if@12:4 sugar-if@27:2 sugar-if@39:2 sugar-if@41:4 
+- lib/gui-native-win-d3d11.oak — depth:5 fn-brace@342:1 [dup-fn] zeros defined in 3 places: 
+- lib/gui-native-win-ddraw.oak — depth:5 fn-brace@63:1 sugar-if@184:4 sugar-if@210:6 sugar-if@246:4 sugar-if@250:4 sugar-if@286:2 
+- lib/gui-native-win-frame.oak — depth:5 sugar-if@50:2 sugar-if@53:4 sugar-if@65:6 sugar-if@67:8 sugar-if@97:2 sugar-if@99:4 sugar-if@107:2 
+- lib/gui-native-win-icons.oak — depth:5 fn-brace@22:1 sugar-if@67:2 sugar-if@86:4 sugar-if@89:4 sugar-if@92:4 sugar-if@95:4 
+- lib/gui-native-win-opengl.oak — depth:5 fn-brace@175:1 fn-brace@195:1 sugar-if@214:8 sugar-if@404:4 [dup-fn] zeros defined in 2 places: 
+- lib/gui-native-win-poll.oak — depth:5
+- lib/gui-native-win-present.oak — depth:5 fn-brace@13:1 
+- lib/gui-native-win-probe.oak — depth:5 fn-brace@217:1 
+- lib/gui-native-win-vulkan-constants.oak — depth:5
+- lib/gui-native-win-vulkan-init.oak — depth:5 sugar-if@228:6 
+- lib/gui-native-win-vulkan-present.oak — depth:5
+- lib/gui-native-win-vulkan-swapchain.oak — depth:5 sugar-if@141:6 sugar-if@703:5 sugar-if@743:8 sugar-if@769:10 sugar-if@772:12 
+- lib/gui-native-win.oak — depth:5 sugar-if@49:2 sugar-if@57:2 sugar-if@60:4 sugar-if@223:8 fn-brace@346:1 sugar-if@347:2 sugar-if@364:2 sugar-if@367:2 sugar-if@370:2 fn-brace@381:1 sugar-if@580:8 fn-brace@735:1 sugar-if@738:4 sugar-if@747:6 sugar-if@778:4 sugar-if@781:4 sugar-if@924:2 fn-brace@1058:1 fn-brace@1231:1 sugar-if@1232:2 sugar-if@1299:2 sugar-if@1403:2 fn-brace@1588:1 fn-brace@1615:1 [dup-fn] esc defined in 2 places: [dup-fn] loop defined in 3 places: 
+- lib/gui-pixels.oak — depth:5 sugar-if@40:21 
+- lib/gui-print.oak — depth:5 fn-brace@68:1 fn-brace@195:1 fn-brace@209:1 fn-brace@214:1 fn-brace@219:1 fn-brace@224:1 fn-brace@249:1 fn-brace@269:1 fn-brace@358:1 
+- lib/gui-raster.oak — depth:5 sugar-if@198:3 sugar-if@252:2 sugar-if@259:2 sugar-if@266:2 sugar-if@278:2 sugar-if@300:8 sugar-if@321:6 sugar-if@429:2 fn-brace@881:43 fn-brace@1095:43 [dup-fn] buildRanges defined in 3 places: [dup-fn] sub defined in 2 places: 
+- lib/gui-render-core.oak — depth:5 fn-brace@105:1 fn-brace@123:1 fn-brace@127:1 fn-brace@131:1 fn-brace@135:1 fn-brace@139:1 fn-brace@183:22 fn-brace@186:20 fn-brace@189:21 fn-brace@247:1 
+- lib/gui-render.oak — depth:5 fn-brace@119:2 fn-brace@418:23 fn-brace@419:21 
+- lib/gui-resolution.oak — depth:5
+- lib/gui-shader-codegen.oak — depth:5 fn-brace@133:36 fn-brace@304:25 fn-brace@354:25 
+- lib/gui-shader-color.oak — depth:5 fn-brace@208:1 fn-brace@216:1 fn-brace@224:1 
+- lib/gui-shader-math.oak — depth:5
+- lib/gui-shader-noise.oak — depth:5 sugar-if@62:19 sugar-if@72:14 sugar-if@105:19 sugar-if@114:14 [dup-fn] _app defined in 2 places: [dup-fn] _buildRows defined in 2 places: [dup-fn] _col defined in 2 places: [dup-fn] _flatten defined in 2 places: 
+- lib/gui-shader-sdf.oak — depth:5 fn-brace@40:1 fn-brace@59:1 
+- lib/gui-shader.oak — depth:5 fn-brace@220:1 fn-brace@224:36 fn-brace@232:23 fn-brace@291:1 fn-brace@343:20 fn-brace@450:21 [dup-fn] _band defined in 2 places: [dup-fn] _col defined in 5 places: [dup-fn] _row defined in 6 places: 
+- lib/gui-systray.oak — depth:5
+- lib/gui-test.oak — depth:5 idx-assign@93:10 idx-assign@94:10 idx-assign@96:11 idx-assign@97:11 sugar-if@207:12 fn-brace@289:22 sugar-if@320:12 sugar-if@325:4 fn-brace@338:1 idx-assign@353:15 idx-assign@354:19 idx-assign@365:15 idx-assign@366:19 [dup-fn] sub defined in 5 places: 
+- lib/gui-theme.oak — depth:5
+- lib/gui-thread.oak — depth:5 sugar-if@52:5 sugar-if@69:5 fn-brace@101:17 fn-brace@252:45 fn-brace@302:13 sugar-if@321:2 sugar-if@325:2 fn-brace@350:1 fn-brace@357:1 
+- lib/gui-video.oak — depth:5 sugar-if@30:14 sugar-if@51:17 sugar-if@83:13 sugar-if@85:15 
+- lib/gui-web.oak — depth:5
+- lib/gui-window-nest.oak — depth:5 sugar-if@127:2 sugar-if@169:31 sugar-if@476:3 
+- lib/hex.oak — depth:5 [dup-fn] sub defined in 2 places: 
+- lib/hints.oak — depth:5 sugar-if@175:5 sugar-if@501:6 sugar-if@510:6 sugar-if@519:6 sugar-if@528:6 sugar-if@536:6 sugar-if@539:6 escaped-import@16:1 escaped-import@633:1 escaped-import@641:1 [dup-fn] go defined in 6 places: [dup-fn] go2 defined in 2 places: [dup-fn] srcSlice defined in 2 places: 
+- lib/http.oak — depth:5 string-push@132:20 string-push@145:29 idx-assign@184:42 idx-assign@203:40 idx-assign@207:40 idx-assign@296:37 fn-brace@328:2 
+- lib/ieee754.oak — depth:5 sugar-if@141:29 
+- lib/image-bmp.oak — depth:5 idx-assign@38:18 [dup-fn] sub defined in 3 places: 
+- lib/image-ico.oak — depth:5 idx-assign@44:18 [dup-fn] sub defined in 3 places: 
+- lib/image-ppm.oak — depth:5 idx-assign@37:18 [dup-fn] sub defined in 11 places: 
+- lib/image-qoi.oak — depth:5 idx-assign@81:18 idx-assign@129:24 fn-brace@184:1 idx-assign@214:54 idx-assign@224:55 idx-assign@245:58 idx-assign@256:59 
+- lib/image-tga.oak — depth:5 idx-assign@41:18 [dup-fn] sub defined in 3 places: 
+- lib/imap.oak — depth:5 [dup-fn] loop defined in 2 places: 
+- lib/int64.oak — depth:5 fn-brace@86:1 fn-brace@95:1 fn-brace@101:1 fn-brace@159:1 fn-brace@168:1 fn-brace@177:1 
+- lib/jit.oak — depth:5 dunder@239:15 dunder@250:28 dunder@251:28 dunder@252:21 
+- lib/js-parse.oak — depth:5 sugar-if@102:12 sugar-if@201:12 string-push@371:30 string-push@371:71 string-push@382:30 string-push@382:71 fn-brace@473:2 sugar-if@543:14 sugar-if@546:16 fn-brace@611:2 string-push@706:33 sugar-if@752:9 sugar-if@821:13 fn-brace@886:2 fn-brace@1105:2 string-push@1189:32 fn-brace@1218:2 [dup-fn] loop defined in 13 places: 
+- lib/js-runtime.oak — depth:5 [dup-fn] sub defined in 5 places: 
+- lib/js-tokenize.oak — depth:5 plain-if@48:3 else@49:2 while@50:2 else@96:2 while@98:2 fn-brace@151:1 fn-brace@161:1 fn-brace@172:1 string-push@259:72 fn-brace@301:1 sugar-if@317:5 string-push@328:18 string-push@329:15 sugar-if@354:3 sugar-if@375:3 sugar-if@396:3 sugar-if@413:5 sugar-if@443:4 sugar-if@493:13 sugar-if@516:13 sugar-if@519:4 fn-brace@561:1 string-push@641:60 string-push@681:59 string-push@755:62 sugar-if@767:7 fn-brace@815:1 string-push@857:50 [dup-fn] fracLoop defined in 2 places: [dup-fn] loop defined in 9 places: 
+- lib/json.oak — depth:5 string-push@34:19 string-push@67:17 string-push@68:15 string-push@71:15 string-push@72:17 string-push@72:45 string-push@72:66 idx-assign@317:21 [dup-fn] sub defined in 6 places: 
+- lib/jvm-bridge.oak — depth:5 fn-brace@93:1 sugar-if@128:35 sugar-if@160:44 sugar-if@192:41 sugar-if@201:46 sugar-if@214:48 sugar-if@224:29 
+- lib/jvm-graphics-font-metrics.oak — depth:5
+- lib/jvm-jar-manifest.oak — depth:5 fn-brace@10:1 fn-brace@20:1 sugar-if@30:24 sugar-if@40:55 
+- lib/jvm-jar-write.oak — depth:5 sugar-if@26:34 sugar-if@71:67 sugar-if@121:29 sugar-if@149:45 
+- lib/jvm-java-input.oak — depth:5 fn-brace@19:1 sugar-if@32:41 sugar-if@40:57 sugar-if@113:56 sugar-if@117:22 sugar-if@166:40 sugar-if@212:45 sugar-if@225:13 
+- lib/jvm-java-subset.oak — depth:5 sugar-if@202:9 sugar-if@287:49                                                             _ -> fail('String[] args requires .length or [index]') sugar-if@381:29 sugar-if@422:33 sugar-if@521:38 fn-brace@635:1 [dup-fn] fail defined in 2 places: [dup-fn] next defined in 2 places: 
+- lib/jvm-lanes.oak — depth:5 sugar-if@107:17 sugar-if@110:17 sugar-if@124:29 
+- lib/jvm-shared-lanes.oak — depth:5 sugar-if@152:48 sugar-if@154:29 sugar-if@284:29 sugar-if@289:37 sugar-if@303:33 sugar-if@350:49 
+- lib/jvm-vm-libs.oak — depth:5 fn-brace@728:1 sugar-if@739:59 sugar-if@773:59 fn-brace@802:1 
+- lib/linker.oak — depth:5 sugar-if@96:3 
+- lib/linux-core.oak — depth:5 dunder@10:13 
+- lib/linux-fonts.oak — depth:5 fn-brace@124:1 fn-brace@218:30 fn-brace@235:30 
+- lib/linux-libc.oak — depth:5 fn-brace@240:1 fn-brace@244:1 fn-brace@248:1 fn-brace@252:1 fn-brace@256:1 fn-brace@260:1 fn-brace@264:1 
+- lib/linux-loader.oak — depth:5 idx-assign@117:30 
+- lib/linux-windowing.oak — depth:5 dunder@51:20 
+- lib/math-geo.oak — depth:5
+- lib/math-stats.oak — depth:5
+- lib/md.oak — depth:5 string-push@471:45 string-push@472:44 string-push@474:61 sugar-if@651:2 sugar-if@652:38 sugar-if@655:5 fn-brace@688:1 string-push@787:24 string-push@787:38 string-push@787:72 fn-brace@789:1 string-push@842:42 [dup-fn] back defined in 2 places: [dup-fn] expect? defined in 2 places: [dup-fn] last defined in 2 places: [dup-fn] next defined in 2 places: [dup-fn] peek defined in 2 places: [dup-fn] readUntil defined in 2 places: [dup-fn] readUntilMatchingDelim defined in 2 places: [dup-fn] readUntilPrefix defined in 2 places: [dup-fn] sub defined in 11 places: 
+- lib/mermaid.oak — depth:5 fn-brace@140:1 fn-brace@184:25 fn-brace@187:25 fn-brace@190:29 fn-brace@191:40 fn-brace@195:28 fn-brace@243:18 fn-brace@249:22 fn-brace@250:38 fn-brace@256:18 fn-brace@261:21 sugar-if@301:2 fn-brace@312:1 fn-brace@427:2 
+- lib/midlet.oak — depth:5 sugar-if@115:32 fn-brace@151:44 sugar-if@244:52 sugar-if@351:25 sugar-if@390:68 sugar-if@686:29 sugar-if@701:29 sugar-if@743:37 sugar-if@809:57 
+- lib/midp-indexed-png.oak — depth:5 sugar-if@178:41 sugar-if@199:56 
+- lib/mir.oak — depth:5 [dup-fn] scan defined in 6 places: 
+- lib/msgpack.oak — depth:5 sugar-if@206:5 sugar-if@209:5 sugar-if@247:5 sugar-if@250:5 idx-assign@468:60 [dup-fn] mpow defined in 2 places: [dup-fn] sub defined in 5 places: 
+- lib/nio.oak — depth:5 fn-brace@223:11 fn-brace@228:13 sugar-if@284:15 sugar-if@299:15 fn-brace@342:12 fn-brace@353:10 fn-brace@358:14 fn-brace@396:1 sugar-if@405:7 [dup-fn] loop defined in 3 places: 
+- lib/obj.oak — depth:5 [dup-fn] skipWS defined in 2 places: 
+- lib/p2p.oak — depth:5 [dup-fn] loop defined in 2 places: 
+- lib/pack-utils.oak — depth:5 fn-brace@33:1 fn-brace@52:1 fn-brace@57:1 fn-brace@73:1 
+- lib/pack.oak — depth:5 idx-assign@132:34 idx-assign@149:32 fn-brace@164:1 dunder@186:37 dunder@187:37 sugar-if@189:2 				cmdline := [cmd] |> append(args) |> join(' ') 
+- lib/path.oak — depth:5 string-push@107:15 string-push@120:11 string-push@121:19 
+- lib/pop.oak — depth:5 [dup-fn] loop defined in 2 places: 
+- lib/random.oak — depth:2
+- lib/rmqr.oak — depth:5 idx-assign@367:41 fn-brace@398:1 fn-brace@436:36 idx-assign@440:26 fn-brace@469:51 idx-assign@532:50 idx-assign@533:28 fn-brace@539:4 fn-brace@552:30 fn-brace@555:50 idx-assign@561:51 idx-assign@562:56 fn-brace@575:21 fn-brace@576:22 [dup-fn] sub defined in 10 places: 
+- lib/runtime-codegen.oak — depth:5 string-push@41:37 string-push@71:30 string-push@73:73 string-push@74:73 string-push@76:21 string-push@76:51 sugar-if@149:20 
+- lib/runtime.oak — depth:5 dunder@20:14 dunder@22:16 dunder@28:13 dunder@33:13 dunder@38:11 dunder@42:20 dunder@46:9 dunder@48:10 dunder@50:11 dunder@53:17 dunder@60:13 dunder@66:11 dunder@72:21 dunder@74:24 dunder@76:30 dunder@81:13 dunder@85:27 dunder@92:8 dunder@99:12 dunder@104:31 dunder@106:16 dunder@110:14 dunder@112:17 dunder@114:15 dunder@116:12 dunder@119:18 dunder@128:17 dunder@129:21 dunder@130:17 
+- lib/sample.oak — depth:1
+- lib/shell.oak — depth:5 sugar-if@61:13 sugar-if@68:12 sugar-if@169:12 fn-brace@227:2 fn-brace@362:11 fn-brace@375:2 sugar-if@531:6 sugar-if@640:5 fn-brace@649:24 fn-brace@674:2 sugar-if@745:6 sugar-if@754:21 sugar-if@803:6 sugar-if@939:7 sugar-if@973:18 sugar-if@993:5 sugar-if@1021:26 fn-brace@1059:29 [dup-fn] loop defined in 4 places: [dup-fn] printLines defined in 2 places: 
+- lib/smtp.oak — depth:5 fn-brace@207:1 [dup-fn] loop defined in 3 places: 
+- lib/socket.oak — depth:5 dunder@39:11 dunder@44:15 
+- lib/sort.oak — depth:5 idx-assign@50:13 idx-assign@51:13 idx-assign@52:16 idx-assign@53:16 [dup-fn] sub defined in 2 places: 
+- lib/state.oak — depth:5 join-fold@67:56 [dup-fn] byteStr defined in 2 places: [dup-fn] strBytes defined in 2 places: 
+- lib/std.oak — depth:5 idx-assign@514:43 idx-assign@522:50 fn-brace@700:54 fn-brace@792:11 sugar-if@929:14 sugar-if@948:2 fn-brace@984:38 fn-brace@996:27 fn-brace@1011:26 [dup-fn] loop defined in 2 places: [dup-fn] partition defined in 2 places: [dup-fn] sub defined in 25 places: 
+- lib/str.oak — depth:5 [dup-fn] sub defined in 8 places: 
+- lib/style-bake.oak — depth:5 fn-brace@136:1 idx-assign@268:18 idx-assign@327:26 fn-brace@404:1 idx-assign@434:43 idx-assign@482:20 idx-assign@527:22 [dup-fn] loop defined in 3 places: [dup-fn] visit defined in 2 places: 
+- lib/swf-as3-abc-pool.oak — depth:5 sugar-if@31:36 sugar-if@35:13 sugar-if@69:48 sugar-if@80:21 sugar-if@114:13 sugar-if@126:67 sugar-if@144:70 sugar-if@158:67 
+- lib/swf-as3-abc-signatures.oak — depth:5 sugar-if@13:36 sugar-if@60:24 sugar-if@72:25 sugar-if@78:25 
+- lib/swf-as3-abc-structure.oak — depth:5 sugar-if@18:36 sugar-if@21:13 sugar-if@60:24 sugar-if@67:17 sugar-if@74:29 sugar-if@138:24 sugar-if@145:17 sugar-if@157:24 sugar-if@165:24 sugar-if@174:24 sugar-if@198:17 
+- lib/swf-as3-cws.oak — depth:5 sugar-if@85:60 sugar-if@95:41 sugar-if@113:53 sugar-if@120:53 
+- lib/swf-tag-scan.oak — depth:5 sugar-if@44:72 sugar-if@53:49 sugar-if@73:61 sugar-if@80:61 
+- lib/syntax-macros.oak — depth:5 fn-brace@128:1 
+- lib/syntax-parse.oak — depth:5 [dup-fn] findUniqueSelf defined in 2 places: [dup-fn] sub defined in 9 places: 
+- lib/syntax-print.oak — depth:5 string-push@79:26 string-push@193:39 string-push@200:19 string-push@210:36 string-push@244:20 string-push@266:20 string-push@271:18 fn-brace@288:38 idx-assign@289:19 string-push@313:48 [dup-fn] print defined in 2 places: [dup-fn] sub defined in 3 places: 
+- lib/syntax-tokenize.oak — depth:5 sugar-if@146:7 string-push@267:32 string-push@279:23 string-push@283:23 [dup-fn] sub defined in 6 places: [dup-fn] tokenize defined in 2 places: 
+- lib/syntaxfmt.oak — depth:5 fn-brace@73:64 
+- lib/sys.oak — depth:5
+- lib/test.oak — depth:5 fn-brace@49:2 
+- lib/thread.oak — depth:5 idx-assign@299:29 idx-assign@332:29 idx-assign@371:29 fn-brace@405:1 fn-brace@412:31 sugar-if@490:4 sugar-if@509:3 sugar-if@514:3 sugar-if@694:7 fn-brace@723:12 fn-brace@728:14 sugar-if@763:2 sugar-if@835:4 sugar-if@1030:7 sugar-if@1040:7 sugar-if@1056:7 sugar-if@1504:6 sugar-if@1617:16 sugar-if@1620:5 fn-brace@1693:18 fn-brace@1702:5 sugar-if@1703:6 fn-brace@1758:4 sugar-if@1759:5 fn-brace@1779:4 sugar-if@1780:5 fn-brace@1797:4 sugar-if@1798:5 sugar-if@1818:4 fn-brace@1830:4 sugar-if@1831:5 sugar-if@1878:4 sugar-if@2134:8 sugar-if@2186:6 sugar-if@2203:6 fn-brace@2245:8 [dup-fn] collectBucket defined in 2 places: [dup-fn] loop defined in 7 places: [dup-fn] tick defined in 2 places: [dup-fn] workerLoop defined in 2 places: 
+- lib/transpile-ui.oak — depth:5 idx-assign@38:43 idx-assign@41:48 sugar-if@45:3 sugar-if@61:3 fn-brace@92:1 sugar-if@95:3 idx-assign@102:27 idx-assign@115:27 
+- lib/transpile.oak — depth:5 fn-brace@26:1 fn-brace@32:1 fn-brace@37:1 
+- lib/ui-core.oak — depth:5 idx-assign@24:13 idx-assign@87:25 idx-assign@114:24 fn-brace@179:1 idx-assign@222:28 idx-assign@276:20 sugar-if@291:4 sugar-if@294:6 sugar-if@337:6 sugar-if@340:8 fn-brace@370:24 idx-assign@423:24 fn-brace@447:1 fn-brace@457:1 sugar-if@490:4 sugar-if@627:6 fn-brace@725:1 sugar-if@734:6 sugar-if@748:6 sugar-if@764:6 sugar-if@773:14 fn-brace@821:1 fn-brace@834:1 fn-brace@838:1 sugar-if@932:3 [dup-fn] loop defined in 2 places: 
+- lib/ui-sdk.oak — depth:5 sugar-if@49:2 fn-brace@63:1 idx-assign@64:25 sugar-if@74:2 sugar-if@91:2 sugar-if@106:2 sugar-if@122:2 sugar-if@140:2 sugar-if@151:2 sugar-if@155:4 fn-brace@160:17 idx-assign@161:29 idx-assign@163:27 
+- lib/ui-sim.oak — depth:5 fn-brace@71:1 fn-brace@80:1 fn-brace@89:18 sugar-if@105:17 sugar-if@130:13 idx-assign@168:35 idx-assign@169:35 sugar-if@174:13 sugar-if@178:4 sugar-if@182:6 sugar-if@185:8 fn-brace@218:1 [dup-fn] loop defined in 3 places: 
+- lib/ui-surface.oak — depth:4 idx-assign@165:29 
+- lib/unicode-units.oak — depth:5 sugar-if@30:44 fn-brace@85:1 
+- lib/video.oak — depth:5 fn-brace@88:47 idx-assign@97:13 idx-assign@119:14 fn-brace@154:15 fn-brace@282:43 fn-brace@293:1 
+- lib/wasm-vm-runtime.oak — depth:5 string-push@70:24 string-push@82:31 string-push@85:27 string-push@86:12 string-push@86:41 string-push@87:32 string-push@88:12 string-push@88:42 string-push@89:33 string-push@90:12 string-push@90:40 string-push@93:29 string-push@94:29 string-push@95:29 string-push@96:29 string-push@99:58 string-push@100:58 string-push@101:58 string-push@102:58 string-push@103:58 string-push@104:58 string-push@340:24 string-push@385:24 string-push@966:3 sugar-if@1957:19 string-push@1959:46 sugar-if@1967:18 string-push@1969:32 sugar-if@1977:20 string-push@1979:44 string-push@1980:41 string-push@1981:35 
+- lib/wasm-vm.oak — depth:5 fn-brace@172:1 sugar-if@400:7 string-push@521:31 fn-brace@532:1 fn-brace@577:28 sugar-if@578:5 fn-brace@629:24 sugar-if@670:2 sugar-if@687:2 sugar-if@724:2 sugar-if@778:7 fn-brace@813:1 fn-brace@832:22 string-push@960:26 string-push@965:27 string-push@970:27 string-push@975:27 string-push@980:28 string-push@985:29 string-push@990:27 string-push@995:27 string-push@1005:26 string-push@1005:42 [dup-fn] find defined in 5 places: 
+- lib/wasm.oak — depth:1 dunder@6:18 dunder@16:29 dunder@20:17 dunder@22:20 dunder@35:33 dunder@37:23 dunder@41:27 dunder@42:32 dunder@47:26 dunder@51:27 dunder@52:35 dunder@56:25 dunder@57:35 
+- lib/wat.oak — depth:5 sugar-if@328:8 sugar-if@344:8 fn-brace@598:21 fn-brace@778:19 sugar-if@868:14 sugar-if@873:12 sugar-if@1205:4 sugar-if@1263:2 sugar-if@1337:4 fn-brace@1340:26 fn-brace@1347:1 sugar-if@1462:4 sugar-if@1486:11 sugar-if@1599:3 sugar-if@1614:3 fn-brace@1709:34 fn-brace@1753:25 fn-brace@1754:24 [dup-fn] find defined in 2 places: [dup-fn] go defined in 7 places: [dup-fn] regExports defined in 3 places: [dup-fn] scan defined in 2 places: 
+- lib/web-fetch.oak — depth:5
+- lib/web-pipeline.oak — depth:5 fn-brace@104:18 fn-brace@168:1 fn-brace@222:9 fn-brace@226:14 fn-brace@230:14 sugar-if@236:4 fn-brace@242:16 sugar-if@305:4 fn-brace@325:1 
+- lib/websocket.oak — depth:5 dunder@66:11 dunder@67:15 
+- lib/win-common.oak — depth:3
+- lib/windows-core.oak — depth:4 dunder@18:15 
+- lib/windows-fonts.oak — depth:5 dunder@15:15 
+- lib/windows-gdi.oak — depth:5 dunder@13:23 
+- lib/windows-kernel.oak — depth:5 dunder@22:15 dunder@36:17 
+- lib/windows-loader.oak — depth:5 dunder@113:23 idx-assign@173:33 idx-assign@185:35 idx-assign@194:37 fn-brace@349:1 
+- lib/windows-net.oak — depth:5 dunder@18:15 
+- lib/windows-registry.oak — depth:5 dunder@22:15 dunder@24:17 
+- lib/windows-windowing.oak — depth:5 dunder@48:23 dunder@57:13 
+- lib/writes.oak — depth:5
+- cmd/build.oak — depth:5 sugar-if@80:13 sugar-if@144:5 sugar-if@152:5 sugar-if@161:9 sugar-if@234:9 fn-brace@254:45 sugar-if@313:29 sugar-if@357:17 sugar-if@374:17 sugar-if@440:1 sugar-if@460:9 sugar-if@463:17 sugar-if@479:9 sugar-if@497:9 sugar-if@500:17 sugar-if@508:9 sugar-if@511:17 sugar-if@522:17 
+- cmd/cat.oak — depth:5 string-push@37:12 string-push@37:40 string-push@94:23 string-push@94:47 
+- cmd/fmt.oak — depth:5
+- cmd/help.oak — depth:1
+- cmd/hints.oak — depth:5
+- cmd/pack.oak — depth:1
+- cmd/shell.oak — depth:5 dunder@15:8 

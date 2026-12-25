@@ -1,5 +1,19 @@
 // Virtual.oak -- Oak interpreter written in Oak
-// A self-hosting implementation that can parse and execute Oak code
+// A self-hosting implementation that can parse and execute Oak code.
+//
+// This module is the language's metaprogramming and embedding core, and it
+// shares ONE macro walker with the compiler: expandMacros comes from
+// syntax-macros, the same walker the bundle-time macro pass (build-imports)
+// applies. Anything registered with registerMacro behaves identically in
+// `magnolia build` and here.
+//
+// Embedding surfaces:
+//   createVM()              raw interpreter (evalAst/run/registerBuiltin/
+//                           registerMacro/compileToBytecode/runChunk)
+//   createVirtualContext()  host-facing facade (defineMacro, call, execute,
+//                           importOak, executeBytecode) over a scoped VM
+//   createVirtualFS()       in-memory VFS for packed binaries
+//   createVirtualFSWithFS() VFS seeded from explicit real-FS paths
 
 {
 	default: default
@@ -16,6 +30,8 @@
 	merge: merge
 } := import('std')
 syntax := import('syntax')
+sm := import('syntax-macros')
+wsBridge := import('websocket')
 {
 	join: join
 	split: split
@@ -27,8 +43,10 @@ syntax := import('syntax')
 	format: format
 } := import('fmt')
 path := import('path')
+std := import('std')
 fs := import('fs')
 syntax := import('syntax')
+sm := import('syntax-macros')
 vbc := import('Virtual-Bytecode')
 
 // VirtualMachine holds the execution state for running Oak code
@@ -37,15 +55,12 @@ cs VirtualMachine {
 	stdlibs := ___stdlibs()
 	callStack := []
 	macros := {}
+	declarations := []
 
 	fn evalBinaryOp(op, left, right) if op {
-		:plus -> if type(left) {
-			:int -> left + right
-			:float -> left + right
-			:string -> left << right
-			:list -> left |> append(right)
-			_ -> ?
-		}
+		// host `+` = native semantics; `<<`/append on the left operand
+		// mutated the variable it came from (x + 'a' changed x)
+		:plus -> left + right
 		:minus -> left - right
 		:times -> left * right
 		:divide -> left / right
@@ -54,86 +69,98 @@ cs VirtualMachine {
 		:and -> left & right
 		:or -> left | right
 		:xor -> left ^ right
+		:rshift -> left >> right
+		:pushArrow -> left << right
 		:greater -> left > right
 		:less -> left < right
 		:eq -> left = right
+		:deepEq -> left == right
+		:deepEq -> left == right
 		:geq -> left >= right
 		:leq -> left <= right
 		:neq -> left != right
-		_ -> ?
 	}
 
 	fn evalUnaryOp(op, right) if op {
 		:minus -> -right
 		:exclam -> !right
 		:tilde -> ~right
-		_ -> ?
+	}
+
+	fn readVar(v) if v {
+		:__virtual_empty__ -> _
+		_ -> v |> default(?)
 	}
 
 	// evaluates an expression
 	fn evalExpr(node, sc) if node.type {
 		:null -> ?
 		:empty -> _
-		:int -> node.val
-		:float -> node.val
-		:string -> node.val
+		:int, :float, :string -> node.val
 		:atom -> atom(node.val)
 		:bool -> node.val
-		:identifier -> sc.(node.val) |> default(?)
+		// scopes are host objects, where assigning _ deletes the key;
+		// variables holding _ are stored as a sentinel atom instead
+		:identifier -> readVar(sc.(node.val))
 		:list -> node.elems |> map(fn(el) evalExpr(el, sc))
+		// literal semantics: `{b: _}` keeps b (assignment of _ deletes)
 		:object -> {
-			result := {}
+			ks := []
+			vs := []
 			node.entries |> each(fn(entry) {
-				key := if entry.key.type = :identifier {
+				ks << if entry.key.type = :identifier {
 					true -> entry.key.val
 					_ -> evalExpr(entry.key, sc) |> string()
 				}
-				result.(key) := evalExpr(entry.val, sc)
+				vs << evalExpr(entry.val, sc)
 			})
-			result
+			vbc.objectFromPairs(ks, vs)
 		}
-		:function -> {
-			type: :function
-			params: node.args
-			restArg: node.restArg
-			body: node.body
-			closure: clone(sc)
+		:function, :class -> if node.type = :class & (len(node.parents) > 0 | len(node.staticExprs) > 0) {
+			true -> std.error('Virtual tree-walk does not support class parents or static members')
+			_ -> {
+				// Plain classes use the same constructor closure representation as
+				// the Virtual bytecode compiler. This is not full class support.
+				fv := {
+					type: :function
+					params: node.args
+					restArg: node.restArg
+					body: node.body
+					closure: clone(sc)
+				}
+				// Named closures bind in both the defining and captured scope.
+				if node.name != ? & node.name != '' -> {
+					sc.(node.name) <- fv
+					fv.closure.(node.name) <- fv
+				}
+				fv
+			}
 		}
 		:fnCall -> if node.function.type = :identifier & node.function.val = 'import' {
 			true -> {
 				arg0 := node.args.(0)
 				name := arg0.val
 				source := stdlibs.(name)
-				if source = ? {
-					true -> {
-						std.error('Module not found: ' + name)
-					_ -> {
-						parsed := parseSource(source)
-						evalAst(parsed, {})
-					}
+				// standard libraries resolve to the HOST module: their fns are
+				// host closures (called through the builtin path below, with
+				// virtual closures wrapped by hostArg). Re-interpreting the lib
+				// source in an empty scope returned its last expression, ?.
+				if true {
+					___runtime_lib?(name) -> import(name)
+					source = ? -> std.error('Module not found: ' + name)
+					_ -> runModule(source, {})
 				}
 			}
 			_ -> {
 				callee := evalExpr(node.function, sc)
 				args := node.args |> map(fn(arg) evalExpr(arg, sc))
 				if type(callee) = :object & callee.type = :function {
-					true -> {
-						fnScope := clone(callee.closure)
-						callee.params |> each(fn(param, i) {
-							fnScope.(param) := args.(i) |> default(?)
-						})
-						if callee.restArg {
-							? -> ?
-							_ -> fnScope.(callee.restArg) :=
-								args |> slice(len(callee.params))
-						}
-						evalExpr(callee.body, fnScope)
-					}
+					true -> callVirtual(callee, args)
 					_ -> {
-						// try to call as builtin
+						// try to call as builtin; virtual closures passed to host
+						// fns (std.each(xs, fn ..)) become host-callable
 						if type(callee) = :function {
-							true -> callee(args...)
-							_ -> ?
+							true -> callee(args |> map(hostArg)...)
 						}
 					}
 				}
@@ -141,8 +168,13 @@ cs VirtualMachine {
 		}
 		:binary -> {
 			left := evalExpr(node.left, sc)
-			right := evalExpr(node.right, sc)
-			evalBinaryOp(node.op, left, right)
+			// Boolean &/* and |/+ short-circuit, but integer/byte-string
+			// bitwise and arithmetic operands must still evaluate both sides.
+			short := type(left) = :bool & ((left = false & (node.op = :and | node.op = :times)) | (left = true & (node.op = :or | node.op = :plus)))
+			if short {
+				true -> left
+				_ -> evalBinaryOp(node.op, left, evalExpr(node.right, sc))
+			}
 		}
 		:unary -> {
 			right := evalExpr(node.right, sc)
@@ -152,19 +184,26 @@ cs VirtualMachine {
 			obj := evalExpr(node.left, sc)
 			key := if node.right.type = :identifier {
 				true -> node.right.val
-				_ -> string(evalExpr(node.right, sc))
+				// raw key: lists need int indexes; host .() keys objects natively
+				_ -> evalExpr(node.right, sc)
 			}
 			obj.(key)
 		}
 		:assignment -> {
 			val := evalExpr(node.right, sc)
 			if node.left.type {
-				:identifier -> sc.(node.left.val) := val
+				:identifier -> if type(val) {
+					:empty -> {
+						sc.(node.left.val) <- :__virtual_empty__
+						val
+					}
+					_ -> sc.(node.left.val) <- val
+				}
 				:propertyAccess -> {
 					obj := evalExpr(node.left.left, sc)
 					key := if node.left.right.type = :identifier {
 						true -> node.left.right.val
-						_ -> string(evalExpr(node.left.right, sc))
+						_ -> evalExpr(node.left.right, sc)
 					}
 					obj.(key) <- val
 				}
@@ -178,11 +217,11 @@ cs VirtualMachine {
 			node.branches |> each(fn(branch) if matched {
 				false -> {
 					target := evalExpr(branch.target, sc)
-					if target = cond {
-						true -> {
-							result <- evalExpr(branch.body, sc)
-							matched <- true
-						}
+					// pattern equality: deep, `_` wildcard at any depth (host
+					// `==` is native Value.Eq). `=` is identity for lists/objects.
+					if target == cond -> {
+						result <- evalExpr(branch.body, sc)
+						matched <- true
 					}
 				}
 			})
@@ -191,99 +230,58 @@ cs VirtualMachine {
 		:block -> {
 			blockScope := clone(sc)
 			result := ?
-			node.exprs |> each(fn(expr) {
-				result <- evalExpr(expr, blockScope)
-			})
+			node.exprs |> each(fn(expr) result <- evalExpr(expr, blockScope))
 			result
 		}
-		_ -> ?
+	}
+
+	fn callVirtual(callee, args) {
+		fnScope := clone(callee.closure)
+		callee.params |> each(fn(param, i) fnScope.(param) <- args.(i) |> default(?))
+		if callee.restArg {
+			?, '' -> ?
+			_ -> fnScope.(callee.restArg) <- args |> slice(len(callee.params))
+		}
+		evalExpr(callee.body, fnScope)
+	}
+
+	fn hostArg(a) if type(a) = :object & a.type = :function & a.body != ? {
+		true -> fn(xs...) callVirtual(a, xs)
+		_ -> a
 	}
 
 	fn evalNodes(nodes, sc) {
 		result := ?
-		nodes |> each(fn(node) {
-			result <- evalExpr(node, sc)
-		})
+		nodes |> each(fn(node) result <- evalExpr(node, sc))
 		result
 	}
 
-	fn expandNode(node) if type(node) {
-		:object -> if node.type {
-			:list -> {
-				expanded := clone(node)
-				expanded.elems := node.elems |> map(expandNode)
-				expanded
-			}
-			:object -> {
-				expanded := clone(node)
-				expanded.entries := node.entries |> map(fn(entry) {
-					clone(entry) |> merge({
-						key: expandNode(entry.key)
-						val: expandNode(entry.val)
-					})
-				})
-				expanded
-			}
-			:function -> clone(node) |> merge({
-				body: expandNode(node.body)
-			})
-			:assignment -> clone(node) |> merge({
-				left: expandNode(node.left)
-				right: expandNode(node.right)
-			})
-			:propertyAccess -> clone(node) |> merge({
-				left: expandNode(node.left)
-				right: expandNode(node.right)
-			})
-			:unary -> clone(node) |> merge({
-				right: expandNode(node.right)
-			})
-			:binary -> clone(node) |> merge({
-				left: expandNode(node.left)
-				right: expandNode(node.right)
-			})
-			:ifBranch -> clone(node) |> merge({
-				target: expandNode(node.target)
-				body: expandNode(node.body)
-			})
-			:ifExpr -> clone(node) |> merge({
-				cond: expandNode(node.cond)
-				branches: node.branches |> map(expandNode)
-			})
-			:block -> clone(node) |> merge({
-				exprs: node.exprs |> map(expandNode)
-			})
-			:fnCall -> if node.function.type = :identifier {
-				true -> if macro := macros.(node.function.val) {
-					? -> clone(node) |> merge({
-						function: expandNode(node.function)
-						args: node.args |> map(expandNode)
-						restArg: if node.restArg {
-							? -> ?
-							_ -> expandNode(node.restArg)
-						}
-					})
-					_ -> macro(clone(node), expandNode) |> expandNode()
+	// expand delegates to syntax-macros.expandMacros — ONE macro walker is
+	// shared with the compiler's bundle-time macro pass (build-imports), so
+	// a macro registered here behaves identically in the interpreter and in
+	// `magnolia build`. The old duplicate walker (and its divergent
+	// macro(callNode, expandNode) contract) is gone; registerMacro now
+	// stores syntax-macros wrappers with the (args, callNode, macros)
+	// contract.
+	fn expand(ast) if len(sm.macroDefs(ast)) > 0 | len(declarations) > 0 | (type(ast) = :object & ast.type = :macroDef) {
+		true -> {
+			isList := type(ast) = :list
+			nodes := if isList { true -> ast, _ -> [ast] }
+			result := import('macro-runtime').expandState(nodes, '(Virtual)', declarations, macros)
+			if result.type = :error {
+				true -> result
+				_ -> {
+					declarations <- result.declarations
+					if isList { true -> result.ast, _ -> result.ast.(0) }
 				}
-				_ -> clone(node) |> merge({
-					function: expandNode(node.function)
-					args: node.args |> map(expandNode)
-					restArg: if node.restArg {
-						? -> ?
-						_ -> expandNode(node.restArg)
-					}
-				})
 			}
-			_ -> clone(node)
 		}
-		:list -> node |> map(expandNode)
-		_ -> node
+		_ -> import('build-imports').expandModuleMacros('(Virtual)', ast, fn(_) ?, syntax, format, macros)
 	}
-
-	fn expand(ast) ast |> expandNode()
 
 	fn evalAst(ast, sc) if type(ast) {
 		:list -> evalNodes(ast, sc)
+		:object -> if ast.type = :error { true -> ast, _ -> evalExpr(ast, sc) }
 		_ -> evalExpr(ast, sc)
 	}
 
@@ -291,8 +289,18 @@ cs VirtualMachine {
 		ast := syntax.parse(source)
 		if type(ast) {
 			:object -> if ast.type {
+				// return the error object; callers (run, evalExpr, import
+				// hooks) all have :error arms — parseSource must not throw
+				// over them. pos-less errors surface without position.
 				:error -> {
-					std.error(format('Parse error at {{0}}:{{1}}: {{2}}', ast.pos.(0), ast.pos.(1), ast.error))
+					// tag with the typed-error kind so errors.is() classifies
+					// parseSource failures like engine errors
+					tagged := merge(ast, { kind: :parse })
+					if tagged.pos != ? & len(tagged.pos) >= 2 {
+						true -> tagged
+						_ -> merge(tagged, { pos: [0, 0] })
+					}
+				}
 				_ -> ast
 			}
 			_ -> ast
@@ -304,20 +312,31 @@ cs VirtualMachine {
 		evalAst(expand(ast), scope)
 	}
 
+	// Imports are separate source modules, not REPL evaluations in the
+	// caller's macro namespace. Restore its declarations after execution.
+	fn runModule(source, scope) {
+		saved := declarations
+		declarations <- []
+		parsed := parseSource(source)
+		result := if type(parsed) = :object & parsed.type = :error {
+			true -> parsed
+			_ -> runAst(parsed, scope)
+		}
+		declarations <- saved
+		result
+	}
+
 	{
 		globalScope: globalScope
 		callStack: callStack
 		macros: macros
 
 		// registers a builtin function in the global scope
-		registerBuiltin: fn(name, f) {
-			globalScope.(name) := f
-		}
+		registerBuiltin: fn(name, f) globalScope.(name) <- f
 
-		// registers a macro expander by the callee identifier it rewrites
-		registerMacro: fn(name, f) {
-			macros.(name) := f
-		}
+		// registers a macro expander by the callee identifier it rewrites.
+		// Contract (syntax-macros): expand(args, callNode, macros) -> one node or error
+		registerMacro: fn(name, f) macros.(name) <- sm.Macro(f)
 
 		// parses Oak source code and returns AST
 		parse: parseSource
@@ -346,11 +365,17 @@ cs VirtualMachine {
 			}
 		}
 
+		// Execute an isolated module source with its own mc declarations.
+		runModule: runModule
+
 		// compile source code to a bytecode chunk
-		compileToBytecode: fn(source) vbc.compileSource(source)
+		compileToBytecode: fn(source) {
+			parsed := parseSource(source)
+			if type(parsed) = :object & parsed.type = :error { true -> parsed, _ -> vbc.compileAst(expand(parsed)) }
+		}
 
 		// compile an AST to a bytecode chunk
-		compileAstToBytecode: fn(ast) vbc.compileAst(ast)
+		compileAstToBytecode: fn(ast) vbc.compileAst(expand(ast))
 
 		// run a pre-compiled bytecode chunk
 		runChunk: fn(chunk, opts) {
@@ -360,11 +385,9 @@ cs VirtualMachine {
 			// Provide an importFn so bytecode IMPORT/IMPORT_DYN
 			// opcodes can resolve standard library modules via
 			// the host VM's import().
-			if opts.importFn = ? -> opts.importFn <- fn(name) {
-				if ___runtime_lib?(name) {
-					true -> import(name)
-					_ -> g.(name)
-				}
+			if opts.importFn = ? -> opts.importFn <- fn(name) if ___runtime_lib?(name) {
+				true -> import(name)
+				_ -> g.(name)
 			}
 			vbc.runChunk(chunk, opts)
 		}
@@ -373,7 +396,21 @@ cs VirtualMachine {
 		runBytecode: fn(source, opts) {
 			opts := opts |> default({})
 			opts.globals := merge(clone(globalScope), opts.globals |> default({}))
-			vbc.run(source, opts)
+			if opts.importFn = ? -> opts.importFn <- vbc.defaultImportFn
+			parsed := parseSource(source)
+			if type(parsed) = :object & parsed.type = :error {
+				true -> parsed
+				_ -> {
+					ast := expand(parsed)
+					if type(ast) = :object & ast.type = :error {
+						true -> ast
+						_ -> {
+							chunk := vbc.compileAst(ast)
+							if type(chunk) = :object & chunk.type = :error { true -> chunk, _ -> vbc.runChunk(chunk, opts) }
+						}
+					}
+				}
+			}
 		}
 	}
 }
@@ -386,7 +423,9 @@ cs StandardVM {
 
 	// -- core language and reflection --
 	vm.registerBuiltin('print', fn(s) {
-		printf(string(s))
+		// raw print: fmt.printf = println(format(..)) added a newline and
+		// expanded {{n}} placeholders in program output
+		print(string(s))
 		s
 	})
 	vm.registerBuiltin('type', fn(x) {
@@ -409,28 +448,22 @@ cs StandardVM {
 		}
 	})
 	vm.registerBuiltin('len', fn(x) if type(x) {
-		:string -> len(x)
-		:list -> len(x)
-		:object -> len(x)
-		_ -> ?
+		:string, :list, :object -> len(x)
 	})
 	vm.registerBuiltin('keys', fn(x) if type(x) {
 		:list -> [0] |> take(len(x))
 		:object -> x |> keys()
-		_ -> ?
 	})
 	vm.registerBuiltin('string', fn(x) string(x))
 	vm.registerBuiltin('int', fn(x) if type(x) {
 		:int -> x
 		:float -> int(x)
 		:string -> int(x) |> default(?)
-		_ -> ?
 	})
 	vm.registerBuiltin('float', fn(x) if type(x) {
 		:float -> x
 		:int -> float(x)
 		:string -> float(x) |> default(?)
-		_ -> ?
 	})
 	vm.registerBuiltin('atom', fn(x) atom(x))
 	vm.registerBuiltin('codepoint', fn(x) codepoint(x))
@@ -464,6 +497,7 @@ cs StandardVM {
 	vm.registerBuiltin('chan_send', fn(ch, val) chan_send(ch, val))
 	vm.registerBuiltin('chan_recv', fn(ch) chan_recv(ch))
 	vm.registerBuiltin('chan_try_recv', fn(ch) chan_try_recv(ch))
+	vm.registerBuiltin('chan_try_send', fn(ch, value) chan_try_send(ch, value))
 
 	// -- i/o interfaces --
 	vm.registerBuiltin('input', fn(cb) input(cb))
@@ -485,11 +519,7 @@ cs StandardVM {
 	vm.registerBuiltin('socket_starttls', fn(sock, host, cb) socket_starttls(sock, host, cb))
 	vm.registerBuiltin('socket_close', fn(sock, cb) socket_close(sock, cb))
 	vm.registerBuiltin('socket_listen', fn(host, handler) socket_listen(host, handler))
-	vm.registerBuiltin('ws_dial', fn(url, cb) ws_dial(url, cb))
-	vm.registerBuiltin('ws_send', fn(conn, data, cb) ws_send(conn, data, cb))
-	vm.registerBuiltin('ws_recv', fn(conn, cb) ws_recv(conn, cb))
-	vm.registerBuiltin('ws_close', fn(conn, cb) ws_close(conn, cb))
-	vm.registerBuiltin('ws_listen', fn(host, handler) ws_listen(host, handler))
+	wsBridge.registerBuiltin(vm)
 
 	// -- math --
 	vm.registerBuiltin('sin', fn(x) sin(x))
@@ -537,19 +567,15 @@ cs VirtualContext(initialScope) {
 		scope: scope
 
 		// define a variable
-		define: fn(name, value) {
-			scope.(name) := value
-		}
+		define: fn(name, value) scope.(name) <- value
 
 		// implement a function
-		defineFunction: fn(name, params, body) {
-			scope.(name) := {
-				type: :function
-				params: params
-				restArg: ''
-				body: body
-				closure: clone(scope)
-			}
+		defineFunction: fn(name, params, body) scope.(name) <- {
+			type: :function
+			params: params
+			restArg: ''
+			body: body
+			closure: clone(scope)
 		}
 
 		// evaluate an expression
@@ -566,23 +592,16 @@ cs VirtualContext(initialScope) {
 		}
 
 		// execute a program
-		execute: fn(program) {
-			vm.run(program, clone(scope))
-		}
+		execute: fn(program) vm.run(program, clone(scope))
 
 		// import and execute an Oak file
-		importOak: fn(path) {
-			if source := fs.readFile(path) {
-				? -> {
-					std.error('Could not read Oak source file: ' << path)
-				_ -> vm.run(source, clone(scope))
-			}
+		importOak: fn(path) if (source := fs.readFile(path)) = ? {
+			true -> std.error('Could not read Oak source file: ' + path)
+			_ -> vm.runModule(source, clone(scope))
 		}
 	}
 
-	ctx.defineMacro := fn(name, f) {
-		vm.registerMacro(name, f)
-	}
+	ctx.defineMacro := fn(name, f) vm.registerMacro(name, f)
 	ctx.parse := vm.parse
 	ctx.expand := vm.expand
 	ctx.evalAst := fn(ast, localScope) {
@@ -605,11 +624,9 @@ cs VirtualContext(initialScope) {
 		TYPE := type(vfn)
 		TYPE = :object & vfn.type = :function -> {
 			fnScope := clone(vfn.closure)
-			vfn.params |> each(fn(param, i) {
-				fnScope.(param) := args.(i) |> default(?)
-			})
+			vfn.params |> each(fn(param, i) fnScope.(param) <- args.(i) |> default(?))
 			if vfn.restArg != ? & vfn.restArg != '' -> {
-				fnScope.(vfn.restArg) := args |> slice(len(vfn.params))
+				fnScope.(vfn.restArg) <- args |> slice(len(vfn.params))
 			}
 			vm.evalExpr(vfn.body, fnScope)
 		}
@@ -688,7 +705,7 @@ cs VirtualFS(initialFiles) {
 	// Write file contents to the VFS
 	fn writeFile(path, content, withResult) {
 		normalizedPath := normalizePath(path)
-		files.(normalizedPath) := content
+		files.(normalizedPath) <- content
 		if withResult {
 			? -> true
 			_ -> withResult(true)
@@ -769,7 +786,7 @@ cs VirtualFS(initialFiles) {
 						0 -> ?
 						1 -> if seen.(segs.0) {
 							? -> {
-								seen.(segs.0) := true
+								seen.(segs.0) <- true
 								entriesList << {
 									name: segs.0
 									dir: false
@@ -781,7 +798,7 @@ cs VirtualFS(initialFiles) {
 							key := segs.0 + '/'
 							if seen.(key) {
 								? -> {
-									seen.(key) := true
+									seen.(key) <- true
 									entriesList << {
 										name: segs.0
 										dir: true
@@ -807,7 +824,7 @@ cs VirtualFS(initialFiles) {
 		files |> keys() |> each(fn(k) if underPrefix?(k, prefix) {
 			true -> toRemove << k
 		})
-		toRemove |> each(fn(k) files.(k) := ?)
+		toRemove |> each(fn(k) files.(k) <- _)
 		removed := len(toRemove)
 		if withResult {
 			? -> removed
@@ -821,10 +838,9 @@ cs VirtualFS(initialFiles) {
 		result := false
 		if files.(normalizedPath) != ? {
 			true -> {
-				files.(normalizedPath) := ?
+				files.(normalizedPath) <- _
 				result <- true
 			}
-			_ -> ?
 		}
 		if withResult {
 			? -> result
@@ -836,9 +852,7 @@ cs VirtualFS(initialFiles) {
 	fn getFiles() files |> clone()
 
 	// Set all files (for deserialization/unpacking)
-	fn setFiles(newFiles) {
-		files <- newFiles |> clone()
-	}
+	fn setFiles(newFiles) files <- newFiles |> clone()
 
 	{
 		files: files
@@ -859,10 +873,28 @@ cs VirtualFS(initialFiles) {
 
 fn createVirtualFS(initialFiles) VirtualFS(initialFiles)
 
-// createVirtualFSWithFS creates a VirtualFS initialized with files from the real FS
+// createVirtualFSWithFS creates a VirtualFS initialized with files from the
+// real filesystem. patterns are EXPLICIT paths relative to basePath (no
+// globbing — bounded and deterministic); missing files are skipped so a
+// stale pattern list cannot fail a pack. Bounded at 256 files.
 fn createVirtualFSWithFS(basePath, patterns) {
+	fs := import('fs')
+	pathm := import('path')
 	vfs := createVirtualFS({})
-	// This would require real FS integration
-	// For now, return empty VFS
+	files := {}
+	count := [0]
+	fn load(i) if i < len(patterns) & count.(0) < 256 {
+		true -> {
+			p := patterns.(i)
+			data := fs.readFile(pathm.join(basePath, p))
+			if data != ? -> {
+				files.(p) <- data
+				count.(0) <- count.(0) + 1
+			}
+			load(i + 1)
+		}
+	}
+	load(0)
+	vfs.setFiles(files)
 	vfs
 }

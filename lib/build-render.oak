@@ -1,30 +1,39 @@
 // build-render -- Oak and JavaScript bundle rendering helpers
 
 std := import('std')
+str := import('str')
+sort := import('sort')
+fmt := import('fmt')
+hex := import('hex')
+buildRenderNode := import('build-render-node')
+jsshake := import('build-jsshake')
 map := std.map
 reduce := std.reduce
 append := std.append
 keys := std.keys
 len := std.len
-str := import('str')
 join := str.join
 replace := str.replace
-sort := import('sort')
 sort! := sort.sort!
-fmt := import('fmt')
 format := fmt.format
 
-buildRenderNode := import('build-render-node')
 
-fn renderVfsOak(vfsFiles, encodeJSON) '
-// Embedded Virtual FS
-Virtual := import(\'Virtual\')
-__Oak_VFS := Virtual.createVirtualFS(' << encodeJSON(vfsFiles) << ')
-'
+// Encode byte strings as Oak hex escapes: JSON strings are not Oak literals,
+// and raw binary/non-UTF-8 bytes cannot safely be placed in Oak source.
+fn _oakBytes(value) {
+	encoded := bits(value) |> map(fn(b) '\\x' + hex.hexEncodeByte(b)) |> join('')
+	'\'' + encoded + '\''
+}
+
+fn renderVfsOak(vfsFiles, encodeJSON) {
+	names := keys(vfsFiles) |> sort!()
+	entries := names |> map(fn(name) _oakBytes(name) + ':' + _oakBytes(vfsFiles.(name))) |> join(',')
+	'\n// Embedded Virtual FS\nVirtual := import(\'Virtual\')\n__Oak_VFS := Virtual.createVirtualFS({' + entries + '})\n'
+}
 
 fn renderVfsJs(vfsFiles, encodeJSON) '
 // Embedded Virtual FS
-const __Oak_VFS_Data = ' << encodeJSON(vfsFiles) << ';
+const __Oak_VFS_Data = ' + encodeJSON(vfsFiles) << ';
 let __Oak_VFS_Cache = null;
 function ___packed_vfs() {
 	if (!__Oak_VFS_Cache) {
@@ -83,12 +92,35 @@ fn renderOakBundle(bundleNode, vfsFiles, encodeJSON, oakNativeRuntime, formatIde
 		_ -> renderVfsOak(vfsFiles, encodeJSON)
 	}
 
-	'// oak build' << oakNativeRuntime << vfsInit << renderNode(bundleNode)
+	'// oak build' + oakNativeRuntime << vfsInit << renderNode(bundleNode)
 }
 
 fn renderJSBundle(bundleNode, vfsFiles, encodeJSON, oakJSRuntime, formatIdent, clone) {
+	// strict-mode-only restrictions: illegal as BINDINGS (formatIdent mangles
+	// them) but legal property names, so keys/static access stay raw and
+	// {arguments: 1}.arguments / keys() keep the Oak name
+	fn strictOnly?(name) if name {
+		'eval', 'arguments', 'implements', 'interface', 'package', 'private'
+		'protected', 'public', 'static' -> true
+		_ -> false
+	}
+	fn keyName(name) if strictOnly?(name) {
+		true -> name
+		_ -> formatIdent(name)
+	}
+	fn shorthandEntry(name) if strictOnly?(name) {
+		true -> name + ':' + formatIdent(name)
+		_ -> formatIdent(name)
+	}
 	fn renderAsObjectKey(node) if node.type {
-		:string, :int, :float -> renderNode(node)
+		// a literal key gets the same mangling as an identifier key
+		// ({local?: 1}.('local?')); the runtime __oak_key_in mirrors this
+		// for dynamic keys
+		:string -> if mangled := keyName(node.val) {
+			node.val -> renderNode(node)
+			_ -> renderNode({ type: :string, tok: node.tok, val: mangled })
+		}
+		:int, :float -> renderNode(node)
 		_ -> '__oak_obj_key({{0}})' |> format(renderNode(node))
 	}
 
@@ -96,18 +128,19 @@ fn renderJSBundle(bundleNode, vfsFiles, encodeJSON, oakJSRuntime, formatIdent, c
 		:empty -> '__oak_empty_assgn_tgt'
 		:identifier -> formatIdent(node.val)
 		:propertyAccess -> if node.right.type {
-			:identifier -> '({{0}}.{{1}})' |> format(renderNode(node.left), renderNode(node.right))
+			:identifier -> '({{0}}.{{1}})' |> format(renderNode(node.left), keyName(node.right.val))
 			_ -> '({{0}}[{{1}}])' |> format(renderNode(node.left), renderAsObjectKey(node.right))
 		}
-		:list -> '[' << node.elems |> map(fn(n) renderAssignTarget(n) << '=null') |> join(',') << ']'
-		:object -> '{' << node.entries |> map(fn(entry) {
+		:list -> '[' + node.elems |> map(fn(n) renderAssignTarget(n) << '=null') |> join(',') << ']'
+		:object -> '{' + node.entries |> map(fn(entry) {
 			{ key: k, val: v } := entry
 			if k.type = :identifier & v.type = :identifier & k.val = v.val {
-				true -> formatIdent(k.val)
+				true -> shorthandEntry(k.val)
 				_ -> if k.type {
-					:identifier, :empty, :int, :float -> renderNode(k)
-					_ -> '[' << renderAsObjectKey(k) << ']'
-				} << ':' << renderAssignTarget(v) << '=null'
+					:identifier -> keyName(k.val)
+					:empty, :int, :float -> renderNode(k)
+					_ -> '[' + renderAsObjectKey(k) << ']'
+				} << ':' + renderAssignTarget(v) << '=null'
 			}
 		}) |> join(',') << '}'
 	}
@@ -129,28 +162,42 @@ fn renderJSBundle(bundleNode, vfsFiles, encodeJSON, oakJSRuntime, formatIdent, c
 				// Emit ASCII-only byte escapes so one JS code unit stays one byte.
 				cp := codepoint(c)
 				if cp < 32 | cp >= 127 {
-					true -> '\\x' << std.toHex(cp >> 4) << std.toHex(cp & 15)
+					true -> '\\x' + std.toHex(cp >> 4) << std.toHex(cp & 15)
 					_ -> c
 				}
 			}
 		}) + '\')'
-		:int, :float, :bool -> string(node.val)
+		:bool -> string(node.val)
+		// constant folding can produce non-finite floats (bytes.oak:
+		// `1e308 * 10.0`); string() spells them +Inf/-Inf/NaN natively and
+		// Infinity/NaN on a JS host — neither is a JS literal, and the bare
+		// names can be shadowed by user bindings, so emit arithmetic forms
+		:int, :float -> if s := string(node.val) {
+			'+Inf', 'Inf', 'Infinity' -> '(1/0)'
+			'-Inf', '-Infinity' -> '(-1/0)'
+			'NaN' -> '(0/0)'
+			_ -> s
+		}
 		:identifier -> formatIdent(node.val)
-		:atom -> 'Symbol.for(\'' << node.val << '\')'
-		:list -> '[' << node.elems |> map(renderNode) |> join(',') << ']'
-		:object -> '({' << node.entries |> map(fn(entry) {
+		:atom -> 'Symbol.for(\'' + node.val << '\')'
+		:list -> '[' + node.elems |> map(renderNode) |> join(',') << ']'
+		:object -> '({' + node.entries |> map(fn(entry) {
 			{ key: k, val: v } := entry
 			if k.type = :identifier & v.type = :identifier & k.val = v.val {
-				true -> formatIdent(k.val)
+				true -> shorthandEntry(k.val)
 				_ -> if k.type {
-					:identifier, :empty, :int, :float -> renderNode(k)
-					_ -> '[' << renderAsObjectKey(k) << ']'
-				} << ':' << renderNode(v)
+					:identifier -> keyName(k.val)
+					:empty, :int, :float -> renderNode(k)
+					_ -> '[' + renderAsObjectKey(k) << ']'
+				} << ':' + renderNode(v)
 			}
 		}) |> join(',') << '})'
 		:unary -> if node.op {
-			:minus -> '-' << renderNode(node.right)
-			:exclam -> '!' << renderNode(node.right)
+			:minus -> '-' + renderNode(node.right)
+			:exclam -> '!' + renderNode(node.right)
+			// bitwise NOT on Oak's 64-bit ints: JS `~` truncates to int32, so
+			// use the two's-complement identity ~x = -x - 1 (exact to 2^53)
+			:tilde -> '(-(' + renderNode(node.right) << ')-1)'
 		}
 		:binary -> if node.op {
 			:plus -> '__as_oak_string({{0}}+{{1}})' |> format(renderNode(node.left), renderNode(node.right))
@@ -158,11 +205,15 @@ fn renderJSBundle(bundleNode, vfsFiles, encodeJSON, oakJSRuntime, formatIdent, c
 			:times -> '({{0}}*{{1}})' |> format(renderNode(node.left), renderNode(node.right))
 			:divide -> '({{0}}/{{1}})' |> format(renderNode(node.left), renderNode(node.right))
 			:modulus -> '({{0}}%{{1}})' |> format(renderNode(node.left), renderNode(node.right))
-			:rshift -> '({{0}}>>{{1}})' |> format(renderNode(node.left), renderNode(node.right))
-			:and -> '(__oak_left=>__oak_left===false?false:__oak_and(__oak_left,{{1}}))({{0}})' |> format(renderNode(node.left), renderNode(node.right))
+			:rshift -> '__oak_shr({{0}},{{1}})' |> format(renderNode(node.left), renderNode(node.right))
+			:and -> '(__oak_left=>__oak_left===false?false:__oak_and(__oak_left,{{1}}))({{0}})' |>
+				format(renderNode(node.left), renderNode(node.right))
 			:xor -> '__oak_xor({{0}},{{1}})' |> format(renderNode(node.left), renderNode(node.right))
-			:or -> '(__oak_left=>__oak_left===true?true:__oak_or(__oak_left,{{1}}))({{0}})' |> format(renderNode(node.left), renderNode(node.right))
-			:eq -> '__oak_eq({{0}},{{1}})' |> format(renderNode(node.left), renderNode(node.right))
+			:or -> '(__oak_left=>__oak_left===true?true:__oak_or(__oak_left,{{1}}))({{0}})' |>
+				format(renderNode(node.left), renderNode(node.right))
+			// == is deep equality natively (Value.Eq, as in pattern arms)
+			:eq -> '__oak_ideq({{0}},{{1}})' |> format(renderNode(node.left), renderNode(node.right))
+			:deepEq -> '__oak_eq({{0}},{{1}})' |> format(renderNode(node.left), renderNode(node.right))
 			:neq -> '!__oak_eq({{0}},{{1}})' |> format(renderNode(node.left), renderNode(node.right))
 			:greater -> '({{0}}>{{1}})' |> format(renderNode(node.left), renderNode(node.right))
 			:less -> '({{0}}<{{1}})' |> format(renderNode(node.left), renderNode(node.right))
@@ -172,13 +223,17 @@ fn renderJSBundle(bundleNode, vfsFiles, encodeJSON, oakJSRuntime, formatIdent, c
 		}
 		:assignment -> if node.left.type {
 			:propertyAccess -> {
+				// evaluates to the CONTAINER, like the native engine
+				// (`o.(k) := v` is o; std.merge's reduce depends on it —
+				// returning the value turned merge's accumulator into v)
 				tmpDfn := clone(node.left)
 				tmpDfn.left := {
 					type: :identifier
 					tok: node.tok
 					val: '__oak_assgn_tgt'
 				}
-				'((__oak_assgn_tgt,__oak_assgn_val)=>(__is_oak_string(__oak_assgn_tgt)?__oak_assgn_tgt.assign({{2}},__oak_assgn_val):Array.isArray(__oak_assgn_tgt)?({{1}}=__oak_assgn_val):__oak_assgn_val===__Oak_Empty?delete {{1}}:{{1}}=__oak_assgn_val,__oak_assgn_val))(__as_oak_string({{0}}),{{3}})' |> format(
+				'((__oak_assgn_tgt,__oak_assgn_val)=>(__is_oak_string(__oak_assgn_tgt)?__oak_assgn_tgt.assign({{2}},__oak_assgn_val):Array.isArray(__oak_assgn_tgt)?({{1}}=__oak_assgn_val):__oak_assgn_val===__Oak_Empty?delete {{1}}:{{1}}=__oak_assgn_val,__oak_assgn_tgt))(__as_oak_string({{0}}),{{3}})' |>
+					format(
 					renderNode(node.left.left)
 					renderAssignTarget(tmpDfn)
 					renderNode(node.left.right)
@@ -186,70 +241,107 @@ fn renderJSBundle(bundleNode, vfsFiles, encodeJSON, oakJSRuntime, formatIdent, c
 				)
 			}
 			_ -> {
-				// __std_builtin_<name> := <name> capture idiom (lib/std.oak): on JS
-				// the RHS must read the global builtin, because the module closure
-				// shadows <name> with its own same-named top-level binding.
+				// __<ns>_builtin_<name> := <name> capture idiom (lib/std.oak,
+				// lib/math.oak): on JS the RHS must read the global builtin,
+				// because the module closure shadows <name> with its own
+				// same-named top-level binding (math's `pow := __math_builtin_pow`).
 				if node.left.type = :identifier & node.right.type = :identifier {
 					true -> {
-						suffix := replace(node.left.val, '__std_builtin_', '')
+						cut := str.indexOf(node.left.val, '_builtin_')
+						suffix := if str.startsWith?(node.left.val, '__') & cut > 2 {
+							true -> node.left.val |> std.slice(cut + 9)
+							_ -> node.left.val
+						}
 						if suffix != node.left.val & node.right.val = suffix {
 							true -> '({{0}}=__oak_builtin_{{1}})' |> format(formatIdent(node.left.val), suffix)
-							_ -> '(' << renderAssignTarget(node.left) << '=' << renderNode(node.right) << ')'
+							_ -> '(' + renderAssignTarget(node.left) << '=' + renderNode(node.right) << ')'
 						}
 					}
-					_ -> '(' << renderAssignTarget(node.left) << '=' << renderNode(node.right) << ')'
+					_ -> '(' + renderAssignTarget(node.left) << '=' + renderNode(node.right) << ')'
 				}
 			}
 		}
 		:propertyAccess -> if node.right.type {
-			:identifier -> '({{0}}.{{1}}??null)' |> format(renderNode(node.left), renderNode(node.right))
+			:identifier -> '({{0}}.{{1}}??null)' |> format(renderNode(node.left), keyName(node.right.val))
 			_ -> '__oak_acc({{0}},{{1}})' |> format(renderNode(node.left), renderAsObjectKey(node.right))
 		}
-		:ifExpr -> '((__oak_cond)=>{{1}})({{0}})' |> format(
-			renderNode(node.cond)
-			if len(node.branches) {
-				0 -> 'null'
-				_ -> node.branches |> reduce('', fn(branches, br, i) {
-					last? := i + 1 = len(node.branches)
-					if {
-						br.target.type = :empty & last? -> branches << renderNode(br.body)
-						_ -> {
-							branches << '__oak_eq(__oak_cond,{{0}})?{{1}}:' |> format(
-								renderNode(br.target)
-								renderNode(br.body)
-							)
-							if last? -> branches << 'null'
-							branches
-						}
-					}
-				})
-			}
-		)
-		:block -> if len(node.exprs) {
+		:ifExpr -> if len(node.branches) {
 			0 -> 'null'
-			_ -> if len(node.decls) {
-				0 -> '({{0}})' |> format(node.exprs |> map(renderNode) |> join(','))
-				_ -> '(({{0}})=>({{1}}))()' |> format(
-					node.decls |> sort!() |> map(formatIdent) |> join(',')
-					node.exprs |> map(renderNode) |> join(',')
-				)
+			_ -> {
+				// arm chain: native === for literal-bool targets (Oak bools are
+				// raw JS booleans, so === is exact), __oak_eq otherwise. Two arms
+				// ending in a catch-all (the match-shaped majority) emit a single
+				// native ternary with the condition inlined once — no IIFE
+				// closure allocation, no __oak_eq dispatch per evaluation.
+				// condText: the 2-arm ternary inlines the condition (it is
+				// evaluated exactly once there); the multi-arm chain MUST test
+				// the bound __oak_cond — re-rendering the condition per arm
+				// re-ran its side effects (`if c := next() {...}` consumed one
+				// char per arm and broke json.parse on the web backend)
+				armCond := fn(br, condText) {
+					r := renderNode(br.target)
+					if r = 'true' | r = 'false' {
+						true -> '({{0}})==={{1}}' |> format(condText, r)
+						_ -> '__oak_eq({{0}},{{1}})' |> format(condText, r)
+					}
+				}
+				last := node.branches.(len(node.branches) - 1)
+				if len(node.branches) = 2 & last.target.type = :empty {
+					// parenthesized: a bare ternary binds looser than any operator
+					// it is embedded in (`a + if c {..} + b` -> `a+c?x:y+b`)
+					true -> '({{0}}?{{1}}:{{2}})' |> format(
+						armCond(node.branches.(0), renderNode(node.cond))
+						renderNode(node.branches.(0).body)
+						renderNode(last.body)
+					)
+					_ -> '((__oak_cond)=>{{1}})({{0}})' |> format(
+						renderNode(node.cond)
+						node.branches |> reduce('', fn(branches, br, i) {
+							last? := i + 1 = len(node.branches)
+							if {
+								br.target.type = :empty & last? -> branches << renderNode(br.body)
+								_ -> {
+									branches << '{{0}}?{{1}}:' |> format(
+										armCond(br, '__oak_cond')
+										renderNode(br.body)
+									)
+									if last? -> branches << 'null'
+									branches
+								}
+							}
+						})
+					)
+				}
 			}
 		}
+		:whileExpr -> '(()=>{while(' + renderNode(node.cond) << '){' + renderNode(node.body) << '}})()'
+		// synthesized blocks (optimizer/lowering passes) may omit exprs/decls
+		:block -> if true {
+			(len(node.exprs |> std.default([]))) == 0 -> 'null'
+			(len(node.decls |> std.default([]))) == 0 -> '({{0}})' |> format(node.exprs |> map(renderNode) |>
+				join(','))
+			_ -> '(({{0}})=>({{1}}))()' |> format(
+				node.decls |> sort!() |> map(formatIdent) |> join(',')
+				node.exprs |> map(renderNode) |> join(',')
+			)
+		}
 		:function -> {
-			args := '(' << if node.restArg {
+			args := '(' + if node.restArg {
 				'' -> node.args |> map(fn(a, i) formatIdent(a, i) << '=null') |> join(',')
-				_ -> node.args |> map(fn(a, i) formatIdent(a, i) << '=null') |> append(['...' << formatIdent(node.restArg)]) |> join(',')
+				_ -> node.args |> map(fn(a, i) formatIdent(a, i) << '=null') |>
+					append(['...' + formatIdent(node.restArg)]) |> join(',')
 			} << ')'
-			decls := node.decls |> sort!() |> map(fn(decl) 'let ' << formatIdent(decl) << ';') |> join()
+			decls := node.decls |> sort!() |> map(fn(decl) 'let ' + formatIdent(decl) << ';') |> join()
 			if node.name {
-				'' -> 'function _' << args << '{' << decls << 'return ' << renderNode(node.body) << '}'
-				_ -> formatIdent(node.name) << '=function ' << formatIdent(node.name) << args << '{' << decls << 'return ' << renderNode(node.body) << '}'
+				'' -> 'function _' + args << '{' + decls << 'return ' + renderNode(node.body) << '}'
+				_ -> formatIdent(node.name) << '=function ' + formatIdent(node.name) << args << '{' + decls <<
+					'return ' + renderNode(node.body) << '}'
 			}
 		}
 		:fnCall -> {
 			args := if node.restArg {
 				? -> node.args |> map(renderNode) |> join(',')
-				_ -> node.args |> map(renderNode) |> append(['...' << renderNode(node.restArg)]) |> join(',')
+				_ -> node.args |> map(renderNode) |> append(['...' + renderNode(node.restArg)]) |> join(',')
 			}
 			if {
 				node.function.type = :function -> '({{0}})({{1}})' |> format(renderNode(node.function), args)
@@ -257,49 +349,64 @@ fn renderJSBundle(bundleNode, vfsFiles, encodeJSON, oakJSRuntime, formatIdent, c
 					// JS sloppy-mode receiver binding: `obj.m(args)` calls `m`
 					// with this = obj. Oak has no receiver concept, so save and
 					// restore __oak_js_this around the call.
-					'((__oak_recv,__oak_saved)=>((__oak_js_this=__oak_recv),((__oak_ret)=>((__oak_js_this=__oak_saved),__oak_ret))((__oak_recv.{{1}})({{2}}))))({{0}},__oak_js_this)' |> format(renderNode(node.function.left), renderNode(node.function.right), args)
+					'((__oak_recv,__oak_saved)=>((__oak_js_this=__oak_recv),((__oak_ret)=>((__oak_js_this=__oak_saved),__oak_ret))((__oak_recv.{{1}})({{2}}))))({{0}},__oak_js_this)' |>
+					format(renderNode(node.function.left), renderNode(node.function.right), args)
 				_ -> '{{0}}({{1}})' |> format(renderNode(node.function), args)
 			}
 		}
 		:class -> {
 			fmtName := formatIdent(node.name)
-			args := '(' << if node.restArg {
+			args := '(' + if node.restArg {
 				'' -> node.args |> map(fn(a, i) formatIdent(a, i) << '=null') |> join(',')
-				_ -> node.args |> map(fn(a, i) formatIdent(a, i) << '=null') |> append(['...' << formatIdent(node.restArg)]) |> join(',')
+				_ -> node.args |> map(fn(a, i) formatIdent(a, i) << '=null') |>
+					append(['...' + formatIdent(node.restArg)]) |> join(',')
 			} << ')'
 			decls := if node.decls {
 				? -> ''
-				_ -> node.decls |> sort!() |> map(fn(decl) 'let ' << formatIdent(decl) << ';') |> join()
+				_ -> node.decls |> sort!() |> map(fn(decl) 'let ' + formatIdent(decl) << ';') |> join()
 			}
 
 			ctorBody := if len(node.parents) {
-				0 -> decls << 'return ' << renderNode(node.body)
+				0 -> decls << 'return ' + renderNode(node.body)
 				_ -> {
 					parentMerges := node.parents |> map(fn(p) {
-						'__oak_p=' << renderNode(p) << ';if(typeof __oak_p===\'function\')__oak_p=__oak_p(' << node.args |> map(fn(a) formatIdent(a)) |> join(',') << ');if(__oak_p!==null&&typeof __oak_p===\'object\')Object.assign(__oak_inst,__oak_p);'
+						'__oak_p=' + renderNode(p) << ';if(typeof __oak_p===\'function\')__oak_p=__oak_p(' +
+							node.args |> map(fn(a) formatIdent(a)) |>
+							join(',') <<
+							');if(__oak_p!==null&&typeof __oak_p===\'object\')Object.assign(__oak_inst,__oak_p);'
 					}) |> join()
-					decls << 'let __oak_inst={},__oak_p;' << parentMerges << 'let __oak_own=' << renderNode(node.body) << ';if(__oak_own!==null&&typeof __oak_own===\'object\')Object.assign(__oak_inst,__oak_own);return __oak_inst;'
+					decls << 'let __oak_inst={},__oak_p;' + parentMerges << 'let __oak_own=' +
+						renderNode(node.body) <<
+						';if(__oak_own!==null&&typeof __oak_own===\'object\')Object.assign(__oak_inst,__oak_own);return __oak_inst;'
 				}
 			}
 
-			ctor := 'function ' << fmtName << args << '{' << ctorBody << '}'
+			ctor := 'function ' + fmtName << args << '{' + ctorBody << '}'
 
 			if len(node.staticExprs) {
-				0 -> fmtName << '=__Oak_Class(\'' << node.name << '\',' << ctor << ')'
+				0 -> fmtName + '=__Oak_Class(\'' + node.name << '\',' + ctor << ')'
 				_ -> {
 					staticNames := []
+					staticKeys := []
 					node.staticExprs |> map(fn(expr) if expr.type {
-						:assignment -> if expr.local? & expr.left.type = :identifier -> staticNames << formatIdent(expr.left.val)
-						:function -> if expr.name != '' -> staticNames << formatIdent(expr.name)
+						:assignment -> if expr.local? & expr.left.type = :identifier -> {
+							staticNames << formatIdent(expr.left.val)
+							staticKeys << keyName(expr.left.val)
+						}
+						:function -> if expr.name != '' -> {
+							staticNames << formatIdent(expr.name)
+							staticKeys << keyName(expr.name)
+						}
 					})
 					declPart := if len(staticNames) {
 						0 -> ''
-						_ -> 'let ' << staticNames |> join(',') << ';'
+						_ -> 'let ' + staticNames |> join(',') << ';'
 					}
 					exprsPart := node.staticExprs |> map(renderNode) |> join(';') << ';'
-					copyPart := staticNames |> map(fn(n) '__oak_cls.' << n << '=' << n) |> join(';')
+					copyPart := staticNames |> map(fn(n, i) '__oak_cls.' + staticKeys.(i) << '=' + n) |> join(';')
 
-					fmtName << '=(()=>{let __oak_cls=__Oak_Class(\'' << node.name << '\',' << ctor << ');let ' << fmtName << '=__oak_cls;' << declPart << exprsPart << copyPart << ';return __oak_cls;})()'
+					fmtName + '=(()=>{let __oak_cls=__Oak_Class(\'' + node.name << '\',' + ctor << ');let ' +
+						fmtName << '=__oak_cls;' + declPart << exprsPart << copyPart << ';return __oak_cls;})()'
 				}
 			}
 		}
@@ -310,10 +417,31 @@ fn renderJSBundle(bundleNode, vfsFiles, encodeJSON, oakJSRuntime, formatIdent, c
 		_ -> renderVfsJs(vfsFiles, encodeJSON)
 	}
 
-	'/* oak build --web */' << oakJSRuntime << vfsInit << renderNode(bundleNode)
+	program := renderNode(bundleNode)
+	// tree-shake the runtime prelude down to what the program reaches. VFS
+	// bundles keep the whole runtime: modules loaded from the VFS at run time
+	// are eval'd JS that may name any runtime helper.
+	runtime := if vfsInit {
+		'' -> jsshake.shake(oakJSRuntime, program)
+		_ -> oakJSRuntime
+	}
+	// Scope the bundle: as a classic script its top-level declarations would
+	// otherwise become properties of the global object, replacing host APIs
+	// that share a builtin name (window.print / open / close / name, and the
+	// worker scope `name` + `close` that worker contexts depend on), and two
+	// bundles on one page would collide on their const declarations. Block
+	// functions in strict code are block-scoped, so nothing leaks. VFS
+	// bundles stay flat: their run-time modules are evaluated with
+	// new Function, which only sees global bindings.
+	if vfsInit {
+		'' -> '/* magnolia build --web */"use strict";{\n' + runtime + program + '\n}\n'
+		_ -> '/* magnolia build --web */' + runtime + vfsInit + program
+	}
 }
 
-fn renderBundle(bundleNode, target, renderOak, renderJS, renderWasm, renderAst, renderBin, renderDoc, renderTs, renderLua, renderJava, renderGo, renderNative, renderGraph) if target {
+fn renderBundle(bundleNode, target, renderOak, renderJS, renderWasm, renderAst, renderBin
+	renderDoc, renderTs, renderLua, renderJava, renderGo, renderNative, renderGraph
+	renderC) if target {
 	'web' -> renderJS(bundleNode)
 	'wasm' -> renderWasm(bundleNode)
 	'ast' -> renderAst(bundleNode)
@@ -325,5 +453,6 @@ fn renderBundle(bundleNode, target, renderOak, renderJS, renderWasm, renderAst, 
 	'go' -> renderGo(bundleNode)
 	'native' -> renderNative(bundleNode)
 	'graph' -> renderGraph(bundleNode)
+	'c', 'cc' -> renderC(bundleNode)
 	_ -> renderOak(bundleNode)
 }

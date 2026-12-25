@@ -1,0 +1,315 @@
+// voxel-tokenize -- Voxel (github.com/Voxellius/Voxel) token stream for the
+// Oak-native Voxel front-end. lib/voxel-parse consumes the tokens produced
+// here; lib/ast-voxel lowers the parsed tree to Oak and back.
+//
+// Design notes:
+//   · Lexical rules mirror VxBuild's tools/vxbuild-js/tokeniser.js, so a
+//     program VxBuild accepts tokenizes the same way here: nested block
+//     comments, `#symbol`/`#prop`/`#usedprop`/`#used` macros, typed literal
+//     names (`Byte`, `Buffer`, ...), `is`/`inherits` as operators and
+//     longest-first operator matching (`>>>=` before `>>=` before `>>`).
+//   · Token shape follows lib/syntax-tokenize: { type, val, pos } where pos
+//     is [byteIndex, line, col] (1-based line/col). Number tokens also carry
+//     `raw`, the literal as written (`0x1F`, `3.5E-2`).
+//     type is one of :identifier :keyword :atom :typeName :macro :number
+//     :string :punct :operator :assign :update. `val` holds the decoded
+//     payload: the word for words, the decoded string, the int/float value
+//     for numbers, and the operator/punctuation text otherwise.
+//   · Diagnostics are data: tokenize returns { tokens, errors, ok } with
+//     errors as a list of { error, line, col }. Nothing throws; lexing stops
+//     at the first malformed lexeme.
+//
+// This module is embedded + visible in the stdlib map but is intentionally
+// NOT autoloaded: the Voxel front-end is opt-in (import('voxel-tokenize')).
+
+{
+	default: default
+	slice: slice
+	contains?: contains?
+	reduce: reduce
+} := import('std')
+{
+	digit?: digit?
+	letter?: letter?
+	space?: _strSpace?
+	startsWith?: startsWith?
+} := import('str')
+{
+	format: format
+} := import('fmt')
+
+Keywords := [
+	'syscall', 'import', 'as', 'return', 'function', 'class', 'extends'
+	'get', 'set', 'this', 'super', 'new', 'var', 'if', 'else', 'while', 'for'
+	'retain', 'throw', 'try', 'catch', 'enum', 'break', 'continue', 'delete'
+]
+Atoms := ['null', 'true', 'false', 'infinity', 'nan']
+TypeNames := [
+	'Boolean', 'Byte', 'Function', 'ClosureFunction', 'Number', 'Buffer'
+	'String', 'Object', 'List', 'WeakReference'
+]
+WordOperators := ['is', 'inherits']
+Macros := ['#symbol', '#usedprop', '#prop', '#used']
+Brackets := ['(', ')', '{', '}', '[', ']']
+// longest-first, in tokeniser.js order
+AssignOps := [
+	'*=', '/=', '%=', '+=', '-=', '<<=', '>>>=', '>>=', '&&&=', '|||=', '&&='
+	'||=', '??=', '&=', '^=', '|='
+]
+Operators := [
+	'<<', '>>>', '>>', '<=', '>=', '!==', '!=', '===', '==', '&&&', '|||', '&&'
+	'||', '??', '+', '-', '*', '/', '%', '<', '>', '!', '~', '&', '^', '|', '?'
+]
+
+// Voxel identifiers add `$`/`_` to letters; whitespace adds vertical tab
+// (Magnolia strings have no `\v` escape)
+fn identStart?(c) letter?(c) | c = '$' | c = '_'
+fn identChar?(c) identStart?(c) | digit?(c)
+fn space?(c) _strSpace?(c) | c = char(11)
+
+// renderPos formats a token position as [line:col], like syntax-tokenize
+fn renderPos(pos) '[' + string(pos.1) + ':' + string(pos.2) + ']'
+
+// renderToken formats one token for diagnostics and debugging
+fn renderToken(token) if token.val {
+	? -> format('{{0}} {{1}}', string(token.type), renderPos(token.pos))
+	_ -> format('{{0}}({{1}}) {{2}}', string(token.type), string(token.val), renderPos(token.pos))
+}
+
+// parseRadix decodes the digits of a 0x / 0o / 0b literal
+fn parseRadix(digits, base) digits |> reduce(0, fn(acc, c) acc * base + if {
+	digit?(c) -> codepoint(c) - 48
+	c >= 'a' & c <= 'f' -> codepoint(c) - 87
+	c >= 'A' & c <= 'F' -> codepoint(c) - 55
+	_ -> 0
+})
+
+// longest option is `#usedprop` (9 bytes)
+fn _firstMatch(text, i, options) {
+	rest := slice(text, i, i + 9)
+	fn sub(j) if {
+		j = len(options) -> ?
+		startsWith?(rest, options.(j)) -> options.(j)
+		_ -> sub(j + 1)
+	}
+	sub(0)
+}
+
+// Tokenizer keeps a byte cursor with running line/col so every token gets
+// a syntax-tokenize style [index, line, col] position.
+cs Tokenizer(text) {
+	n := len(text)
+	cur := { i: 0, line: 1, col: 1 }
+	tokens := []
+	errors := []
+
+	fn peek(k) default(text.(cur.i + default(k, 0)), '')
+	fn at?(s) slice(text, cur.i, cur.i + len(s)) = s
+	fn here() [cur.i, cur.line, cur.col]
+
+	fn advance(count) if count > 0 -> {
+		if text.(cur.i) {
+			'\n' -> {
+				cur.line := cur.line + 1
+				cur.col := 1
+			}
+			_ -> cur.col := cur.col + 1
+		}
+		cur.i := cur.i + 1
+		advance(count - 1)
+	}
+
+	fn emit(type, val, pos) tokens << { type: type, val: val, pos: pos }
+	fn fail(msg, pos) errors << { error: msg, line: pos.1, col: pos.2 }
+
+	fn skipWhile(pred) if cur.i < n & pred(peek()) -> {
+		advance(1)
+		skipWhile(pred)
+	}
+
+	fn blockComment(depth) if {
+		cur.i >= n, depth = 0 -> ?
+		at?('/*') -> {
+			advance(2)
+			blockComment(depth + 1)
+		}
+		at?('*/') -> {
+			advance(2)
+			blockComment(depth - 1)
+		}
+		_ -> {
+			advance(1)
+			blockComment(depth)
+		}
+	}
+
+	fn escape(c) if c {
+		'n' -> '\n'
+		'r' -> '\r'
+		'\\', '"', '\'', '`' -> c
+	}
+
+	fn stringLit(quote, start) {
+		advance(1)
+		fn sub(buf) if {
+			cur.i >= n -> {
+				fail('Unterminated string literal', start)
+				?
+			}
+			peek() = quote -> {
+				advance(1)
+				emit(:string, buf, start)
+			}
+			peek() = '\\' -> if decoded := escape(peek(1)) {
+				// unknown escapes keep the backslash, like tokeniser.js
+				? -> {
+					advance(1)
+					sub(buf << '\\')
+				}
+				_ -> {
+					advance(2)
+					sub(buf << decoded)
+				}
+			}
+			_ -> {
+				c := peek()
+				advance(1)
+				sub(buf << c)
+			}
+		}
+		sub('')
+	}
+
+	fn numberLit(start) {
+		prefix := peek(1)
+		if peek() = '0' & contains?(['x', 'X', 'b', 'o'], prefix) {
+			true -> {
+				[base, pred] := if prefix {
+					'b' -> [2, fn(c) c = '0' | c = '1']
+					'o' -> [8, fn(c) c >= '0' & c <= '7']
+					_ -> [16, fn(c) digit?(c) | (c >= 'a' & c <= 'f') | (c >= 'A' & c <= 'F')]
+				}
+				advance(2)
+				skipWhile(pred)
+				raw := slice(text, start.0, cur.i)
+				tokens << { type: :number, val: parseRadix(slice(raw, 2), base), raw: raw, pos: start }
+			}
+			_ -> {
+				skipWhile(digit?)
+				float? := peek() = '.' & digit?(peek(1))
+				if float? -> {
+					advance(1)
+					skipWhile(digit?)
+				}
+				sign := peek(1)
+				expDigit := if sign = '+' | sign = '-' {
+					true -> peek(2)
+					_ -> sign
+				}
+				exp? := (peek() = 'e' | peek() = 'E') & digit?(expDigit)
+				if exp? -> {
+					advance(if sign = '+' | sign = '-' {
+						true -> 2
+						_ -> 1
+					})
+					skipWhile(digit?)
+				}
+				raw := slice(text, start.0, cur.i)
+				val := if float? | exp? {
+					true -> float(raw)
+					_ -> int(raw)
+				}
+				tokens << { type: :number, val: val, raw: raw, pos: start }
+			}
+		}
+	}
+
+	fn word(start) {
+		skipWhile(identChar?)
+		w := slice(text, start.0, cur.i)
+		emit(if {
+			contains?(Keywords, w) -> :keyword
+			contains?(Atoms, w) -> :atom
+			contains?(TypeNames, w) -> :typeName
+			contains?(WordOperators, w) -> :operator
+			_ -> :identifier
+		}, w, start)
+	}
+
+	fn symbolic(start) {
+		c := peek()
+		if {
+			contains?(Brackets, c), c = ',', c = ';', c = ':' -> {
+				advance(1)
+				emit(:punct, c, start)
+			}
+			at?('...') -> {
+				advance(3)
+				emit(:punct, '...', start)
+			}
+			c = '.' -> {
+				advance(1)
+				emit(:punct, '.', start)
+			}
+			at?('++'), at?('--') -> {
+				op := slice(text, cur.i, cur.i + 2)
+				advance(2)
+				emit(:update, op, start)
+			}
+			_ -> if op := _firstMatch(text, cur.i, AssignOps) {
+				? -> if op := _firstMatch(text, cur.i, Operators) {
+					? -> if c {
+						'=' -> {
+							advance(1)
+							emit(:assign, '=', start)
+						}
+						_ -> fail(format('Invalid syntax `{{0}}`', c), start)
+					}
+					_ -> {
+						advance(len(op))
+						emit(:operator, op, start)
+					}
+				}
+				_ -> {
+					advance(len(op))
+					emit(:assign, op, start)
+				}
+			}
+		}
+	}
+
+	fn lex() if cur.i < n & len(errors) = 0 -> {
+		c := peek()
+		start := here()
+		if {
+			space?(c) -> advance(1)
+			at?('/*') -> {
+				advance(2)
+				blockComment(1)
+			}
+			at?('//') -> skipWhile(fn(ch) ch != '\n')
+			c = '"', c = '\'', c = '`' -> stringLit(c, start)
+			identStart?(c) -> word(start)
+			digit?(c) -> numberLit(start)
+			c = '#' -> if m := _firstMatch(text, cur.i, Macros) {
+				? -> fail('Unknown macro', start)
+				_ -> {
+					advance(len(m))
+					emit(:macro, m, start)
+				}
+			}
+			_ -> symbolic(start)
+		}
+		lex()
+	}
+
+	{
+		tokenize: fn {
+			lex()
+			{ tokens: tokens, errors: errors, ok: len(errors) = 0 }
+		}
+	}
+}
+
+// tokenize(text) -> { tokens, errors, ok }
+fn tokenize(text) Tokenizer(default(text, '')).tokenize()

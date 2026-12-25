@@ -1,0 +1,699 @@
+// voxel-parse -- Voxel parser for the Oak-native Voxel front-end.
+// Companion to lib/voxel-tokenize; builds the voxel* AST defined in
+// lib/ast-voxel (constructors carry the source token in `tok`).
+//
+// The grammar mirrors VxBuild's tools/vxbuild-js expressions.js and
+// statements.js, including its precedence ladder (from tightest):
+//   postfix ++/--, prefix ++/-- - ~ ! & · * / % · + - · << >> >>> ·
+//   comparisons/equality · is inherits · & · ^ · | · &&& · ||| · && · || ·
+//   ?? · ternary
+// `var` is part of the leaf grammar, so `var x = 1` is an expression (an
+// assignment with local? = true). Enum entries are resolved while parsing,
+// exactly like VxBuild: explicit values are recorded in a shared enum
+// state and auto-numbered entries take the next unused value, so values
+// stay unique across every module parsed with the same state.
+//
+// Error recovery is deliberately absent: the first fatal error aborts the
+// parse (the "bail with position on first error" rule js-parse uses).
+//
+// Entry points:
+//   parse(text, opts?) -> { ast, errors, warnings, ok }
+//     opts: { moduleName: 'main', enumState: newEnumState() }
+//     ast is a voxelModule on success (? on failure); errors/warnings are
+//     lists of { error, line, col }.
+//   newEnumState() -> shared enum numbering state
+//
+// This module is embedded + visible in the stdlib map but is intentionally
+// NOT autoloaded: the Voxel front-end is opt-in (import('voxel-parse')).
+
+{
+	default: default
+	map: map
+	each: each
+	contains?: contains?
+} := import('std')
+{
+	format: format
+} := import('fmt')
+{
+	tokenize: tokenize
+} := import('voxel-tokenize')
+ast := import('ast-voxel')
+
+fn newEnumState() { defined: [], highest: 0 }
+
+// keywords that may start an expression statement
+ExpressionKeywords := ['syscall', 'var', 'this', 'super', 'new', 'function', 'class']
+PrefixOperators := ['-', '~', '!', '&']
+
+cs Parser(tokens, moduleName, enumState) {
+	idx := 0
+	errors := []
+	warnings := []
+	enums := {}
+	imports := []
+	eofTok := {
+		type: :eof
+		val: ?
+		pos: if len(tokens) {
+			0 -> [0, 1, 1]
+			_ -> tokens.(len(tokens) - 1).pos
+		}
+	}
+
+	fn peek(k) default(tokens.(idx + default(k, 0)), eofTok)
+	fn is?(type, val) {
+		tok := peek()
+		tok.type = type & (val = ? | tok.val = val)
+	}
+	fn failed?() len(errors) > 0
+	fn fail(msg) if !failed?() -> {
+		tok := peek()
+		errors << { error: msg, line: tok.pos.1, col: tok.pos.2 }
+	}
+	fn warn(msg) {
+		tok := peek()
+		warnings << { error: msg, line: tok.pos.1, col: tok.pos.2 }
+	}
+	fn advance() {
+		tok := peek()
+		idx <- idx + 1
+		tok
+	}
+	fn describe(tok) if tok.val {
+		? -> string(tok.type)
+		_ -> format('{{0}} `{{1}}`', string(tok.type), string(tok.val))
+	}
+	fn expect(type, val) if is?(type, val) {
+		true -> advance()
+		_ -> {
+			fail(format('Expected {{0}} but got {{1}}', describe({ type: type, val: val }), describe(peek())))
+			advance()
+		}
+	}
+	fn maybe(type, val) if is?(type, val) -> advance()
+	// property names and object keys may be keywords
+	fn name() if is?(:identifier) | is?(:keyword) {
+		true -> advance().val
+		_ -> expect(:identifier).val
+	}
+	fn at(node, tok) ast.withTok(node, tok)
+
+	// comma-separated items up to a closing punctuator (already opened)
+	fn commaList(close, item) {
+		out := []
+		fn sub(first?) if {
+			failed?(), maybe(:punct, close) != ? -> out
+			_ -> {
+				if !first? -> expect(:punct, ',')
+				out << item()
+				sub(false)
+			}
+		}
+		sub(true)
+	}
+
+	fn exprStart?() {
+		tok := peek()
+		if tok.type {
+			:keyword -> contains?(ExpressionKeywords, tok.val)
+			:punct -> contains?(['(', '{', '['], tok.val)
+			:atom, :typeName, :identifier, :string, :number, :macro, :update -> true
+			:operator -> contains?(PrefixOperators, tok.val)
+			_ -> false
+		}
+	}
+
+	// a braced statement list, or a single statement
+	fn block() if maybe(:punct, '{') {
+		? -> [statement()]
+		_ -> {
+			body := []
+			fn sub() if {
+				failed?(), maybe(:punct, '}') != ? -> body
+				maybe(:punct, ';') != ? -> sub()
+				is?(:eof) -> {
+					fail('Expected statement or `}`')
+					body
+				}
+				_ -> {
+					body << statement()
+					sub()
+				}
+			}
+			sub()
+		}
+	}
+
+	// -- statements --
+
+	fn statement() {
+		tok := peek()
+		if tok.type = :keyword {
+			true -> if tok.val {
+				'import' -> importStatement()
+				'if' -> {
+					advance()
+					expect(:punct, '(')
+					cond := expression()
+					expect(:punct, ')')
+					consequent := block()
+					alternate := if maybe(:keyword, 'else') != ? -> block()
+					at(ast.voxelIf(cond, consequent, alternate), tok)
+				}
+				'while' -> {
+					advance()
+					expect(:punct, '(')
+					cond := expression()
+					expect(:punct, ')')
+					at(ast.voxelWhile(cond, block()), tok)
+				}
+				'for' -> {
+					advance()
+					expect(:punct, '(')
+					init := if maybe(:punct, ';') {
+						? -> {
+							s := statement()
+							expect(:punct, ';')
+							s
+						}
+					}
+					cond := if maybe(:punct, ';') {
+						? -> {
+							e := expression()
+							expect(:punct, ';')
+							e
+						}
+						_ -> ast.voxelBool(true)
+					}
+					step := if maybe(:punct, ')') {
+						? -> {
+							s := statement()
+							expect(:punct, ')')
+							s
+						}
+					}
+					at(ast.voxelFor(init, cond, step, block()), tok)
+				}
+				'try' -> {
+					advance()
+					body := block()
+					if maybe(:keyword, 'catch') {
+						// try without catch swallows the error
+						? -> at(ast.voxelTry(body, ?, ?), tok)
+						_ -> {
+							expect(:punct, '(')
+							catchName := expect(:identifier).val
+							expect(:punct, ')')
+							at(ast.voxelTry(body, catchName, block()), tok)
+						}
+					}
+				}
+				'return' -> {
+					advance()
+					at(ast.voxelReturn(if exprStart?() -> expression()), tok)
+				}
+				'throw' -> {
+					advance()
+					at(ast.voxelThrow(expression()), tok)
+				}
+				'enum' -> enumStatement()
+				'break' -> {
+					advance()
+					at(ast.voxelBreak(), tok)
+				}
+				'continue' -> {
+					advance()
+					at(ast.voxelContinue(), tok)
+				}
+				'delete' -> {
+					advance()
+					target := thingExpression()
+					if !contains?([:voxelIdentifier, :voxelIndex, :voxelProperty], target.type) ->
+						fail('Expected an identifier (cannot delete the return value of a function)')
+					at(ast.voxelDelete(target), tok)
+				}
+				_ -> expression()
+			}
+			_ -> expression()
+		}
+	}
+
+	fn importStatement() {
+		tok := advance()
+		loc := if is?(:string) | is?(:identifier) {
+			true -> advance()
+			_ -> expect(:string)
+		}
+		stdlib? := loc.type = :identifier
+		alias := if stdlib? {
+			true -> if maybe(:keyword, 'as') {
+				? -> loc.val
+				_ -> expect(:identifier).val
+			}
+			_ -> {
+				expect(:keyword, 'as')
+				expect(:identifier).val
+			}
+		}
+		node := at(ast.voxelImport(loc.val, alias, stdlib?), tok)
+		imports << node
+		node
+	}
+
+	fn nextAutoValue(v) if contains?(enumState.defined, v) {
+		true -> nextAutoValue(v + 1)
+		_ -> v
+	}
+
+	fn enumStatement() {
+		tok := advance()
+		enumName := expect(:identifier).val
+		values := {}
+		order := []
+		auto := []
+		expect(:punct, '{')
+		commaList('}', fn {
+			entry := expect(:identifier).val
+			order << entry
+			if maybe(:assign, '=') {
+				? -> auto << entry
+				_ -> {
+					negative? := maybe(:operator, '-') != ?
+					vt := if is?(:number) {
+						true -> advance()
+						_ -> expect(:string)
+					}
+					value := if vt.type {
+						:number -> if negative? {
+							true -> -vt.val
+							_ -> vt.val
+						}
+						// string entries use the first character's code
+						_ -> if len(default(vt.val, '')) {
+							0 -> 0
+							_ -> codepoint(vt.val.0)
+						}
+					}
+					values.(entry) := value
+					if !contains?(enumState.defined, value) -> enumState.defined << value
+				}
+			}
+		})
+		auto |> each(fn(entry) {
+			v := nextAutoValue(enumState.highest + 1)
+			enumState.highest := v
+			values.(entry) := v
+		})
+		enums.(enumName) := values
+		at(ast.voxelEnum(enumName, order |> map(fn(e) { name: e, val: values.(e) })), tok)
+	}
+
+	// -- expressions --
+
+	fn expression() ternary()
+
+	fn ternary() {
+		tok := peek()
+		cond := nullish()
+		if maybe(:operator, '?') {
+			? -> cond
+			_ -> {
+				consequent := expression()
+				expect(:punct, ':')
+				at(ast.voxelTernary(cond, consequent, expression()), tok)
+			}
+		}
+	}
+
+	// one left-associative precedence level
+	fn binaryLevel(ops, next) fn {
+		fn sub(left) if is?(:operator) & contains?(ops, peek().val) {
+			true -> {
+				tok := advance()
+				sub(at(ast.voxelBinary(tok.val, left, next()), tok))
+			}
+			_ -> left
+		}
+		sub(next())
+	}
+
+	fn postfix() {
+		leaf := leafExpression()
+		if is?(:update) {
+			true -> {
+				tok := advance()
+				at(ast.voxelUpdate(tok.val, false, leaf), tok)
+			}
+			_ -> leaf
+		}
+	}
+	multiplicative := binaryLevel(['*', '/', '%'], postfix)
+	additive := binaryLevel(['+', '-'], multiplicative)
+	shift := binaryLevel(['<<', '>>', '>>>'], additive)
+	equality := binaryLevel(['<=', '<', '>=', '>', '!==', '!=', '===', '=='], shift)
+	fn instance() {
+		left := equality()
+		if is?(:operator, 'is') | is?(:operator, 'inherits') {
+			true -> {
+				tok := advance()
+				if tok.val = 'is' & is?(:typeName) {
+					true -> at(ast.voxelIs(left, advance().val), tok)
+					_ -> at(ast.voxelBinary(tok.val, left, equality()), tok)
+				}
+			}
+			_ -> left
+		}
+	}
+	bitAnd := binaryLevel(['&'], instance)
+	bitXor := binaryLevel(['^'], bitAnd)
+	bitOr := binaryLevel(['|'], bitXor)
+	eagerAnd := binaryLevel(['&&&'], bitOr)
+	eagerOr := binaryLevel(['|||'], eagerAnd)
+	logicalAnd := binaryLevel(['&&'], eagerOr)
+	logicalOr := binaryLevel(['||'], logicalAnd)
+	nullish := binaryLevel(['??'], logicalOr)
+
+	fn callArgs() {
+		expect(:punct, '(')
+		commaList(')', fn {
+			tok := peek()
+			if maybe(:punct, '...') {
+				? -> expression()
+				_ -> at(ast.voxelSpread(expression()), tok)
+			}
+		})
+	}
+
+	fn accessors(node) if {
+		failed?() -> node
+		is?(:punct, '(') -> {
+			tok := peek()
+			accessors(at(ast.voxelCall(node, callArgs()), tok))
+		}
+		is?(:punct, '[') -> {
+			tok := advance()
+			index := expression()
+			expect(:punct, ']')
+			accessors(at(ast.voxelIndex(node, index), tok))
+		}
+		is?(:punct, '.') -> {
+			tok := advance()
+			accessors(at(ast.voxelProperty(node, name()), tok))
+		}
+		_ -> node
+	}
+
+	fn leafExpression() {
+		tok := peek()
+		if {
+			tok.type = :update -> {
+				advance()
+				at(ast.voxelUpdate(tok.val, true, leafExpression()), tok)
+			}
+			tok.type = :operator & contains?(PrefixOperators, tok.val) -> {
+				advance()
+				at(ast.voxelUnary(tok.val, leafExpression()), tok)
+			}
+			tok.type = :keyword & tok.val = 'syscall' -> {
+				advance()
+				syscallName := expect(:identifier).val
+				at(ast.voxelSyscall(syscallName, callArgs()), tok)
+			}
+			_ -> {
+				local? := maybe(:keyword, 'var') != ?
+				node := if maybe(:punct, '(') {
+					? -> thingExpression()
+					_ -> {
+						inner := expression()
+						expect(:punct, ')')
+						accessors(inner)
+					}
+				}
+				if {
+					is?(:assign) -> {
+						opTok := advance()
+						at(ast.voxelAssignment(opTok.val, node, expression(), local?), opTok)
+					}
+					local? -> at(ast.voxelAssignment('=', node, ?, true), tok)
+					_ -> node
+				}
+			}
+		}
+	}
+
+	fn thingExpression() accessors(thing())
+
+	fn parameterList() {
+		expect(:punct, '(')
+		params := []
+		restIndex := ?
+		fn sub(first?) if {
+			failed?(), maybe(:punct, ')') != ? -> ?
+			_ -> {
+				if !first? -> expect(:punct, ',')
+				if maybe(:punct, '...') != ? -> if restIndex {
+					? -> restIndex <- len(params)
+					_ -> fail('Only one rest parameter (...) is allowed in a parameter list')
+				}
+				params << expect(:identifier).val
+				sub(false)
+			}
+		}
+		sub(true)
+		{ params: params, restIndex: restIndex }
+	}
+
+	fn functionExpression() {
+		tok := expect(:keyword, 'function')
+		fnName := if is?(:identifier) -> advance().val
+		ps := parameterList()
+		at(ast.voxelFunction(fnName, ps.params, ps.restIndex, block()), tok)
+	}
+
+	fn method(key, tok) {
+		ps := parameterList()
+		node := at(ast.voxelFunction(?, ps.params, ps.restIndex, block()), tok)
+		node.method? := true
+	}
+
+	fn classExpression() {
+		tok := expect(:keyword, 'class')
+		className := if is?(:identifier) -> advance().val
+		parents := []
+		if maybe(:keyword, 'extends') != ? -> {
+			fn sub() {
+				parents << expression()
+				if maybe(:punct, ',') != ? -> sub()
+			}
+			sub()
+		}
+		expect(:punct, '{')
+		members := []
+		fn sub() if {
+			failed?(), maybe(:punct, '}') != ? -> ?
+			_ -> {
+				memberTok := peek()
+				retain? := false
+				kind := ?
+				fn modifiers() if {
+					!retain? & is?(:keyword, 'retain') -> {
+						advance()
+						retain? <- true
+						modifiers()
+					}
+					kind = ? & (is?(:keyword, 'get') | is?(:keyword, 'set')) & !(peek(1).type = :punct & peek(1).val = '(') -> {
+						kind <- advance().val
+						modifiers()
+					}
+				}
+				modifiers()
+				key := name()
+				val := if maybe(:assign, '=') {
+					? -> method(key, memberTok)
+					_ -> expression()
+				}
+				members << at(ast.voxelClassMember(key, kind, val, retain?), memberTok)
+				maybe(:punct, ';')
+				sub()
+			}
+		}
+		sub()
+		at(ast.voxelClass(className, parents, members), tok)
+	}
+
+	// `new a.b[c](args)`: member/index accessors bind into the target; the
+	// first `(` starts the constructor arguments
+	fn newTarget(node) if {
+		failed?() -> node
+		is?(:punct, '.') -> {
+			tok := advance()
+			newTarget(at(ast.voxelProperty(node, name()), tok))
+		}
+		is?(:punct, '[') -> {
+			tok := advance()
+			index := expression()
+			expect(:punct, ']')
+			newTarget(at(ast.voxelIndex(node, index), tok))
+		}
+		_ -> node
+	}
+
+	fn nullLeaf(msg) {
+		fail(msg)
+		advance()
+		ast.voxelNull()
+	}
+
+	fn thing() {
+		tok := peek()
+		if tok.type {
+			:keyword -> if tok.val {
+				'this' -> {
+					advance()
+					at(ast.voxelThis(), tok)
+				}
+				'super' -> {
+					advance()
+					if maybe(:punct, '.') {
+						? -> at(ast.voxelSuperCall(callArgs()), tok)
+						_ -> {
+							methodName := expect(:identifier).val
+							at(ast.voxelSuperMethod(methodName, callArgs()), tok)
+						}
+					}
+				}
+				'new' -> {
+					advance()
+					target := if maybe(:punct, '(') {
+						? -> newTarget(thing())
+						_ -> {
+							e := expression()
+							expect(:punct, ')')
+							e
+						}
+					}
+					at(ast.voxelNew(target, callArgs()), tok)
+				}
+				'function' -> functionExpression()
+				'class' -> classExpression()
+				_ -> nullLeaf(format('Unexpected keyword `{{0}}`', tok.val))
+			}
+			:atom -> {
+				advance()
+				at(if tok.val {
+					'null' -> ast.voxelNull()
+					'true' -> ast.voxelBool(true)
+					'false' -> ast.voxelBool(false)
+					'infinity' -> ast.voxelNumber(float('inf'))
+					_ -> ast.voxelNumber(float('nan'))
+				}, tok)
+			}
+			:typeName -> {
+				advance()
+				expect(:punct, '(')
+				if tok.val {
+					'Byte' -> {
+						v := thing()
+						expect(:punct, ')')
+						at(ast.voxelByte(v), tok)
+					}
+					'Buffer' -> at(ast.voxelBuffer(commaList(')', thing)), tok)
+					_ -> nullLeaf('Type literal for this type does not use this syntax')
+				}
+			}
+			:identifier -> {
+				advance()
+				if enums.(tok.val) != ? & is?(:punct, '.') {
+					true -> {
+						advance()
+						entry := expect(:identifier).val
+						val := enums.(tok.val).(entry)
+						if val = ? -> fail(format('Unknown entry `{{0}}` in enum `{{1}}`', entry, tok.val))
+						at(ast.voxelEnumRef(tok.val, entry, moduleName, val), tok)
+					}
+					_ -> at(ast.voxelIdentifier(tok.val), tok)
+				}
+			}
+			:string -> {
+				advance()
+				at(ast.voxelString(tok.val), tok)
+			}
+			:number -> {
+				advance()
+				at(ast.voxelNumber(tok.val), tok)
+			}
+			:macro -> {
+				advance()
+				expect(:punct, '(')
+				arg := name()
+				expect(:punct, ')')
+				at(ast.voxelMacro(tok.val, arg), tok)
+			}
+			:punct -> if tok.val {
+				'{' -> {
+					advance()
+					at(ast.voxelObject(commaList('}', fn {
+						entryTok := peek()
+						retain? := maybe(:keyword, 'retain') != ?
+						key := if is?(:identifier) | is?(:string) | is?(:keyword) {
+							true -> advance().val
+							_ -> expect(:identifier).val
+						}
+						expect(:punct, ':')
+						at(ast.voxelObjectEntry(key, expression(), retain?), entryTok)
+					})), tok)
+				}
+				'[' -> {
+					advance()
+					at(ast.voxelList(commaList(']', expression)), tok)
+				}
+				_ -> nullLeaf(format('Expected expression but got `{{0}}`', tok.val))
+			}
+			_ -> nullLeaf('Expected expression but got ' + describe(tok))
+		}
+	}
+
+	fn module() {
+		body := []
+		fn sub() if {
+			failed?(), is?(:eof) -> ?
+			maybe(:punct, ';') != ? -> sub()
+			_ -> {
+				body << statement()
+				sub()
+			}
+		}
+		sub()
+		{
+			ast: if failed?() {
+				true -> ?
+				_ -> ast.voxelModule(moduleName, body, imports, enums)
+			}
+			errors: errors
+			warnings: warnings
+			ok: !failed?()
+		}
+	}
+
+	{ module: module }
+}
+
+// parse(text, opts?) -> { ast, errors, warnings, ok }
+fn parse(text, opts) {
+	opts := default(opts, {})
+	lexed := tokenize(default(text, ''))
+	if lexed.ok {
+		true -> Parser(
+			lexed.tokens
+			default(opts.moduleName, 'main')
+			default(opts.enumState, newEnumState())
+		).module()
+		_ -> {
+			ast: ?
+			errors: lexed.errors
+			warnings: []
+			ok: false
+		}
+	}
+}

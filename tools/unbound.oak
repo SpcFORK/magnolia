@@ -1,0 +1,231 @@
+// tools/unbound.oak -- report names a module reads but never binds, and
+// members it reads from imported modules that those modules do not define.
+//
+//   magnolia tools/unbound.oak lib/*.oak
+//
+// Parses each file with Magnolia's own parser, collects every name the file
+// binds anywhere (assignments, destructuring, fn/class names, params, rest
+// params) and reports identifier READS that are bound nowhere in the file
+// and are not engine builtins. Builtin names are read from the engine's
+// LoadFunc registrations in the repo's *.go files. Member names (`o.k`) and
+// identifier object keys (`{k: v}`) are keys, not reads, and are skipped.
+// File-wide binding is deliberately coarse (no scope tracking) so a hit is
+// almost always real: a missing `x := import('x')`, or a typo.
+// Exit status is 1 when anything is reported.
+
+std := import('std')
+str := import('str')
+fs := import('fs')
+synx := import('syntax-parse')
+
+fn builtinNames {
+	names := {
+		// engine-provided values and the wildcard
+		'_': true, 'true': true, 'false': true, '__Oak_VFS': true, stdin: true
+	}
+	fs.listFiles('.') |>
+		std.each(fn(ent) if str.endsWith?(ent.name, '.go') & !str.endsWith?(ent.name, '_test.go') -> {
+			src := fs.readFile(ent.name)
+			if type(src) = :string -> {
+				parts := src |> str.split('Func("')
+				parts |> std.slice(1) |> std.each(fn(p) {
+					end := str.indexOf(p, '"')
+					if end > 0 -> names.(p |> std.slice(0, end)) <- true
+				})
+			}
+	})
+	// names the JS preamble defines (function/const/let/var at line start)
+	// are real bindings on the web backend; libs probe them with `!= ?`
+	rt := fs.readFile('lib/runtime-js.oak')
+	if type(rt) = :string -> rt |> str.split('\n') |> std.each(fn(line) {
+		['function ', 'const ', 'let ', 'var '] |> std.each(fn(kw) if str.startsWith?(line, kw) -> {
+			rest := line |> std.slice(len(kw))
+			fn nameEnd(i) if i < len(rest) & (str.word?(rest.(i)) | rest.(i) = '_' | rest.(i) = '$') {
+				true -> nameEnd(i + 1)
+				_ -> i
+			}
+			end := nameEnd(0)
+			if end > 0 -> names.(rest |> std.slice(0, end)) <- true
+		})
+	})
+	// JS host globals probed with `!= ?` (absent natively, so they read ?)
+	['Reflect', 'Function', 'setTimeout', 'globalThis'
+		// browser globals, for *.js.oak sources that only target the web
+		'window', 'document', 'navigator', 'location', 'console', 'Array', 'Object', 'JSON', 'Math'
+		'Promise', 'fetch', 'localStorage'] |> std.each(fn(g) names.(g) <- true)
+	names
+}
+
+fn collect(n, bound, reads) if type(n) {
+	:list -> n |> std.each(fn(c) collect(c, bound, reads))
+	:object -> if n.type {
+		:identifier -> if reads.(n.val) = ? -> reads.(n.val) <- n.tok.pos
+		:assignment -> {
+			bindTarget(n.left, bound, reads)
+			collect(n.right, bound, reads)
+		}
+		:function, :macroDef -> {
+			// These helpers exist in macro expansion bodies, not at runtime.
+			if n.type = :macroDef -> { bound.__macroArg <- true, bound.__macroArgAst <- true, bound.__macroArgsAst <- true }
+			if n.name != '' & n.name != ? -> bound.(n.name) <- true
+			n.args |> std.each(fn(a) bound.(a) <- true)
+			if n.restArg != '' & n.restArg != ? -> bound.(n.restArg) <- true
+			collect(n.body, bound, reads)
+		}
+		:class -> {
+			bound.(n.name) <- true
+			n.args |> std.each(fn(a) bound.(a) <- true)
+			if n.restArg != '' & n.restArg != ? -> bound.(n.restArg) <- true
+			collect(n.parents, bound, reads)
+			collect(n.staticExprs, bound, reads)
+			collect(n.body, bound, reads)
+		}
+		:propertyAccess -> {
+			collect(n.left, bound, reads)
+			if n.right.type != :identifier -> collect(n.right, bound, reads)
+		}
+		:object -> n.entries |> std.each(fn(e) {
+			if e.key.type != :identifier -> collect(e.key, bound, reads)
+			collect(e.val, bound, reads)
+		})
+		_ -> n |> keys() |> std.each(fn(k) if k != 'tok' -> collect(n.(k), bound, reads))
+	}
+}
+
+// bindTarget: `x := ..`, `[a, b] := ..`, `{k: v} := ..` bind; `o.k := ..`
+// reads o (and any computed key)
+fn bindTarget(t, bound, reads) if t.type {
+	:identifier -> bound.(t.val) <- true
+	:list -> t.elems |> std.each(fn(e) bindTarget(e, bound, reads))
+	:object -> t.entries |> std.each(fn(e) bindTarget(e.val, bound, reads))
+	_ -> collect(t, bound, reads)
+}
+
+// ── module member check ──
+// `m := import('x')` then `m.k`, or `{k: v} := import('x')`: k must be a
+// top-level binding of lib/x.oak (modules export their top-level scope), or
+// the read silently yields ?.
+
+modCache := {}
+fn libPath(name) if str.startsWith?(name, '.') | str.startsWith?(name, '/') {
+	true -> ?
+	_ -> 'lib/' + name + '.oak'
+}
+fn topNames(name) if modCache.(name) {
+	? -> {
+		p := libPath(name)
+		src := if p != ? -> fs.readFile(p)
+		names := if type(src) {
+			:string -> {
+				nodes := synx.parse(src)
+				acc := {}
+				if type(nodes) = :list -> nodes |> std.each(fn(n) if n.type {
+					:assignment -> topTarget(n.left, acc)
+					:function -> if n.name != '' & n.name != ? -> acc.(n.name) <- true
+					:class -> acc.(n.name) <- true
+				})
+				acc
+			}
+			_ -> :none
+		}
+		modCache.(name) <- names
+		names
+	}
+	_ -> modCache.(name)
+}
+fn topTarget(t, acc) if t.type {
+	:identifier -> acc.(t.val) <- true
+	:list -> t.elems |> std.each(fn(e) topTarget(e, acc))
+	:object -> t.entries |> std.each(fn(e) topTarget(e.val, acc))
+}
+fn importName(rhs) if rhs.type = :fnCall & rhs.function.type = :identifier -> if rhs.function.val =
+	'import' & len(rhs.args) = 1 & rhs.args.0.type = :string {
+	true -> rhs.args.0.val
+}
+// innerBinds: names bound inside any fn/class (params and assignments).
+// A module alias rebound there (`bytes := readBody()`) is shadowed in that
+// scope, so member checks on it are skipped rather than misreported.
+fn innerBinds(n, inFn, acc) if type(n) {
+	:list -> n |> std.each(fn(c) innerBinds(c, inFn, acc))
+	:object -> {
+		if n.type {
+			:function, :class -> {
+				n.args |> std.each(fn(a) acc.(a) <- true)
+				if n.restArg != '' & n.restArg != ? -> acc.(n.restArg) <- true
+			}
+			:assignment -> if inFn -> topTarget(n.left, acc)
+		}
+		nowIn := inFn | n.type = :function | n.type = :class
+		n |> keys() |> std.each(fn(k) if k != 'tok' -> innerBinds(n.(k), nowIn, acc))
+	}
+}
+
+// aliases: identifier -> module name, from top-level `m := import('x')`
+fn checkMembers(path, nodes, report) {
+	aliases := {}
+	shadowed := {}
+	innerBinds(nodes, false, shadowed)
+	rebound := {}
+	nodes |>
+		std.each(fn(n) if n.type = :assignment & n.left.type = :identifier & importName(n.right) =
+		? -> rebound.(n.left.val) <- true)
+	nodes |> std.each(fn(n) if n.type = :assignment -> {
+		mod := importName(n.right)
+		if mod != ? -> {
+			names := topNames(mod)
+			if names != :none -> if n.left.type {
+				:identifier -> if shadowed.(n.left.val) = ? & rebound.(n.left.val) =
+					? -> aliases.(n.left.val) <- mod
+				:object -> n.left.entries |> std.each(fn(e) {
+					k := if e.key.type {
+						:identifier, :string -> e.key.val
+					}
+					if k != ? & names.(k) = ? -> report(e.key.tok.pos, '`' + k + '` is not defined by module \'' +
+						mod + '\'')
+				})
+			}
+		}
+	})
+	fn walk(n) if type(n) {
+		:list -> n |> std.each(walk)
+		:object -> {
+			if n.type = :propertyAccess & n.left.type = :identifier & n.right.type = :identifier -> {
+				mod := aliases.(n.left.val)
+				if mod != ? -> if topNames(mod).(n.right.val) = ? ->
+					report(n.right.tok.pos, '`' + n.left.val + '.' + n.right.val +
+					'` is not defined by module \'' + mod + '\'')
+			}
+			n |> keys() |> std.each(fn(k) if k != 'tok' -> walk(n.(k)))
+		}
+	}
+	walk(nodes)
+}
+
+builtins := builtinNames()
+files := args() |> std.slice(2)
+found := 0
+files |> std.each(fn(path) {
+	src := fs.readFile(path)
+	nodes := if type(src) = :string -> synx.parse(src)
+	if type(nodes) = :list {
+		true -> {
+			bound := {}
+			reads := {}
+			collect(nodes, bound, reads)
+			reads |> keys() |> std.sorted() |>
+				std.each(fn(name) if bound.(name) = ? & builtins.(name) = ? -> {
+					pos := reads.(name)
+					print(path + ':' + string(pos.1) + ':' + string(pos.2) + ': `' + name +
+						'` is read but never bound or imported\n')
+					found <- found + 1
+			})
+			checkMembers(path, nodes, fn(pos, msg) {
+				print(path + ':' + string(pos.1) + ':' + string(pos.2) + ': ' + msg + '\n')
+				found <- found + 1
+			})
+		}
+		_ -> print(path + ': could not parse\n')
+	}
+})
+print(string(found) + ' problem(s) in ' + string(len(files)) + ' file(s)\n')
+if found > 0 -> exit(1)

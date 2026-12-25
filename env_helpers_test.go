@@ -1,11 +1,11 @@
 package main
 
 import (
+	"net"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
-
-	"github.com/gorilla/websocket"
 )
 
 func TestRequireArgLen(t *testing.T) {
@@ -94,19 +94,8 @@ func TestMakeHeaderObject(t *testing.T) {
 func TestGetStoreRemoveWebsocket(t *testing.T) {
 	ctx := NewContext(".")
 
-	wsConnMu.Lock()
-	oldMap := wsConnMap
-	oldNext := wsNextConnID
-	wsConnMap = map[int64]*websocket.Conn{}
-	wsNextConnID = 0
-	wsConnMu.Unlock()
-
-	t.Cleanup(func() {
-		wsConnMu.Lock()
-		wsConnMap = oldMap
-		wsNextConnID = oldNext
-		wsConnMu.Unlock()
-	})
+	// Connection state is engine-owned: a fresh Context gets a fresh,
+	// independent registry, so no global save/restore is needed.
 
 	if _, _, err := ctx.getWebsocket(IntValue(1), "ws_recv"); err == nil || !strings.Contains(err.reason, "must be a websocket") {
 		t.Fatalf("expected type-check error, got %v", err)
@@ -126,7 +115,7 @@ func TestGetStoreRemoveWebsocket(t *testing.T) {
 		t.Fatalf("expected unavailable websocket error, got %v", err)
 	}
 
-	obj := storeWebsocket(nil)
+	obj := ctx.storeWebsocket(nil)
 	conn, id, err := ctx.getWebsocket(obj, "ws_recv")
 	if err != nil {
 		t.Fatalf("expected stored websocket to be retrievable, got %v", err)
@@ -138,7 +127,7 @@ func TestGetStoreRemoveWebsocket(t *testing.T) {
 		t.Fatalf("unexpected websocket id: %d", id)
 	}
 
-	removeWebsocket(id)
+	ctx.removeWebsocket(id)
 	if _, _, err := ctx.getWebsocket(obj, "ws_recv"); err == nil || !strings.Contains(err.reason, "not available") {
 		t.Fatalf("expected websocket to be unavailable after removal, got %v", err)
 	}
@@ -356,4 +345,181 @@ func mustPointer(t *testing.T, ctx *Context, atom AtomValue) PointerValue {
 		t.Fatalf("expected pointer result, got %T", v)
 	}
 	return ptr
+}
+
+func TestEngineOwnedConnectionRegistries(t *testing.T) {
+	c := NewContext(".")
+
+	// Two fresh engines must not share connection state: ids restart and
+	// inventories are empty. This replaces the old global save/restore dance.
+	other := NewContext(".")
+	inv, err := other.rtSockets(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inv.(ObjectValue)["sockets"].(*ListValue) == nil {
+		t.Fatal("expected sockets list")
+	}
+	if n := len(*inv.(ObjectValue)["sockets"].(*ListValue)); n != 0 {
+		t.Fatalf("expected empty inventory, got %d", n)
+	}
+
+	// Raw socket: registered in the engine, visible through inventory.
+	client, server := net.Pipe()
+	defer server.Close()
+	sockObj := c.storeSocket(client, false, false)
+
+	inv, err = c.rtSockets(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	invObj := inv.(ObjectValue)
+	socks := invObj["sockets"].(*ListValue)
+	if len(*socks) != 1 {
+		t.Fatalf("expected 1 socket, got %d", len(*socks))
+	}
+	entry := (*socks)[0].(ObjectValue)
+	if entry["id"] != IntValue(0) || entry["tls"] != BoolValue(false) || entry["server"] != BoolValue(false) {
+		t.Fatalf("unexpected socket inventory entry: %v", entry)
+	}
+	if n := len(*invObj["websockets"].(*ListValue)); n != 0 {
+		t.Fatalf("expected no websockets, got %d", n)
+	}
+
+	// Websocket handle: independent id space, same engine inventory.
+	wsObj := c.storeWebsocket(nil)
+	inv, _ = c.rtSockets(nil)
+	wsList := inv.(ObjectValue)["websockets"].(*ListValue)
+	if len(*wsList) != 1 || (*wsList)[0].(ObjectValue)["id"] != IntValue(0) {
+		t.Fatalf("unexpected websocket inventory: %v", *wsList)
+	}
+
+	// Child contexts share the engine, so they see and control the same state.
+	child := c.ChildContext(".")
+	extraClient, extraServer := net.Pipe()
+	defer extraServer.Close()
+	child.storeSocket(extraClient, false, false)
+
+	res, err := c.rtCloseAll(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	counts := res.(ObjectValue)
+	if counts["sockets"] != IntValue(2) || counts["websockets"] != IntValue(1) {
+		t.Fatalf("unexpected close-all counts: %v", counts)
+	}
+
+	// Handles are permanently invalid after close-all, from any context.
+	if _, _, err := child.getSocket(sockObj, "socket_recv"); err == nil || !strings.Contains(err.reason, "not available") {
+		t.Fatalf("expected closed socket handle to be invalid, got %v", err)
+	}
+	if _, _, err := child.getWebsocket(wsObj, "ws_recv"); err == nil || !strings.Contains(err.reason, "not available") {
+		t.Fatalf("expected closed websocket handle to be invalid, got %v", err)
+	}
+
+	inv, _ = c.rtSockets(nil)
+	invObj = inv.(ObjectValue)
+	if len(*invObj["sockets"].(*ListValue)) != 0 || len(*invObj["websockets"].(*ListValue)) != 0 {
+		t.Fatalf("expected empty inventory after close-all: %v", invObj)
+	}
+}
+
+func TestRuntimeInventoryBuiltins(t *testing.T) {
+	c := NewContext(".")
+	c.LoadBuiltins()
+
+	// Channels: registered handles appear with capacity/queue metadata.
+	chanFn, _ := c.scope.get("make_chan")
+	mk := chanFn.(BuiltinFnValue).fn
+	_, rerr := mk([]Value{IntValue(4)})
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	inv, rerr := c.rtChans(nil)
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	chans := inv.(ObjectValue)["channels"].(*ListValue)
+	if len(*chans) != 1 {
+		t.Fatalf("expected one channel, got %s", inv)
+	}
+	entry := (*chans)[0].(ObjectValue)
+	if entry["cap"] != IntValue(4) || entry["queued"] != IntValue(0) {
+		t.Fatalf("unexpected channel entry: %v", entry)
+	}
+
+	// Drop clears the registry.
+	dropped, _ := c.rtDropChans(nil)
+	if dropped != IntValue(1) {
+		t.Fatalf("expected 1 dropped, got %s", dropped)
+	}
+	inv, _ = c.rtChans(nil)
+	if len(*inv.(ObjectValue)["channels"].(*ListValue)) != 0 {
+		t.Fatal("expected empty channel registry")
+	}
+
+	// Files: open one through the builtin path, then inventory and close-all.
+	cEng := NewContext(".")
+	cEng.LoadBuiltins()
+	dir := t.TempDir()
+	path := dir + "/runtime-inventory.txt"
+	if err := os.WriteFile(path, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	openFn, _ := cEng.scope.get("open")
+	of := openFn.(BuiltinFnValue).fn
+	_, rerr = of([]Value{MakeString(path)})
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	inv, rerr = cEng.rtFiles(nil)
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	files := inv.(ObjectValue)["files"].(*ListValue)
+	if len(*files) != 1 {
+		t.Fatalf("expected one open file, got %s", inv)
+	}
+	entryName, _ := (*files)[0].(ObjectValue)["name"].(*StringValue)
+	if !strings.HasSuffix(entryName.stringContent(), "runtime-inventory.txt") {
+		t.Fatalf("unexpected file entry: %v", (*files)[0])
+	}
+	closed, _ := cEng.rtCloseFiles(nil)
+	if closed != IntValue(1) {
+		t.Fatalf("expected 1 closed, got %s", closed)
+	}
+	inv, _ = cEng.rtFiles(nil)
+	if len(*inv.(ObjectValue)["files"].(*ListValue)) != 0 {
+		t.Fatal("expected empty file registry")
+	}
+
+	// Wasm state reflects the engine registry.
+	_, rerr = c.oakWasmCompile([]Value{MakeString(wasm42)})
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	state, rerr := c.oakWasmState(nil)
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	if state.(ObjectValue)["modules"] != IntValue(1) {
+		t.Fatalf("expected 1 module, got %s", state)
+	}
+}
+
+func TestIdentTokensSkipsPropertyNames(t *testing.T) {
+	got := identTokens([]byte("a.addr; b?.len; f(...rest); x0 = 0x1f; c.d.e"))
+	want := []string{"a", "b", "f", "rest", "x0", "c"}
+	if len(*got) != len(want) {
+		t.Fatalf("identTokens = %v, want %v", got, want)
+	}
+	for i, w := range want {
+		if s := (*got)[i].(*StringValue); string(*s) != w {
+			t.Fatalf("identTokens[%d] = %s, want %s (all: %v)", i, *s, w, got)
+		}
+	}
+}
+
+func TestTypeOfBuf(t *testing.T) {
+	expectProgramToReturn(t, "type(buf(4))", AtomValue("buf"))
 }

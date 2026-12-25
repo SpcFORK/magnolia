@@ -1,5 +1,13 @@
 # lib/beam-vm
 
+> **Status (restored doc):** `lib/beam-vm.oak` is **not in the tree**. It
+> was dropped by the merge `0760f23`; its last version is
+> `git show 0503c2e:lib/beam-vm.oak`. It was never covered by a test suite,
+> and its AST compiler does not work end to end. Function frames get 0 Y
+> slots, but every binary op spills to `Y0`, so even `fn add(a, b) a + b`
+> fails with "BEAM Y stack-slot index out of bounds". Treat this page as the
+> design record, not as documentation of a shipping module.
+
 `lib/beam-vm.oak` is the **BEAM (Bogdan's/Björn's Abstract Machine) virtual
 machine** written in Oak, on top of the Oak VM. It is modeled on the JVM
 runtime in `lib/applet-runtime.oak`: the same state-record shape, the same

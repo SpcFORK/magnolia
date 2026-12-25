@@ -1,4 +1,4 @@
-// static site generator for oaklang.org
+// static site generator for the Magnolia website
 
 {
 	println: println
@@ -11,6 +11,8 @@
 	compact: compact
 	reverse: reverse
 	fromEntries: fromEntries
+	keys: keys
+	sorted: sorted
 } := import('std')
 {
 	cut: cut
@@ -27,29 +29,83 @@ fmt := import('fmt')
 datetime := import('datetime')
 path := import('path')
 md := import('md')
+highlighter := import('syntax-highlight')
 
-OakExec := args().0
 
 // printlog wraps println with the [www/gen] command scope
 fn printlog(xs...) println('[www/gen]', xs...)
 
-// for every library file, generate a syntax-highlighted source page
+// for every library file, generate a syntax-highlighted source page, then a
+// genre-grouped index. Genres come from the filename prefix before the first
+// '-' (ai-data -> ai, syntax-macros -> syntax); files without a dash are the
+// 'core' genre. This keeps 200+ generated pages sortable by genre.
 with fs.readFile('./www/tpl/lib.html') fn(tplFile) if tplFile {
 	? -> printlog('Could not read template')
-	_ -> with fs.listFiles('./lib') fn(files) files |> with each() fn(file) if file.name.0 != '.' -> {
-		with exec(OakExec, ['cat', path.join('./lib', file.name), '--html'], '') fn(evt) if evt.type {
-			:error -> printlog('Could not syntax-highlight', file.name)
-			_ -> {
-				highlightedFile := evt.stdout
+	_ -> with fs.listFiles('./lib') fn(files) {
+		oakFiles := files |>
+			filter(fn(file) file.name.0 != '.') |>
+			filter(fn(file) endsWith?(file.name, '.oak')) |>
+			sorted(fn(a, b) a.name < b.name)
 
-				pageName := file.name |> trimEnd('.oak') + '.html'
-				pagePath := path.join('./www/static/lib', pageName)
-				page := tplFile |> fmt.format({
-					name: file.name
-					content: highlightedFile
+		// genreOf: prefix before the first '-', or 'core'
+		fn genreOf(name) if idx := indexOf(name, '-') {
+			? -> 'core'
+			_ -> if idx < 1 {
+				true -> 'core'
+				_ -> slice(name, 0, idx)
+			}
+		}
+
+		// one highlighted page per lib — highlighted IN-PROCESS through
+		// lib/syntax-highlight (the engine behind `magnolia cat --html`).
+		// Spawning one engine per file ran ~285 processes at once and got the
+		// generator OOM-killed on small machines; this stays flat in memory.
+		oakFiles |> with each() fn(file) {
+			source := fs.readFile(path.join('./lib', file.name))
+			if source {
+				? -> printlog('Could not read', file.name)
+				_ -> {
+					pageName := file.name |> trimEnd('.oak') + '.html'
+					pagePath := path.join('./www/static/lib', pageName)
+					page := tplFile |> fmt.format({
+						name: file.name
+						content: highlighter.html(source)
+					})
+					if fs.writeFile(pagePath, page) {
+						? -> printlog('Could not write lib page', pagePath)
+					}
+				}
+			}
+		}
+		printlog('Generated', len(oakFiles), 'lib pages')
+
+		// genre-grouped index page
+		with fs.readFile('./www/tpl/libindex.html') fn(idxTpl) if idxTpl {
+			? -> printlog('Could not read lib index template')
+			_ -> {
+				byGenre := {}
+				oakFiles |> with each() fn(file) {
+					g := genreOf(file.name)
+					list := default(byGenre.(g), [])
+					list << file.name
+					byGenre.(g) <- list
+				}
+				genreNames := keys(byGenre) |> sorted(fn(a, b) a < b)
+				sections := genreNames |> map(fn(g) {
+					names := byGenre.(g)
+					items := names |> map(fn(name) '<li><a href="/lib/{{0}}">{{1}}</a></li>' |>
+						fmt.format(trimEnd(name, '.oak'), name)) |> join('\n')
+					'<h2>{{0}}</h2>\n<p class=\"meta\">{{1}} libraries</p>\n<ul class=\"liblist\">\n{{2}}\n</ul>' |>
+						fmt.format(g, len(names), items)
+				}) |> join('\n')
+				rendered := idxTpl |> fmt.format({
+					count: len(oakFiles)
+					content: sections
 				})
-				with fs.writeFile(pagePath, page) fn {
-					printlog('Generated lib', file.name)
+				indexPath := './www/static/lib/index.html'
+				with fs.writeFile(indexPath, rendered) fn(res) if res {
+					? -> printlog('Could not write', indexPath)
+					_ -> printlog('Generated lib index:', len(oakFiles), 'libs in', len(genreNames), 'genres')
 				}
 			}
 		}
@@ -95,15 +151,11 @@ with fs.listFiles('./www/content') fn(files) {
 		}
 
 		meta.content := md.parse(postFile) |> map(fn(block) if {
-			// syntax highlight any Oak code blocks using `oak cat --html --stdin`
+			// syntax highlight Magnolia code blocks in-process (lib/syntax-highlight)
 			block.tag = :pre & block.children.(0).lang = 'oak' -> {
-				evt := exec(OakExec, ['cat', '--html', '--stdin'], block.children.(0).children.0)
-				if evt.type {
-					:error -> printlog('Could not syntax-highlight blog: ', meta.title)
-					_ -> block.children.(0).children.0 := {
-						tag: :rawHTML
-						children: [evt.stdout]
-					}
+				block.children.(0).children.0 := {
+					tag: :rawHTML
+					children: [highlighter.html(block.children.(0).children.0)]
 				}
 				block
 			}
@@ -143,7 +195,8 @@ with fs.listFiles('./www/content') fn(files) {
 		content: posts |>
 			sort.sort(:date) |>
 			reverse() |>
-			map(fn(post) '<li><a href="/posts/{{ name }}/">{{ title }}</a> <span class="dateBit">{{ shortDateString }}</span></li>' |> fmt.format(post)) |>
+			map(fn(post) '<li><a href="/posts/{{ name }}/">{{ title }}</a> <span class="dateBit">{{ shortDateString }}</span></li>' |>
+			fmt.format(post)) |>
 			join('\n')
 	})
 	listPath := './www/static/posts/index.html'

@@ -109,29 +109,21 @@ server.start(9999)
 
 ### Install
 
-Magnolia is installed from source. You need [Go](https://go.dev/) 1.26+.
+From a source checkout with [Go](https://go.dev/) 1.26+ installed, run on
+Linux, macOS, or Windows:
 
-**Unix / macOS:**
 ```sh
-make install
+go run ./cmd/install
 ```
 
-**Windows:**
-```bat
-build.bat
-```
+The installer builds locally without downloading Go modules and installs to a
+per-user directory. It does not change PATH or install GUI dependencies. Use
+`-bin-dir` for a custom directory and `-force` to replace an existing install.
+See the [installation guide](docs/install.md) and
+[platform and GUI dependency review](docs/platform-dependencies.md).
 
-**Any platform (direct):**
-```sh
-go build .
-```
-
-**Run without installing:**
-```sh
-go run . <file-or-command>
-```
-
-> **Note:** `go build .` produces `magnolia` (or `magnolia.exe`). `make install` installs as `oak`. Use whichever name matches your setup.
+To run without installing, use `go run . <file-or-command>`. The legacy
+`build.bat` is a separate optional packaging workflow, not the installer.
 
 ### Quick Start
 
@@ -231,6 +223,8 @@ n // 30
 ```
 
 **Arithmetic:** `+`, `-`, `*`, `/`, `%`, `**` (exponentiation)
+
+> `%` binds tighter than `*` and `/` (inherited from Oak): `i * i % 7` is `i * (i % 7)`. `&` and `|` short-circuit when the left side is a boolean. Full table: [docs/spec.md](docs/spec.md#operator-precedence).
 
 **Bitwise:** `&` (AND), `|` (OR), `^` (XOR), `~` (NOT), `<<` (left shift), `>>` (right shift)
 
@@ -721,6 +715,12 @@ magnolia build --entry src/main.oak --output dist/program.wat --wasm  # WebAssem
 magnolia build --entry src/main.oak --output dist/deps.mmd --graph    # Dependency graph
 ```
 
+Magnolia also has its own experimental binary Wasm engine:
+`magnolia wasm module.wasm [export-name [integer-args...]]`. It runs a bounded
+no-import integer profile without WABT or another runtime. It cannot yet run the
+full generated Oak Wasm VM, and does not assemble WAT. See
+[engine support and limits](docs/wasm-engine.md).
+
 Features: module bundling, dependency resolution, tree-shaking, code minification, virtual filesystem embedding, and transpile middleware hooks.
 
 See [docs/build.md](docs/build.md), [docs/wasm.md](docs/wasm.md), and [docs/mermaid.md](docs/mermaid.md).
@@ -896,12 +896,13 @@ magnolia/
 | `make test-oak` / `make tk` | Run Magnolia standard library tests |
 | `make test-bundle` | Test via the build/bundle system |
 | `make test-js` | Run tests compiled to JavaScript (Node.js) |
-| `make test-wasm` | Run WebAssembly target tests |
+| `make test-wasm` | Test the native Wasm engine's restricted integer profile (no WABT) |
+| `make test-wasm-wabt` | Optional external generated-WAT assembly/validation (requires WABT; not execution) |
 | `make test-pack` | Test pack functionality |
 | `make build` | Cross-platform release builds |
 | `make build-linux` / `make build-darwin` / `make build-windows` | OS-specific builds |
 | `make fmt` / `make f` | Format files with unstaged changes |
-| `make install` | Install as `oak` + Vim syntax file |
+| `make install` | Install `magnolia` for the current user |
 | `make site` | Build website bundle |
 | `make site-gen` | Rebuild static site docs |
 
@@ -931,10 +932,10 @@ Both sets run entirely in "userland" without invoking the interpreter separately
 
 The [Java applet guide](docs/applet.md) documents Builder's Magnolia-native `.class`/`.java`/`.jar`/local HTML/JNLP adapter, the [Oak VM-library transition layer](docs/jvm-vm-libraries.md), self-contained Oak-first output, bounded interface dispatch, original-byte restoration **and verified edited Oak→new class/JAR reassembly**, a limited AWT painter, and honest compatibility limits. The [mediated JVM compatibility plan](docs/applet.md) maps Transpile/Eval/Build/Compile routes, whole-class audit results and staged gates toward fuller `.class` support. [Runnable examples](samples/applet/README.md) include a five-class interface JAR through Oak/JS/HTML/Java and a JDK-verified edited JAR, plus self-contained reference-identity (`if_acmpeq`/`if_acmpne`) and bounded AWT `Point` geometry examples across those targets. The Java Edition (`Flash.class`, Flash 2-only) is separately preserved but does not yet execute in Magnolia. The linked Rapper Rhythm game EXE ZIP was **not obtained**; its contents remain unknown.
 
-Comprehensive docs for every module live in [docs/](docs/). The [docs/spec/](docs/spec/) directory contains **184 detailed specification files** (generated via `--doc`) mirroring the stdlib — one per module — covering every function signature, data structure, and usage pattern. It also contains **189 Mermaid dependency graphs** (`.mmd` files) showing the full transitive import tree for each module, generated via `--graph`.
+Comprehensive docs for every module live in [docs/](docs/). The [docs/spec/](docs/spec/) directory contains **204 detailed specification files** (generated via `--doc`) mirroring the stdlib — one per module — covering every function signature, data structure, and usage pattern. It also contains **204 Mermaid dependency graphs** (`.mmd` files) showing the full transitive import tree for each module, generated via `--graph`.
 
 <details>
-<summary><strong>Language Specification</strong> (184 spec files)</summary>
+<summary><strong>Language Specification</strong> (204 spec files)</summary>
 
 The [docs/spec/](docs/spec/) directory provides per-module API specifications organized by category:
 
@@ -1027,14 +1028,14 @@ The [docs/spec/](docs/spec/) directory provides per-module API specifications or
 <details>
 <summary><strong>Core Language & Misc</strong> (27 docs)</summary>
 
-[spec.md](docs/spec.md) · [cs.md](docs/cs.md) · [std.md](docs/std.md) · [str.md](docs/str.md) · [fmt.md](docs/fmt.md) · [fs.md](docs/fs.md) · [path.md](docs/path.md) · [cli.md](docs/cli.md) · [shell.md](docs/shell.md) · [shell-simple.md](docs/shell-simple.md) · [debug.md](docs/debug.md) · [error-display.md](docs/error-display.md) · [bitwise.md](docs/bitwise.md) · [int64.md](docs/int64.md) · [ieee754.md](docs/ieee754.md) · [bytes.md](docs/bytes.md) · [sample.md](docs/sample.md) · [beam-vm.md](docs/beam-vm.md) · [unicode-units.md](docs/unicode-units.md) · [hex.md](docs/hex.md) · [transpile.md](docs/transpile.md) · [virtual-fs.md](docs/virtual-fs.md) · [pack.md](docs/pack.md) · [pack-utils.md](docs/pack-utils.md) · [ai.md](docs/ai.md) · [codecols.md](docs/codecols.md) · [random.md](docs/random.md) · [sort.md](docs/sort.md) · [test.md](docs/test.md) · [writes.md](docs/writes.md)
+[spec.md](docs/spec.md) · [cs.md](docs/cs.md) · [std.md](docs/std.md) · [str.md](docs/str.md) · [fmt.md](docs/fmt.md) · [fs.md](docs/fs.md) · [path.md](docs/path.md) · [cli.md](docs/cli.md) · [shell.md](docs/shell.md) · [shell-simple.md](docs/shell-simple.md) · [debug.md](docs/debug.md) · [error-display.md](docs/error-display.md) · [bitwise.md](docs/bitwise.md) · [int64.md](docs/int64.md) · [ieee754.md](docs/ieee754.md) · [bytes.md](docs/bytes.md) · [sample.md](docs/sample.md) · beam-vm.md · [unicode-units.md](docs/unicode-units.md) · [hex.md](docs/hex.md) · [transpile.md](docs/transpile.md) · [virtual-fs.md](docs/virtual-fs.md) · [pack.md](docs/pack.md) · [pack-utils.md](docs/pack-utils.md) · [ai.md](docs/ai.md) · [codecols.md](docs/codecols.md) · [random.md](docs/random.md) · [sort.md](docs/sort.md) · [test.md](docs/test.md) · [writes.md](docs/writes.md)
 
 </details>
 
 <details>
 <summary><strong>Dependency Graphs</strong> (189 <code>.mmd</code> files)</summary>
 
-The [docs/spec/](docs/spec/) directory also contains Mermaid dependency graphs for every stdlib module generated at the last regeneration (`magnolia build --graph`). Each `.mmd` file shows the full transitive import tree with modules grouped into family subgraphs. GitHub renders these natively. The small 2026-11-16 support modules (`int64`, `ieee754`, `unicode-units`, `hex`), the 2026-11-17 byte-order primitive module (`bytes`), the audio sample-converter primitive (`sample`), and the 2026-11-18 BEAM register-machine VM (`beam-vm`) predate the next regeneration and have hand-written pages ([int64.md](docs/int64.md) · [ieee754.md](docs/ieee754.md) · [bytes.md](docs/bytes.md) · [sample.md](docs/sample.md) · [beam-vm.md](docs/beam-vm.md) · [unicode-units.md](docs/unicode-units.md) · [hex.md](docs/hex.md)) instead of generated spec/graph files.
+The [docs/spec/](docs/spec/) directory also contains Mermaid dependency graphs for every stdlib module generated at the last regeneration (`magnolia build --graph`). Each `.mmd` file shows the full transitive import tree with modules grouped into family subgraphs. GitHub renders these natively. The small 2026-11-16 support modules (`int64`, `ieee754`, `unicode-units`, `hex`), the 2026-11-17 byte-order primitive module (`bytes`), the audio sample-converter primitive (`sample`), and the 2026-11-18 BEAM register-machine VM (`beam-vm`) predate the next regeneration and have hand-written pages ([int64.md](docs/int64.md) · [ieee754.md](docs/ieee754.md) · [bytes.md](docs/bytes.md) · [sample.md](docs/sample.md) · beam-vm.md · [unicode-units.md](docs/unicode-units.md) · [hex.md](docs/hex.md)) instead of generated spec/graph files.
 
 - **Syntax & AST** — [syntax.mmd](docs/spec/syntax.mmd) · [syntax-tokenize.mmd](docs/spec/syntax-tokenize.mmd) · [syntax-parse.mmd](docs/spec/syntax-parse.mmd) · [syntax-print.mmd](docs/spec/syntax-print.mmd) · [syntax-macros.mmd](docs/spec/syntax-macros.mmd) · [syntaxfmt.mmd](docs/spec/syntaxfmt.mmd) · [ast-analyze.mmd](docs/spec/ast-analyze.mmd) · [ast-transform.mmd](docs/spec/ast-transform.mmd) · [ast-java.mmd](docs/spec/ast-java.mmd) · [ast-js.mmd](docs/spec/ast-js.mmd) · [ast-lua.mmd](docs/spec/ast-lua.mmd) · [ast-ts.mmd](docs/spec/ast-ts.mmd)
 - **Build & Bundling** — [build.mmd](docs/spec/build.mmd) · [build-analyze.mmd](docs/spec/build-analyze.mmd) · [build-ast.mmd](docs/spec/build-ast.mmd) · [build-config.mmd](docs/spec/build-config.mmd) · [build-ident.mmd](docs/spec/build-ident.mmd) · [build-imports.mmd](docs/spec/build-imports.mmd) · [build-includes.mmd](docs/spec/build-includes.mmd) · [build-render.mmd](docs/spec/build-render.mmd) · [build-render-node.mmd](docs/spec/build-render-node.mmd) · [bundle-ast.mmd](docs/spec/bundle-ast.mmd) · [bundle-utils.mmd](docs/spec/bundle-utils.mmd)
@@ -1067,5 +1068,25 @@ Magnolia is under active development. Some features are experimental or have kno
 - **Channel operations**: Low-level channel primitives for async communication are under development. Some edge cases in async patterns may not be fully supported.
 - **Class inheritance**: Classes with constructors and static members are supported; multiple inheritance syntax is still being refined.
 - **Memory operations**: Low-level `memread`/`memwrite` primitives are exposed for systems programming but require careful usage.
+
+
+## Building the engine binary (one-time toolchain)
+
+The engine is Go; a stock `go` >= 1.26 builds it directly:
+
+```
+go build -o magnolia .
+```
+
+When no modern toolchain is available (sandboxed/offline machines),
+`tools/toolchain-all.sh` bootstraps the full chain from source — go1.4 →
+1.19.13 → 1.20.6 → 1.22.12 → 1.24.6 → 1.26.0 — then builds the binary.
+It is idempotent (finished stages are skipped); expect ~40 minutes cold.
+The built toolchain lands in `/tmp/ref/go_pkg/go`; export
+`PATH=/tmp/ref/go_pkg/go/bin:$PATH GOROOT=/tmp/ref/go_pkg/go` for builds.
+Oak-level changes to `lib/` and `cmd/` need no rebuild at all: run
+`magnolia selfupdate` to splice them into the existing binary (see
+`lib/selfupdate.oak`; `--only`/`--except` narrow the update to specific
+files).
 
 For the latest updates, check the [GitHub issues](https://github.com/SpcFORK/magnolia/issues) and [documentation](docs/).

@@ -1,0 +1,158 @@
+// Comprehension macro expander and its small runtime helpers. See
+// docs/comprehensions.md for the builtin forms and contract.
+std := import('std')
+vt := import('VirtualToken')
+
+fn _failure(message) { type: :error, kind: :comprehension, error: message, message: message }
+
+// xs is a list. Source and function arguments are evaluated once by the call;
+// a shallow snapshot is visited in order and transformed only when selected.
+fn array(xs, keep, value) if type(xs) != :list {
+	true -> _failure('comprehend :array expects a list')
+	_ -> {
+		out := []
+		std.slice(xs, 0, len(xs)) |> std.each(fn(item) if keep(item) = true -> out << value(item))
+		out
+	}
+}
+
+// Literal-true filters need no per-item predicate closure or call.
+fn arrayAll(xs, value) if type(xs) != :list {
+	true -> _failure('comprehend :array expects a list')
+	_ -> {
+		out := []
+		std.slice(xs, 0, len(xs)) |> std.each(fn(item) out << value(item))
+		out
+	}
+}
+
+// This helper is used only for the macro's generated single-argument
+// projection. std.map can then invoke it directly without an extra per-item
+// wrapper. Keep arrayAll above unchanged for callers passing variadic functions.
+fn arrayAllGenerated(xs, value) if type(xs) != :list {
+	true -> _failure('comprehend :array expects a list')
+	_ -> std.slice(xs, 0, len(xs)) |> std.map(value)
+}
+
+// Keys must be strings except __proto__ (unsafe on some JS object hosts).
+// Duplicate keys keep the last selected value.
+fn object(xs, keep, key, value) if type(xs) != :list {
+	true -> _failure('comprehend :object expects a list')
+	_ -> {
+		out := {}
+		state := { error: ? }
+		std.slice(xs, 0, len(xs)) |> std.each(fn(item) if state.error = ? & keep(item) = true -> {
+			k := key(item)
+			if type(k) != :string {
+				true -> state.error <- _failure('comprehend :object key must be a string')
+				_ -> if k = '__proto__' {
+					true -> state.error <- _failure('comprehend :object key __proto__ is not supported')
+					_ -> out.(k) <- value(item)
+				}
+			}
+		})
+		if state.error = ? { true -> out, _ -> state.error }
+	}
+}
+
+_id := vt.IdentifierNode
+fn _fn(name, body) vt.FunctionNode([name], body, '', '')
+_call := vt.FnCallNode
+fn _runtime(name, args) _call(vt.ImportMemberNode('comprehensions', name), args)
+
+// Direct forms introduce no temporary names and pass each borrowed node once.
+BINARY_OPS := ['plus', 'minus', 'times', 'divide', 'modulus', 'power', 'and', 'or', 'xor', 'rshift', 'pushArrow', 'eq', 'deepEq', 'neq', 'less', 'greater', 'leq', 'geq']
+UNARY_OPS := ['minus', 'exclam', 'tilde']
+BUILTINS := ['type', 'len', 'keys', 'int', 'float', 'string', 'atom', 'char', 'codepoint', 'name', 'csof', 'bits', 'addr', 'pointer', 'memread', 'memwrite', 'buf', 'bufget', 'bufset', 'buflen', 'sysproc', 'syscall', 'utf16', 'print', 'time', 'nanotime', 'rand', 'srand', 'sin', 'cos', 'tan', 'asin', 'acos', 'atan', 'pow', 'log']
+
+fn _operator(args, unary) {
+	expected := if unary { true -> 3, _ -> 4 }
+	mode := if unary { true -> ':unary', _ -> ':binary' }
+	if len(args) != expected {
+		true -> _failure('comprehend ' + mode + ' has wrong arity')
+		_ -> {
+			op := args.(1)
+			allowed := if unary { true -> UNARY_OPS, _ -> BINARY_OPS }
+			if op.type != :atom | !std.contains?(allowed, op.val) {
+				true -> _failure('comprehend ' + mode + ' expects a supported literal operator atom')
+				_ -> if unary {
+					true -> vt.UnaryNode(atom(op.val), args.(2))
+					_ -> vt.BinaryNode(atom(op.val), args.(2), args.(3))
+				}
+			}
+		}
+	}
+}
+
+fn _builtin(args) if len(args) != 3 {
+	true -> _failure('comprehend :builtin expects a builtin atom and literal argument list')
+	_ -> if args.(1).type != :atom | !std.contains?(BUILTINS, args.(1).val) {
+		true -> _failure('comprehend :builtin expects a supported literal builtin atom')
+		_ -> if args.(2).type != :list {
+			true -> _failure('comprehend :builtin expects a literal argument list')
+			_ -> _call(_id(args.(1).val), args.(2).elems)
+		}
+	}
+}
+
+// args are borrowed syntax nodes: no caller expression is duplicated.
+fn expand(args) if len(args) = 0 {
+	true -> _failure('comprehend expects a mode atom and arguments')
+	_ -> {
+		mode := args.(0)
+		if mode.type != :atom {
+			true -> _failure('comprehend mode must be an atom')
+			_ -> if mode.val {
+				'array', 'object' -> {
+					expected := if mode.val = 'array' { true -> 5, _ -> 6 }
+					if len(args) != expected {
+						true -> _failure('comprehend :' + mode.val + ' expects binder, list, filter and projection' + if expected = 6 { true -> 's', _ -> '' })
+						_ -> {
+							binder := args.(1)
+							if binder.type != :identifier | binder.val = '_' {
+								true -> _failure('comprehend binder must be an identifier')
+								_ -> if expected = 5 {
+									true -> if args.(3).type = :bool & args.(3).val = true {
+										true -> _runtime('arrayAllGenerated', [args.(2), _fn(binder.val, args.(4))])
+										_ -> _runtime('array', [args.(2), _fn(binder.val, args.(3)), _fn(binder.val, args.(4))])
+									}
+									_ -> _runtime('object', [args.(2), _fn(binder.val, args.(3)), _fn(binder.val, args.(4)), _fn(binder.val, args.(5))])
+								}
+							}
+						}
+					}
+				}
+				'binary' -> _operator(args, false)
+				'unary' -> _operator(args, true)
+				'builtin' -> _builtin(args)
+				'get' -> if len(args) != 3 {
+					true -> _failure('comprehend :get expects an object and key expression')
+					_ -> vt.PropertyAccessNode(args.(1), vt.BlockNode([args.(2)]))
+				}
+				'set', 'local' -> if len(args) != 3 {
+					true -> _failure('comprehend :' + mode.val + ' expects a target and value')
+					_ -> if args.(1).type != :identifier & (mode.val = 'local' | args.(1).type != :propertyAccess) {
+						true -> _failure('comprehend assignment requires a valid target')
+						_ -> { node := vt.AssignmentNode(args.(1), args.(2)), node.local? <- mode.val = 'local', node }
+					}
+				}
+				'if' -> if len(args) != 4 {
+					true -> _failure('comprehend :if expects a condition, true and false expression')
+					_ -> vt.IfExprNode(args.(1), [vt.IfBranchNode(vt.BoolNode(true), args.(2)), vt.IfBranchNode(vt.EmptyNode(), args.(3))])
+				}
+				'entity' -> if len(args) != 3 {
+					true -> _failure('comprehend :entity expects an id and components object')
+					_ -> vt.ObjectNode([vt.objectEntry(_id('id'), args.(1)), vt.objectEntry(_id('components'), args.(2))])
+				}
+				'instance', 'call' -> if len(args) != 3 {
+					true -> _failure('comprehend :' + mode.val + ' expects a callee and a literal argument list')
+					_ -> if args.(2).type != :list {
+						true -> _failure('comprehend :' + mode.val + ' expects a literal argument list')
+						_ -> _call(args.(1), args.(2).elems)
+					}
+				}
+				_ -> _failure('unknown comprehend mode: :' + mode.val)
+			}
+		}
+	}
+}

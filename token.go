@@ -75,6 +75,7 @@ const (
 	// keywords
 	ifKeyword
 	fnKeyword
+	mcKeyword
 	withKeyword
 	csKeyword
 
@@ -171,6 +172,8 @@ func (t token) String() string {
 		return "if"
 	case fnKeyword:
 		return "fn"
+	case mcKeyword:
+		return "mc"
 	case withKeyword:
 		return "with"
 	case csKeyword:
@@ -515,6 +518,8 @@ func (t *tokenizer) nextToken() token {
 			return token{kind: ifKeyword, pos: pos}
 		case "fn":
 			return token{kind: fnKeyword, pos: pos}
+		case "mc":
+			return token{kind: mcKeyword, pos: pos}
 		case "with":
 			return token{kind: withKeyword, pos: pos}
 		case "cs":
@@ -572,7 +577,7 @@ func (t *tokenizer) tokenize() []token {
 				switch next.kind {
 				case comma, leftParen, leftBracket, leftBrace, plus, minus,
 					times, divide, modulus, xor, and, or, exclam, greater, less,
-					eq, geq, leq, assign, nonlocalAssign, dot, colon, fnKeyword,
+					eq, geq, leq, assign, nonlocalAssign, dot, colon, fnKeyword, mcKeyword,
 					ifKeyword, withKeyword, csKeyword, pipeArrow, branchArrow, pushArrow:
 					// do nothing
 				default:

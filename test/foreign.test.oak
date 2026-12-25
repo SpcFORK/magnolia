@@ -1,0 +1,85 @@
+runtime := import('macro-runtime')
+Virtual := import('Virtual')
+fn run(t) {
+	json := foreign(:json, 'test/fixtures/foreign.json')
+	csv := foreign(:csv, 'test/fixtures/foreign.csv')
+	text := foreign(:text, 'test/fixtures/foreign.csv')
+	'file formats load at runtime' |> t.eq([json.type, json.value.name, json.value.n, csv.value.(1).(0), text.type], [:ok, 'Magnolia', 7, 'alpha', :ok])
+	'missing file reports error' |> t.eq(foreign(:text, 'test/fixtures/does-not-exist').type, :error)
+	'invalid path reports error' |> t.eq(foreign(:json, '').type, :error)
+	'FFI invalid input reports error' |> t.eq(foreign(:native, '', 'x').type, :error)
+	'FFI missing library reports error' |> t.eq(foreign(:native, 'no-such-library-magnolia', 'x').type, :error)
+	java := foreign(:java, 'test/fixtures/HelloMain.java', 'twice', '(I)I')
+	'Java subset method loads' |> t.eq(java.type, :ok)
+	'Java subset method runs with fresh state' |> t.eq([java.call(9).value, java.call(4).value], [18, 8])
+	'Java subset rejects bad args' |> t.eq([java.call().type, java.call('x').type, java.call(2147483648).type], [:error, :error, :error])
+	'Java subset rejects bad descriptors and missing methods' |> t.eq([
+		foreign(:java, 'test/fixtures/HelloMain.java', 'twice', '(J)J').type
+		foreign(:java, 'test/fixtures/HelloMain.java', 'nope', '()I').type
+	], [:error, :error])
+	pathNode := { type: :string, val: 'before' }
+	expanded := import('foreign-macros').expand([{type: :atom, val: 'text'}, pathNode])
+	pathNode.val <- 'after'
+	'foreign constructor preserves borrowed path identity' |> t.eq(expanded.args.(0).val, 'after')
+	'builtin arity checked before evaluation' |> t.eq(runtime.expandSource('foreign(:native, nope())', 'test', []).type, :error)
+	'format must be literal' |> t.eq(runtime.expandSource('foreign(fmt, nope())', 'test', []).type, :error)
+	'unsupported format rejected' |> t.eq(runtime.expandSource('foreign(:pdf, nope())', 'test', []).type, :error)
+	'explicit declaration overrides builtin' |> t.eq(runtime.expandSource('mc foreign(_) \'42\'\nforeign(99)', 'test', []).source, '42')
+	vfs := Virtual.createVirtualFS({
+		'a.ini': '[app]\nport=17\n', 'a.toml': '[app]\nport=17\n'
+		'a.yaml': 'port: 17\n', 'a.xml': '<app><port>17</port></app>'
+		'a.mp': import('msgpack').serialize({x: 9}), 'bytes': char(0) + char(255)
+	})
+	'VFS format adapters decode existing parser subsets' |> t.eq([
+		foreign(:ini, vfs, 'a.ini').value.app.port
+		foreign(:toml, vfs, 'a.toml').value.app.port
+		foreign(:yaml, vfs, 'a.yaml').value.port
+		foreign(:xml, vfs, 'a.xml').value.(0).tag
+		foreign(:msgpack, vfs, 'a.mp').value.x
+	], [17, 17, 17, 'app', 9])
+	'VFS bytes preserve zero and high bytes' |> t.eq(bits(foreign(:bytes, vfs, 'bytes').value), [0, 255])
+	'common file extension aliases work' |> t.eq([foreign(:yml, vfs, 'a.yaml').value.port, foreign(:mpk, vfs, 'a.mp').value.x, bits(foreign(:bin, vfs, 'bytes').value), foreign(:txt, vfs, 'bytes').type], [17, 9, [0, 255], :ok])
+	'VFS rejects missing files and invalid VFS objects' |> t.eq([
+		foreign(:text, vfs, 'missing').type
+		foreign(:text, {}, 'missing').type
+	], [:error, :error])
+	large := import('str').padEnd('x', 1048577, 'x')
+	count := { n: 0 }
+	custom := { readFile: fn(_) { count.n <- count.n + 1, large } }
+	'VFS rejects oversized input after exactly one read' |> t.eq([foreign(:bytes, custom, 'big').type, count.n], [:error, 1])
+	source := 'public class Demo { public static int twice(int n) { return n + n; } }'
+	compiled := import('jvm-java-subset').compile('Demo.java', source)
+	jvmVFS := Virtual.createVirtualFS({ 'Demo.java': source, 'Demo.class': compiled.classes.(0), 'bad.class': 'bad' })
+	javaVFS := foreign(:java, jvmVFS, 'Demo.java', 'twice', '(I)I')
+	classVFS := foreign(:class, jvmVFS, 'Demo.class', 'twice', '(I)I')
+	'Java and class filetypes work through explicit VFS' |> t.eq([javaVFS.type, javaVFS.call(9).value, classVFS.type, classVFS.call(8).value], [:ok, 18, :ok, 16])
+	'bad class file reports an error' |> t.eq(foreign(:class, jvmVFS, 'bad.class', 'twice', '(I)I').type, :error)
+	png := foreign(:png, 'test/fixtures/foreign-indexed.png')
+	pngVFS := Virtual.createVirtualFS({ 'red.png': import('fs').readFile('test/fixtures/foreign-indexed.png'), 'bad.png': 'bad' })
+	'indexed PNG decodes through the host filesystem' |> t.eq([png.type, png.value.width, png.value.height, png.value.pixels.(0)], [:ok, 1, 1, 4294901760])
+	'indexed PNG decodes through the explicit VFS' |> t.eq(foreign(:png, pngVFS, 'red.png').value.width, 1)
+	'invalid PNG reports decoder error' |> t.eq(foreign(:png, pngVFS, 'bad.png').type, :error)
+	'bounded inflate reports consumed bytes for trailing-data checks' |> t.eq(import('applet-zip').inflate(bits([99, 96, 0, 0, 99]), 2, 2).consumed, 4)
+
+
+	'bad VFS format fails at expansion' |> t.eq(runtime.expandSource('foreign(:pdf, nope(), nope())', 'test', []).type, :error)
+	'property named foreign is not a macro' |> t.eq(Virtual.createVM().run('o := {foreign: fn(x) x + 1}\no.foreign(4)'), 5)
+	vm := Virtual.createStandardVM()
+	program := 'foreign(:json, \'test/fixtures/foreign.json\').value.n'
+	'Virtual tree walk expands file macro' |> t.eq(vm.run(program), 7)
+	'Virtual bytecode expands file macro' |> t.eq(vm.runBytecode(program, { sync: true }), 7)
+	virtualVFS := 'v := {readFile: fn(p) if p = \'x\' -> \'{"n":7}\'}\nforeign(:json, v, \'x\').value.n'
+	'Virtual tree walk can pass a guest VFS callback' |> t.eq(vm.run(virtualVFS), 7)
+	'Virtual bytecode can pass a guest VFS callback' |> t.eq(vm.runBytecode(virtualVFS, { sync: true }), 7)
+	virtualJava := 'v := {readFile: fn(p) \'public class Demo { public static int twice(int n) { return n + n; } }\'}\nf := foreign(:java, v, \'Demo.java\', \'twice\', \'(I)I\')\n[f.type, if f.type = :ok -> f.call(9).value]'
+	'Virtual tree walk runs Java from guest VFS' |> t.eq(vm.run(virtualJava), [:ok, 18])
+	'Virtual bytecode runs Java from guest VFS' |> t.eq(vm.runBytecode(virtualJava, { sync: true }), [:ok, 18])
+	'non-object VFS is rejected without property access' |> t.eq(foreign(:json, 5, 'x').type, :error)
+	order := []
+	fn getVFS() { order << 'vfs', vfs }
+	fn getPath() { order << 'path', 'bytes' }
+	'VFS and path expressions are evaluated once in order' |> t.eq([bits(foreign(:bytes, getVFS(), getPath()).value), order], [[0, 255], ['vfs', 'path']])
+	'prototype-like unknown type is rejected' |> t.eq(runtime.expandSource('foreign(:__proto__, missing())', 'test', []).type, :error)
+
+
+}

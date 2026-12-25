@@ -74,8 +74,8 @@ Constructs a new shader object and auto-registers it in the global registry.
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `draw` | `fn(window, x, y, w, h, t, uniforms)` or `?` | `?` | Custom batch-draw function. When set, `render` calls this instead of the built-in line renderer. |
-| `resolution` | int | `4` | Pixel step size for the built-in renderers. Lower values = higher quality, slower. |
+| `draw` | `fn(window, x, y, w, h, t, uniforms)` or `?` | `?` | Custom batch-draw function. When set, `render` calls this instead of the built-in cell renderer. |
+| `resolution` | int | `4` | Pixel step size for the built-in renderers. Lower values = higher quality, slower. Non-positive or nonnumeric values become 1; fractional values are truncated. |
 | `uniforms` | object | `{}` | User-defined uniform values passed to fragment/draw functions. |
 
 **Returns:** A shader object with these fields:
@@ -173,10 +173,12 @@ Resets all shaders and empties the registry.
 
 ### `fn render(window, shader, x, y, w, h)`
 
-Primary render entry point. Computes `elapsed(shader)`, then:
-
-- If `shader.draw` is set, calls `shader.draw(window, x, y, w, h, t, uniforms)`.
-- Otherwise, falls back to `renderShaderLines`.
+Primary render entry point. For a web window with `glslSource`, it queues
+WebGL submission/draw commands. Otherwise it calls the custom `draw` callback,
+or renders the fragment over both axes using `renderShader`. A missing CPU
+fragment is a no-op. The browser WebGL path is experimental: it requires a
+host bridge, and does not yet guarantee automatic uniform upload, independent
+programs per window, or actual browser execution.
 
 ---
 
@@ -204,17 +206,19 @@ Renders an array of `ShaderPass` objects in order, calling `render` for each.
 
 Full per-pixel renderer. Iterates every `resolution`-sized cell, calls
 `shader.fragment(rx, ry, w, h, t, u)`, and draws a filled rectangle for each
-non-null result.
+non-null result. Edge cells are clipped to the requested rectangle; a null
+result leaves the previous pixels untouched.
 
 ### `fn renderShaderLines(window, shader, x, y, w, h)`
 
-Line-based renderer (faster). Samples the fragment at the horizontal midpoint of
-each row and draws a full-width horizontal line in that color.
+Optional approximation for vertical gradients: samples the horizontal midpoint
+of each row and fills a full-width band. It ignores horizontal variation.
 
 ### `fn renderGradientBands(window, gradientFn, x, y, w, h, time, bands?)`
 
 Renders a vertical gradient by dividing the height into `bands` (default 16)
-horizontal bands, sampling `gradientFn(bandMidY, h, time)` for each.
+horizontal bands, sampling `gradientFn(bandMidY, h, time)` for each. The band
+count is clamped to 1..height, and non-positive dimensions draw nothing.
 
 ### `fn renderGradient(window, gradientFn, x, y, w, h, time)`
 
@@ -258,12 +262,29 @@ Returns the color at `(x, y)`, or `0` if out of bounds or unset.
 
 ### `fn renderBuffer(window, buf, ox, oy)`
 
-Blits the pixel buffer to screen at offset `(ox, oy)` using 1×1 filled rects.
+Blits the pixel buffer at `(ox, oy)` using horizontal runs of equal colors.
+Black (`0`), including unset pixels, is drawn as an opaque color.
 
 ### `fn renderShaderToBuffer(buf, shader)`
 
-Evaluates `shader.fragment` for every cell in the buffer and writes results via
-`setPixel`.
+Evaluates `shader.fragment` once per resolution-sized cell and fills the whole
+cell, clipping at the buffer edge. Null fragments leave the prior pixels intact.
+
+### Parallel rendering
+
+`renderShaderToBufferParallel(buf, shader, numWorkers)` and
+`renderParallel(window, shader, x, y, w, h, numWorkers)` split on sample-row
+boundaries; buffer output matches serial rendering for a deterministic fragment
+that does not depend on elapsed time or mutable shared state. Fragments execute
+on worker goroutines and must be thread-safe; drawing and buffer writes are
+replayed on the caller. Worker counts below one are treated as one. This relies
+on the Oak thread runtime and is not a claim of browser worker support.
+
+For a complete headless example combining SDFs, noise, and `image-ppm`, run:
+
+```sh
+magnolia --no-hints samples/shader-to-ppm.oak /tmp/shader.ppm
+```
 
 ---
 
@@ -331,3 +352,65 @@ available directly on the `gui-shader` import.
 **WebGL:** `submitWebGL`, `drawWebGL`, `renderWebGL`
 
 **Compilation:** `compileGLSL`, `compileHLSL`, `compileDXC`
+
+## Deterministic shader rasters and GUI images
+
+`gui-shader-raster.bake(shader, width, height, time)` evaluates a CPU fragment
+at a caller-supplied time and returns `{ type: :ok, width, height, pixels }`,
+with row-major opaque ARGB words. It starts from black, so null fragment results
+leave their cells black. Width and height must be positive integers at most
+4096, with at most 81,920 total pixels. A fragment must return a packed shader
+RGB integer (`packRGB`, red in the low byte) or null. Invalid inputs and colors
+return `{ type: :error, message }`.
+
+```oak
+sh := import('gui-shader')
+raster := import('gui-shader-raster')
+gui := import('GUI')
+
+shader := sh.Shader(fn(x, y, w, h, time, uniforms) {
+    sh.packRGB(x * 4, y * 4, 80)
+}, { resolution: 2 })
+image := raster.bake(shader, 32, 32, 0.0)
+// In an existing GUI frame, with the entire image inside the window:
+// result := gui.shaderDrawRaster(window, 10, 10, image)
+sh.unregisterShader(shader)
+```
+
+`gui.shaderBakeRaster` is the corresponding GUI facade. The lower-level
+`gui-shader.renderShaderToBufferAtTime(buffer, shader, time)` renders into an
+existing buffer and preserves prior pixels for null samples; the existing
+`renderShaderToBuffer` continues to use the shader's elapsed clock. Bake does
+not modify the clock. Determinism assumes the fragment and its uniforms are
+pure and unchanged; caller callbacks can still use randomness or wall time.
+
+`gui.shaderDrawRaster` uses `drawPackedImageData`: on web it emits one
+`:image_data` / `:argb32` command for a host bridge to implement; native X11 and
+Windows use bounded row-run fallbacks. The complete image must fit inside the
+window. This is opaque RGB presentation, not alpha compositing, a GPU upload,
+or a retained UI image node; clipping/transforms are not guaranteed by every
+host. Native drawing and browser pixels still require real-host verification.
+See `samples/shader-raster-demo.oak` for the same raster queued to the web GUI
+and exported to PPM. Shader raster work is proportional to image size and should
+be cached by applications when its inputs are unchanged.
+
+### Where shaders can help next
+
+- **UI and themes:** procedural gradients, SDF icons and focus effects, with
+  retained-node clipping, accessibility and reduced-motion fallbacks.
+- **GUI data views:** heat maps, color scales and waveform/spectrogram textures,
+  using bounded dirty-region updates rather than one command per pixel.
+- **Assets and packaging:** bake deterministic textures, icons and previews for
+  the VFS or image encoders, so packaged and native runtimes share resources.
+- **Simulation and testing:** use fixed simulation time and explicit uniforms
+  for reproducible visual fixtures and CPU-versus-GPU comparisons.
+- **Image and media pipelines:** reusable color transforms and compositing
+  passes, once color spaces, transparency and buffer ownership are specified.
+
+These are proposed integrations, not current guarantees of GPU acceleration or
+cross-backend parity. A retained image resource contract, lifecycle/caching,
+alpha handling, and a tested browser host bridge are prerequisites.
+
+See [shader-integration-roadmap.md](shader-integration-roadmap.md) for how UI
+state, virtual time, profiling, scheduling, images and packaging can advance
+shaders and each other.

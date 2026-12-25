@@ -30,7 +30,7 @@ All symbols are also re-exported by `gui-shader` and through the `GUI` facade.
 
 | Function | Description |
 |----------|-------------|
-| `fract(x)` | Fractional part of x |
+| `fract(x)` | Floor-based fractional part `x - floor(x)`, including negative x |
 | `mod(x, y)` | Modulo (floor-based) |
 | `sign(x)` | Returns -1, 0, or 1 |
 | `abs2(x)` | Absolute value |

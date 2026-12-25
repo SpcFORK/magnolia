@@ -1,0 +1,447 @@
+{
+	each: each
+	len: len
+	sorted: sorted
+	default: default
+	map: map
+	slice: slice
+	range: range
+} := import('std')
+{
+	join: join
+	split: split
+	contains?: sContains
+	endsWith?: endsWith?
+} := import('str')
+{
+	writeFile: writeFile
+} := import('fs')
+{
+	tokenize: tokenize
+} := import('syntax')
+{
+	endOffs: endOffs
+	importHeaderEnd: importHeaderEnd
+} := import('syntax-subrtopti')
+{
+	parse: cliParse
+} := import('cli')
+{
+	Future: Future
+} := import('thread')
+hints := import('hints')
+sugarHints := import('sugar-hints')
+{
+	printf: printf
+} := import('fmt')
+fs := import('fs')
+{
+	parse: parse
+} := import('syntax-parse')
+
+// CDGUARD — compressor writes are confined to the current working
+// directory (the project being operated on). A target resolving outside
+// the CD — an absolute path elsewhere, or .. escaping upward — is
+// REFUSED, never written. Rationale: pieces are abstracted from whatever
+// source is being fixed; if a write landed in shared lib text (engine
+// lib/*.oak are go:embed'ed into every future engine build), user code
+// would ship into every implementation built on this machine. CD comes
+// from ___runtime_sys_info().cwd (os.Getwd at the engine layer) so the
+// check cannot be fooled by how the path was spelled on the command line
+// or by a stale PWD env var. Safe-by-default: when the CD is unknown,
+// every write is refused.
+CD := default(___runtime_sys_info().cwd, '')
+
+// cdNorm — lexically resolve '.'/'..' segments and collapse '//' so the
+// containment check sees the real target. State threads through
+// recursion args (no captured-variable reassignment). Lexical only:
+// symlinks are out of scope for the accident model this guards against.
+fn cdNorm(abs) {
+	segs := split(abs, '/')
+	fn walk(i, acc) if true {
+		i >= len(segs) -> acc
+		segs.(i) = '' | segs.(i) = '.' -> walk(i + 1, acc)
+		segs.(i) = '..' -> if len(acc) > 0 {
+			true -> walk(i + 1, slice(acc, 0, len(acc) - 1))
+			_ -> walk(i + 1, acc)
+		}
+		_ -> walk(i + 1, acc << segs.(i))
+	}
+	'/' + join(walk(0, []), '/')
+}
+
+CDn := cdNorm(CD)
+
+fn insideAbs?(abs) {
+	np := cdNorm(abs)
+	if np = CDn {
+		true -> true
+		_ -> slice(np, 0, len(CDn) + 1) = CDn + '/'
+	}
+}
+
+// CDr — the REAL (symlink-resolved) working directory; lexical CDn is the
+// fallback when the host cannot resolve it.
+CDr := default(___runtime_realpath('.'), CDn)
+
+fn insideBase?(np) {
+	base := if CDr = '' {
+		true -> CDn
+		_ -> CDr
+	}
+	if np = base {
+		true -> true
+		_ -> slice(np, 0, len(base) + 1) = base + '/'
+	}
+}
+
+// insideCd? — TRUE when p resolves (symlinks resolved at the engine layer)
+// inside the real working directory. Lexical normalization is the fallback
+// only when realpath is unavailable.
+fn insideCd?(p) if CDr = '' & CDn = '' {
+	true -> false
+	_ -> {
+		rp := default(___runtime_realpath(p), '')
+		if rp = '' {
+			true -> if slice(p, 0, 1) = '/' {
+				true -> insideBase?(cdNorm(p))
+				_ -> insideBase?(cdNorm(CDn + '/' + p))
+			}
+			_ -> insideBase?(cdNorm(rp))
+		}
+	}
+}
+// oak hints — smart syntax & sugar helper for the CLI.
+//
+// Usage: magnolia hints <file.oak> [more.oak ...] [--raw]
+// Every hint prints with a direct replacement. Run it before committing or
+// wire it into build to get the hints as part of the run.
+
+
+// defOffset — byte offset after the import header. Piece definitions must
+// come AFTER import destructuring (lib-level fn bodies bind called names by
+// value at the definition point — defs before the imports would capture ?)
+// and before their first call site.
+fn defOffset(source) {
+	toks := tokenize(source)
+	n := len(toks)
+	offs := endOffs(toks, source, n)
+	ih := importHeaderEnd(toks, n)
+	if ih = 0 {
+		true -> 0
+		_ -> offs.(ih - 1)
+	}
+}
+
+Cli := cliParse()
+
+// --raw: the mediation layer is allowed to touch raw ___ builtins.
+AllowRaw? := Cli.opts.raw != ?
+
+Paths := if Cli.verb {
+	? -> Cli.args
+	_ -> Cli.args << Cli.verb
+}
+
+// --all: bulk pass over every lib/ and cmd/ .oak file in DEPENDENCY ORDER
+// (hints.depOrder: imports first — std, str, ... — cmd entry points last).
+// Same contract as build's native import walk; no external tooling.
+if Cli.opts.all != ? -> {
+	files := []
+	{
+		data: libEntries
+	} := ls('lib')
+	libEntries |> with each() fn(e) if !e.dir & endsWith?(e.name, '.oak') {
+		true -> files << 'lib/' + e.name
+	}
+	{
+		data: cmdEntries
+	} := ls('cmd')
+	cmdEntries |> with each() fn(e) if !e.dir & endsWith?(e.name, '.oak') {
+		true -> files << 'cmd/' + e.name
+	}
+	// native builtin: Go tokenizer + topo sort (microseconds); the
+	// Oak equivalent cost minutes per pass
+	Paths <- depOrder(files)
+	printf('[magnolia hints] --all: {{ 0 }} files, dependency order (first: {{ 1 }}, last: {{ 2 }})'
+		len(Paths), Paths.0, Paths.(len(Paths) - 1))
+}
+
+nameDefs := {}
+// shapes.(seq) — subroutine piece shapes seen across files (cross-file dups)
+shapes := {}
+
+// --fix: apply span-carrying hints (each carries its exact replacement),
+// verify the result parses with the real AST parser, and write back.
+// Files that fail verification are left untouched.
+Fix? := Cli.opts.fix != ?
+// --only RULE: report and fix a single rule (e.g. --only if-fold)
+Only := if Cli.opts.only {
+	?, true -> ?
+	_ -> string(Cli.opts.only)
+}
+// rule filter for --only: report mode honours it too (was fix-only)
+fn wanted?(h) Only = ? | string(h.rule) = Only
+
+results := []
+
+fixedCount := 0
+blockedCount := 0
+
+// TRUE per-file parallelism: one Future per file — every checkFile runs
+// on its own goroutine simultaneously (the old batch-of-8 ran the whole
+// batch SERIALly inside one future: zero speedup, big files serialized
+// the pass). Results resolve in path order for deterministic output.
+// Builtins capture ? inside Future closures, so all logging stays on the
+// main thread when each future resolves.
+// Machine-width parallelism (make -j, not unbounded): resolve in chunks
+// of W real futures — W files checked SIMULTANEOUSLY, then freed before
+// the next chunk. Unbounded 289-wide fan-out livelocks small hosts; the
+// old batch-of-8 ran the whole batch SERIALly inside one future.
+W := 8
+starts := []
+each(range(len(Paths)), fn(i) if i % W = 0 -> starts << i)
+each(starts, fn(chunkStart) {
+	end := chunkStart + W
+	if end > len(Paths) {
+		true -> end <- len(Paths)
+	}
+	futures := slice(Paths, chunkStart, end) |> with map() fn(p) Future(fn() {
+		{
+			path: p
+			r: hints.checkFile(p, AllowRaw?, true)
+			s: sugarHints.checkFile(p, AllowRaw?)
+		}
+	})
+	each(futures, fn(f) {
+		item := f.get()
+		path := item.path
+		r := item.r
+		printf('[check] {{0}}', path)
+		// sugar-hints engine: syntax/sugar rules, every hint carries its
+		// replacement (merged line: the 12-rule engine rides the same CLI)
+		s := item.s
+		if s.ok -> s.hints |> with each() fn(h) if wanted?(h) -> {
+			printf('[{{0}}:{{1}}:{{2}}] [{{3}}] {{4}}', path, h.line, h.col, h.rule, h.message)
+			if h.replacement != ? -> printf('    ⇒ {{0}}', h.replacement)
+		}
+		if r.ok {
+			true -> {
+				results << {
+					path: path
+					r: r
+				}
+				r.defs |> with each() fn(d) {
+					slot := default(nameDefs.(d.name), [])
+					slot << path + ':' + string(d.line)
+					nameDefs.(d.name) <- slot
+				}
+				r.pieces |> with each() fn(pc) {
+					pSlot := default(shapes.(pc.seq), [])
+					pSlot << {
+						path: path
+						name: pc.name
+						params: pc.params
+						body: pc.body
+						count: pc.count
+						sites: pc.sites
+					}
+					shapes.(pc.seq) <- pSlot
+				}
+			}
+			_ -> printf('[magnolia hints] could not read {{0}}', path)
+		}
+	})
+})
+
+// siblingPaths — other files carrying the same piece shape
+fn siblingPaths(shapeMap, seq, path) {
+	owners := default(shapeMap.(seq), [])
+	out := []
+	owners |> with each() fn(o) if o.path != path -> out << o.path
+	out
+}
+
+if !Fix? {
+	true -> {
+		results |> with each() fn(item) {
+			path := item.path
+			r := item.r
+			r.hints |> with each() fn(h) if wanted?(h) -> {
+				printf('[{{0}}:{{1}}:{{2}}] [{{3}}] {{4}}', path, h.line, h.col, h.rule, h.message)
+				if h.replacement != ? -> printf('    ⇒ {{0}}', h.replacement)
+				if h.rule = :subroutine {
+					sibs := siblingPaths(shapes, h.seq, path)
+					if len(sibs) > 0 {
+						true -> printf('    ⇒ same shape also in: {{0}} — extract one shared piece, import it at the top of both files, replace each site with a call'
+							join(sibs, ', '))
+
+					}
+					_ -> ?
+				}
+			}
+			r.pieces |> with each() fn(pc) if Only = ? | Only = 'subroutine' | Only = 'subroutine-defs' -> {
+				print('[subroutine-defs] ' + path + ' — prepend: fn ' + pc.name + '(' + pc.params + ') ' +
+					pc.body + '  (x' + string(pc.count) + ')')
+
+			}
+		}
+	}
+}
+
+// cross-file duplicate shapes: statements/expressions/entities that repeat
+// across files. Report only — fixing is gated on // hints:allow below.
+seqs := keys(shapes) |> sorted()
+seqs |> with each() fn(seq) {
+	owners := shapes.(seq)
+	if len(owners) > 1 & (Only = ? | Only = 'xfile-dup') {
+		true -> {
+			printf('[xfile-dup] same code shape in {{0}} files ({{1}} total sites) — extract a shared piece into a shared module imported at the top (escapes import cycles; autofix needs hints:allow):'
+				len(owners), len(owners) * owners.(0).count)
+
+			owners |> with each() fn(o) {
+				locs := []
+				o.sites |> with each() fn(sp) locs << o.path + ':' + string(sp.line) + ':' + string(sp.col)
+				printf('    {{0}} (x{{1}}): {{2}}', o.path, o.count, join(locs, ', '))
+			}
+			print('    ⇒ shape: ' + slice(seq, 0, 60))
+			print('    ⇒ shared piece: fn ' + owners.(0).name + '(' + owners.(0).params + ') ' +
+				owners.(0).body + ' — call as ' + owners.(0).name + '(...)')
+
+		}
+	}
+}
+
+// deferred fix pass: cross-file subroutine pieces only autofix when the
+// file carries hints:allow
+if Fix? {
+	true -> {
+		results |> with each() fn(item) {
+			path := item.path
+			r := item.r
+			allow := sContains(r.source, 'hints:allow')
+			// lib files: subroutine abstraction is report-only unless the
+			// file explicitly opts in — keep lib internals stable
+			libFile := sContains(path, 'lib/')
+			if libFile -> allow := false
+			crossSeqs := {}
+			r.pieces |> with each() fn(pc) if len(default(shapes.(pc.seq), [])) > 1 {
+				true -> crossSeqs.(pc.seq) <- true
+			}
+			fixHints := []
+			r.hints |> with each() fn(h) if true {
+				Only != ? & string(h.rule) != Only -> ?
+				h.rule = :subroutine & default(crossSeqs.(h.seq), false) &
+					!allow -> printf('[blocked] {{0}}:{{1}}:{{2}} [subroutine] cross-file piece (also in {{3}}) — add hints:allow to autofix'
+					path, h.line, h.col, join(siblingPaths(shapes, h.seq, path), ', '))
+				_ -> fixHints << h
+			}
+			defsTxt := ''
+			r.pieces |> with each() fn(pc) if default(crossSeqs.(pc.seq), false) & !allow {
+				true -> ?
+				_ -> defsTxt <- defsTxt + 'fn ' + pc.name + '(' + pc.params + ') ' + pc.body + '\n'
+			}
+			if defsTxt != '' & Only = ? -> {
+				defOff := defOffset(r.source)
+				fixHints << {
+					rule: 'subroutine-defs'
+					line: 1
+					col: 1
+					message: 'insert piece definitions after the import header'
+					replacement: defsTxt
+					start: defOff
+					end: defOff
+				}
+			}
+			fr := hints.fixSource(r.source, fixHints)
+			fr.skippedHints |>
+				with each() fn(sh) printf('[skip] {{0}}:{{1}}:{{2}} [{{3}}] not applicable', path, sh.line
+				sh.col, sh.rule)
+			if fr.applied = 0 {
+				true -> ?
+				_ -> {
+					nodes := parse(fr.source)
+					// explicit type check: object patterns do not subset-match a
+					// 3-key error object (same bug class as transpile.hintFix) —
+					// this gate previously wrote unverified output
+					if type(nodes) = :list {
+						true -> {
+							if insideCd?(path) {
+								true -> fs.writeFile(path, fr.source)
+								_ -> printf('[cdguard] {{0}}: outside the project directory — write refused', path)
+							}
+							fr.fixed |>
+								with each() fn(fh) printf('[fix] {{0}}:{{1}}:{{2}} [{{3}}] wrote: {{4}}', path, fh.line
+								fh.col, fh.rule, fh.replacement)
+							fixedCount <- fixedCount + fr.applied
+							printf('[fix] {{0}}: {{1}} applied', path, fr.applied)
+						}
+						_ -> {
+							blockedCount <- blockedCount + fr.applied
+							fr.fixed |>
+								with each() fn(fh) printf('[blocked] {{0}}:{{1}}:{{2}} [{{3}}] would write: {{4}}', path
+								fh.line, fh.col
+								fh.rule, fh.replacement)
+							printf('[fix] {{0}}: {{1}} fix(es) blocked by parse check — file untouched', path
+								fr.applied)
+
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+if Fix? -> printf('[magnolia hints] {{0}} replacements applied, {{1}} blocked by parse check'
+	fixedCount, blockedCount)
+
+// subropt-edits.md — persistent ledger of every SubrtOpt edit surface:
+// cross-file shapes (with every source file:line:col) and per-file pieces.
+// Kept across runs so the edits to make across files stay tracked even when
+// autofix is blocked on hints:allow.
+ledger := '# SubrtOpt edit ledger — ' + string(len(keys(shapes))) + ' shapes\n\n'
+seqs |> with each() fn(seq) {
+	owners := shapes.(seq)
+	cross := len(owners) > 1
+	if cross | owners.(0).count > 1 {
+		true -> {
+			ledger <- ledger + '## ' + owners.(0).name + ' (x' + string(owners.(0).count) + '/file, ' +
+				string(len(owners)) +
+				' file(s))\n'
+			ledger <- ledger + '- shape: `' + slice(seq, 0, 60) + ('`\n')
+			ledger <- ledger + '- piece: `fn ' + owners.(0).name + '(' + owners.(0).params + ') ' +
+				owners.(0).body +
+				'`\n'
+			if cross {
+				true -> ledger <- ledger +
+					'- **cross-file**: extract into a shared module, import at the top of every owner (escapes cycles); autofix blocked until `// hints:allow`\n'
+			}
+			owners |> with each() fn(o) {
+				locs := ''
+				o.sites |>
+					with each() fn(sp2) locs <- locs + o.path + ':' + string(sp2.line) + ':' + string(sp2.col) +
+					' '
+				ledger <- ledger + '  - ' + o.path + ' (x' + string(o.count) + '): ' + locs + '\n'
+			}
+			ledger <- ledger + '\n'
+		}
+	}
+}
+writeFile('subropt-edits.md', ledger)
+
+names := keys(nameDefs) |> sorted()
+names |> with each() fn(name) {
+	sites := nameDefs.(name)
+	if len(sites) > 1 & (Only = ? | Only = 'dup-fn') {
+		true -> {
+			printf('[dup-fn] {{0}} defined in {{1}} places:', name, len(sites))
+			sites |> with each() fn(site) printf('    {{0}}', site)
+			canonical := hints.CANON.(name)
+			if canonical != ? {
+				true -> printf('    ⇒ fold onto {{0}}', canonical)
+				_ -> printf('    ⇒ extract to the owning base lib and import it')
+			}
+		}
+	}
+}

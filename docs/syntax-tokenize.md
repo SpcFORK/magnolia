@@ -79,6 +79,7 @@ Each token is an object with the following fields:
 | `:atom`        | `:ok`, `:error`|
 | `:ifKeyword`   | `if`           |
 | `:fnKeyword`   | `fn`           |
+| `:mcKeyword`   | `mc`           |
 | `:withKeyword` | `with`         |
 | `:csKeyword`   | `cs`           |
 | `:underscore`  | `_`            |

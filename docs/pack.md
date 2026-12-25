@@ -16,8 +16,8 @@ pack := import('pack')
 - **Standalone binaries**: Creates executable files with embedded Oak runtime
 - **Dependency bundling**: Automatically includes all imported modules
 - **Virtual filesystem**: Embeds resources accessible at runtime
-- **Cross-platform**: Generates executables for target platforms via `--interp`
-- **Zero dependencies**: Resulting binary requires no external files
+- **Cross-platform packaging**: Uses an explicitly supplied target-platform Magnolia interpreter via `--interp`
+- **Self-contained application**: Includes the interpreter, bundled static imports, and explicitly requested VFS files; OS libraries and dynamically loaded files may still be required
 - **Custom interpreter embedding**: Choose which Oak interpreter binary to bundle
 
 ## Functions
@@ -31,12 +31,12 @@ Configures the pack system.
 - `output` - Output executable path (required)
 - `includes` - Additional modules to bundle
 - `includeVFS` - Files/directories for virtual filesystem. Supports `target:source` mapping syntax (e.g., `views:templates/`), comma-separated values, and recursive directory walking
-- `interp` - Path to the Oak interpreter binary to embed in the packed output. Defaults to the currently running interpreter. Use this to cross-compile for a different platform or OS by pointing to a different-platform Oak binary
+- `interp` - Path to the Oak interpreter binary to embed in the packed output. Defaults to the currently running interpreter. Use this to package for a different platform or OS by pointing to a compatible interpreter binary
 - `oakExe` - Path to the Oak executable used to run the build subprocess. Defaults to the current process executable
 - `web?` - Experimental: web target for pack (boolean)
 - `wasm?` - Experimental: wasm target for pack (boolean)
 - `log` - Logging function
-- `abort` - Error handler
+- `abort` - Error handler; the default logs and exits. If a custom handler returns, `run` returns `{type: :error, message}`
 - `exec` - Custom exec function (default: `exec` builtin)
 
 ```oak
@@ -51,7 +51,9 @@ configure({
 
 ### `pack()`
 
-Executes the packing process.
+Executes the packing process. `run(config)` and a configured `pack()` return
+`{type: :ok, output}` on success. A custom returning abort handler receives a
+diagnostic and `run` returns `{type: :error, message}` on failure.
 
 ```oak
 { configure: configure, pack: pack } := import('pack')
@@ -77,7 +79,7 @@ configure({
 })
 
 // Runtime access:
-// Virtual.readFile('templates/index.html')
+// ___packed_vfs().readFile('templates/index.html')
 ```
 
 ### Include Multiple Directories
@@ -106,7 +108,7 @@ configure({
     ]
 })
 
-// Runtime: Virtual.readFile('views/index.html')
+// Runtime: ___packed_vfs().readFile('views/index.html')
 ```
 
 ## Usage Examples
@@ -164,7 +166,7 @@ pack()
 
 ### Cross-Platform Build Script
 
-Use `--interp` to point to a different-platform Oak binary for cross-compilation:
+Use `--interp` to point to a different-platform Magnolia interpreter for cross-platform packaging:
 
 ```oak
 { configure: configure, pack: pack } := import('pack')
@@ -193,7 +195,7 @@ each(platforms, fn(platform) {
 
 ## Accessing Embedded Resources
 
-Files included via `includeVFS` are accessible through the `Virtual` library:
+Files included via `includeVFS` are accessible through the packed VFS:
 
 ```oak
 // At build time
@@ -202,9 +204,7 @@ configure({
 })
 
 // At runtime in main.oak
-Virtual := import('Virtual')
-
-template := Virtual.readFile('templates/index.html')
+template := ___packed_vfs().readFile('templates/index.html')
 if template != ? -> {
     println('Template loaded: ' + string(len(template)) + ' bytes')
 }
@@ -219,6 +219,47 @@ if template != ? -> {
 5. **Embed** runtime + code + VFS data
 6. **Generate** executable binary
 7. **Write** output file with execute permissions
+
+## CLI: Windows and Linux executables
+
+`pack` appends bundled Oak source to a Magnolia interpreter; it does **not**
+compile Oak to machine code. The interpreter determines the output platform.
+On Linux, create a standalone host executable with:
+
+```sh
+magnolia pack --entry app.oak --output app --includeVFS assets:assets/
+./app
+```
+
+To produce a Windows x64 PE executable from a Magnolia source checkout, first
+cross-build a Windows interpreter, then supply it to the host packer:
+
+```sh
+GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -o /tmp/magnolia-windows.exe .
+magnolia pack --entry app.oak --output app.exe \
+  --interp /tmp/magnolia-windows.exe --includeVFS assets:assets/
+```
+
+The `.exe` extension alone does not change the target. The `--interp` file
+must be a compatible Magnolia interpreter built for the intended OS and
+architecture; the packer does not compile it or verify compatibility. Test the
+result on the target system. A native Windows host may omit `--interp` to use
+its running interpreter. Cross-packaging tests verify the PE header and payload,
+but do not execute Windows programs on a non-Windows host.
+
+The packer builds in a unique staging directory beside the destination and
+installs only after a successful build and write. It rejects an output matching
+the entry source or interpreter, fails on missing requested VFS inputs, and
+reports build diagnostics. The destination directory must already exist and
+be writable. The native VFS reader limits the serialized payload to 64 MiB,
+4,096 files, and 4,096 bytes per filename; `__oak_entry__` is reserved. VFS
+resources can be read by `___packed_vfs().readFile('assets/name')`. Native
+packed VFS access is read-only; dynamic imports and files outside the bundle
+still require explicit inclusion or a host filesystem. Interrupted processes
+can leave a staging directory behind.
+
+For the separate experimental machine-code route and its limitations, see
+[build targets](build.md#go-c-native-and-graph).
 
 ## Platform-Specific Outputs
 
@@ -259,12 +300,13 @@ oak pack --entry [src] --output [dest] [options]
 - `--entry` — Entrypoint for the bundle
 - `--output` / `-o` — Output binary path
 - `--include` — Comma-separated list of modules to include explicitly
-- `--interp` — Path to the Oak interpreter to embed (default: current process)
+- `--interp` — Path to the Magnolia interpreter to embed (default: current process)
+- `--includeVFS` — File/directory or `target:source` mapping to embed
 
 ## Build vs Pack
 
 **`build`**: Compiles to JavaScript/WebAssembly/Oak source
-**`pack`**: Creates standalone native executable
+**`pack`**: Creates a standalone executable containing the interpreter and Oak bundle
 
 ```oak
 // build - outputs JavaScript
@@ -314,4 +356,4 @@ pack.pack()
 - [build.md](build.md) - Oak compiler and bundler
 - [virtual-fs.md](virtual-fs.md) - Virtual filesystem documentation
 - [pack-utils.md](pack-utils.md) - Pack utility functions
-- `Virtual` library - Runtime VFS access
+- `___packed_vfs()` - Runtime packed VFS access

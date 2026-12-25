@@ -1,0 +1,844 @@
+// voxel-runtime -- helpers for Voxel programs lowered to Oak by ast-voxel.
+// This library is opt-in. Generated Oak imports the helpers it needs by
+// name; see ast-voxel.voxelToOak. Signal values are internal objects tagged
+// with :vxReturn, :vxBreak, :vxContinue or :vxThrow.
+//
+// The runtime is under development: this file currently provides truthiness
+// control-flow, integer-bitwise and basic collection helpers. Other families
+// (including classes and built-in methods) are added separately.
+
+std := import('std')
+str := import('str')
+
+// Unlike Oak's if (which matches patterns), Voxel conditions test whether
+// the value is nonempty/nonzero. Oak has no native Voxel byte or buffer;
+// their representation and associated truthiness require additional work.
+fn __vxTruthy(v) if type(v) {
+	:null, :empty -> false
+	:bool -> v
+	:int, :float -> v != 0
+	:string, :list, :object -> len(v) != 0
+	_ -> true
+}
+
+// Eager Boolean operators: both arguments have already been evaluated by the
+// caller, even when the truth value of the first decides the result.
+fn __vxAnd(a, b) __vxTruthy(a) & __vxTruthy(b)
+fn __vxOr(a, b) __vxTruthy(a) | __vxTruthy(b)
+
+fn __vxSignal?(v) if type(v) {
+	:object -> if v.__t {
+		:vxReturn, :vxBreak, :vxContinue, :vxThrow -> true
+		_ -> false
+	}
+	_ -> false
+}
+
+fn __vxSignalTag(v) if __vxSignal?(v) {
+	true -> v.__t
+	_ -> ?
+}
+
+// A function's ordinary fall-through is null. Return signals are unwrapped;
+// throw and other unexpected signals must propagate to the caller.
+fn __vxFunctionReturn(v) if __vxSignalTag(v) {
+	:vxReturn -> v.v
+	:vxThrow, :vxBreak, :vxContinue -> v
+	_ -> ?
+}
+
+fn __vxModuleResult(v) if __vxSignalTag(v) {
+	:vxReturn -> v.v
+	:vxThrow, :vxBreak, :vxContinue -> v
+	_ -> v
+}
+
+fn __vxWhile(test, body) {
+	fn loop() if __vxTruthy(test()) {
+		true -> {
+			result := body()
+			if __vxSignalTag(result) {
+				:vxBreak -> ?
+				:vxReturn, :vxThrow -> result
+				_ -> loop()
+			}
+		}
+	}
+	loop()
+}
+
+fn __vxFor(test, update, body) {
+	fn loop() if __vxTruthy(test()) {
+		true -> {
+			result := body()
+			if __vxSignalTag(result) {
+				:vxBreak -> ?
+				:vxReturn, :vxThrow -> result
+				_ -> {
+					step := update()
+					if __vxSignal?(step) {
+						true -> step
+						_ -> loop()
+					}
+				}
+			}
+		}
+	}
+	loop()
+}
+
+// try without catch swallows thrown values. Other signals flow outward.
+fn __vxTry(body, catcher) {
+	result := body()
+	if __vxSignalTag(result) {
+		:vxThrow -> if catcher {
+			? -> ?
+			_ -> catcher(result.v)
+		}
+		_ -> result
+	}
+}
+
+// Voxel's bitwise operations use signed 32-bit integers. The conversions
+// below wrap their low 32 bits; shift counts outside 0..31 return null since
+// the reference C implementation leaves those counts undefined.
+fn _vxNumber?(v) type(v) = :int | type(v) = :float
+
+fn _vxInt32(v) {
+	u := int(v) & 0xffffffff
+	if u >= 0x80000000 {
+		true -> u - 0x100000000
+		_ -> u
+	}
+}
+
+fn _vxShiftCount(v) if _vxNumber?(v) {
+	true -> {
+		n := int(v)
+		if n >= 0 & n < 32 -> n
+	}
+}
+
+fn __vxBand(a, b) if _vxNumber?(a) & _vxNumber?(b) -> _vxInt32(_vxInt32(a) & _vxInt32(b))
+fn __vxBor(a, b) if _vxNumber?(a) & _vxNumber?(b) -> _vxInt32(_vxInt32(a) | _vxInt32(b))
+fn __vxBxor(a, b) if _vxNumber?(a) & _vxNumber?(b) -> _vxInt32(_vxInt32(a) ^ _vxInt32(b))
+fn __vxBnot(a) if _vxNumber?(a) -> _vxInt32(_vxInt32(a) ^ -1)
+
+fn __vxShl(a, b) if _vxNumber?(a) {
+	true -> if n := _vxShiftCount(b) {
+		? -> ?
+		_ -> _vxInt32((_vxInt32(a) & 0xffffffff) * int(pow(2, n)))
+	}
+}
+
+fn __vxShr(a, b) if _vxNumber?(a) {
+	true -> if n := _vxShiftCount(b) {
+		? -> ?
+		_ -> _vxInt32(a) >> n
+	}
+}
+
+fn __vxUshr(a, b) if _vxNumber?(a) {
+	true -> if n := _vxShiftCount(b) {
+		? -> ?
+		_ -> _vxInt32((_vxInt32(a) & 0xffffffff) >> n)
+	}
+}
+
+// Spread arguments and shallow copies. Each segment is appended to a new
+// list so concatenation does not mutate any input list.
+fn __vxConcat(segments...) {
+	out := []
+	segments |> std.each(fn(segment) if type(segment) = :list -> segment |> std.each(fn(value) out << value))
+	out
+}
+
+fn __vxApply(callee, arguments) if type(callee) = :function & type(arguments) = :list -> callee(arguments...)
+
+fn __vxCopy(value) std.clone(value)
+
+// Object literals arrive as ordered pairs. Oak does not guarantee Voxel's
+// insertion-order iteration, but assignments retain the last duplicate key.
+fn __vxObject(pairs) {
+	out := {}
+	pairs |> std.each(fn(pair) if type(pair) = :list & len(pair) >= 2 -> out.(pair.0) := pair.1)
+	out
+}
+
+fn _vxIndex(lenValue, key) if _vxNumber?(key) {
+	true -> {
+		i := int(key)
+		if i < 0 { true -> lenValue + i, _ -> i }
+	}
+}
+
+// Bracket access is distinct from dot access: numeric indices do not look up
+// builtin properties, and object bracket keys do not invoke dot getters.
+fn __vxIndex(value, key) if type(value) {
+	:list -> if i := _vxIndex(len(value), key) {
+		? -> ?
+		_ -> if i >= 0 & i < len(value) -> value.(i)
+	}
+	:string -> if i := _vxIndex(len(value), key) {
+		? -> ?
+		_ -> {
+			// Reference Voxel clamps overly negative string indices to zero.
+			index := if i < 0 { true -> 0, _ -> i }
+			std.slice(value, index, index + 1)
+		}
+	}
+	:object -> if type(key) = :string -> if found := _vxLookup(value, key, 32) {
+		? -> ?
+		_ -> found.value
+	}
+}
+
+// Bound builtin method values capture their receiver. Shrinking list methods
+// are intentionally excluded: a stored method has no lvalue to write back.
+VoxelListBoundMethods := [
+	'push', 'unshift', 'insert', 'indexOf', 'contains', 'join', 'concat'
+	'forEach', 'map', 'filter', 'find', 'findIndex', 'reduce'
+]
+VoxelStringBoundMethods := [
+	'toNumber', 'toBuffer', 'reverse', 'cutStart', 'cutEnd', 'padStart', 'padEnd'
+	'byteAt', 'substring', 'repeat', 'startsWith', 'endsWith', 'split'
+]
+VoxelObjectBoundMethods := ['keyOf', 'forEach', 'map', 'filter', 'find', 'findKey', 'reduce']
+fn _vxBoundMethod(value, key) fn(arguments...) if type(value) {
+	:object -> _vxObjectInvoke(value, key, arguments)
+	_ -> __vxInvoke(value, key, arguments)
+}
+
+// Getter descriptors take precedence over builtins and inherited fields.
+fn __vxGet(value, key) if type(value) {
+	:list -> if key {
+		'length' -> len(value)
+		_ -> if std.contains?(VoxelListBoundMethods, key) -> _vxBoundMethod(value, key)
+	}
+	:string -> if key {
+		'length', 'size' -> len(value)
+		_ -> if std.contains?(VoxelStringBoundMethods, key) -> _vxBoundMethod(value, key)
+	}
+	:object -> if type(key) = :string -> if getter := _vxDescriptor(value, key, 'get', 32) {
+		? -> if key {
+			'length' -> len(_vxOwnKeys(value))
+			'class' -> if meta := _vxMetadata(value) { ? -> ?, _ -> meta.parents.0 }
+			'prototypes' -> _vxEnsureMetadata(value).parents
+			'keys' -> _vxObjectKeys(value)
+			'values' -> _vxObjectKeys(value) |> std.map(fn(k) __vxIndex(value, k))
+			'pairs' -> _vxObjectKeys(value) |> std.map(fn(k) { key: k, value: __vxIndex(value, k) })
+			_ -> if std.contains?(VoxelObjectBoundMethods, key) {
+				true -> _vxBoundMethod(value, key)
+				_ -> if found := _vxLookup(value, key, 32) { ? -> ?, _ -> found.value }
+			}
+		}
+		_ -> _vxCallWithThis(getter, value, [])
+	}
+}
+
+// Set returns the assigned value (Oak property assignment returns the
+// container). Out-of-range list writes return null, except at length which
+// appends. Mutating the original list preserves other aliases.
+fn __vxSet(value, key, item) if type(value) {
+	:list -> if i := _vxIndex(len(value), key) {
+		? -> ?
+		_ -> if {
+			i < 0 | i > len(value) -> ?
+			i = len(value) -> { value << item, item }
+			_ -> { value.(i) := item, item }
+		}
+	}
+	:object -> if type(key) = :string -> if setter := _vxDescriptor(value, key, 'set', 32) {
+		? -> { value.(key) := item, item }
+		_ -> {
+			result := _vxCallWithThis(setter, value, [item])
+			if __vxSignal?(result) { true -> result, _ -> item }
+		}
+	}
+}
+
+// Approximate Voxel's six-digit number rendering. Voxel computes with float32;
+// Oak currently retains float64, so values near rounding thresholds can differ.
+fn _vxNumberString(value) if {
+	value != value -> 'nan'
+	value = float('inf') -> 'infinity'
+	value = -float('inf') -> '-infinity'
+	value = 0 -> '0'
+	_ -> {
+		negative? := value < 0
+		number := if negative? { true -> -float(value), _ -> float(value) }
+		exponent := 0
+		fn normalizeSmall() if number < 0.999999 -> {
+			number <- number * 10
+			exponent <- exponent - 1
+			normalizeSmall()
+		}
+		fn normalizeLarge() if number > 10.000001 -> {
+			number <- number / 10
+			exponent <- exponent + 1
+			normalizeLarge()
+		}
+		if number < 0.00001 -> normalizeSmall()
+		if number > 100000 -> normalizeLarge()
+		integral := int(number)
+		integralDigits := if integral = 0 { true -> 0, _ -> len(string(integral)) }
+		rawPrecision := 6 - integralDigits
+		precision := if rawPrecision < 0 { true -> 0, _ -> rawPrecision }
+		roundScale := pow(10, precision)
+		rounded := int(number * roundScale + 0.5) / roundScale
+		digitsBefore := len(string(int(rounded)))
+		rawPlaces := 6 - digitsBefore
+		places := if rawPlaces < 0 { true -> 0, _ -> rawPlaces }
+		scale := pow(10, places)
+		rawDigits := string(int(rounded * scale + 0.0000001))
+		digits := str.padStart(rawDigits, places + 1, '0')
+		whole := std.slice(digits, 0, len(digits) - places)
+		rawFraction := std.slice(digits, len(digits) - places)
+		fn trimZeros(s) if len(s) > 0 & s.(len(s) - 1) = '0' {
+			true -> trimZeros(std.slice(s, 0, len(s) - 1))
+			_ -> s
+		}
+		fraction := trimZeros(rawFraction)
+		(if negative? { true -> '-', _ -> '' }) + whole +
+		(if fraction = '' { true -> '', _ -> '.' + fraction }) +
+		(if exponent = 0 { true -> '', _ -> 'E' + (if exponent > 0 { true -> '+', _ -> '' }) + string(exponent) })
+	}
+}
+
+// VxON is used inside objects/lists, whereas an ordinary list converted to a
+// string joins its elements with commas. Object order follows Oak's key order.
+fn _vxQuote(s) '"' + (s |> str.replace('"', '\\"') |> str.replace(char(0), '\\0') |> str.replace('\n', '\\n')) + '"'
+
+fn _vxVxon(value) if type(value) {
+	:string -> _vxQuote(value)
+	:list -> '[' + (value |> std.map(_vxVxon) |> str.join(',')) + ']'
+	:object -> '{' + (keys(value) |> std.map(fn(k) _vxQuote(k) + ':' + _vxVxon(value.(k))) |> str.join(',')) + '}'
+	_ -> __vxString(value)
+}
+
+fn __vxString(value) if type(value) {
+	:null, :empty -> 'null'
+	:bool -> string(value)
+	:int, :float -> _vxNumberString(value)
+	:string -> value
+	:list -> value |> std.map(__vxString) |> str.join(',')
+	:object -> _vxVxon(value)
+	:function -> '(function)'
+	_ -> string(value)
+}
+
+// Voxel + adds two numbers, otherwise it concatenates their string forms.
+fn __vxAdd(a, b) if _vxNumber?(a) & _vxNumber?(b) {
+	true -> a + b
+	_ -> __vxString(a) + __vxString(b)
+}
+
+// Runtime type tags for values representable by Oak. Oak cannot distinguish a
+// Voxel byte from a number, a buffer from a list, or a closure from a plain
+// function in the current representation.
+fn __vxType(value) if type(value) {
+	:null, :empty -> 'n'
+	:bool -> 't'
+	:int, :float -> '%'
+	:string -> '"'
+	:list -> 'L'
+	:object -> 'O'
+	:function -> '@'
+}
+
+// A deliberately small syscall surface. Unknown names return null; the
+// transpiler diagnoses names not listed in ast-voxel.SupportedSyscalls.
+fn __vxSyscall(name, arguments) if name {
+	'io_out' -> if len(arguments) = 1 -> { print(__vxString(arguments.0)), ? }
+	'T' -> if len(arguments) = 1 -> __vxType(arguments.0)
+	'Ll' -> if len(arguments) = 1 & type(arguments.0) = :list -> len(arguments.0)
+	'process_args' -> if len(arguments) = 0 -> {
+		argv := args()
+		if len(argv) > 0 {
+			true -> [argv.0] |> std.append(std.slice(argv, 2))
+			_ -> []
+		}
+	}
+}
+
+// Insert in place by growing the list and shifting elements from the end.
+// Unlike shrinking, this preserves aliases of the receiver.
+fn _vxListInsert(receiver, index, value) if index >= 0 & index <= len(receiver) {
+	true -> {
+		last := len(receiver)
+		receiver << ?
+		fn shift(i) if i > index -> {
+			receiver.(i) := receiver.(i - 1)
+			shift(i - 1)
+		}
+		shift(last)
+		receiver.(index) := value
+		value
+	}
+}
+
+// Callback methods capture the original length, as Voxel's core does.
+// A throw signal from a transpiled callback is propagated immediately.
+fn _vxListIterate(receiver, name, callback, initial) if type(callback) = :function {
+	true -> {
+		limit := len(receiver)
+		out := []
+		fn loop(i, acc) if i >= limit {
+			true -> if name {
+				'forEach' -> ?
+				'map', 'filter' -> out
+				'find' -> ?
+				'findIndex' -> -1
+				'reduce' -> acc
+			}
+			_ -> {
+				item := receiver.(i)
+				result := if name {
+					'reduce' -> callback(acc, item, i)
+					_ -> callback(item, i)
+				}
+				if __vxSignal?(result) {
+					true -> result
+					_ -> if name {
+						'forEach' -> loop(i + 1, acc)
+						'map' -> { out << result, loop(i + 1, acc) }
+						'filter' -> { if __vxTruthy(result) -> out << item, loop(i + 1, acc) }
+						'find' -> if __vxTruthy(result) { true -> item, _ -> loop(i + 1, acc) }
+						'findIndex' -> if __vxTruthy(result) { true -> i, _ -> loop(i + 1, acc) }
+						'reduce' -> loop(i + 1, result)
+					}
+				}
+			}
+		}
+		loop(0, initial)
+	}
+}
+
+// List methods. Class dispatch and some other builtin families remain unimplemented.
+// concat mutates the receiver, as Voxel's syscall Lc does.
+fn _vxListInvoke(receiver, name, arguments) if name {
+	'push' -> { receiver << arguments.0, len(receiver) }
+	'unshift' -> { _vxListInsert(receiver, 0, arguments.0), len(receiver) }
+	'insert' -> if i := _vxIndex(len(receiver), arguments.0) {
+		? -> ?
+		_ -> _vxListInsert(receiver, i, arguments.1)
+	}
+	'indexOf' -> _vxFind(receiver, arguments.0, __vxTruthy(arguments.1))
+	'contains' -> _vxFind(receiver, arguments.0, __vxTruthy(arguments.1)) >= 0
+	'forEach', 'map', 'filter', 'find', 'findIndex', 'reduce' -> _vxListIterate(receiver, name, arguments.0, arguments.1)
+	'join' -> {
+		separator := std.default(arguments.0, ',')
+		if type(separator) = :string -> receiver |> std.map(__vxString) |> str.join(separator)
+	}
+	'concat' -> if type(arguments.0) = :list -> {
+		// Snapshot the source so self-concatenation terminates predictably.
+		std.slice(arguments.0) |> std.each(fn(item) receiver << item)
+		receiver
+	}
+}
+
+// The current string representation follows the reference runtime's byte
+// operations. A Voxel byte/buffer returned here is still represented by an
+// Oak int/list, respectively.
+fn _vxStringInvoke(receiver, name, arguments) if name {
+	'toNumber' -> float(receiver)
+	'toBuffer' -> bits(receiver)
+	'reverse' -> bits(std.reverse(bits(receiver)))
+	'cutStart', 'cutEnd' -> if _vxNumber?(arguments.0) -> {
+		n := int(arguments.0)
+		if n > 0 -> if name {
+			'cutStart' -> std.slice(receiver, len(receiver) - n)
+			_ -> std.slice(receiver, 0, n)
+		}
+	}
+	'padStart', 'padEnd' -> if _vxNumber?(arguments.0) -> {
+		n := int(arguments.0)
+		fill := std.default(arguments.1, ' ')
+		if type(fill) = :string -> if len(fill) = 0 {
+			true -> receiver
+			_ -> if name {
+				'padStart' -> str.padStart(receiver, n, fill)
+				_ -> str.padEnd(receiver, n, fill)
+			}
+		}
+	}
+	'byteAt' -> if i := _vxIndex(len(receiver), arguments.0) {
+		? -> ?
+		_ -> {
+			index := if i < 0 { true -> 0, _ -> i }
+			if index < len(receiver) -> (bits(receiver)).(index)
+		}
+	}
+	'substring' -> if _vxNumber?(arguments.0) & (arguments.1 = ? | _vxNumber?(arguments.1)) -> {
+		n := len(receiver)
+		startRaw := int(arguments.0)
+		endRaw := if arguments.1 = ? { true -> n, _ -> int(arguments.1) }
+		start := if startRaw < 0 { true -> n + startRaw, _ -> startRaw }
+		end := if endRaw < 0 { true -> n + endRaw, _ -> endRaw }
+		lo := if start < end { true -> start, _ -> end }
+		hi := if start < end { true -> end, _ -> start }
+		std.slice(receiver, lo, hi)
+	}
+	'repeat' -> if _vxNumber?(arguments.0) -> {
+		fn loop(i, out) if i < arguments.0 {
+			true -> loop(i + 1, out + receiver)
+			_ -> out
+		}
+		loop(0, '')
+	}
+	'startsWith' -> if type(arguments.0) = :string -> str.startsWith?(receiver, arguments.0)
+	'endsWith' -> if type(arguments.0) = :string -> str.endsWith?(receiver, arguments.0)
+	'split' -> if type(arguments.0) = :string & len(arguments.0) > 0 -> str.split(receiver, arguments.0)
+}
+
+fn __vxInvoke(receiver, name, arguments) if type(receiver) {
+	:list -> if name {
+		'pop', 'shift', 'removeAt', 'remove', 'clear' -> __vxInvokeMut(receiver, name, arguments).result
+		_ -> _vxListInvoke(receiver, name, arguments)
+	}
+	:string -> _vxStringInvoke(receiver, name, arguments)
+	:object -> if std.contains?(VoxelObjectBoundMethods, name) & _vxDescriptor(receiver, name, 'get', 32) = ? {
+		true -> _vxObjectInvoke(receiver, name, arguments)
+		_ -> _vxCallWithThis(__vxGet(receiver, name), receiver, arguments)
+	}
+}
+
+fn _vxRemoveAt(receiver, index) if index >= 0 & index < len(receiver) {
+	true -> {
+		result := receiver.(index)
+		updated := __vxConcat(std.slice(receiver, 0, index), std.slice(receiver, index + 1))
+		{ receiver: updated, result: result }
+	}
+	_ -> { receiver: receiver, result: ? }
+}
+
+fn _vxFind(receiver, value, equality?) {
+	fn sub(i) if i >= len(receiver) {
+		true -> -1
+		_ -> if (receiver.(i) = value) | (equality? & receiver.(i) == value) {
+			true -> i
+			_ -> sub(i + 1)
+		}
+	}
+	sub(0)
+}
+
+// Shrinking methods return a replacement receiver for the transpiler to
+// assign back to the lvalue. Other aliases necessarily keep the old list.
+// Scalar identity in find/remove is approximated by Oak value equality.
+fn __vxInvokeMut(receiver, name, arguments) if type(receiver) {
+	:list -> if name {
+		'pop' -> _vxRemoveAt(receiver, len(receiver) - 1)
+		'shift' -> _vxRemoveAt(receiver, 0)
+		'removeAt' -> if i := _vxIndex(len(receiver), arguments.0) {
+			? -> { receiver: receiver, result: ? }
+			_ -> _vxRemoveAt(receiver, i)
+		}
+		'remove' -> {
+			index := _vxFind(receiver, arguments.0, __vxTruthy(arguments.1))
+			if index < 0 {
+				true -> { receiver: receiver, result: false }
+				_ -> { receiver: _vxRemoveAt(receiver, index).receiver, result: true }
+			}
+		}
+		'clear' -> { receiver: [], result: ? }
+		_ -> { receiver: receiver, result: _vxListInvoke(receiver, name, arguments) }
+	}
+	_ -> { receiver: receiver, result: __vxInvoke(receiver, name, arguments) }
+}
+
+// Voxel type checks for values that have distinct Oak representations. Bytes,
+// buffers, weak references and closure functions do not yet have distinct
+// representations; ast-voxel emits a diagnostic when these are tested.
+fn __vxIsType(value, name) if name {
+	'Boolean' -> type(value) = :bool
+	'Number' -> _vxNumber?(value)
+	'String' -> type(value) = :string
+	'List' -> type(value) = :list
+	'Object' -> type(value) = :object
+	'Function' -> type(value) = :function
+	_ -> false
+}
+
+// Temporary byte representation; callers receive a diagnostic on lowering.
+fn __vxByte(value) if type(value) {
+	:int, :float -> int(value) & 255
+	:string -> if len(value) > 0 -> (bits(value)).0
+}
+
+// Prototype metadata is kept outside user objects so hidden implementation
+// fields do not change object keys, equality, length or VxON output.
+// Metadata currently retains registered objects for the process life.
+VoxelMetadata := []
+
+fn _vxMetadata(value) if type(value) = :object {
+	true -> {
+		fn scan(i) if i < len(VoxelMetadata) {
+			true -> if VoxelMetadata.(i).target = value {
+				true -> VoxelMetadata.(i)
+				_ -> scan(i + 1)
+			}
+		}
+		scan(0)
+	}
+}
+
+fn _vxRegister(value, parents, descriptors) if type(value) = :object {
+	true -> if meta := _vxMetadata(value) {
+		? -> {
+			meta := { target: value, parents: parents, descriptors: descriptors }
+			VoxelMetadata << meta
+			meta
+		}
+		_ -> {
+			meta.parents := parents
+			meta.descriptors := descriptors
+			meta
+		}
+	}
+}
+
+// Lookup yields a record so a present null property is distinguishable from
+// a missing property. Last prototype wins, matching Voxel's lookup order.
+// Bound traversal prevents cyclic prototype graphs from recursing forever.
+fn _vxLookup(value, key, depth) if type(value) = :object & type(key) = :string & depth > 0 {
+	true -> if std.contains?(keys(value), key) {
+		true -> { found?: true, value: value.(key), owner: value }
+		_ -> if meta := _vxMetadata(value) {
+			? -> ?
+			_ -> {
+				fn scan(i) if i >= 0 {
+					true -> if result := _vxLookup(meta.parents.(i), key, depth - 1) {
+						? -> scan(i - 1)
+						_ -> result
+					}
+				}
+				scan(len(meta.parents) - 1)
+			}
+		}
+	}
+}
+
+// The current receiver follows Voxel's dynamic method stack. It is saved and
+// restored for nested calls. Concurrent execution requires separate contexts
+// and is not yet supported by this representation.
+VoxelThisFrame := ?
+
+fn __vxThis() if VoxelThisFrame {
+	? -> ?
+	_ -> VoxelThisFrame.receiver
+}
+
+fn _vxCallWithThis(callee, receiver, arguments) if type(callee) = :function & type(arguments) = :list {
+	true -> {
+		previous := VoxelThisFrame
+		VoxelThisFrame <- { receiver: receiver }
+		result := callee(arguments...)
+		VoxelThisFrame <- previous
+		result
+	}
+}
+
+fn _vxEnsureMetadata(value) if meta := _vxMetadata(value) {
+	? -> _vxRegister(value, [], {})
+	_ -> meta
+}
+
+fn _vxDescriptor(value, key, kind, depth) if type(value) = :object & depth > 0 {
+	true -> if meta := _vxMetadata(value) {
+		? -> ?
+		_ -> {
+			entry := meta.descriptors.(key)
+			method := if entry = ? { true -> ?, _ -> entry.(kind) }
+			if method {
+				? -> {
+					fn scan(i) if i >= 0 {
+						true -> if found := _vxDescriptor(meta.parents.(i), key, kind, depth - 1) {
+							? -> scan(i - 1)
+							_ -> found
+						}
+					}
+					scan(len(meta.parents) - 1)
+				}
+				_ -> method
+			}
+		}
+	}
+}
+
+// Class values are ordinary Voxel objects. Methods and value members live on
+// the class; getter/setter descriptors and parent links stay in side metadata.
+fn __vxClass(name, parents, members) {
+	value := {}
+	descriptors := {}
+	members |> std.each(fn(member) if member.kind {
+		:get, :set -> {
+			key := member.key
+			if descriptors.(key) = ? -> descriptors.(key) := {}
+			descriptors.(key).(string(member.kind)) := member.val
+		}
+		_ -> value.(member.key) := member.val
+	})
+	_vxRegister(value, parents, descriptors)
+	value
+}
+
+fn __vxNew(class, arguments) if type(class) = :object & type(arguments) = :list {
+	true -> {
+		instance := {}
+		_vxRegister(instance, [class], {})
+		constructor := __vxGet(instance, 'constructor')
+		if type(constructor) = :function {
+			true -> {
+				result := _vxCallWithThis(constructor, instance, arguments)
+				if result { ? -> instance, _ -> result }
+			}
+			_ -> instance
+		}
+	}
+}
+
+// Direct `is` checks immediate prototypes; `inherits` descends through the
+// graph. The bound limits recursion on cyclic prototype graphs.
+fn _vxInherits(value, target, depth) if type(value) = :object & type(target) = :object & depth > 0 {
+	true -> if meta := _vxMetadata(value) {
+		? -> false
+		_ -> {
+			fn scan(i) if i >= len(meta.parents) {
+				true -> false
+				_ -> if meta.parents.(i) = target {
+					true -> true
+					_ -> if _vxInherits(meta.parents.(i), target, depth - 1) {
+						true -> true
+						_ -> scan(i + 1)
+					}
+				}
+			}
+			scan(0)
+		}
+	}
+	_ -> false
+}
+
+fn __vxIs(value, target, recursive?) _vxInherits(value, target, if recursive? { true -> 32, _ -> 1 })
+
+// `super(...)` invokes each direct parent's constructor in declaration order.
+// Return values are ignored, but throw signals stop the sequence.
+fn __vxSuperCall(class, arguments) if meta := _vxMetadata(class) {
+	? -> ?
+	_ -> {
+		receiver := __vxThis()
+		fn scan(i) if i < len(meta.parents) {
+			true -> if found := _vxLookup(meta.parents.(i), 'constructor', 32) {
+				? -> scan(i + 1)
+				_ -> {
+					result := _vxCallWithThis(found.value, receiver, arguments)
+					if __vxSignal?(result) { true -> result, _ -> scan(i + 1) }
+				}
+			}
+		}
+		scan(0)
+	}
+}
+
+// `super.method(...)` starts at the class's parents, last parent first, while
+// preserving the original instance as the dynamic receiver.
+fn __vxSuperInvoke(class, name, arguments) if meta := _vxMetadata(class) {
+	? -> ?
+	_ -> {
+		receiver := __vxThis()
+		fn scan(i) if i >= 0 {
+			true -> if found := _vxLookup(meta.parents.(i), name, 32) {
+				? -> scan(i - 1)
+				_ -> if type(found.value) = :function {
+					true -> _vxCallWithThis(found.value, receiver, arguments)
+					_ -> scan(i - 1)
+				}
+			}
+		}
+		scan(len(meta.parents) - 1)
+	}
+}
+
+// Enumerate each object and its prototypes once, deduplicating keys. Magnolia
+// does not preserve Voxel insertion order, so these lists have Oak key order.
+fn _vxOwnKeys(value) {
+	out := keys(value)
+	if meta := _vxMetadata(value) {
+		? -> ?
+		_ -> keys(meta.descriptors) |> std.each(fn(k) if !std.contains?(out, k) -> out << k)
+	}
+	out
+}
+
+fn _vxSeenObject?(seen, value) {
+	fn scan(i) if i >= len(seen) {
+		true -> false
+		_ -> if seen.(i) = value { true -> true, _ -> scan(i + 1) }
+	}
+	scan(0)
+}
+
+fn _vxObjectKeys(value) {
+	out := []
+	seen := []
+	fn walk(current, depth) if type(current) = :object & depth > 0 & !_vxSeenObject?(seen, current) -> {
+		seen << current
+		_vxOwnKeys(current) |> std.each(fn(k) if !std.contains?(out, k) -> out << k)
+		if meta := _vxMetadata(current) {
+			? -> ?
+			_ -> {
+				fn parents(i) if i >= 0 -> { walk(meta.parents.(i), depth - 1), parents(i - 1) }
+				parents(len(meta.parents) - 1)
+			}
+		}
+	}
+	walk(value, 32)
+	out
+}
+
+fn _vxObjectInvoke(receiver, name, arguments) {
+	objectKeys := _vxObjectKeys(receiver)
+	if name {
+		'keyOf' -> {
+			fn find(i) if i < len(objectKeys) {
+				true -> if __vxIndex(receiver, objectKeys.(i)) == arguments.0 {
+					true -> objectKeys.(i)
+					_ -> find(i + 1)
+				}
+			}
+			find(0)
+		}
+		_ -> if type(arguments.0) = :function -> {
+			callback := arguments.0
+			out := {}
+			fn loop(i, acc) if i >= len(objectKeys) {
+				true -> if name {
+					'map', 'filter' -> out
+					'reduce' -> acc
+					_ -> ?
+				}
+				_ -> {
+					key := objectKeys.(i)
+					item := __vxIndex(receiver, key)
+					result := if name {
+						'reduce' -> callback(acc, item, key)
+						_ -> callback(item, key)
+					}
+					if __vxSignal?(result) {
+						true -> result
+						_ -> if name {
+							'forEach' -> loop(i + 1, acc)
+							'map' -> { out.(key) := result, loop(i + 1, acc) }
+							'filter' -> { if __vxTruthy(result) -> out.(key) := __vxIndex(receiver, key), loop(i + 1, acc) }
+							'find' -> if __vxTruthy(result) { true -> __vxIndex(receiver, key), _ -> loop(i + 1, acc) }
+							'findKey' -> if __vxTruthy(result) { true -> key, _ -> loop(i + 1, acc) }
+							'reduce' -> loop(i + 1, result)
+						}
+					}
+				}
+			}
+			loop(0, arguments.1)
+		}
+	}
+}

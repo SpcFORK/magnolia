@@ -1,0 +1,149 @@
+// libworker: context detection and the synchronous API surface. Message
+// round trips are covered end to end by worker_test.go (worker events are
+// delivered after the entry program -- here the test runner -- returns).
+{
+	contains?: contains?
+} := import('std')
+{
+	sort: sort
+} := import('sort')
+worker := import('worker')
+
+fn run(t) {
+	'context is native on the main interpreter' |> t.eq(worker.context(), :native)
+	'host is native' |> t.eq(worker.host(), :native)
+	'main? and worker? partition contexts' |>
+		t.eq([worker.main?(), worker.worker?(), worker.worklet?()], [true, false, false])
+	'in? matches any listed context' |>
+		t.eq([worker.in?(:browser, :native), worker.in?(:nodeWorker)], [true, false])
+	'native contexts can spawn' |> t.eq(worker.canSpawn?(), true)
+	'cores is a positive int' |> t.eq(worker.cores() > 0, true)
+	'data is ? outside a worker' |> t.eq(worker.data(), ?)
+	'name is empty outside a worker' |> t.eq(worker.name(), '')
+	'info carries every field' |> t.eq(
+		keys(worker.info()) |> sort()
+		['context', 'cores', 'entry', 'host', 'main', 'name', 'sharedMemory', 'spawn', 'worker'
+			'worklet']
+	)
+	'tasks registers names' |> t.eq(
+		{
+			worker.task(:double, fn(n) n * 2)
+			worker.tasks() |> contains?('double')
+		}
+		true
+	)
+	'shared workers are browser-only' |> t.eq(worker.spawnShared({ name: 'x' }).type, :error)
+	'service workers are browser-only' |> t.eq(worker.serviceWorker({}).type, :error)
+	'worklet registration is browser-only' |>
+		t.eq(worker.registerPaint('p', { paint: fn() ? }).type, :error)
+	'global events are browser-only' |> t.eq(worker.on(:fetch, fn() ?).type, :error)
+	'spawning a missing file is an error' |>
+		t.eq(worker.spawn({ file: 'no/such/file.oak' }).type, :error)
+	'list starts empty' |> t.eq(worker.list(), [])
+
+	{
+		opts := { size: 0, manual: true }
+		pool := worker.pool(opts)
+		opts.manual <- false
+		state := { result: ? }
+		pool.run(:double, 2, fn(value) state.result <- value)
+		'manual pool without workers fails instead of using asynchronous fallback' |> t.eq(state.result.type, :error)
+		'manual mode is stable when options change' |> t.eq(pool.manual, true)
+		'manual pool empty pump and limit validation' |> t.eq([pool.pump(3), pool.pump(0).type, pool.pump(257).type], [0, :error, :error])
+		pool.close()
+	}
+
+	// Scheduler tests use an explicit executor so completion order is controlled.
+	{
+		state := { callbacks: [], started: [], result: ? }
+		executor := { run: fn(name, payload, cb) {
+			state.started <- state.started << payload
+			state.callbacks <- state.callbacks << cb
+		} }
+		started := worker.mapBounded(executor, :job, [0, 1, 2, 3, 4], 2, fn(r) state.result <- r)
+		'bounded map starts at most limit tasks' |> t.eq([started.type, state.started], [:ok, [0, 1]])
+		state.callbacks.1('b')
+		'bounded map refills a free slot' |> t.eq(state.started, [0, 1, 2])
+		state.callbacks.0('a')
+		state.callbacks.2('c')
+		state.callbacks.4('e')
+		'bounded map waits for all tasks' |> t.eq(state.result, ?)
+		state.callbacks.3('d')
+		'bounded map keeps input order' |> t.eq(state.result, ['a', 'b', 'c', 'd', 'e'])
+		state.callbacks.3('duplicate')
+		'bounded map ignores duplicate completions' |> t.eq(state.result, ['a', 'b', 'c', 'd', 'e'])
+		immediate := { run: fn(name, payload, cb) cb(payload * 2) }
+		answer := { result: ? }
+		worker.mapBounded(immediate, :job, [1, 2, 3], 2, fn(r) answer.result <- r)
+		'bounded map supports synchronous executors' |> t.eq(answer.result, [2, 4, 6])
+		worker.mapBounded(immediate, :job, [], 2, fn(r) answer.result <- r)
+		'bounded map handles empty inputs' |> t.eq(answer.result, [])
+		worker.mapBounded(immediate, :job, [1], 0, fn(r) answer.result <- r)
+		'bounded map rejects zero concurrency' |> t.eq(answer.result.type, :error)
+	}
+
+	{
+		state := { callbacks: [], started: [], values: [] }
+		executor := { run: fn(name, payload, cb) {
+			state.started <- state.started << payload
+			state.callbacks <- state.callbacks << cb
+		} }
+		lane := worker.latest(executor, :render, fn(version, value) state.values <- state.values << [version, value])
+		lane.submit('one')
+		lane.submit('two')
+		lane.submit('three')
+		'latest lane limits work to one active request' |> t.eq(state.started, ['one'])
+		state.callbacks.0('old')
+		'latest lane replaces intermediate pending work' |> t.eq([state.started, state.values], [['one', 'three'], []])
+		state.callbacks.1('new')
+		'latest lane emits only newest result' |> t.eq(state.values, [[3, 'new']])
+		lane.submit('four')
+		lane.cancel()
+		state.callbacks.2('cancelled')
+		'latest cancellation invalidates running result' |> t.eq([state.values, lane.busy?()], [[[3, 'new']], false])
+		lane.submit('five')
+		lane.submit('six')
+		lane.close()
+		state.callbacks.3('closed')
+		'closed lane discards queued and running results' |> t.eq([state.started, state.values, lane.submit('seven').type], [['one', 'three', 'four', 'five'], [[3, 'new']], :error])
+	}
+
+	// shared memory and atomics (cross-worker behaviour: worker_test.go)
+	'shared memory is available natively' |> t.eq(worker.info().sharedMemory, true)
+	'sharedBuf is a zeroed buf' |> t.eq(
+		{
+			b := worker.sharedBuf(8)
+			[type(b), buflen(b), worker.atomicLoad(b, 0), worker.atomicLoad(b, 1)]
+		}
+		[:buf, 8, 0, 0]
+	)
+	'atomic read-modify-writes return the previous value' |> t.eq(
+		{
+			b := worker.sharedBuf(4)
+			[
+				worker.atomicStore(b, 0, 40)
+				worker.atomicAdd(b, 0, 2)
+				worker.atomic(:sub, b, 0, 10)
+				worker.atomic(:exchange, b, 0, 5)
+				worker.atomicLoad(b, 0)
+			]
+		}
+		[40, 40, 42, 32, 5]
+	)
+	'atomicCas swaps only on a match' |> t.eq(
+		{
+			b := worker.sharedBuf(4)
+			[worker.atomicCas(b, 0, 1, 9), worker.atomicCas(b, 0, 0, 9), worker.atomicLoad(b, 0)]
+		}
+		[0, 0, 9]
+	)
+	'atomic lanes are little-endian int32' |> t.eq(
+		{
+			b := worker.sharedBuf(4)
+			worker.atomicStore(b, 0, 65 + 66 * 256)
+			[bufget(b, 0), bufget(b, 1), bufget(b, 2)]
+		}
+		[65, 66, 0]
+	)
+	'lock returns immediately' |> t.eq(worker.lock('t', fn(release) release()), ?)
+}

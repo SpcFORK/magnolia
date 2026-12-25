@@ -3,7 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
-	_ "embed"
+	"embed"
 	"fmt"
 	"io"
 	"os"
@@ -11,36 +11,45 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/chzyer/readline"
+	"github.com/spcfork/magnolia/internal/readline"
 )
 
 const PackFileMagicBytes = "oak \x19\x98\x10\x15"
 
-//go:embed cmd/version.oak
-var cmdversion string
+// runHintsEnabled gates the hints pass that surfaces smart-syntax findings
+// (every hint carries its direct replacement) before a .oak file runs.
+// Disabled globally with --no-hints.
+var runHintsEnabled = true
 
-//go:embed cmd/help.oak
-var cmdhelp string
 
-//go:embed cmd/cat.oak
-var cmdcat string
+// Command sources are the FILESYSTEM, not this file: cmd/*.oak is embedded
+// wholesale and the cliCommands map is derived at init by walking it (the
+// file stem is the command name). Adding a command means adding a file
+// under cmd/ -- no Go edits.
+//
+//go:embed cmd/*.oak
+var cmdFS embed.FS
 
-//go:embed cmd/fmt.oak
-var cmdfmt string
+var cliCommands = buildCliCommands()
 
-//go:embed cmd/pack.oak
-var cmdpack string
-
-//go:embed cmd/build.oak
-var cmdbuild string
-
-var cliCommands = map[string]string{
-	"version": cmdversion,
-	"help":    cmdhelp,
-	"cat":     cmdcat,
-	"fmt":     cmdfmt,
-	"pack":    cmdpack,
-	"build":   cmdbuild,
+func buildCliCommands() map[string]string {
+	m := make(map[string]string)
+	entries, err := cmdFS.ReadDir("cmd")
+	if err != nil {
+		panic(fmt.Sprintf("command registry: reading embedded cmd/: %v", err))
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasSuffix(name, ".oak") {
+			continue
+		}
+		data, rerr := cmdFS.ReadFile("cmd/" + name)
+		if rerr != nil {
+			panic(fmt.Sprintf("command registry: %v", rerr))
+		}
+		m[strings.TrimSuffix(name, ".oak")] = string(data)
+	}
+	return m
 }
 
 func isStdinReadable() bool {
@@ -59,11 +68,23 @@ func performCommandIfExists(command string) bool {
 	case "pipe":
 		runPipe()
 		return true
+	case "profile":
+		runProfile()
+		return true
 	}
 
-	commandProgram, ok := cliCommands[command]
-	if !ok {
-		return false
+	// self-snapshot first: an updated binary serves patched command sources
+	// (parse-gated at write time by tools/selfupdate.oak) without Go.
+	var commandProgram string
+	cmdBytes, snapped := snapshotCmdSource(command)
+	if snapped {
+		commandProgram = string(cmdBytes)
+	} else {
+		var ok bool
+		commandProgram, ok = cliCommands[command]
+		if !ok {
+			return false
+		}
 	}
 
 	ctx := NewContextWithCwd()
@@ -158,12 +179,47 @@ func runPackFile() bool {
 		}
 	}
 
-	if _, err := ctx.Eval(bytes.NewReader(bundleBytes)); err != nil {
+	// workers spawned by a packed bundle re-run the bundle itself
+	ctx.eng.entryFile = os.Args[0]
+	ctx.eng.entrySource = bundleBytes
+	ctx.eng.entryDone = make(chan struct{})
+	_, err = ctx.Eval(bytes.NewReader(bundleBytes))
+	ctx.eng.markEntryDone()
+	if err != nil {
 		fmt.Println(err)
 		os.Exit(1)
 	}
 
 	return true
+}
+
+// printRunHints evaluates the embedded hints engine against a .oak file and
+// prints each finding with its direct replacement. Best-effort: any engine
+// error is swallowed so the real run is never blocked by the hint pass.
+func printRunHints(absFilePath string) {
+	if !runHintsEnabled {
+		return
+	}
+	ctx := NewContext(filepath.Dir(absFilePath))
+	defer ctx.Wait()
+	ctx.LoadBuiltins()
+	// Hints are diagnostics: route them to stderr so program stdout stays
+	// byte-exact (codegen conformance tests compare stdout verbatim).
+	savedStdout := os.Stdout
+	os.Stdout = os.Stderr
+	defer func() { os.Stdout = savedStdout }()
+	// Oak string literal: backslashes first, then quotes.
+	lit := strings.ReplaceAll(absFilePath, "\\", "\\\\")
+	lit = strings.ReplaceAll(lit, "'", "\\'")
+	snippet := "h := import('hints')\n" +
+		"{\n\teach: each\n\tlen: len\n} := import('std')\n" +
+		"{\n\tsplit: split\n} := import('str')\n" +
+		"r := h.checkFile('" + lit + "', false)\n" +
+		"if r.ok {\n\ttrue -> if len(r.hints) > 0 {\n\t\ttrue -> r.hints |> with each() fn(x) {\n" +
+		"\t\t\trep := split(x.replacement, '\\n')\n" +
+		"\t\t\tprint('[hints] " + lit + ":' + string(x.line) + ':' + string(x.col) + ' [' + x.rule + '] ' + x.message + '\\n    => ' + rep.0)\n" +
+		"\t\t}\n\t}\n\t_ -> ?\n}\n"
+	_, _ = ctx.Eval(strings.NewReader(snippet))
 }
 
 func runFile(filePath string) {
@@ -204,6 +260,25 @@ func runFileBinary(filePath string) {
 	}
 }
 
+// backfillErrorFile attaches the known run target to errors whose position
+// lost the file name (EOF/unterminated-source parse errors carry zero pos),
+// so the box shows File: and can render source context.
+func backfillErrorFile(err error, fileName string) error {
+	switch e := err.(type) {
+	case parseError:
+		if e.pos.fileName == "" {
+			e.pos.fileName = fileName
+		}
+		return e
+	case *runtimeError:
+		if e.pos.fileName == "" {
+			e.pos.fileName = fileName
+		}
+		return e
+	}
+	return err
+}
+
 func runFileWithMode(filePath string, bytecodeMode bool) {
 	absFilePath, err := filepath.Abs(filePath)
 	if err != nil {
@@ -220,17 +295,25 @@ func runFileWithMode(filePath string, bytecodeMode bool) {
 
 	ctx := NewContext(filepath.Dir(absFilePath))
 	ctx.currentFile = absFilePath
+	ctx.eng.entryFile = absFilePath
+	ctx.eng.entryDone = make(chan struct{})
 	defer ctx.Wait()
 	ctx.LoadBuiltins()
+	defer ctx.eng.markEntryDone()
 
 	if bytecodeMode {
-		if _, err = ctx.EvalBytecode(file); err != nil {
-			DisplayError(err, DefaultErrorConfig())
+		_, err = ctx.EvalBytecode(file)
+		ctx.eng.markEntryDone()
+		if err != nil {
+			DisplayError(backfillErrorFile(err, absFilePath), DefaultErrorConfig())
 			os.Exit(1)
 		}
 	} else {
-		if _, err = ctx.Eval(file); err != nil {
-			DisplayError(err, DefaultErrorConfig())
+		printRunHints(absFilePath)
+		_, err = ctx.Eval(file)
+		ctx.eng.markEntryDone()
+		if err != nil {
+			DisplayError(backfillErrorFile(err, absFilePath), DefaultErrorConfig())
 			os.Exit(1)
 		}
 	}
@@ -243,7 +326,7 @@ func runStdin() {
 	ctx.LoadBuiltins()
 
 	if _, err := ctx.Eval(os.Stdin); err != nil {
-		DisplayError(err, DefaultErrorConfig())
+		DisplayError(backfillErrorFile(err, "(stdin)"), DefaultErrorConfig())
 		os.Exit(1)
 	}
 }
