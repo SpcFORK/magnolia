@@ -1,0 +1,69 @@
+# Post-prerelease TODO
+
+The `daily-14` prerelease is based on merge commit
+`a3e7913bfdaa07a68881939311dc18fb1b942388`. Items remain open until their
+acceptance criteria are demonstrated on the current revision. See
+`docs/pre-merge-review.md` and the linked subsystem documents for context.
+
+## Release and security
+
+- [ ] **Publish the missing prerelease assets.** Build Windows x64 and Linux
+  x64 installers from the exact release commit on a trusted runner, run the
+  available host checks, upload the installers and checksums, and update the
+  source-only release notice. Do not replace existing assets silently. The
+  initial upload failed because this environment cannot reach GitHub's asset
+  upload host.
+- [ ] **Triage all 60 CodeQL findings.** The release-commit check reported
+  22 marked critical and 38 high. Its annotations include 22 uncontrolled
+  command-line, 36 uncontrolled-path and 2 polynomial-regex findings. Trace
+  each source and sink, distinguish intentional trusted developer tooling
+  from exposed inputs, fix exploitable cases, add regressions, and document
+  defensible dispositions. Counts are scanner reports, not verified flaws.
+  No finding should be dismissed merely because it is in a test or benchmark.
+- [ ] **Repair and re-run hosted CI.** The Ubuntu and Windows short-Go-test
+  jobs failed on the release commit; macOS and the integration job were still
+  pending at publication. Obtain actionable logs, reproduce failures, fix
+  root causes, and require green current-head results across all platforms.
+- [ ] **Audit unsafe-pointer APIs.** Review the `env.go` raw-memory and Unix
+  JIT address conversions, bounds, lifetimes, W^X transitions and callers.
+  Remove or explicitly justify `go vet` unsafeptr warnings; current CI
+  excludes that analyzer and must not imply a complete vet pass.
+- [ ] Establish a reproducible release pipeline with target-host checks,
+  provenance, signing, verification and documented rollback. Publish only
+  artifacts tested to the extent their labels claim.
+
+## Installer and platforms
+
+- [ ] Run the Oak Windows x64 graphical installer on real Windows: window,
+  Unicode folder picker, install/cancel, existing files, access errors,
+  uninstall, antivirus/signing and resulting CLI. Capture an automated smoke
+  test where feasible and fix all failures before recommending it.
+- [ ] Exercise Windows and macOS runtime, CLI, source and Oak installers on
+  supported architectures; cross-compilation is not runtime coverage. Test
+  graphics, audio, and native-library dependencies on real hosts.
+- [ ] Provide native GUI flows for Linux and macOS, or document and validate
+  a supported alternative. Current non-Windows Oak packages are terminal-only.
+- [ ] Improve installer UX and lifecycle: safe upgrades/rollback, selectable
+  PATH changes with consent, shortcuts/uninstaller if desired, accessible
+  navigation, progress/error display, and no partial or accidental overwrite.
+  Define requirements and test failure/concurrency cases before implementation.
+
+## Experimental features and backend parity
+
+- [ ] Audit macro hygiene, execution trust, import/bootstrap behavior and
+  resource limits; document and test security boundaries and backend parity.
+- [ ] Expand foreign-file coverage only where reliable decoders exist; test
+  malformed/truncated data, bounded reads and custom-VFS allocation limits.
+  PNG remains a limited indexed-color subset, not a full decoder.
+- [ ] Continue backend differential testing for generated C/Go/JS, bytecode,
+  Virtual and native paths, including malformed input, side-effect ordering,
+  aliasing and source metadata. Resolve documented backend gaps rather than
+  inferring broad support from a narrow fixture.
+- [ ] Investigate the known Linux `--native` zero-result behavior and execute
+  the generated Wasm/WAT paths on appropriate runtimes.
+- [ ] Revisit generated-Go compile debt, reentrant/aliased append semantics,
+  unsupported native FFI and remaining performance objectives in
+  `docs/optimization-closeout.md` and `docs/go-codegen-stage-audit.md`.
+- [ ] Continue measured parser/AST and library optimizations without changing
+  APIs, AST shape, identity, metadata, macro behavior or backend semantics;
+  update website material after verified changes.
