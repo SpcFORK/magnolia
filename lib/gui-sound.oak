@@ -1,0 +1,134 @@
+// Backend-neutral, per-player sound controls. Backends own playback; this
+// module validates commands and exposes event-driven state for a GUI.
+{ each: each, clone: clone, slice: slice } := import('std')
+
+fn _error(message) { type: :error, error: message }
+fn _ok() { type: :ok }
+fn _copyText(x) if type(x) = :string { true -> clone(x), _ -> x }
+fn _number?(n) type(n) = :int | type(n) = :float
+
+// create(backend) requires listen(fn(event)) and command(op, value). A
+// command returns :ok when accepted or :error; actual playback is reported
+// later through events. Call all methods and deliver events on one owner.
+cs create(backend) if type(backend) != :object | type(backend.listen) != :function | type(backend.command) != :function {
+	true -> _error('sound backend requires listen and command functions')
+	_ -> {
+		state := { status: :idle, source: ?, volume: 1.0, muted: false, position: 0, duration: ?, error: ?, closed: false, revision: 0 }
+		listeners := []
+		fn snapshot() {
+			status: state.status
+			source: _copyText(state.source)
+			volume: state.volume
+			muted: state.muted
+			position: state.position
+			duration: state.duration
+			error: _copyText(state.error)
+			closed: state.closed
+		}
+		// Snapshot the subscriber list so additions during delivery do not
+		// extend the current dispatch indefinitely.
+		fn publish() slice(listeners) |> each(fn(f) f(snapshot()))
+		fn notify(event) if !state.closed & type(event) = :object -> {
+			valid := { value: true }
+			if event.type {
+				:ready -> { state.status <- :ready, state.error <- ? }
+				:playing -> { state.status <- :playing, state.error <- ? }
+				:paused -> { state.status <- :paused, state.error <- ? }
+				:stopped -> { state.status <- :stopped, state.error <- ? }
+				:ended -> { state.status <- :ended, state.error <- ? }
+				:error -> {
+					state.status <- :error
+					state.error <- if type(event.error) = :string { true -> clone(event.error), _ -> 'sound backend reported an error' }
+				}
+				:time -> 0
+				_ -> valid.value <- false
+			}
+			if valid.value -> {
+				if _number?(event.position) & event.position >= 0 & event.position <= 1000000000 -> state.position <- event.position
+				if _number?(event.duration) & event.duration >= 0 & event.duration <= 1000000000 -> state.duration <- event.duration
+				state.revision <- state.revision + 1
+				publish()
+			}
+		}
+		registered := backend.listen(notify)
+		if type(registered) != :object | registered.type != :ok {
+			true -> if type(registered) = :object & registered.type = :error { true -> registered, _ -> _error('sound backend listener registration failed') }
+			_ -> {
+				fn command(op, value) if state.closed {
+					true -> _error('sound controller is closed')
+					_ -> {
+						r := backend.command(op, value)
+						if type(r) = :object & (r.type = :ok | r.type = :error) { true -> r, _ -> _error('sound backend returned an invalid result') }
+					}
+				}
+				fn transport(op) if state.source = ? { true -> _error('load a sound first'), _ -> command(op, ?) }
+				{
+					state: snapshot
+					onChange: fn(f) if true {
+						state.closed -> _error('sound controller is closed')
+						type(f) != :function -> _error('sound listener must be a function')
+						_ -> { listeners << f, _ok() }
+					}
+					load: fn(source) if type(source) != :string | len(source) = 0 {
+						true -> _error('sound source must be a nonempty string')
+						_ -> {
+							before := snapshot()
+							revision := state.revision
+							state.source <- clone(source)
+							state.position <- 0
+							state.duration <- ?
+							state.error <- ?
+							state.status <- :loading
+							r := command(:load, clone(source))
+							if r.type = :ok {
+								true -> if state.revision = revision -> publish()
+								_ -> {
+									state.source <- before.source
+									state.status <- before.status
+									state.position <- before.position
+									state.duration <- before.duration
+									state.error <- before.error
+								}
+							}
+							r
+						}
+					}
+					play: fn() transport(:play)
+					pause: fn() transport(:pause)
+					stop: fn() transport(:stop)
+					seek: fn(seconds) if !_number?(seconds) | !(seconds >= 0 & seconds <= 1000000000) {
+						true -> _error('seek position must be a finite nonnegative number')
+						_ -> if state.source = ? { true -> _error('load a sound first'), _ -> command(:seek, seconds) }
+					}
+					setVolume: fn(volume) if !_number?(volume) | !(volume >= 0 & volume <= 1) {
+						true -> _error('volume must be a number from 0 to 1')
+						_ -> {
+							r := command(:volume, volume)
+							if r.type = :ok -> { state.volume <- volume, publish() }
+							r
+						}
+					}
+					setMuted: fn(muted) if type(muted) != :bool {
+						true -> _error('mute must be a boolean')
+						_ -> {
+							r := command(:mute, muted)
+							if r.type = :ok -> { state.muted <- muted, publish() }
+							r
+						}
+					}
+					close: fn() if state.closed {
+						true -> _ok()
+						_ -> {
+							state.closed <- true
+							r := backend.command(:close, ?)
+							if type(r) = :object & r.type = :ok {
+								true -> { state.status <- :closed, publish(), r }
+								_ -> { state.closed <- false, if type(r) = :object & r.type = :error { true -> r, _ -> _error('sound backend returned an invalid result') } }
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}

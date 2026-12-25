@@ -39,6 +39,88 @@ fn run(t) {
 		'web frame bridge runs once per completed frame' |> t.eq([len(state.frames), len(state.frames.1)], [2, 2])
 	}
 
+	{
+		adapter := { events: ?, calls: [], reject: false }
+		backend := {
+			listen: fn(cb) { adapter.events <- cb, { type: :ok } }
+			command: fn(op, value) {
+				adapter.calls <- adapter.calls << [op, value]
+				if adapter.reject { true -> { type: :error, error: 'backend rejected' }, _ -> { type: :ok } }
+			}
+		}
+		'sound rejects missing adapter' |> t.eq(gui.soundControl(?).type, :error)
+		'sound propagates adapter registration failure' |> t.eq(gui.soundControl({ listen: fn(_) { type: :error, error: 'no audio' }, command: fn(_, _) { type: :ok } }).type, :error)
+		sound := gui.soundControl(backend)
+		'sound validates source, volume, mute and position' |> t.eq(
+			[sound.load(?).type, sound.load('').type, sound.setVolume(-1).type, sound.setVolume(2).type, sound.setMuted(1).type, sound.seek(-1).type, sound.play().type]
+			[:error, :error, :error, :error, :error, :error, :error]
+		)
+		seen := { states: [] }
+		sound.onChange(fn(s) seen.states <- seen.states << s.status)
+		source := 'tone.wav'
+		'sound accepts load without claiming playback' |> t.eq([sound.load(source).type, sound.state().status], [:ok, :loading])
+		source.0 <- 'z'
+		copy := sound.state()
+		copy.source.0 <- 'q'
+		'sound snapshots isolate mutable source strings' |> t.eq(sound.state().source, 'tone.wav')
+		adapter.events({ type: :ready, duration: 2.5 })
+		'sound reacts to backend readiness' |> t.eq([sound.state().status, sound.state().duration], [:ready, 2.5])
+		sound.play()
+		'sound does not claim playing before backend confirmation' |> t.eq(sound.state().status, :ready)
+		adapter.events({ type: :playing, position: 0.2 })
+		'sound adopts playing and position events' |> t.eq([sound.state().status, sound.state().position], [:playing, 0.2])
+		sound.setVolume(0.25)
+		sound.setMuted(true)
+		'sound mute preserves chosen per-player volume' |> t.eq([sound.state().volume, sound.state().muted], [0.25, true])
+		adapter.reject <- true
+		'sound backend failure preserves volume' |> t.eq([sound.setVolume(0.8).type, sound.state().volume], [:error, 0.25])
+		adapter.reject <- false
+		sound.seek(1)
+		sound.pause()
+		adapter.events({ type: :paused, position: 1 })
+		adapter.events({ type: :error, error: 'play blocked' })
+		'sound propagates asynchronous errors' |> t.eq([sound.state().status, sound.state().error], [:error, 'play blocked'])
+		adapter.events({ type: :playing })
+		'sound clears old errors on recovery' |> t.eq([sound.state().status, sound.state().error], [:playing, ?])
+		adapter.reject <- true
+		'sound rejected load preserves previous source' |> t.eq([sound.load('other.wav').type, sound.state().source, sound.state().status], [:error, 'tone.wav', :playing])
+		adapter.reject <- false
+		sound.close()
+		adapter.events({ type: :playing })
+		'sound close ignores late events and is idempotent' |> t.eq([sound.state().status, sound.state().closed, sound.close().type, sound.play().type, sound.onChange(fn(_) ?).type], [:closed, true, :ok, :error, :error])
+		'sound delivered state change snapshots' |> t.eq(len(seen.states) > 4, true)
+	}
+
+	{
+		adapter := { emit: ? }
+		backend := {
+			listen: fn(f) { adapter.emit <- f, { type: :ok } }
+			command: fn(op, value) {
+				if op = :load -> adapter.emit({ type: :ready, position: 0, duration: 7 })
+				{ type: :ok }
+			}
+		}
+		sound := gui.soundControl(backend)
+		sound.load('ready.wav')
+		'synchronous sound readiness retains source and duration' |> t.eq([sound.state().source, sound.state().status, sound.state().duration], ['ready.wav', :ready, 7])
+		sound.close()
+	}
+
+	{
+		backend := { listen: fn(_) { type: :ok }, command: fn(_, _) { type: :ok } }
+		sound := gui.soundControl(backend)
+		seen := { added: false, newCalls: 0 }
+		sound.onChange(fn(_) if !seen.added -> {
+			seen.added <- true
+			sound.onChange(fn(_) seen.newCalls <- seen.newCalls + 1)
+		})
+		sound.setVolume(0.5)
+		'sound listeners added during dispatch wait for next event' |> t.eq(seen.newCalls, 0)
+		sound.setMuted(true)
+		'sound new listener receives subsequent event' |> t.eq(seen.newCalls, 1)
+		sound.close()
+	}
+
 	// Pump integration can be tested without a platform window or threads.
 	{
 		window := { type: :ok, backend: :web, closed: false, messages: [] }
