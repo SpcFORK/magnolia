@@ -6,6 +6,7 @@ This renders scene geometry, not native font metrics or a native screenshot.
 import argparse
 import html
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -23,10 +24,17 @@ def render_svg(scene, width, height):
         color = rgb(op["color"])
         if op["shape"] == "rect":
             out.append(f'<rect x="{op["x"]}" y="{op["y"]}" width="{op["width"]}" height="{op["height"]}" fill="{color}"/>')
+        elif op["shape"] == "roundedRect":
+            out.append(f'<rect x="{op["x"]}" y="{op["y"]}" width="{op["width"]}" height="{op["height"]}" rx="{op["radius"]}" fill="{color}"/>')
+        elif op["shape"] == "line":
+            out.append(f'<line x1="{op["x1"]}" y1="{op["y1"]}" x2="{op["x2"]}" y2="{op["y2"]}" stroke="{color}"/>')
+        elif op["shape"] == "polygon":
+            points = " ".join(f'{p["x"]},{p["y"]}' for p in op["points"])
+            out.append(f'<polygon points="{points}" fill="{color}"/>')
         elif op["shape"] == "ellipse":
             out.append(f'<ellipse cx="{op["cx"]}" cy="{op["cy"]}" rx="{op["rx"]}" ry="{op["ry"]}" fill="{color}"/>')
         elif op["shape"] == "text":
-            out.append(f'<text x="{op["x"]}" y="{op["y"] + op["size"]}" fill="{color}" font-family="DejaVu Sans, sans-serif" font-size="{op["size"]}">{html.escape(op["text"])}</text>')
+            out.append(f'<text x="{op["x"]}" y="{op["y"] + op["size"]}" fill="{color}" font-family="DejaVu Sans, sans-serif" font-size="{op["size"]}" font-weight="{op.get("weight", 400)}">{html.escape(op["text"])}</text>')
         else:
             raise ValueError(f'unsupported shape {op["shape"]!r}')
     return "\n".join(out + ["</svg>", ""])
@@ -43,14 +51,26 @@ def render_png(scene, width, height, path):
         if op["shape"] == "rect":
             x, y, w, h = (op[k] for k in ("x", "y", "width", "height"))
             draw.rectangle((x, y, x + w - 1, y + h - 1), fill=color)
+        elif op["shape"] == "roundedRect":
+            x, y, w, h = (op[k] for k in ("x", "y", "width", "height"))
+            draw.rounded_rectangle((x, y, x+w-1, y+h-1), radius=op["radius"], fill=color)
+        elif op["shape"] == "line":
+            draw.line((op["x1"], op["y1"], op["x2"], op["y2"]), fill=color)
+        elif op["shape"] == "polygon":
+            draw.polygon([(p["x"], p["y"]) for p in op["points"]], fill=color)
         elif op["shape"] == "ellipse":
             x, y, rx, ry = (op[k] for k in ("cx", "cy", "rx", "ry"))
             draw.ellipse((x-rx, y-ry, x+rx, y+ry), fill=color)
         elif op["shape"] == "text":
             size = op["size"]
-            if size not in fonts:
-                fonts[size] = ImageFont.truetype("DejaVuSans.ttf", size)
-            draw.text((op["x"], op["y"]), op["text"], fill=color, font=fonts[size])
+            weight = op.get("weight", 400)
+            key = size, weight
+            if key not in fonts:
+                font = "DejaVuSans-Bold.ttf" if weight >= 600 else "DejaVuSans.ttf"
+                fonts[key] = ImageFont.truetype(font, size)
+            draw.text((op["x"], op["y"]), op["text"], fill=color, font=fonts[key])
+        else:
+            raise ValueError(f'unsupported shape {op["shape"]!r}')
     image.save(path)
 
 
@@ -61,7 +81,7 @@ def main():
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=False)
     with tempfile.TemporaryDirectory() as td:
-        exe = Path(td) / "magnolia"
+        exe = Path(td) / ("magnolia.exe" if os.name == "nt" else "magnolia")
         subprocess.run(["go", "build", "-o", str(exe), "."], cwd=ROOT, check=True)
         raw = subprocess.check_output([str(exe), "--no-hints", "-b", "tools/installer/preview.oak"], cwd=ROOT, text=True)
     result = json.loads(raw)

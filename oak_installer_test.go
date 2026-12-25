@@ -176,7 +176,48 @@ flat := v.scene('/tmp/bin', 'Ready.', false)
 shaded := v.scene('/tmp/bin', 'Ready.', true)
 [v.WIDTH, v.HEIGHT, len(flat), len(shaded), flat.0.shape, shaded.0.shape]`
 	for _, bc := range []bool{false, true} {
-		if got := evalInstaller(t, src, bc).String(); got != "[820, 510, 26, 49, :rect, :rect]" {
+		if got := evalInstaller(t, src, bc).String(); got != "[960, 600, 49, 80, :rect, :rect]" {
+			t.Fatalf("bytecode=%v: %s", bc, got)
+		}
+	}
+}
+
+func TestInstallerLabelsAndHitTargets(t *testing.T) {
+	const src = `
+v := import('installer-view')
+[
+ v.tailLabel('abcdefghijklmnopqrstuvwxyz0123456789abcdefghij', 14),
+ v.headLabel('abcdefghijklmnopqrstuvwxyz', 10),
+ v.tailLabel('01234567890123456789東京abcdefghijk', 16),
+ v.tailLabel('01234567890123456789東京abcdefghijk', 17),
+ v.BROWSE_X, v.BROWSE_Y, v.BROWSE_W, v.BROWSE_H,
+ v.INSTALL_X, v.INSTALL_Y, v.INSTALL_W, v.INSTALL_H
+]`
+	for _, bc := range []bool{false, true} {
+		got := evalInstaller(t, src, bc).String()
+		want := "['...9abcdefghij', 'abcdefg...', '...abcdefghijk', '...京abcdefghijk', 773, 320, 128, 44, 412, 465, 242, 54]"
+		if got != want {
+			t.Fatalf("bytecode=%v: %s", bc, got)
+		}
+	}
+}
+
+func TestInstallerSceneDrawingAndButtonAlignment(t *testing.T) {
+	const src = `
+v := import('installer-view')
+s := import('std')
+state := { drawn: 0, fonts: 0 }
+fake := {
+ setFont: fn(w, spec) state.fonts <- state.fonts + 1
+ draw: fn(w, op) state.drawn <- state.drawn + 1
+}
+ops := v.scene('C:/Magnolia', 'Ready.', true)
+browse := ops |> s.some(fn(op) op.shape = :roundedRect & op.x = v.BROWSE_X & op.y = v.BROWSE_Y & op.width = v.BROWSE_W & op.height = v.BROWSE_H)
+install := ops |> s.some(fn(op) op.shape = :roundedRect & op.x = v.INSTALL_X & op.y = v.INSTALL_Y & op.width = v.INSTALL_W & op.height = v.INSTALL_H)
+v.draw(fake, {}, 'C:/Magnolia', 'Ready.', true)
+[browse, install, state.drawn = len(ops), state.fonts > 0, v.BROWSE_X + v.BROWSE_W <= v.WIDTH, v.INSTALL_Y + v.INSTALL_H <= v.HEIGHT]`
+	for _, bc := range []bool{false, true} {
+		if got := evalInstaller(t, src, bc).String(); got != "[true, true, true, true, true, true]" {
 			t.Fatalf("bytecode=%v: %s", bc, got)
 		}
 	}

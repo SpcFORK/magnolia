@@ -9,8 +9,10 @@ from the same Oak scene operations, not hand-drawn screenshots:
 
 These are **offline renderings**, not screenshots from Windows or Linux. Font
 metrics, scaling, clipping, interaction, accessibility and native rendering
-have not been validated. The three-petal mark and the muted gradient are drawn
-using the CPU `gui-shader` color functions; the shader is deliberately static.
+have not been validated. The geometric magnolia and the muted gradient are drawn with bounded vector
+primitives and CPU `gui-shader` color functions; the shader is deliberately
+static. The native window uses logical coordinates and scales to its client
+area; the preview does not prove native scaling or mouse behavior.
 The current installer still changes no PATH and Linux remains terminal-only.
 
 ## Reproduce the visualization and ablation
@@ -23,8 +25,8 @@ python3 tools/installer/preview.py --output build/installer-preview
 ```
 
 This exports two SVGs and `ablation.json`. On one local run, 20 scene
-constructions took approximately 1.1 ms flat and 10.1 ms shaded; operations
-per scene were 26 and 49. These numbers are a single unisolated measurement of
+constructions took approximately 3.3 ms flat and 17.3 ms shaded; operations
+per scene were 49 and 80. These numbers are a single unisolated measurement of
 scene construction only, not a native-render, startup, memory, or user
 experience benchmark. Collect repeated timings on real target systems before
 making performance claims.
