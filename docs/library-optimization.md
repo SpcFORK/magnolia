@@ -120,8 +120,8 @@ opener/closer pair, explicit and synthetic commas, malformed input, comment
 positions, and non-ASCII bytes; these checks preserve existing behavior rather
 than asserting that malformed source is valid.
 
-The generated-Go and JavaScript regression fixture checks the broader token
-cases. Generated C uses a minimal single-tokenization fixture: the broader
-fixture also segfaulted with the pre-optimization binary, and the underlying
-C-backend issue has not been diagnosed. The minimal C case is not evidence
-that all tokenizer workloads are supported by that backend.
+The generated-Go, JavaScript and C regression fixtures exercise the broader
+token cases. A generated-C crash in this fixture was traced to the runtime
+slicing a string as a list; the runtime now handles string slices and the
+fixture runs on C too. This targeted coverage is not evidence that all
+tokenizer workloads are supported by every backend.

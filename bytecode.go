@@ -5407,11 +5407,12 @@ func (vm *VM) callClosureFn(fnIdx int, parentScope *vmScope, arity, calleeSlots 
 	}
 
 	vm.frames = append(vm.frames, callFrame{
-		returnPC: vm.pc,
-		baseSlot: vm.sp,
-		fnIdx:    fnIdx,
-		locals:   locals,
-		scope:    scope,
+		returnPC:  vm.pc,
+		baseSlot:  vm.sp,
+		fnIdx:     fnIdx,
+		locals:    locals,
+		scope:     scope,
+		baseLocal: -1, // heap frame does not own a slab window
 	})
 	vm.pc = ft.offset
 }

@@ -11,6 +11,13 @@ func TestHOFProbeDifferential(t *testing.T) {
 		name string
 		prog string
 	}{
+		{"heap_callee_preserves_recursive_slab", `std := import('std')
+fn filtered(xs) std.filter(xs, fn(s) s != '')
+xs := ['', 'some text', 'some text']
+result := []
+fn loop(i) if i < 3 { true -> { a := filtered(xs), result << [i, a], loop(i + 1) } }
+loop(0)
+result`},
 		{"map_pipe", "std := import('std')\nxs := [3, 1, 2]\nxs |> std.map(fn(x) x * 2)"},
 		{"map_1arg", "std := import('std')\nxs := [3, 1, 2]\nstd.map(xs, fn(x) x - 1)"},
 		{"map_3arg", "std := import('std')\nxs := [10, 20]\nstd.map(xs, fn(a, b, c) a + b)"},
@@ -22,7 +29,7 @@ func TestHOFProbeDifferential(t *testing.T) {
 		{"reduce_pipe_with", "std := import('std')\nxs := [1, 2, 3]\nxs |> with std.reduce(0) fn(acc, x) acc + x * 10"},
 		{"each_null", "std := import('std')\nxs := [1, 2, 3]\nstd.each(xs, fn(x) x)"},
 		{"map_string", "std := import('std')\ns := 'abc'\nstd.map(s, fn(c) c)"},
-		{"map_string_int", "std := import('std')\ns := 'abc'\nstd.map(s, fn(c) 65)"}, // bytecode-only: str<<int parity gap
+		{"map_string_int", "std := import('std')\ns := 'abc'\nstd.map(s, fn(c) 65)"},   // bytecode-only: str<<int parity gap
 		{"map_string_bad", "std := import('std')\ns := 'abc'\nstd.map(s, fn(c) true)"}, // bytecode-only: str<<bool parity gap
 		{"filter_string", "std := import('std')\ns := 'axbx'\nstd.filter(s, fn(c) c == 'a')"},
 		{"nested_hof", "std := import('std')\nxs := [[1, 2], [3, 4]]\nstd.map(xs, fn(inner) std.reduce(inner, 0, fn(a, b) a + b))"},

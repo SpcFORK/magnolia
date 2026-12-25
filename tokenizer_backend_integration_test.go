@@ -47,13 +47,9 @@ func TestTokenizerDelimiterBackends(t *testing.T) {
 	check(run(goTool, "run", goFile))
 	if cc, err := exec.LookPath("gcc"); err == nil && runtime.GOOS != "windows" {
 		cFile, exe := filepath.Join(dir, "generated.c"), filepath.Join(dir, "generated")
-		// The broader tokenizer fixture crashes generated C on the baseline.
-		// Exercise the optimized comma path in isolation on this backend.
-		run(cli, "--no-hints", "build", "--c", "--entry", "test/tokenizer-delimiters-c.integration.oak", "--output", cFile)
+		run(cli, "--no-hints", "build", "--c", "--entry", entry, "--output", cFile)
 		run(cc, "-O0", cFile, "-o", exe, "-lm", "-pthread")
-		if out := run(exe); string(out) != "[5, :comma, [2, 1, 3]]" {
-			t.Fatalf("unexpected generated C result: %s", out)
-		}
+		check(run(exe))
 	} else {
 		t.Log("C compiler unavailable; skipping C")
 	}
