@@ -148,6 +148,13 @@ func TestOakInstallerPackedIntegration(t *testing.T) {
 	if err != nil || !bytes.Equal(actual, hostData) {
 		t.Fatalf("installed bytes mismatch: %v", err)
 	}
+	notices, err := os.ReadFile(filepath.Join(dest, "magnolia-licenses.txt"))
+	if err != nil {
+		t.Fatalf("license notices: %v", err)
+	}
+	if bytes.Contains(notices, []byte("FLURRY-BSD-3-CLAUSE")) {
+		t.Fatal("old Flurry notice was bundled with the independent effect")
+	}
 	if out, err := run(nil, hostSetup, "--install-to", dest); err == nil {
 		t.Fatalf("existing installation overwritten: %s", out)
 	}

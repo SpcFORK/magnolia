@@ -1,8 +1,5 @@
 import unittest
-import subprocess
-import sys
-import tempfile
-from pathlib import Path
+import importlib.util
 import xml.etree.ElementTree as ET
 
 import preview
@@ -24,12 +21,17 @@ class ScenePreviewTests(unittest.TestCase):
         self.assertEqual(root[-1].text, "<A & B>")
         self.assertEqual(root[-1].get("font-weight"), "700")
 
-    def test_texture_atlas_is_reproducible(self):
-        root = Path(__file__).resolve().parents[2]
-        with tempfile.TemporaryDirectory() as tmp:
-            generated = Path(tmp) / 'atlas.oak'
-            subprocess.run([sys.executable, str(root / 'tools/installer/flurry_texture.py'), '--output', str(generated)], check=True)
-            self.assertEqual(generated.read_bytes(), (root / 'lib/flurry-texture.oak').read_bytes())
+    @unittest.skipUnless(importlib.util.find_spec("PIL"), "Pillow not installed")
+    def test_background_preview_interpolates_pixels(self):
+        scene = [
+            {"shape": "rect", "x": 0, "y": 0, "width": 4, "height": 2, "color": 0},
+            {"shape": "rect", "x": 0, "y": 0, "width": 2, "height": 2, "color": 255, "pixel": True},
+        ]
+        image = preview.render_png(scene, 4, 2)
+        self.assertEqual(image.getpixel((0, 0)), (255, 0, 0))
+        self.assertGreater(image.getpixel((1, 0))[0], image.getpixel((2, 0))[0])
+        self.assertGreater(image.getpixel((2, 0))[0], 0)
+        self.assertEqual(image.getpixel((3, 0)), (0, 0, 0))
 
     def test_unknown_shape_fails(self):
         with self.assertRaises(ValueError):

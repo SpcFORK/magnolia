@@ -46,7 +46,26 @@ def render_png(scene, width, height, path=None):
     image = Image.new("RGB", (width, height))
     draw = ImageDraw.Draw(image)
     fonts = {}
+    # The Windows backend scales one low-resolution DIB in GDI's HALFTONE
+    # mode. Bilinear resizing is an offline approximation, not a screenshot.
+    pixels = [op for op in scene if op.get("pixel")]
+    background = None
+    pasted = False
+    if pixels:
+        scale = pixels[0]["height"]
+        base = rgb(scene[0]["color"])
+        background = Image.new("RGB", (width // scale, height // scale), base)
+        bgdraw = ImageDraw.Draw(background)
+        for op in pixels:
+            x, y, w, h = (op[k] // scale for k in ("x", "y", "width", "height"))
+            bgdraw.rectangle((x, y, x + w - 1, y + h - 1), fill=rgb(op["color"]))
+        background = background.resize((width, height), Image.Resampling.BILINEAR)
     for op in scene:
+        if op.get("pixel"):
+            if not pasted:
+                image.paste(background)
+                pasted = True
+            continue
         color = rgb(op["color"])
         if op["shape"] == "rect":
             x, y, w, h = (op[k] for k in ("x", "y", "width", "height"))

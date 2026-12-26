@@ -13,24 +13,19 @@ These are **offline renderings**, not screenshots from Windows or Linux:
 - [CPU-rendered frame](images/installer-preview.png)
 - [Flat ablation](images/installer-preview-flat.png)
 
-The compact installer contains a stateful Magnolia CPU implementation of the
-[Orta Flurry WebGL port](https://github.com/orta/flurry/tree/b55a65208b89c6e68756475b58999a419cbfb5b5).
-`lib/flurry.oak` implements its moving star and spark attractors, particle
-emission and forces, animated smoke atlas sampling, motion-aligned particle
-quads, fragment color formula, additive blending and persistent framebuffer
-fade. The exact fragment is retained in `lib/shaders/flurry-smoke.frag`; the
-BSD notice is in `licenses/FLURRY-BSD-3-CLAUSE.txt` and installer notices.
+The development installer uses a newly written Magnolia effect in
+`lib/ambient-flow.oak`. It emits colored points into a changing two-dimensional
+flow and accumulates fading light in a bounded software framebuffer. The prior
+reference implementation remains available in Git history and in the already
+published daily-17 release; it is not included in the new effect or its
+installer payload. Existing notices for other bundled components remain.
 
-This is a **software port**, not the original macOS screensaver or a GPU GLSL
-renderer. It uses a reproducibly generated texture atlas and random seed, a
-fixed 0.1-second simulation step and a bounded 90×50 framebuffer enlarged to
-cover the full 720×400 installer. The background is dimmed under the controls
-for readability and brighter toward the right. The installer requests a frame every 250 ms, so its simulation is
-intentionally slower than real time when frames are on schedule; a slow frame
-can be slower still. The full simulation is not a seamless periodic loop:
-the GIF repeats only because it is a finite visualization. Rounding, raster
-coverage, timing and texture generation differ from the WebGL implementation.
-A standalone native-window demo is available as `magnolia -b samples/flurry.oak`.
+The 72×40 framebuffer is enlarged across the 720×400 installer and dimmed
+under the controls. On Windows, one scaled bitmap replaces hundreds of GDI
+rectangle calls; if that fails, a portable rectangle fallback is used. The
+offline PNG/GIF approximates GDI scaling with bilinear interpolation; it is
+not a native capture. The animation is continuous rather than a seamless loop,
+and the GIF repeats a finite sample.
 
 Neither the GIF nor static images prove native rendering performance, scaling,
 input, or actual appearance. Measure end-to-end rendering on Windows before
@@ -52,13 +47,12 @@ recovery limitations.
 python3 tools/installer/preview.py --output build/installer-preview --png --gif
 ```
 
-The tool exports scene SVGs, flat/animated PNGs, sampled phase PNGs, a GIF,
-and `ablation.json`. In one unisolated local run, 8 animated updates including
-simulation, software rasterization and scene construction took about 2.9 s,
-while 8 flat scene constructions took about 0.3 ms. The sampled scene had
-417 operations (11 flat); the animated count varies with particle coverage.
-These figures exclude native drawing and startup and do not establish a frame
-rate on Windows.
+The tool exports SVGs, PNGs, sampled phases, a GIF and `ablation.json`.
+One unisolated local run measured approximately 0.75 seconds for eight warmed
+simulation updates and background bitmap preparations, compared with about
+3.0 seconds for the previous simulation and rectangle scene construction.
+These figures exclude native drawing, startup and Windows scheduling; they are
+not Windows frame-rate measurements.
 
 ## Required before shipping
 

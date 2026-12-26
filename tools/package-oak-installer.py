@@ -11,8 +11,7 @@ import struct
 ROOT = Path(__file__).resolve().parent.parent
 LICENSES = ["LICENSE", "OAK-LICENSE", "internal/readline/LICENSE",
             "internal/readline/LICENSE-Go", "internal/readline/unix/LICENSE",
-            "internal/websocket/LICENSE", "internal/websocket/LICENSE-Go",
-            "licenses/FLURRY-BSD-3-CLAUSE.txt"]
+            "internal/websocket/LICENSE", "internal/websocket/LICENSE-Go"]
 
 
 def mp_string(data):

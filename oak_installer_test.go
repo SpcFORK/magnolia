@@ -277,64 +277,6 @@ shaded := v.scene('/tmp/bin', 'Ready.', true)
 	}
 }
 
-func TestInstallerFlurryFragment(t *testing.T) {
-	const src = `
-f := import('flurry')
-p := f.shade(0.5, 0.25, 0.5, 0.25, 0.75, 0.8)
-[p.r = 0.625, p.g = 0.3125, p.b = 0.9375, p.a > 0.2999 & p.a < 0.3001]`
-	for _, bc := range []bool{false, true} {
-		if got := evalInstaller(t, src, bc).String(); got != "[true, true, true, true]" {
-			t.Fatalf("bytecode=%v: %s", bc, got)
-		}
-	}
-}
-
-func TestInstallerFlurryReferenceAndFeedback(t *testing.T) {
-	// Expected values independently calculated from the pinned upstream JS.
-	const src = `
-f := import('flurry')
-s := import('std')
-near := fn(a, b) a > b - 0.000001 & a < b + 0.000001
-star := f.starAt(37.5, 0.6, 4.2)
-spark := f.sparkAt(37.5, 1800.0 / 13.0, 91.25)
-a := f.create(24, 18, 123)
-b := f.create(24, 18, 123)
-s.range(12) |> s.each(fn(_) { f.step(a, 0.1), f.render(a, 0.1), f.step(b, 0.1), f.render(b, 0.1) })
-same := s.every(s.range(24 * 18), fn(i) f.pixel(a, i % 24, int(i / 24)) = f.pixel(b, i % 24, int(i / 24)))
-count := len(a.particles)
-bright := s.some(s.range(24 * 18), fn(i) f.pixel(a, i % 24, int(i / 24)) != 0)
-a.particles <- []
-old := a.pixels.0.r
-a.pixels.0.r <- 1.0
-f.render(a, 0.1)
-[
- near(star.x, -83.91892524932894), near(star.y, -312.85906646381267), near(star.z, 1769.6805835819698),
- near(spark.pos.x, -1766.084607318252), near(spark.pos.y, 1274.3019974001734), near(spark.pos.z, 2016.4966005659344),
- near(spark.color.r, -0.05331218956014612), near(spark.color.g, 0.28152066833835987), near(spark.color.b, 0.1621896370040527),
- count = 55, same, bright, near(a.pixels.0.r, 0.88), len(f.atlas) = 65536
-]`
-	for _, bc := range []bool{false, true} {
-		want := "[true, true, true, true, true, true, true, true, true, true, true, true, true, true]"
-		if got := evalInstaller(t, src, bc).String(); got != want {
-			t.Fatalf("bytecode=%v: %s", bc, got)
-		}
-	}
-}
-
-func TestInstallerFlurryParticleLifetime(t *testing.T) {
-	const src = `
-f := import('flurry')
-s := import('std')
-a := f.create(8, 8, 123)
-s.range(40) |> s.each(fn(_) f.step(a, 0.1))
-[ len(a.particles) <= 130, len(a.particles) > 0, s.every(a.particles, fn(p) a.time - p.born < 2.5), a.frame = 40 ]`
-	for _, bc := range []bool{false, true} {
-		if got := evalInstaller(t, src, bc).String(); got != "[true, true, true, true]" {
-			t.Fatalf("bytecode=%v: %s", bc, got)
-		}
-	}
-}
-
 func TestOakInstallerNestedDirectoryAndError(t *testing.T) {
 	for _, bc := range []bool{false, true} {
 		root := t.TempDir()
@@ -435,27 +377,6 @@ r := s.replaceFiles(%s, %s, 'new binary', 'new notice', {}, { type: :file }, { t
 	}
 }
 
-func TestInstallerFlurryModesAndRaster(t *testing.T) {
-	const src = `
-f := import('flurry')
-s := import('std')
-a := f.create(8, 8, 10, { streams: 12, colorMode: :white })
-f.step(a, 0.05)
-f.step(a, 0.05)
-t := f.tri(0.0, 0.0, 2.0, 0.0, 2.0, 2.0, 1.5, 0.5, false)
-near := fn(x, y) x > y - 0.000001 & x < y + 0.000001
-modes := [:red, :magenta, :blue, :cyan, :green, :yellow, :slowCyclic, :cyclic, :tiedye, :rainbow, :white, :multi, :dark]
-valid := s.every(modes, fn(mode) type(f.sparkAt(37.5, 100.0, 12.0, mode).color.r) = :float)
-white := f.sparkAt(37.5, 100.0, 12.0, :white).color
-dark := f.sparkAt(37.5, 100.0, 12.0, :dark).color
-[ len(a.particles) = 12, a.streams = 12, valid, near(white.r - dark.r, 0.1875), near(white.g - dark.g, 0.1875), near(white.b - dark.b, 0.1875), near(t.u, 0.25), near(t.v, 0.75), f.tri(0.0, 0.0, 1.0, 0.0, 2.0, 0.0, 0.0, 0.0, false) = ? ]`
-	for _, bc := range []bool{false, true} {
-		if got := evalInstaller(t, src, bc).String(); got != "[true, true, true, true, true, true, true, true, true]" {
-			t.Fatalf("bytecode=%v: %s", bc, got)
-		}
-	}
-}
-
 func TestInstallerBackgroundCoversCanvas(t *testing.T) {
 	const src = `
 v := import('installer-view')
@@ -474,6 +395,61 @@ marked := fn(x, y) s.some(ops, fn(op) op.pixel = true & op.x <= x & x < op.x + o
 ]`
 	for _, bc := range []bool{false, true} {
 		if got := evalInstaller(t, src, bc).String(); got != "[true, true, true, true, true, true, true, true]" {
+			t.Fatalf("bytecode=%v: %s", bc, got)
+		}
+	}
+}
+
+func TestInstallerBackgroundBitmapBytes(t *testing.T) {
+	const src = `
+v := import('installer-view')
+w := import('installer-win-background')
+a := v.createAnimation()
+a.pixels.0.r <- 1.0
+a.pixels.(v.FIELD_WIDTH * v.FIELD_HEIGHT - 1).b <- 1.0
+b := bits(v.backgroundBytes(a))
+n := len(b)
+[ n = v.FIELD_WIDTH * v.FIELD_HEIGHT * 4, b.0 = 22, b.1 = 19, b.2 = 58, b.3 = 0,
+ b.(n - 4) = 174, b.(n - 3) = 19, b.(n - 2) = 18, b.(n - 1) = 0,
+ w.draw(0, v.FIELD_WIDTH, v.FIELD_HEIGHT, v.WIDTH, v.HEIGHT, bits(b)) = false ]`
+	for _, bc := range []bool{false, true} {
+		if got := evalInstaller(t, src, bc).String(); got != "[true, true, true, true, true, true, true, true, true, true]" {
+			t.Fatalf("bytecode=%v: %s", bc, got)
+		}
+	}
+}
+
+func TestInstallerAmbientDeterminismAndFeedback(t *testing.T) {
+	const src = `
+f := import('ambient-flow')
+s := import('std')
+near := fn(a, b) a > b - 0.000001 & a < b + 0.000001
+a := f.create(24, 18, 123)
+b := f.create(24, 18, 123)
+s.range(12) |> s.each(fn(_) { f.step(a, 0.1), f.render(a, 0.1), f.step(b, 0.1), f.render(b, 0.1) })
+same := s.every(s.range(24 * 18), fn(i) f.pixel(a, i % 24, int(i / 24)) = f.pixel(b, i % 24, int(i / 24)))
+bright := s.some(s.range(24 * 18), fn(i) f.pixel(a, i % 24, int(i / 24)) != 0)
+count := len(a.particles)
+a.particles <- []
+a.pixels.0.r <- 1.0
+f.render(a, 0.1)
+[ same, bright, count = 144, near(a.pixels.0.r, 0.895), f.pixel(a, -1, 0) = 0, a.frame = 12 ]`
+	for _, bc := range []bool{false, true} {
+		if got := evalInstaller(t, src, bc).String(); got != "[true, true, true, true, true, true]" {
+			t.Fatalf("bytecode=%v: %s", bc, got)
+		}
+	}
+}
+
+func TestInstallerAmbientParticleLifetime(t *testing.T) {
+	const src = `
+f := import('ambient-flow')
+s := import('std')
+a := f.create(8, 8, 123)
+s.range(50) |> s.each(fn(_) f.step(a, 0.1))
+[ len(a.particles) <= 384, len(a.particles) > 0, s.every(a.particles, fn(p) p.age < p.life), a.frame = 50 ]`
+	for _, bc := range []bool{false, true} {
+		if got := evalInstaller(t, src, bc).String(); got != "[true, true, true, true]" {
 			t.Fatalf("bytecode=%v: %s", bc, got)
 		}
 	}
