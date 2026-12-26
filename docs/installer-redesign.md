@@ -9,7 +9,7 @@ from the same Oak scene operations, not hand-drawn screenshots:
 
 These are **offline renderings**, not screenshots from Windows or Linux:
 
-- [Sampled animation](images/installer-animation.gif) (64 frames, 0.1 s of simulation per frame; GIF repeats the sample)
+- [Sampled animation](images/installer-animation.gif) (32 frames, 0.2 s of simulation per frame; GIF repeats the sample)
 - [CPU-rendered frame](images/installer-preview.png)
 - [Flat ablation](images/installer-preview-flat.png)
 
@@ -23,8 +23,9 @@ BSD notice is in `licenses/FLURRY-BSD-3-CLAUSE.txt` and installer notices.
 
 This is a **software port**, not the original macOS screensaver or a GPU GLSL
 renderer. It uses a reproducibly generated texture atlas and random seed, a
-fixed 0.1-second simulation step and a bounded 48×36 framebuffer enlarged to
-192×144. The installer requests a frame every 250 ms, so its simulation is
+fixed 0.1-second simulation step and a bounded 90×50 framebuffer enlarged to
+cover the full 720×400 installer. The background is dimmed under the controls
+for readability and brighter toward the right. The installer requests a frame every 250 ms, so its simulation is
 intentionally slower than real time when frames are on schedule; a slow frame
 can be slower still. The full simulation is not a seamless periodic loop:
 the GIF repeats only because it is a finite visualization. Rounding, raster
@@ -52,10 +53,10 @@ python3 tools/installer/preview.py --output build/installer-preview --png --gif
 ```
 
 The tool exports scene SVGs, flat/animated PNGs, sampled phase PNGs, a GIF,
-and `ablation.json`. In one unisolated local run, 20 animated updates including
-simulation, software rasterization and scene construction took about 4.0 s,
-while 20 flat scene constructions took about 0.7 ms. The sampled scene had
-744 operations (11 flat); the animated count varies with particle coverage.
+and `ablation.json`. In one unisolated local run, 8 animated updates including
+simulation, software rasterization and scene construction took about 2.9 s,
+while 8 flat scene constructions took about 0.3 ms. The sampled scene had
+417 operations (11 flat); the animated count varies with particle coverage.
 These figures exclude native drawing and startup and do not establish a frame
 rate on Windows.
 

@@ -455,3 +455,26 @@ dark := f.sparkAt(37.5, 100.0, 12.0, :dark).color
 		}
 	}
 }
+
+func TestInstallerBackgroundCoversCanvas(t *testing.T) {
+	const src = `
+v := import('installer-view')
+s := import('std')
+a := v.createAnimation()
+a.pixels.0.r <- 1.0
+a.pixels.(v.FIELD_WIDTH - 1).g <- 1.0
+a.pixels.((v.FIELD_HEIGHT - 1) * v.FIELD_WIDTH).b <- 1.0
+a.pixels.(v.FIELD_WIDTH * v.FIELD_HEIGHT - 1).r <- 1.0
+ops := v.sceneFrame('folder', 'ready', a)
+marked := fn(x, y) s.some(ops, fn(op) op.pixel = true & op.x <= x & x < op.x + op.width & op.y <= y & y < op.y + op.height)
+[
+ v.FIELD_WIDTH * v.FIELD_SCALE = v.WIDTH, v.FIELD_HEIGHT * v.FIELD_SCALE = v.HEIGHT,
+ marked(0, 0), marked(v.WIDTH - 1, 0), marked(0, v.HEIGHT - 1), marked(v.WIDTH - 1, v.HEIGHT - 1),
+ ops.0.shape = :rect, ops.(len(ops) - 1).shape = :text
+]`
+	for _, bc := range []bool{false, true} {
+		if got := evalInstaller(t, src, bc).String(); got != "[true, true, true, true, true, true, true, true]" {
+			t.Fatalf("bytecode=%v: %s", bc, got)
+		}
+	}
+}

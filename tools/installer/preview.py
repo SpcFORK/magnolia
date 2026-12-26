@@ -95,11 +95,11 @@ def main():
             render_png(result[name]["scene"], result["width"], result["height"], args.output / f"{name}.png")
         result[name]["operations"] = len(result[name].pop("scene"))
     if args.png:
-        for index in (7, 23, 39, 55):
+        for index in (7, 15, 23, 31):
             render_png(frames[index], result["width"], result["height"], args.output / f"phase-{index:02d}.png")
     if args.gif:
         images = [render_png(frame, result["width"], result["height"]) for frame in frames]
-        images[0].save(args.output / "animation.gif", save_all=True, append_images=images[1:], duration=100, loop=0, optimize=False)
+        images[0].save(args.output / "animation.gif", save_all=True, append_images=images[1:], duration=200, loop=0, optimize=False)
     (args.output / "ablation.json").write_text(json.dumps(result, indent=2) + "\n")
     print(json.dumps(result, indent=2))
     print("Timing includes simulation, software rendering and scene construction for shaded frames; it excludes native drawing and installer startup.")
