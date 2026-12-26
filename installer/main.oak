@@ -14,41 +14,102 @@ fn notices() if ___packed_vfs = ? {
 	_ -> ___packed_vfs().readFile('payload/magnolia-licenses.txt')
 }
 
+// Win32 sizes top-level windows including chrome. Fit the requested logical
+// client area, retaining the GUI's aspect-preserving resize behavior.
+fn fitClient(windows, window, view) {
+ style := windows.WS_OVERLAPPEDWINDOW | windows.WS_CLIPSIBLINGS | windows.WS_CLIPCHILDREN
+ bounds := windows.adjustWindowRectExForDpi(0, 0, view.WIDTH, view.HEIGHT, style, 0, windows.getDpiForWindow(window.hwnd))
+ if bounds != ? -> windows.user32('SetWindowPos', window.hwnd, 0, 0, 0, bounds.right - bounds.left, bounds.bottom - bounds.top, 22)
+}
+
+// Diagnostic: create, render and measure a native Windows client area. This
+// does not replace an interactive desktop test or validate screenshot pixels.
+fn checkWindow() {
+ gui := import('GUI')
+ view := import('installer-view')
+ windows := import('windows')
+ readU32 := import('writes').readU32
+ window := gui.createWindow('Magnolia Setup check', view.WIDTH, view.HEIGHT, { layer2D: 'gdi', designWidth: view.WIDTH, designHeight: view.HEIGHT, scaleMode: 'fit' })
+ if window.type != :ok {
+  true -> false
+  _ -> {
+   fitClient(windows, window, view)
+   gui.show(window)
+   animation := view.createAnimation()
+   std.range(12) |> std.each(fn(_) view.advanceAnimation(animation))
+   visible := len(view.sceneFrame('C:/Magnolia/bin', 'Ready.', animation)) > 11
+   // Verify BGR order and top-down orientation on the real Win32 backbuffer.
+   std.range(3) |> std.each(fn(y) std.range(3) |> std.each(fn(x) {
+    top := animation.pixels.(y * view.FIELD_WIDTH + x)
+    bottom := animation.pixels.((view.FIELD_HEIGHT - 1 - y) * view.FIELD_WIDTH + x)
+    top.r <- 1.0
+    top.g <- 0.0
+    top.b <- 0.0
+    bottom.r <- 0.0
+    bottom.g <- 1.0
+    bottom.b <- 0.0
+   }))
+   frame := gui.beginFrame(window)
+   painted := false
+   if frame.type = :ok -> {
+    path := view.drawFrame(gui, window, 'C:/Magnolia/bin', 'Ready.', animation)
+    windows.gdi32('GdiFlush')
+    top := windows.gdi32('GetPixel', window.frameHdc, 15, 15)
+    bottom := windows.gdi32('GetPixel', window.frameHdc, 15, view.HEIGHT - 15)
+    painted <- path = :native & (top.r1 & 255) > ((top.r1 >> 8) & 255) & ((bottom.r1 >> 8) & 255) > (bottom.r1 & 255)
+    gui.endFrame(window)
+   }
+   rect := bits([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+   measured := windows.user32('GetClientRect', window.hwnd, int(addr(rect)))
+   valid := visible & painted & frame.type = :ok & windows.callOk?(measured) & measured.r1 != 0 & readU32(int(addr(rect)) + 8) = view.WIDTH & readU32(int(addr(rect)) + 12) = view.HEIGHT
+   gui.close(window)
+   valid
+  }
+ }
+}
+
 fn runGUI() {
 	gui := import('GUI')
+	view := import('installer-view')
 	windows := import('windows')
 	dir := setup.defaultDirectory(info.os, variables)
 	state := { dir: std.default(dir, ''), message: 'Choose a destination, then select Install.', ok: true }
-	window := gui.createWindow('Magnolia Setup', 620, 300, { updateOnDispatch: true })
+	window := gui.createWindow('Magnolia Setup', view.WIDTH, view.HEIGHT, { updateOnDispatch: false, frameMs: 250, layer2D: 'gdi', designWidth: view.WIDTH, designHeight: view.HEIGHT, scaleMode: 'fit' })
 	if window.type != :ok {
-		true -> std.println('Unable to open installer window: ' + string(window))
+		true -> windows.messageBox(0, 'Unable to open installer window: ' + string(window), 'Magnolia Setup', 16)
 		_ -> {
+			fitClient(windows, window, view)
+			animation := view.createAnimation()
 			fn draw(win) {
 				frame := gui.beginFrame(win)
 				if frame.type = :ok -> {
-					gui.draw(win, { shape: :rect, x: 0, y: 0, width: 620, height: 300, color: gui.rgb(22, 27, 40) })
-					gui.draw(win, { shape: :rect, x: 0, y: 0, width: 620, height: 52, color: gui.rgb(39, 65, 142) })
-					gui.draw(win, { shape: :text, x: 20, y: 19, text: 'MAGNOLIA SETUP' })
-					gui.draw(win, { shape: :text, x: 20, y: 75, text: 'Installation folder:' })
-					gui.draw(win, { shape: :text, x: 20, y: 100, text: state.dir })
-					gui.formDrawPrimaryButton(win, 20, 140, 130, 34, 'BROWSE', false, false, gui.rgb(46, 98, 222), gui.rgb(66, 124, 255), gui.rgb(28, 72, 175), gui.rgb(20, 56, 148))
-					gui.formDrawPrimaryButton(win, 165, 140, 130, 34, 'INSTALL', false, false, gui.rgb(46, 98, 222), gui.rgb(66, 124, 255), gui.rgb(28, 72, 175), gui.rgb(20, 56, 148))
-					gui.draw(win, { shape: :text, x: 20, y: 205, text: state.message })
-					gui.draw(win, { shape: :text, x: 20, y: 245, text: 'No PATH changes. Existing files are never replaced.' })
+					view.advanceAnimation(animation)
+					view.drawFrame(gui, win, state.dir, state.message, animation)
 					gui.endFrame(win)
 				}
 			}
 			gui.show(window)
 			gui.onLButtonDown(window, fn(x, y) {
-				if gui.formInRect?(x, y, 20, 140, 130, 34) -> {
-					picked := gui.pickFolder({ title: 'Select Magnolia installation folder' })
+				if gui.formInRect?(x, y, view.BROWSE_X, view.BROWSE_Y, view.BROWSE_W, view.BROWSE_H) -> {
+					picked := gui.pickFolder({ hwnd: window.hwnd, title: 'Select Magnolia installation folder' })
 					if picked.type = :ok -> { state.dir <- picked.path, state.message <- 'Choose Install to continue.' }
+					if picked.type = :error -> windows.messageBox(window.hwnd, picked.error, 'Magnolia Setup', 16)
 				}
-				if gui.formInRect?(x, y, 165, 140, 130, 34) -> {
+				if gui.formInRect?(x, y, view.INSTALL_X, view.INSTALL_Y, view.INSTALL_W, view.INSTALL_H) -> {
 					result := setup.install(payload(), notices(), state.dir, info.os, info.arch)
+					if result.type = :conflict -> {
+						answer := windows.messageBox(window.hwnd, 'Existing Magnolia files were found in:\n' + state.dir + '\n\nReplace them? The old files will be kept in a backup folder.', 'Replace existing files?', 36)
+						if windows.callOk?(answer) & answer.r1 = 6 -> result <- setup.install(payload(), notices(), state.dir, info.os, info.arch, true)
+					}
 					state.ok <- result.type = :ok
-					state.message <- if state.ok { true -> 'Installed. Add this folder to PATH manually.', _ -> result.error }
-					if state.ok -> windows.messageBox(0, 'Magnolia was installed. Add the folder to PATH manually.', 'Magnolia Setup', 0)
+					state.message <- if state.ok { true -> 'Installed. PATH was not changed.', _ -> result.error }
+					if state.ok {
+						true -> {
+							backupNotice := if result.backup != ? { true -> '\n\nPrevious files: ' + result.backup, _ -> '' }
+							windows.messageBox(window.hwnd, 'Magnolia was installed. Add the folder to PATH manually.' + backupNotice, 'Magnolia Setup', 0)
+						}
+						_ -> if result.type != :conflict -> windows.messageBox(window.hwnd, 'Destination: ' + state.dir + '\n\n' + result.error, 'Installation could not complete', 16)
+					}
 				}
 			})
 			draw(window)
@@ -60,10 +121,14 @@ fn runGUI() {
 
 arguments := args()
 if true {
+	len(arguments) >= 2 & arguments.1 = '--check-window' & info.os = 'windows' -> {
+		if !checkWindow() -> exit(1)
+	}
 	len(arguments) >= 2 & arguments.1 = '--check-gui' -> {
 		gui := import('GUI')
 		win := import('windows')
-		valid := type(gui.createWindow) = :function & type(gui.pickFolder) = :function & type(win.messageBox) = :function
+		view := import('installer-view')
+		valid := type(gui.createWindow) = :function & type(gui.pickFolder) = :function & type(win.messageBox) = :function & type(view.scene) = :function
 		std.println(string(valid))
 		if !valid -> exit(1)
 	}
@@ -72,13 +137,14 @@ if true {
 		std.println(string(result))
 		if result.type != :ok -> exit(1)
 	}
-	len(arguments) >= 3 & arguments.1 = '--install-to' -> {
-		result := setup.install(payload(), notices(), arguments.2, info.os, info.arch)
+	(len(arguments) = 3 | (len(arguments) = 4 & arguments.3 = '--replace')) & arguments.1 = '--install-to' -> {
+		result := setup.install(payload(), notices(), arguments.2, info.os, info.arch, len(arguments) >= 4 & arguments.3 = '--replace')
 		std.println(string(result))
 		if result.type != :ok -> exit(1)
 	}
-	_ -> if info.os = 'windows' {
-		true -> runGUI()
-		_ -> std.println('Usage: installer --install-to DIRECTORY  (fresh install only)')
+	len(arguments) = 1 & info.os = 'windows' -> runGUI()
+	_ -> {
+		std.println('Usage: installer --install-to DIRECTORY [--replace]')
+		exit(1)
 	}
 }

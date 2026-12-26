@@ -3,7 +3,9 @@ package main
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -73,7 +75,7 @@ b := s.install(pe, 'new license', %s, 'windows', 'amd64')
 c := s.install(pe, 'license', %s, 'windows', 'amd64')
 [a.type, b.type, c.type]`, oakQuote(first), oakQuote(first), oakQuote(rollback))
 		got := evalInstaller(t, src, bc).String()
-		if got != "[:ok, :error, :error]" {
+		if got != "[:ok, :conflict, :conflict]" {
 			t.Fatalf("bytecode=%v: %s", bc, got)
 		}
 		if data, err := os.ReadFile(filepath.Join(first, "magnolia-licenses.txt")); err != nil || string(data) != "license" {
@@ -88,6 +90,97 @@ c := s.install(pe, 'license', %s, 'windows', 'amd64')
 	}
 }
 
+func TestOakInstallerReplaceWithBackup(t *testing.T) {
+	for _, bc := range []bool{false, true} {
+		dir := t.TempDir()
+		binary := filepath.Join(dir, "magnolia.exe")
+		notice := filepath.Join(dir, "magnolia-licenses.txt")
+		if err := os.WriteFile(binary, []byte("old binary"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(notice, []byte("old notices"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		source := installerPE + fmt.Sprintf(`
+a := s.install(pe, 'new notices', %s, 'windows', 'amd64')
+b := s.install(pe, 'new notices', %s, 'windows', 'amd64', true)
+[a.type, b.type, b.backup]`, oakQuote(filepath.ToSlash(dir)), oakQuote(filepath.ToSlash(dir)))
+		got := evalInstaller(t, source, bc)
+		values, ok := got.(*ListValue)
+		if !ok || len(*values) != 3 || (*values)[0].String() != ":conflict" || (*values)[1].String() != ":ok" {
+			t.Fatalf("bytecode=%v: %s", bc, got)
+		}
+		backup, ok := (*values)[2].(*StringValue)
+		if !ok {
+			t.Fatalf("missing backup: %s", got)
+		}
+		for name, want := range map[string]string{"old-binary": "old binary", "old-license": "old notices"} {
+			b, err := os.ReadFile(filepath.Join(backup.stringContent(), name))
+			if err != nil || string(b) != want {
+				t.Fatalf("backup %s: %q %v", name, b, err)
+			}
+		}
+		if b, err := os.ReadFile(notice); err != nil || string(b) != "new notices" {
+			t.Fatalf("new notices: %q %v", b, err)
+		}
+		if b, err := os.ReadFile(binary); err != nil || !strings.HasPrefix(string(b), "MZ") {
+			t.Fatalf("new binary: %v", err)
+		}
+	}
+}
+
+func TestOakInstallerReplaceRollback(t *testing.T) {
+	for _, bc := range []bool{false, true} {
+		dir := t.TempDir()
+		binary := filepath.Join(dir, "magnolia.exe")
+		if err := os.WriteFile(binary, []byte("old data"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		// Simulate the license disappearing after preflight: moving its backup
+		// fails after the executable has moved. The old executable must return.
+		src := fmt.Sprintf(`
+s := import('installer')
+r := s.replaceFiles(%s, %s, 'new', 'notices', {}, { type: :file }, { type: :file }, %s)
+[r.type, r.error]`, oakQuote(filepath.ToSlash(binary)), oakQuote(filepath.ToSlash(filepath.Join(dir, "missing-license"))), oakQuote(filepath.ToSlash(dir)))
+		got := evalInstaller(t, src, bc).String()
+		if !strings.Contains(got, ":error") || !strings.Contains(got, "Available backups restored") {
+			t.Fatalf("bytecode=%v: %s", bc, got)
+		}
+		data, err := os.ReadFile(binary)
+		if err != nil || string(data) != "old data" {
+			t.Fatalf("old binary lost: %q %v", data, err)
+		}
+	}
+}
+
+func TestOakInstallerRecoveryDoesNotClobberNewFile(t *testing.T) {
+	for _, bc := range []bool{false, true} {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "magnolia.exe")
+		stage := filepath.Join(dir, "backup")
+		if err := os.Mkdir(stage, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(target, []byte("new occupant"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(stage, "old-binary"), []byte("backup"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		src := fmt.Sprintf(`s := import('installer')
+s.replacementFailed('failure', %s, %s, %s).error`, oakQuote(filepath.ToSlash(stage)), oakQuote(filepath.ToSlash(target)), oakQuote(filepath.ToSlash(filepath.Join(dir, "missing"))))
+		if got := evalInstaller(t, src, bc).String(); !strings.Contains(got, "Recovery folder") {
+			t.Fatalf("bytecode=%v: %s", bc, got)
+		}
+		for path, want := range map[string]string{target: "new occupant", filepath.Join(stage, "old-binary"): "backup"} {
+			data, err := os.ReadFile(path)
+			if err != nil || string(data) != want {
+				t.Fatalf("data lost: %s %q %v", path, data, err)
+			}
+		}
+	}
+}
+
 func TestOakInstallerRefusesExistingSymlink(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "original")
@@ -97,7 +190,7 @@ func TestOakInstallerRefusesExistingSymlink(t *testing.T) {
 	if err := os.Symlink(target, filepath.Join(dir, "magnolia.exe")); err != nil {
 		t.Skipf("symlink unavailable: %v", err)
 	}
-	src := installerPE + fmt.Sprintf(`s.install(pe, 'license', %s, 'windows', 'amd64').type`, oakQuote(filepath.ToSlash(dir)))
+	src := installerPE + fmt.Sprintf(`s.install(pe, 'license', %s, 'windows', 'amd64', true).type`, oakQuote(filepath.ToSlash(dir)))
 	if got := evalInstaller(t, src, false).String(); got != ":error" {
 		t.Fatalf("got %s", got)
 	}
@@ -114,6 +207,249 @@ common._readUtf16Str(int(addr(b))) = 'C:/Users/Élodie/東京/😀'
 `
 	for _, bc := range []bool{false, true} {
 		if got := evalInstaller(t, source, bc); !got.Eq(BoolValue(true)) {
+			t.Fatalf("bytecode=%v: %s", bc, got)
+		}
+	}
+}
+
+func TestInstallerPathPlanning(t *testing.T) {
+	const script = `
+p := import('installer-path')
+[
+ p.posixBlock('/tmp/a\'b $(touch nope)').type,
+ p.posixBlock('relative').type,
+ p.posixBlock('/bad:path').type,
+ p.posixBlock('/bad\npath').type,
+ p.windowsValue('C:\\Tools;C:\\Other', 'c:/tools/').changed,
+ p.windowsValue('C:\\Tools', 'D:\\Apps').value,
+ p.windowsValue('', 'relative').type,
+ p.windowsValue('', 'C:\\Bad;Inject').type,
+ p.windowsValue('', 'C:\\%USERPROFILE%').type
+]`
+	for _, bc := range []bool{false, true} {
+		got := evalInstaller(t, script, bc).String()
+		want := "[:ok, :error, :error, :error, false, 'C:\\Tools;D:\\Apps', :error, :error, :error]"
+		if got != want {
+			t.Fatalf("bytecode=%v: got %s, want %s", bc, got, want)
+		}
+	}
+}
+
+func TestInstallerPathShellQuoting(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("MSYS sh rewrites PATH; POSIX shell quoting is tested on Unix")
+	}
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("POSIX shell not available")
+	}
+	dir := "/tmp/a'b $(touch injected)"
+	source := "import('installer-path').posixBlock(" + oakQuote(dir) + ").value"
+	for _, bc := range []bool{false, true} {
+		v := evalInstaller(t, source, bc)
+		block, ok := v.(*StringValue)
+		if !ok {
+			t.Fatalf("not a string: %v", v)
+		}
+		cmd := exec.Command(sh, "-c", block.stringContent()+"\nprintf '%s' \"$PATH\"")
+		cmd.Dir = t.TempDir()
+		cmd.Env = []string{"PATH=/usr/bin"}
+		out, err := cmd.Output()
+		if err != nil || string(out) != "/usr/bin:"+dir {
+			t.Fatalf("bytecode=%v: %q %v", bc, out, err)
+		}
+		if _, err := os.Stat(filepath.Join(cmd.Dir, "injected")); !os.IsNotExist(err) {
+			t.Fatal("shell syntax was executed")
+		}
+	}
+}
+
+func TestInstallerSceneAblation(t *testing.T) {
+	const src = `
+v := import('installer-view')
+flat := v.scene('/tmp/bin', 'Ready.', false)
+shaded := v.scene('/tmp/bin', 'Ready.', true)
+[v.WIDTH, v.HEIGHT, len(flat), len(shaded) > len(flat), flat.0.shape, shaded.0.shape]`
+	for _, bc := range []bool{false, true} {
+		if got := evalInstaller(t, src, bc).String(); got != "[720, 400, 11, true, :rect, :rect]" {
+			t.Fatalf("bytecode=%v: %s", bc, got)
+		}
+	}
+}
+
+func TestOakInstallerNestedDirectoryAndError(t *testing.T) {
+	for _, bc := range []bool{false, true} {
+		root := t.TempDir()
+		dest := filepath.Join(root, "spaces and 東京", "missing", "bin")
+		block := filepath.Join(root, "not-a-directory")
+		if err := os.WriteFile(block, []byte("keep"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		bad := filepath.Join(block, "bin")
+		src := installerPE + fmt.Sprintf(`
+result := s.install(pe, 'license', %s, 'windows', 'amd64')
+failure := s.install(pe, 'license', %s, 'windows', 'amd64')
+[result.type, failure.type, failure.error]`, oakQuote(filepath.ToSlash(dest)), oakQuote(filepath.ToSlash(bad)))
+		got := evalInstaller(t, src, bc).String()
+		if !strings.Contains(got, "[:ok, :error,") || !strings.Contains(got, "Cannot create directory:") || !strings.Contains(got, "not-a-directory") {
+			t.Fatalf("bytecode=%v: %s", bc, got)
+		}
+		if _, err := os.Stat(filepath.Join(dest, "magnolia.exe")); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestInstallerLabelsAndHitTargets(t *testing.T) {
+	const src = `
+v := import('installer-view')
+[
+ v.tailLabel('abcdefghijklmnopqrstuvwxyz0123456789abcdefghij', 14),
+ v.headLabel('abcdefghijklmnopqrstuvwxyz', 10),
+ v.tailLabel('01234567890123456789東京abcdefghijk', 16),
+ v.tailLabel('01234567890123456789東京abcdefghijk', 17),
+ v.BROWSE_X, v.BROWSE_Y, v.BROWSE_W, v.BROWSE_H,
+ v.INSTALL_X, v.INSTALL_Y, v.INSTALL_W, v.INSTALL_H
+]`
+	for _, bc := range []bool{false, true} {
+		got := evalInstaller(t, src, bc).String()
+		want := "['...9abcdefghij', 'abcdefg...', '...abcdefghijk', '...京abcdefghijk', 356, 160, 102, 42, 48, 252, 166, 48]"
+		if got != want {
+			t.Fatalf("bytecode=%v: %s", bc, got)
+		}
+	}
+}
+
+func TestInstallerSceneDrawingAndButtonAlignment(t *testing.T) {
+	const src = `
+v := import('installer-view')
+s := import('std')
+state := { drawn: 0, fonts: 0 }
+fake := {
+ setFont: fn(w, spec) state.fonts <- state.fonts + 1
+ draw: fn(w, op) state.drawn <- state.drawn + 1
+ fillRect: fn(w, x, y, width, height, color, border, exact) state.drawn <- state.drawn + 1
+}
+ops := v.scene('C:/Magnolia', 'Ready.', true)
+browse := ops |> s.some(fn(op) op.shape = :roundedRect & op.x = v.BROWSE_X & op.y = v.BROWSE_Y & op.width = v.BROWSE_W & op.height = v.BROWSE_H)
+install := ops |> s.some(fn(op) op.shape = :roundedRect & op.x = v.INSTALL_X & op.y = v.INSTALL_Y & op.width = v.INSTALL_W & op.height = v.INSTALL_H)
+v.draw(fake, {}, 'C:/Magnolia', 'Ready.', true)
+[browse, install, state.drawn = len(ops), state.fonts > 0, v.BROWSE_X + v.BROWSE_W <= v.WIDTH, v.INSTALL_Y + v.INSTALL_H <= v.HEIGHT]`
+	for _, bc := range []bool{false, true} {
+		if got := evalInstaller(t, src, bc).String(); got != "[true, true, true, true, true, true]" {
+			t.Fatalf("bytecode=%v: %s", bc, got)
+		}
+	}
+}
+
+// Simulate a late-appearing license: the new binary must not be removed and
+// the previous binary must remain available in the backup directory.
+func TestOakInstallerLateConflictPreservesFiles(t *testing.T) {
+	for _, bc := range []bool{false, true} {
+		dir := t.TempDir()
+		binary := filepath.Join(dir, "magnolia.exe")
+		license := filepath.Join(dir, "magnolia-licenses.txt")
+		if err := os.WriteFile(binary, []byte("old binary"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(license, []byte("late occupant"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		src := fmt.Sprintf(`
+s := import('installer')
+r := s.replaceFiles(%s, %s, 'new binary', 'new notice', {}, { type: :file }, { type: :missing }, %s)
+[r.type, r.error]`, oakQuote(filepath.ToSlash(binary)), oakQuote(filepath.ToSlash(license)), oakQuote(filepath.ToSlash(dir)))
+		if got := evalInstaller(t, src, bc).String(); !strings.Contains(got, "Recovery folder") {
+			t.Fatalf("bytecode=%v: %s", bc, got)
+		}
+		for path, want := range map[string]string{binary: "new binary", license: "late occupant"} {
+			if b, err := os.ReadFile(path); err != nil || string(b) != want {
+				t.Fatalf("%s: %q %v", path, b, err)
+			}
+		}
+		backups, err := filepath.Glob(filepath.Join(dir, ".magnolia-pack-*", "old-binary"))
+		if err != nil || len(backups) != 1 {
+			t.Fatalf("missing backup: %v %v", backups, err)
+		}
+		if b, err := os.ReadFile(backups[0]); err != nil || string(b) != "old binary" {
+			t.Fatalf("backup: %q %v", b, err)
+		}
+	}
+}
+
+func TestInstallerBackgroundCoversCanvas(t *testing.T) {
+	const src = `
+v := import('installer-view')
+s := import('std')
+a := v.createAnimation()
+a.pixels.0.r <- 1.0
+a.pixels.(v.FIELD_WIDTH - 1).g <- 1.0
+a.pixels.((v.FIELD_HEIGHT - 1) * v.FIELD_WIDTH).b <- 1.0
+a.pixels.(v.FIELD_WIDTH * v.FIELD_HEIGHT - 1).r <- 1.0
+ops := v.sceneFrame('folder', 'ready', a)
+marked := fn(x, y) s.some(ops, fn(op) op.pixel = true & op.x <= x & x < op.x + op.width & op.y <= y & y < op.y + op.height)
+[
+ v.FIELD_WIDTH * v.FIELD_SCALE = v.WIDTH, v.FIELD_HEIGHT * v.FIELD_SCALE = v.HEIGHT,
+ marked(0, 0), marked(v.WIDTH - 1, 0), marked(0, v.HEIGHT - 1), marked(v.WIDTH - 1, v.HEIGHT - 1),
+ ops.0.shape = :rect, ops.(len(ops) - 1).shape = :text
+]`
+	for _, bc := range []bool{false, true} {
+		if got := evalInstaller(t, src, bc).String(); got != "[true, true, true, true, true, true, true, true]" {
+			t.Fatalf("bytecode=%v: %s", bc, got)
+		}
+	}
+}
+
+func TestInstallerBackgroundBitmapBytes(t *testing.T) {
+	const src = `
+v := import('installer-view')
+w := import('installer-win-background')
+a := v.createAnimation()
+a.pixels.0.r <- 1.0
+a.pixels.(v.FIELD_WIDTH * v.FIELD_HEIGHT - 1).b <- 1.0
+b := bits(v.backgroundBytes(a))
+n := len(b)
+[ n = v.FIELD_WIDTH * v.FIELD_HEIGHT * 4, b.0 = 22, b.1 = 19, b.2 = 58, b.3 = 0,
+ b.(n - 4) = 174, b.(n - 3) = 19, b.(n - 2) = 18, b.(n - 1) = 0,
+ w.draw(0, v.FIELD_WIDTH, v.FIELD_HEIGHT, v.WIDTH, v.HEIGHT, bits(b)) = false ]`
+	for _, bc := range []bool{false, true} {
+		if got := evalInstaller(t, src, bc).String(); got != "[true, true, true, true, true, true, true, true, true, true]" {
+			t.Fatalf("bytecode=%v: %s", bc, got)
+		}
+	}
+}
+
+func TestInstallerAmbientDeterminismAndFeedback(t *testing.T) {
+	const src = `
+f := import('ambient-flow')
+s := import('std')
+near := fn(a, b) a > b - 0.000001 & a < b + 0.000001
+a := f.create(24, 18, 123)
+b := f.create(24, 18, 123)
+s.range(12) |> s.each(fn(_) { f.step(a, 0.1), f.render(a, 0.1), f.step(b, 0.1), f.render(b, 0.1) })
+same := s.every(s.range(24 * 18), fn(i) f.pixel(a, i % 24, int(i / 24)) = f.pixel(b, i % 24, int(i / 24)))
+bright := s.some(s.range(24 * 18), fn(i) f.pixel(a, i % 24, int(i / 24)) != 0)
+count := len(a.particles)
+a.particles <- []
+a.pixels.0.r <- 1.0
+f.render(a, 0.1)
+[ same, bright, count = 144, near(a.pixels.0.r, 0.895), f.pixel(a, -1, 0) = 0, a.frame = 12 ]`
+	for _, bc := range []bool{false, true} {
+		if got := evalInstaller(t, src, bc).String(); got != "[true, true, true, true, true, true]" {
+			t.Fatalf("bytecode=%v: %s", bc, got)
+		}
+	}
+}
+
+func TestInstallerAmbientParticleLifetime(t *testing.T) {
+	const src = `
+f := import('ambient-flow')
+s := import('std')
+a := f.create(8, 8, 123)
+s.range(50) |> s.each(fn(_) f.step(a, 0.1))
+[ len(a.particles) <= 384, len(a.particles) > 0, s.every(a.particles, fn(p) p.age < p.life), a.frame = 50 ]`
+	for _, bc := range []bool{false, true} {
+		if got := evalInstaller(t, src, bc).String(); got != "[true, true, true, true]" {
 			t.Fatalf("bytecode=%v: %s", bc, got)
 		}
 	}

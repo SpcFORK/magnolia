@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -18,11 +19,11 @@ func TestGoCodegenFastPaths(t *testing.T) {
 	if err != nil {
 		t.Skip("Go compiler not on PATH")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-	defer cancel()
 	dir := t.TempDir()
 	run := func(cwd, cmd string, args ...string) string {
 		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+		defer cancel()
 		c := exec.CommandContext(ctx, cmd, args...)
 		c.Dir = cwd
 		var stdout, stderr bytes.Buffer
@@ -43,6 +44,9 @@ func TestGoCodegenFastPaths(t *testing.T) {
 		}
 	}
 	bin := filepath.Join(dir, "magnolia")
+	if runtime.GOOS == "windows" {
+		bin += ".exe"
+	}
 	run(".", goCmd, "build", "-o", bin, ".")
 	write("case.oak", `
 xs := []

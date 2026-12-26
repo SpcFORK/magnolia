@@ -56,8 +56,21 @@ func TestOakInstallerPackedIntegration(t *testing.T) {
 	if out, err := run([]string{"GOOS=windows", "GOARCH=amd64", "CGO_ENABLED=0"}, goTool, "build", "-o", target, "."); err != nil {
 		t.Fatalf("target build: %v: %s", err, out)
 	}
+	launcher := filepath.Join(dir, "launcher.exe")
+	if out, err := run([]string{"GOOS=windows", "GOARCH=amd64", "CGO_ENABLED=0"}, goTool, "build", "-ldflags=-H=windowsgui", "-o", launcher, "."); err != nil {
+		t.Fatalf("GUI launcher build: %v: %s", err, out)
+	}
 	setup := filepath.Join(dir, "setup.exe")
-	if out, err := run(nil, python, "tools/package-oak-installer.py", "--interp", target, "--output", setup); err != nil {
+	if out, err := run(nil, python, "tools/package-oak-installer.py", "--interp", target, "--output", filepath.Join(dir, "missing-launcher.exe")); err == nil || !strings.Contains(string(out), "requires --launcher") {
+		t.Fatalf("missing GUI launcher should be rejected: %v: %s", err, out)
+	}
+	if out, err := run(nil, python, "tools/package-oak-installer.py", "--interp", target, "--launcher", target, "--output", filepath.Join(dir, "console-launcher.exe")); err == nil || !strings.Contains(string(out), "requires --launcher") {
+		t.Fatalf("console launcher should be rejected: %v: %s", err, out)
+	}
+	if out, err := run(nil, python, "tools/package-oak-installer.py", "--interp", launcher, "--launcher", launcher, "--output", filepath.Join(dir, "gui-payload.exe")); err == nil || !strings.Contains(string(out), "console-subsystem") {
+		t.Fatalf("GUI runtime payload should be rejected: %v: %s", err, out)
+	}
+	if out, err := run(nil, python, "tools/package-oak-installer.py", "--interp", target, "--launcher", launcher, "--output", setup); err != nil {
 		t.Fatalf("package: %v: %s", err, out)
 	}
 	f, err := pe.Open(setup)
@@ -66,6 +79,9 @@ func TestOakInstallerPackedIntegration(t *testing.T) {
 	}
 	if f.Machine != pe.IMAGE_FILE_MACHINE_AMD64 {
 		t.Errorf("unexpected target machine: %x", f.Machine)
+	}
+	if header, ok := f.OptionalHeader.(*pe.OptionalHeader64); !ok || header.Subsystem != 2 {
+		t.Error("installer launcher is not a Windows GUI executable")
 	}
 	f.Close()
 	packed, err := os.ReadFile(setup)
@@ -80,14 +96,21 @@ func TestOakInstallerPackedIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.HasPrefix(packed, targetData) {
-		t.Fatal("packed image does not start with target runtime")
+	launcherData, err := os.ReadFile(launcher)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.HasPrefix(packed, launcherData) {
+		t.Fatal("packed image does not start with GUI launcher")
+	}
+	if !bytes.Contains(packed[len(launcherData):], targetData) {
+		t.Fatal("packed VFS does not contain the console runtime")
 	}
 	hostPacked := filepath.Join(dir, "host-packed")
 	if runtime.GOOS == "windows" {
 		hostPacked += ".exe"
 	}
-	if err := os.WriteFile(hostPacked, append(hostData, packed[len(targetData):]...), 0755); err != nil {
+	if err := os.WriteFile(hostPacked, append(hostData, packed[len(launcherData):]...), 0755); err != nil {
 		t.Fatal(err)
 	}
 	if out, err := run(nil, hostPacked, "--check-gui"); err != nil || strings.TrimSpace(string(out)) != "true" {
@@ -103,7 +126,11 @@ func TestOakInstallerPackedIntegration(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		hostSetup += ".exe"
 	}
-	if out, err := run(nil, python, "tools/package-oak-installer.py", "--interp", host, "--target", platform, "--output", hostSetup); err != nil {
+	packageArgs := []string{"tools/package-oak-installer.py", "--interp", host, "--target", platform, "--output", hostSetup}
+	if platform == "windows-amd64" {
+		packageArgs = append(packageArgs, "--launcher", launcher)
+	}
+	if out, err := run(nil, python, packageArgs...); err != nil {
 		t.Fatalf("host package: %v: %s", err, out)
 	}
 	if out, err := run(nil, hostSetup, "--inspect-payload"); err != nil || !strings.Contains(string(out), ":ok") {
@@ -121,7 +148,28 @@ func TestOakInstallerPackedIntegration(t *testing.T) {
 	if err != nil || !bytes.Equal(actual, hostData) {
 		t.Fatalf("installed bytes mismatch: %v", err)
 	}
+	notices, err := os.ReadFile(filepath.Join(dest, "magnolia-licenses.txt"))
+	if err != nil {
+		t.Fatalf("license notices: %v", err)
+	}
+	if bytes.Contains(notices, []byte("FLURRY-BSD-3-CLAUSE")) {
+		t.Fatal("old Flurry notice was bundled with the independent effect")
+	}
 	if out, err := run(nil, hostSetup, "--install-to", dest); err == nil {
 		t.Fatalf("existing installation overwritten: %s", out)
 	}
+	if out, err := run(nil, hostSetup, "--install-to", dest, "--replace", "--unexpected"); err == nil {
+		t.Fatalf("unexpected arguments should not trigger replacement: %s", out)
+	}
+	if out, err := run(nil, hostSetup, "--install-to", dest, "--replace"); err != nil {
+		t.Fatalf("explicit replacement: %v: %s", err, out)
+	}
+	matches, err := filepath.Glob(filepath.Join(dest, ".magnolia-pack-*", "old-binary"))
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("missing old binary backup: %v %v", matches, err)
+	}
+	if old, err := os.ReadFile(matches[0]); err != nil || !bytes.Equal(old, hostData) {
+		t.Fatalf("incorrect old binary backup: %v", err)
+	}
+
 }

@@ -201,6 +201,8 @@ func (c *Context) LoadBuiltins() {
 	c.LoadFunc("___runtime_realpath", c.rtRealpath)
 	c.LoadFunc("___runtime_selfexe", c.rtSelfExe)
 	c.LoadFunc("___runtime_move", c.rtMove)
+	c.LoadFunc("___runtime_lstat", c.rtLstat)
+	c.LoadFunc("___runtime_restore_file", c.rtRestoreFile)
 	c.LoadFunc("___runtime_chmod", c.rtChmod)
 	c.LoadFunc("___runtime_tempdir", c.rtTempDir)
 	c.LoadFunc("___runtime_sockets", c.rtSockets)
@@ -4150,6 +4152,46 @@ func (c *Context) rtSelfExe(_ []Value) (Value, *runtimeError) {
 		return MakeString(""), nil
 	}
 	return MakeString(exePath), nil
+}
+
+// rtLstat classifies an installation target without following final symlinks.
+func (c *Context) rtLstat(args []Value) (Value, *runtimeError) {
+	if err := c.requireArgLen("___runtime_lstat", args, 1); err != nil {
+		return nil, err
+	}
+	path, ok := args[0].(*StringValue)
+	if !ok {
+		return nil, &runtimeError{reason: "___runtime_lstat expects a string"}
+	}
+	info, err := os.Lstat(path.stringContent())
+	if os.IsNotExist(err) {
+		return ObjectValue{"type": AtomValue("missing")}, nil
+	}
+	if err != nil {
+		return errObj(fmt.Sprintf("Could not inspect %s: %s", path.stringContent(), err)), nil
+	}
+	if info.Mode().IsRegular() {
+		return ObjectValue{"type": AtomValue("file")}, nil
+	}
+	return ObjectValue{"type": AtomValue("other")}, nil
+}
+
+// rtRestoreFile restores a backup without overwriting an existing destination.
+// If hard links are unavailable, the caller retains the backup for recovery.
+func (c *Context) rtRestoreFile(args []Value) (Value, *runtimeError) {
+	if err := c.requireArgLen("___runtime_restore_file", args, 2); err != nil {
+		return nil, err
+	}
+	src, ok1 := args[0].(*StringValue)
+	dst, ok2 := args[1].(*StringValue)
+	if !ok1 || !ok2 {
+		return nil, &runtimeError{reason: "___runtime_restore_file expects two strings"}
+	}
+	if err := os.Link(src.stringContent(), dst.stringContent()); err != nil {
+		return BoolValue(false), nil
+	}
+	// Keep both names if removal fails. Neither copy is overwritten.
+	return BoolValue(os.Remove(src.stringContent()) == nil), nil
 }
 
 // rtMove renames src to dst (atomic same-filesystem replace). Self-update

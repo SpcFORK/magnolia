@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -38,6 +39,9 @@ func TestGoCodegenDeforestation(t *testing.T) {
 		return stdout.String()
 	}
 	bin := filepath.Join(dir, "magnolia")
+	if runtime.GOOS == "windows" {
+		bin += ".exe"
+	}
 	run(t, nil, goCmd, "build", "-o", bin, ".")
 	const pair = `
 fn grow(depth) if depth = 0 {
