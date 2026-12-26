@@ -1,0 +1,112 @@
+name: Publish daily-17 prerelease assets
+on:
+  push:
+    branches:
+      - arena/13fb0762-magnolia
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 279c11262260c6a8fd3432a211038e4a508639d4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Build and test installers
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = 279c11262260c6a8fd3432a211038e4a508639d4
+          mkdir -p "$RUNNER_TEMP/artifacts" "$RUNNER_TEMP/runtime"
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -o "$RUNNER_TEMP/runtime/windows.exe" .
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -ldflags=-H=windowsgui -o "$RUNNER_TEMP/runtime/launcher.exe" .
+          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o "$RUNNER_TEMP/runtime/linux" .
+          python3 tools/package-oak-installer.py --target windows-amd64 --interp "$RUNNER_TEMP/runtime/windows.exe" --launcher "$RUNNER_TEMP/runtime/launcher.exe" --output "$RUNNER_TEMP/artifacts/Magnolia-Setup-Windows-x64.exe"
+          python3 tools/package-oak-installer.py --target linux-amd64 --interp "$RUNNER_TEMP/runtime/linux" --output "$RUNNER_TEMP/artifacts/Magnolia-Setup-Linux-x64"
+          "$RUNNER_TEMP/artifacts/Magnolia-Setup-Linux-x64" --inspect-payload
+          "$RUNNER_TEMP/artifacts/Magnolia-Setup-Linux-x64" --install-to "$RUNNER_TEMP/installed Magnolia"
+          cmp "$RUNNER_TEMP/runtime/linux" "$RUNNER_TEMP/installed Magnolia/magnolia"
+          if "$RUNNER_TEMP/artifacts/Magnolia-Setup-Linux-x64" --install-to "$RUNNER_TEMP/installed Magnolia"; then
+            echo 'Unexpectedly replaced an existing installation' >&2; exit 1
+          fi
+          "$RUNNER_TEMP/artifacts/Magnolia-Setup-Linux-x64" --install-to "$RUNNER_TEMP/installed Magnolia" --replace
+          cmp "$RUNNER_TEMP/runtime/linux" "$RUNNER_TEMP/installed Magnolia/magnolia"
+          mapfile -t backups < <(find "$RUNNER_TEMP/installed Magnolia" -path '*/.magnolia-pack-*/old-binary' -type f)
+          test "${#backups[@]}" = 1
+          cmp "$RUNNER_TEMP/runtime/linux" "${backups[0]}"
+          grep -q FLURRY-BSD-3-CLAUSE "$RUNNER_TEMP/installed Magnolia/magnolia-licenses.txt"
+          (cd "$RUNNER_TEMP/artifacts" && sha256sum Magnolia-Setup-Windows-x64.exe Magnolia-Setup-Linux-x64 > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installers
+          path: ${{ runner.temp }}/artifacts/
+          if-no-files-found: error
+          retention-days: 3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-runtime
+          path: ${{ runner.temp }}/runtime/windows.exe
+          if-no-files-found: error
+          retention-days: 3
+  windows-smoke:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: installers
+          path: installers
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-runtime
+          path: runtime
+      - name: Test packed GUI launcher and window
+        shell: pwsh
+        run: |
+          $installer = (Resolve-Path 'installers/Magnolia-Setup-Windows-x64.exe').Path
+          $window = Start-Process -FilePath $installer -ArgumentList '--check-window' -Wait -PassThru
+          if ($window.ExitCode -ne 0) { Write-Output "::error::Native window check failed: $($window.ExitCode)"; exit 1 }
+          $dest = Join-Path $env:RUNNER_TEMP 'space and 東京/missing/bin'
+          $proc = Start-Process -FilePath $installer -ArgumentList @('--install-to', ('"' + $dest + '"')) -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { Write-Output "::error::Install failed: $($proc.ExitCode)"; exit 1 }
+          $binary = Join-Path $dest 'magnolia.exe'
+          if (-not (Test-Path -LiteralPath $binary)) { Write-Output '::error::Installed binary missing'; exit 1 }
+          if ((Get-FileHash 'runtime/windows.exe').Hash -ne (Get-FileHash -LiteralPath $binary).Hash) { Write-Output '::error::Installed runtime mismatch'; exit 1 }
+          if (-not (Test-Path -LiteralPath (Join-Path $dest 'magnolia-licenses.txt'))) { Write-Output '::error::License notices missing'; exit 1 }
+          $retry = Start-Process -FilePath $installer -ArgumentList @('--install-to', ('"' + $dest + '"')) -Wait -PassThru
+          if ($retry.ExitCode -eq 0) { Write-Output '::error::Existing installation overwritten'; exit 1 }
+          $replacement = Start-Process -FilePath $installer -ArgumentList @('--install-to', ('"' + $dest + '"'), '--replace') -Wait -PassThru
+          if ($replacement.ExitCode -ne 0) { Write-Output '::error::Replacement failed'; exit 1 }
+          $backups = @(Get-ChildItem -LiteralPath $dest -Force -Directory -Filter '.magnolia-pack-*')
+          if ($backups.Count -ne 1) { Write-Output '::error::Replacement backup missing'; exit 1 }
+          if ((Get-FileHash 'runtime/windows.exe').Hash -ne (Get-FileHash -LiteralPath (Join-Path $backups[0].FullName 'old-binary')).Hash) { Write-Output '::error::Backup mismatch'; exit 1 }
+          if (-not (Select-String -Quiet -LiteralPath (Join-Path $dest 'magnolia-licenses.txt') -Pattern 'FLURRY-BSD-3-CLAUSE')) { Write-Output '::error::Flurry notice missing'; exit 1 }
+  upload:
+    needs: [build, windows-smoke]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 279c11262260c6a8fd3432a211038e4a508639d4
+      - uses: actions/download-artifact@v4
+        with:
+          name: installers
+          path: artifacts
+      - name: Upload only to the expected empty draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh release view daily-17 --json isDraft,isPrerelease,targetCommitish --jq '.isDraft and .isPrerelease and (.targetCommitish == "279c11262260c6a8fd3432a211038e4a508639d4")')" = true
+          test "$(gh release view daily-17 --json assets --jq '.assets | length')" = 0
+          cd artifacts
+          sha256sum -c SHA256SUMS.txt
+          gh release upload daily-17 Magnolia-Setup-Windows-x64.exe Magnolia-Setup-Linux-x64 SHA256SUMS.txt
