@@ -33,16 +33,27 @@ chmod +x Magnolia-Setup-Linux-x64
 ```
 
 `--install-to DIRECTORY` also works on Windows. No files are changed before
-confirmation in the GUI or the explicit terminal command. All installations
-are fresh-only: existing files (including symlinks) are not overwritten. On a
-license-write failure it attempts to remove its new executable and reports a
-cleanup failure. Do not run concurrent installers or modify the destination
-while installation is in progress. Avoid directories writable by other users.
+confirmation in the GUI or the explicit terminal command. If either Magnolia file exists, the GUI asks before replacement. The explicit
+terminal form is `--install-to DIRECTORY --replace`; without `--replace` it
+refuses conflicts. Existing regular files are moved into a uniquely named
+`.magnolia-pack-*` backup directory inside the destination before installation.
+The success dialog or command result reports that backup path. Symlinks,
+directories, and special files at either destination name are refused.
+
+On failure the installer attempts to restore moved files without overwriting
+existing destination names. Restoration requires hard-link support; otherwise
+the old files remain in the reported recovery folder. A partial new file or
+new binary can remain in the destination; inspect it before retrying. The
+installer reports the recovery folder if restoration is incomplete. Backups are retained; remove
+them manually when no longer needed. This is not a transaction against
+concurrent processes or a power failure. Do not run concurrent installers or
+modify the destination while installation is in progress, and avoid
+directories writable by other users.
 
 The `editbinary` library checks that the payload has a matching executable
 format and architecture; this is **not** signature or authenticity checking.
-No executable bytes are patched. For an in-place update, remove the previous
-installation yourself first (or use the separately documented source installer).
+No executable bytes are patched. Existing files are replaced only with
+explicit consent as described above.
 
 ## Building packages
 

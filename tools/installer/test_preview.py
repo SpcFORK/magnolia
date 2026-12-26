@@ -1,4 +1,8 @@
 import unittest
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
 import xml.etree.ElementTree as ET
 
 import preview
@@ -19,6 +23,13 @@ class ScenePreviewTests(unittest.TestCase):
         self.assertEqual(len(root), 6)
         self.assertEqual(root[-1].text, "<A & B>")
         self.assertEqual(root[-1].get("font-weight"), "700")
+
+    def test_texture_atlas_is_reproducible(self):
+        root = Path(__file__).resolve().parents[2]
+        with tempfile.TemporaryDirectory() as tmp:
+            generated = Path(tmp) / 'atlas.oak'
+            subprocess.run([sys.executable, str(root / 'tools/installer/flurry_texture.py'), '--output', str(generated)], check=True)
+            self.assertEqual(generated.read_bytes(), (root / 'lib/flurry-texture.oak').read_bytes())
 
     def test_unknown_shape_fails(self):
         with self.assertRaises(ValueError):

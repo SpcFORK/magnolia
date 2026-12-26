@@ -151,4 +151,18 @@ func TestOakInstallerPackedIntegration(t *testing.T) {
 	if out, err := run(nil, hostSetup, "--install-to", dest); err == nil {
 		t.Fatalf("existing installation overwritten: %s", out)
 	}
+	if out, err := run(nil, hostSetup, "--install-to", dest, "--replace", "--unexpected"); err == nil {
+		t.Fatalf("unexpected arguments should not trigger replacement: %s", out)
+	}
+	if out, err := run(nil, hostSetup, "--install-to", dest, "--replace"); err != nil {
+		t.Fatalf("explicit replacement: %v: %s", err, out)
+	}
+	matches, err := filepath.Glob(filepath.Join(dest, ".magnolia-pack-*", "old-binary"))
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("missing old binary backup: %v %v", matches, err)
+	}
+	if old, err := os.ReadFile(matches[0]); err != nil || !bytes.Equal(old, hostData) {
+		t.Fatalf("incorrect old binary backup: %v", err)
+	}
+
 }

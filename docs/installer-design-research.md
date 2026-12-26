@@ -44,30 +44,24 @@ or installer code were copied into the project.
   Its examples target a browser/WebGL GPU pipeline, not Magnolia's native
   CPU renderer; investigate licensing before reusing any code.
 
-## Direction to explore
-
-The previous left-illustration/right-panel composition resembled the
-standard wizard the user rejected. The in-progress scene now explores an
-original full-window layered botanical color field behind a compact,
-high-contrast setup surface. Use the effect as quiet atmosphere, not behind
-small text. Keep the chosen directory, opt-in PATH change, primary action and
-clear cancellation visible; show real progress and honest success/error states.
-Avoid adding decorative stages to a short install.
-
-Magnolia's current `gui-shader` implementation uses CPU drawing on native
-Windows/Linux. Shadertoy's GLSL/WebGL examples are not drop-in native shaders.
-Prototype an original effect at a bounded resolution or as cached vector bands,
-provide a static/reduced-motion fallback, and compare rendering cost and actual
-native screenshots on target systems before shipping. This is a proposal, not
-a claim that the reference effect, PATH behavior or Linux GUI is implemented.
-
 ## Flurry direction (2026-11-26)
 
 The requested [video](https://www.youtube.com/watch?v=JWzBK87t19U) records
-the Mac OS X Flurry screensaver. An [independent design retrospective](https://christowski.medium.com/the-last-screensaver-9ebe0211381b)
-describes its gently moving colored light streams against black. The revised
-installer uses its own small set of looping ribbon shapes and mixed colors,
-not Flurry source code or images. This is a CPU polygon approximation rather
-than a GPU particle simulation; its cost and appearance on Windows remain to
-be measured. A static no-ribbon ablation and sampled animation are linked in
-[the redesign notes](installer-redesign.md).
+the Mac OS X Flurry screensaver. The current installer uses a small CPU-shaded
+region; its appearance and cost on native Windows still require validation.
+The source selection and important fidelity limitations are described below;
+the flat ablation and sampled animation are linked in the
+[redesign notes](installer-redesign.md).
+
+## Flurry source and attribution
+
+The [original Calum Robinson source](https://github.com/calumr/flurry) uses
+particle simulation and older OpenGL rendering rather than a standalone
+full-screen GLSL effect. The [Orta Therox WebGL port](https://github.com/orta/flurry/tree/b55a65208b89c6e68756475b58999a419cbfb5b5)
+contains a fragment shader and is distributed under BSD-3-Clause. The
+upstream shader is stored in `lib/shaders/flurry-smoke.frag`. The Magnolia
+port in `lib/flurry.oak` implements the star, particle dynamics, texture atlas,
+sprite rendering and feedback trails on the CPU. It is based on the WebGL port
+rather than a pixel-identical macOS build; timing, rasterization and generated
+randomness differ. The BSD notice accompanies installer distributions. See the
+[redesign notes](installer-redesign.md) for performance and validation limits.

@@ -75,7 +75,7 @@ b := s.install(pe, 'new license', %s, 'windows', 'amd64')
 c := s.install(pe, 'license', %s, 'windows', 'amd64')
 [a.type, b.type, c.type]`, oakQuote(first), oakQuote(first), oakQuote(rollback))
 		got := evalInstaller(t, src, bc).String()
-		if got != "[:ok, :error, :error]" {
+		if got != "[:ok, :conflict, :conflict]" {
 			t.Fatalf("bytecode=%v: %s", bc, got)
 		}
 		if data, err := os.ReadFile(filepath.Join(first, "magnolia-licenses.txt")); err != nil || string(data) != "license" {
@@ -90,6 +90,97 @@ c := s.install(pe, 'license', %s, 'windows', 'amd64')
 	}
 }
 
+func TestOakInstallerReplaceWithBackup(t *testing.T) {
+	for _, bc := range []bool{false, true} {
+		dir := t.TempDir()
+		binary := filepath.Join(dir, "magnolia.exe")
+		notice := filepath.Join(dir, "magnolia-licenses.txt")
+		if err := os.WriteFile(binary, []byte("old binary"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(notice, []byte("old notices"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		source := installerPE + fmt.Sprintf(`
+a := s.install(pe, 'new notices', %s, 'windows', 'amd64')
+b := s.install(pe, 'new notices', %s, 'windows', 'amd64', true)
+[a.type, b.type, b.backup]`, oakQuote(filepath.ToSlash(dir)), oakQuote(filepath.ToSlash(dir)))
+		got := evalInstaller(t, source, bc)
+		values, ok := got.(*ListValue)
+		if !ok || len(*values) != 3 || (*values)[0].String() != ":conflict" || (*values)[1].String() != ":ok" {
+			t.Fatalf("bytecode=%v: %s", bc, got)
+		}
+		backup, ok := (*values)[2].(*StringValue)
+		if !ok {
+			t.Fatalf("missing backup: %s", got)
+		}
+		for name, want := range map[string]string{"old-binary": "old binary", "old-license": "old notices"} {
+			b, err := os.ReadFile(filepath.Join(backup.stringContent(), name))
+			if err != nil || string(b) != want {
+				t.Fatalf("backup %s: %q %v", name, b, err)
+			}
+		}
+		if b, err := os.ReadFile(notice); err != nil || string(b) != "new notices" {
+			t.Fatalf("new notices: %q %v", b, err)
+		}
+		if b, err := os.ReadFile(binary); err != nil || !strings.HasPrefix(string(b), "MZ") {
+			t.Fatalf("new binary: %v", err)
+		}
+	}
+}
+
+func TestOakInstallerReplaceRollback(t *testing.T) {
+	for _, bc := range []bool{false, true} {
+		dir := t.TempDir()
+		binary := filepath.Join(dir, "magnolia.exe")
+		if err := os.WriteFile(binary, []byte("old data"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		// Simulate the license disappearing after preflight: moving its backup
+		// fails after the executable has moved. The old executable must return.
+		src := fmt.Sprintf(`
+s := import('installer')
+r := s.replaceFiles(%s, %s, 'new', 'notices', {}, { type: :file }, { type: :file }, %s)
+[r.type, r.error]`, oakQuote(filepath.ToSlash(binary)), oakQuote(filepath.ToSlash(filepath.Join(dir, "missing-license"))), oakQuote(filepath.ToSlash(dir)))
+		got := evalInstaller(t, src, bc).String()
+		if !strings.Contains(got, ":error") || !strings.Contains(got, "Available backups restored") {
+			t.Fatalf("bytecode=%v: %s", bc, got)
+		}
+		data, err := os.ReadFile(binary)
+		if err != nil || string(data) != "old data" {
+			t.Fatalf("old binary lost: %q %v", data, err)
+		}
+	}
+}
+
+func TestOakInstallerRecoveryDoesNotClobberNewFile(t *testing.T) {
+	for _, bc := range []bool{false, true} {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "magnolia.exe")
+		stage := filepath.Join(dir, "backup")
+		if err := os.Mkdir(stage, 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(target, []byte("new occupant"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(stage, "old-binary"), []byte("backup"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		src := fmt.Sprintf(`s := import('installer')
+s.replacementFailed('failure', %s, %s, %s).error`, oakQuote(filepath.ToSlash(stage)), oakQuote(filepath.ToSlash(target)), oakQuote(filepath.ToSlash(filepath.Join(dir, "missing"))))
+		if got := evalInstaller(t, src, bc).String(); !strings.Contains(got, "Recovery folder") {
+			t.Fatalf("bytecode=%v: %s", bc, got)
+		}
+		for path, want := range map[string]string{target: "new occupant", filepath.Join(stage, "old-binary"): "backup"} {
+			data, err := os.ReadFile(path)
+			if err != nil || string(data) != want {
+				t.Fatalf("data lost: %s %q %v", path, data, err)
+			}
+		}
+	}
+}
+
 func TestOakInstallerRefusesExistingSymlink(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "original")
@@ -99,7 +190,7 @@ func TestOakInstallerRefusesExistingSymlink(t *testing.T) {
 	if err := os.Symlink(target, filepath.Join(dir, "magnolia.exe")); err != nil {
 		t.Skipf("symlink unavailable: %v", err)
 	}
-	src := installerPE + fmt.Sprintf(`s.install(pe, 'license', %s, 'windows', 'amd64').type`, oakQuote(filepath.ToSlash(dir)))
+	src := installerPE + fmt.Sprintf(`s.install(pe, 'license', %s, 'windows', 'amd64', true).type`, oakQuote(filepath.ToSlash(dir)))
 	if got := evalInstaller(t, src, false).String(); got != ":error" {
 		t.Fatalf("got %s", got)
 	}
@@ -178,27 +269,67 @@ func TestInstallerSceneAblation(t *testing.T) {
 v := import('installer-view')
 flat := v.scene('/tmp/bin', 'Ready.', false)
 shaded := v.scene('/tmp/bin', 'Ready.', true)
-[v.WIDTH, v.HEIGHT, len(flat), len(shaded), flat.0.shape, shaded.0.shape]`
+[v.WIDTH, v.HEIGHT, len(flat), len(shaded) > len(flat), flat.0.shape, shaded.0.shape]`
 	for _, bc := range []bool{false, true} {
-		if got := evalInstaller(t, src, bc).String(); got != "[860, 500, 17, 26, :rect, :rect]" {
+		if got := evalInstaller(t, src, bc).String(); got != "[720, 400, 11, true, :rect, :rect]" {
 			t.Fatalf("bytecode=%v: %s", bc, got)
 		}
 	}
 }
 
-func TestInstallerMotionLoopsAndAblates(t *testing.T) {
+func TestInstallerFlurryFragment(t *testing.T) {
 	const src = `
-v := import('installer-view')
-s := import('std')
-a := v.sceneAt('/tmp/bin', 'Ready.', true, 0.0)
-b := v.sceneAt('/tmp/bin', 'Ready.', true, 3.0)
-c := v.sceneAt('/tmp/bin', 'Ready.', true, 12.0)
-f0 := v.sceneAt('/tmp/bin', 'Ready.', false, 0.0)
-f1 := v.sceneAt('/tmp/bin', 'Ready.', false, 3.0)
-loop := s.every(s.range(9), fn(i) s.every(s.range(50), fn(j) a.(i + 1).points.(j).y = c.(i + 1).points.(j).y))
-[a.1.points.10.y != b.1.points.10.y, loop, len(f0) = len(f1) & f0.1.x = f1.1.x & f0.1.color = f1.1.color]`
+f := import('flurry')
+p := f.shade(0.5, 0.25, 0.5, 0.25, 0.75, 0.8)
+[p.r = 0.625, p.g = 0.3125, p.b = 0.9375, p.a > 0.2999 & p.a < 0.3001]`
 	for _, bc := range []bool{false, true} {
-		if got := evalInstaller(t, src, bc).String(); got != "[true, true, true]" {
+		if got := evalInstaller(t, src, bc).String(); got != "[true, true, true, true]" {
+			t.Fatalf("bytecode=%v: %s", bc, got)
+		}
+	}
+}
+
+func TestInstallerFlurryReferenceAndFeedback(t *testing.T) {
+	// Expected values independently calculated from the pinned upstream JS.
+	const src = `
+f := import('flurry')
+s := import('std')
+near := fn(a, b) a > b - 0.000001 & a < b + 0.000001
+star := f.starAt(37.5, 0.6, 4.2)
+spark := f.sparkAt(37.5, 1800.0 / 13.0, 91.25)
+a := f.create(24, 18, 123)
+b := f.create(24, 18, 123)
+s.range(12) |> s.each(fn(_) { f.step(a, 0.1), f.render(a, 0.1), f.step(b, 0.1), f.render(b, 0.1) })
+same := s.every(s.range(24 * 18), fn(i) f.pixel(a, i % 24, int(i / 24)) = f.pixel(b, i % 24, int(i / 24)))
+count := len(a.particles)
+bright := s.some(s.range(24 * 18), fn(i) f.pixel(a, i % 24, int(i / 24)) != 0)
+a.particles <- []
+old := a.pixels.0.r
+a.pixels.0.r <- 1.0
+f.render(a, 0.1)
+[
+ near(star.x, -83.91892524932894), near(star.y, -312.85906646381267), near(star.z, 1769.6805835819698),
+ near(spark.pos.x, -1766.084607318252), near(spark.pos.y, 1274.3019974001734), near(spark.pos.z, 2016.4966005659344),
+ near(spark.color.r, -0.05331218956014612), near(spark.color.g, 0.28152066833835987), near(spark.color.b, 0.1621896370040527),
+ count = 55, same, bright, near(a.pixels.0.r, 0.88), len(f.atlas) = 65536
+]`
+	for _, bc := range []bool{false, true} {
+		want := "[true, true, true, true, true, true, true, true, true, true, true, true, true, true]"
+		if got := evalInstaller(t, src, bc).String(); got != want {
+			t.Fatalf("bytecode=%v: %s", bc, got)
+		}
+	}
+}
+
+func TestInstallerFlurryParticleLifetime(t *testing.T) {
+	const src = `
+f := import('flurry')
+s := import('std')
+a := f.create(8, 8, 123)
+s.range(40) |> s.each(fn(_) f.step(a, 0.1))
+[ len(a.particles) <= 130, len(a.particles) > 0, s.every(a.particles, fn(p) a.time - p.born < 2.5), a.frame = 40 ]`
+	for _, bc := range []bool{false, true} {
+		if got := evalInstaller(t, src, bc).String(); got != "[true, true, true, true]" {
 			t.Fatalf("bytecode=%v: %s", bc, got)
 		}
 	}
@@ -240,7 +371,7 @@ v := import('installer-view')
 ]`
 	for _, bc := range []bool{false, true} {
 		got := evalInstaller(t, src, bc).String()
-		want := "['...9abcdefghij', 'abcdefg...', '...abcdefghijk', '...京abcdefghijk', 304, 258, 92, 42, 48, 352, 348, 52]"
+		want := "['...9abcdefghij', 'abcdefg...', '...abcdefghijk', '...京abcdefghijk', 356, 160, 102, 42, 48, 252, 166, 48]"
 		if got != want {
 			t.Fatalf("bytecode=%v: %s", bc, got)
 		}
@@ -255,6 +386,7 @@ state := { drawn: 0, fonts: 0 }
 fake := {
  setFont: fn(w, spec) state.fonts <- state.fonts + 1
  draw: fn(w, op) state.drawn <- state.drawn + 1
+ fillRect: fn(w, x, y, width, height, color, border, exact) state.drawn <- state.drawn + 1
 }
 ops := v.scene('C:/Magnolia', 'Ready.', true)
 browse := ops |> s.some(fn(op) op.shape = :roundedRect & op.x = v.BROWSE_X & op.y = v.BROWSE_Y & op.width = v.BROWSE_W & op.height = v.BROWSE_H)
@@ -263,6 +395,62 @@ v.draw(fake, {}, 'C:/Magnolia', 'Ready.', true)
 [browse, install, state.drawn = len(ops), state.fonts > 0, v.BROWSE_X + v.BROWSE_W <= v.WIDTH, v.INSTALL_Y + v.INSTALL_H <= v.HEIGHT]`
 	for _, bc := range []bool{false, true} {
 		if got := evalInstaller(t, src, bc).String(); got != "[true, true, true, true, true, true]" {
+			t.Fatalf("bytecode=%v: %s", bc, got)
+		}
+	}
+}
+
+// Simulate a late-appearing license: the new binary must not be removed and
+// the previous binary must remain available in the backup directory.
+func TestOakInstallerLateConflictPreservesFiles(t *testing.T) {
+	for _, bc := range []bool{false, true} {
+		dir := t.TempDir()
+		binary := filepath.Join(dir, "magnolia.exe")
+		license := filepath.Join(dir, "magnolia-licenses.txt")
+		if err := os.WriteFile(binary, []byte("old binary"), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(license, []byte("late occupant"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		src := fmt.Sprintf(`
+s := import('installer')
+r := s.replaceFiles(%s, %s, 'new binary', 'new notice', {}, { type: :file }, { type: :missing }, %s)
+[r.type, r.error]`, oakQuote(filepath.ToSlash(binary)), oakQuote(filepath.ToSlash(license)), oakQuote(filepath.ToSlash(dir)))
+		if got := evalInstaller(t, src, bc).String(); !strings.Contains(got, "Recovery folder") {
+			t.Fatalf("bytecode=%v: %s", bc, got)
+		}
+		for path, want := range map[string]string{binary: "new binary", license: "late occupant"} {
+			if b, err := os.ReadFile(path); err != nil || string(b) != want {
+				t.Fatalf("%s: %q %v", path, b, err)
+			}
+		}
+		backups, err := filepath.Glob(filepath.Join(dir, ".magnolia-pack-*", "old-binary"))
+		if err != nil || len(backups) != 1 {
+			t.Fatalf("missing backup: %v %v", backups, err)
+		}
+		if b, err := os.ReadFile(backups[0]); err != nil || string(b) != "old binary" {
+			t.Fatalf("backup: %q %v", b, err)
+		}
+	}
+}
+
+func TestInstallerFlurryModesAndRaster(t *testing.T) {
+	const src = `
+f := import('flurry')
+s := import('std')
+a := f.create(8, 8, 10, { streams: 12, colorMode: :white })
+f.step(a, 0.05)
+f.step(a, 0.05)
+t := f.tri(0.0, 0.0, 2.0, 0.0, 2.0, 2.0, 1.5, 0.5, false)
+near := fn(x, y) x > y - 0.000001 & x < y + 0.000001
+modes := [:red, :magenta, :blue, :cyan, :green, :yellow, :slowCyclic, :cyclic, :tiedye, :rainbow, :white, :multi, :dark]
+valid := s.every(modes, fn(mode) type(f.sparkAt(37.5, 100.0, 12.0, mode).color.r) = :float)
+white := f.sparkAt(37.5, 100.0, 12.0, :white).color
+dark := f.sparkAt(37.5, 100.0, 12.0, :dark).color
+[ len(a.particles) = 12, a.streams = 12, valid, near(white.r - dark.r, 0.1875), near(white.g - dark.g, 0.1875), near(white.b - dark.b, 0.1875), near(t.u, 0.25), near(t.v, 0.75), f.tri(0.0, 0.0, 1.0, 0.0, 2.0, 0.0, 0.0, 0.0, false) = ? ]`
+	for _, bc := range []bool{false, true} {
+		if got := evalInstaller(t, src, bc).String(); got != "[true, true, true, true, true, true, true, true, true]" {
 			t.Fatalf("bytecode=%v: %s", bc, got)
 		}
 	}
