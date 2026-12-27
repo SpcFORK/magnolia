@@ -14,8 +14,9 @@ activation occurs on release over the same control. The display-only path is
 changed with the folder picker. The main installer's controls use `ui-sdk`,
 `ui-core`, and `gui-drawlist` for retained layout, hit testing, and rendering;
 the animated background is composed beneath the UI overlay. The standalone
-network bootstrapper uses native Windows controls because the Magnolia runtime
-and its Oak UI libraries have not been downloaded yet. It installs `magnolia.exe` and
+network bootstrapper uses a DrawList generated from the same Oak UI libraries
+at build time; it retains a native Windows progress control because the runtime
+is not yet available. The main installer installs `magnolia.exe` and
 `magnolia-licenses.txt`. After installation, the Windows GUI asks whether to add the folder to your
 **user** PATH. It does not change PATH unless you agree. Existing entries and
 the Windows registry value type are preserved; case and slash differences
@@ -159,6 +160,25 @@ bootstrapper. HTTPS redirects are allowed only to HTTPS, and downloads are
 capped at 128 MiB. Setup arguments such as `--install-to` and `--add-to-path`
 are passed to the runtime's installer mode. Existing daily-19 and daily-20
 assets retain their original architecture and are unchanged.
+
+### Updating the network installer's UI
+
+`lib/installer-web-ui.oak` builds the download screen with `installer-ui`,
+`ui-sdk`, and `ui-core`. Because the bootstrapper must work before the Magnolia
+runtime is downloaded, it embeds the generated, validated DrawList rather than
+a second copy of the runtime. Its Windows host interprets the text operations
+and maps the progress node to the native accessible progress control. The
+background shader and contour animation remain host-rendered. Regenerate and
+check the embedded layout after changing the UI:
+
+```sh
+python3 tools/installer/generate-bootstrap-ui.py
+go test . -run '^TestInstallerWebUILayoutGenerated$'
+go test ./installer/bootstrap
+```
+
+The generated layout is checked against both Oak execution modes in CI. This
+checks layout parity, not native screen-reader or DPI behavior.
 
 ## Animation profiling
 

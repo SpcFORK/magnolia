@@ -69,8 +69,12 @@ func renderProgress(hdc uintptr, width, height int32, field *bootstrapAmbient, p
 	progressGDI.NewProc("SetStretchBltMode").Call(hdc, 4) // HALFTONE
 	progressGDI.NewProc("SetBrushOrgEx").Call(hdc, 0, 0, 0)
 	progressGDI.NewProc("StretchDIBits").Call(hdc, 0, 0, uintptr(width), uintptr(height), 0, 0, ambientWidth, ambientHeight, uintptr(unsafe.Pointer(&pixels[0])), uintptr(unsafe.Pointer(&info)), 0, 0x00cc0020)
-	x := func(n int32) int32 { return progressScale(n, width, 720) }
-	y := func(n int32) int32 { return progressScale(n, height, 400) }
+	layout, err := bootstrapUILayout()
+	if err != nil {
+		return
+	}
+	x := func(n int32) int32 { return progressScale(n, width, layout.Width) }
+	y := func(n int32) int32 { return progressScale(n, height, layout.Height) }
 	fontSize := func(n int32) int32 {
 		size := y(n)
 		if size < 8 {
@@ -98,13 +102,24 @@ func renderProgress(hdc uintptr, width, height int32, field *bootstrapAmbient, p
 		progressGDI.NewProc("SelectObject").Call(hdc, old)
 		progressGDI.NewProc("DeleteObject").Call(pen)
 	}
-	white, muted := progressColor(33, 47, 42), progressColor(93, 107, 99)
-	label := "Downloading Magnolia"
-	if percent >= 100 {
-		label = "Verifying download"
+	// Render the retained UI's text operations; the progress node is hosted
+	// by a native progress control for its accessibility semantics.
+	for _, node := range layout.Nodes {
+		op := node.Draw
+		var text string
+		switch node.Role {
+		case "title":
+			text = op.Text
+			if percent >= 100 {
+				text = layout.VerifyingText
+			}
+		case "percentage":
+			text = fmt.Sprintf("%d%%", percent)
+		default:
+			continue
+		}
+		progressText(hdc, x(op.X), y(op.Y), text, fontSize(op.FontSize), op.FontWeight, uintptr(op.Color&0xffffff))
 	}
-	progressText(hdc, x(48), y(115), label, fontSize(24), 600, white)
-	progressText(hdc, x(48), y(222), fmt.Sprintf("%d%%", percent), fontSize(12), 400, muted)
 }
 
 // Respect Windows' client-area animation preference when available.

@@ -1,11 +1,13 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"hash/crc32"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"testing"
@@ -812,6 +814,51 @@ kept := s.some(after, fn(op) op.op = surface.DRAW_OP.glyphRun & op.text = 'C:/ne
 [changed.type = :ok, seen, failed.type = :error, kept]`
 	for _, bc := range []bool{false, true} {
 		if got := evalInstaller(t, src, bc).String(); got != "[true, true, true, true]" {
+			t.Fatalf("bytecode=%v: %s", bc, got)
+		}
+	}
+}
+
+// The standalone bootstrapper embeds the exact DrawList emitted by the Oak
+// retained UI. Check semantic JSON equality in both execution modes, so a UI
+// change cannot silently ship a stale bootstrapper layout.
+func TestInstallerWebUILayoutGenerated(t *testing.T) {
+	data, err := os.ReadFile("installer/bootstrap/installer-ui.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var expected any
+	if err := json.Unmarshal(data, &expected); err != nil {
+		t.Fatal(err)
+	}
+	const src = `json := import('json')
+u := import('installer-web-ui')
+json.serialize(u.spec())`
+	for _, bc := range []bool{false, true} {
+		value, ok := evalInstaller(t, src, bc).(*StringValue)
+		if !ok {
+			t.Fatalf("bytecode=%v: UI generator did not return JSON", bc)
+		}
+		var actual any
+		if err := json.Unmarshal([]byte(value.stringContent()), &actual); err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(actual, expected) {
+			t.Fatalf("bytecode=%v: embedded UI is stale; run python3 tools/installer/generate-bootstrap-ui.py", bc)
+		}
+	}
+}
+
+func TestInstallerWebUIUsesSharedPaletteAndSurface(t *testing.T) {
+	const src = `
+v := import('installer-view')
+w := import('installer-web-ui').spec()
+s := import('ui-surface')
+[w.surface = s.fingerprint(), w.nodes.0.draw.color = v.WHITE + 4278190080,
+ w.nodes.1.draw.color = v.MUTED + 4278190080, w.barColor = v.ACCENT + 4278190080,
+ w.nodes.2.draw.x = 48, w.nodes.2.draw.y = 250, w.nodes.2.draw.w = 410]`
+	for _, bc := range []bool{false, true} {
+		if got := evalInstaller(t, src, bc).String(); got != "[true, true, true, true, true, true, true]" {
 			t.Fatalf("bytecode=%v: %s", bc, got)
 		}
 	}

@@ -20,6 +20,27 @@ func TestNativeProgressControl(t *testing.T) {
 	if visible, _, _ := progressUser32.NewProc("IsWindowVisible").Call(bar); visible == 0 {
 		t.Fatal("progress bar is not visible")
 	}
+	// The native, accessible progress control uses the compiled UI node's
+	// position and size, scaled to the real client area.
+	layout, err := bootstrapUILayout()
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := progressClientRect(hwnd)
+	var rect progressRect
+	if ok, _, _ := progressUser32.NewProc("GetWindowRect").Call(bar, uintptr(unsafe.Pointer(&rect))); ok == 0 {
+		t.Fatal("cannot measure progress control")
+	}
+	if ok, _, _ := progressUser32.NewProc("ScreenToClient").Call(hwnd, uintptr(unsafe.Pointer(&rect.left))); ok == 0 {
+		t.Fatal("cannot map progress origin")
+	}
+	if ok, _, _ := progressUser32.NewProc("ScreenToClient").Call(hwnd, uintptr(unsafe.Pointer(&rect.right))); ok == 0 {
+		t.Fatal("cannot map progress extent")
+	}
+	op := layout.Nodes[2].Draw
+	if rect.left != progressScale(op.X, client.right, layout.Width) || rect.top != progressScale(op.Y, client.bottom, layout.Height) || rect.right-rect.left != progressScale(op.W, client.right, layout.Width) || rect.bottom-rect.top != progressScale(op.H, client.bottom, layout.Height) {
+		t.Fatalf("native control bounds do not match retained UI: %+v", rect)
+	}
 	progressSend.Call(bar, 0x0402, 42, 0)
 	if pos, _, _ := progressSend.Call(bar, 0x0408, 0, 0); pos != 42 {
 		t.Fatalf("progress control position = %d", pos)

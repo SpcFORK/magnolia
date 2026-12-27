@@ -35,6 +35,11 @@ func reportError(message string) {
 
 // Create a native progress control on the same thread as its message loop.
 func createProgressWindow() (uintptr, uintptr, error) {
+	layout, err := bootstrapUILayout()
+	if err != nil {
+		return 0, 0, err
+	}
+	progress := layout.Nodes[2].Draw
 	init := syscall.NewLazyDLL("comctl32.dll").NewProc("InitCommonControlsEx")
 	controls := struct{ size, classes uint32 }{8, 0x20} // ICC_PROGRESS_CLASS
 	ok, _, _ := init.Call(uintptr(unsafe.Pointer(&controls)))
@@ -50,16 +55,16 @@ func createProgressWindow() (uintptr, uintptr, error) {
 	}
 	barClass, _ := syscall.UTF16PtrFromString("msctls_progress32")
 	bar, _, _ := progressCreate.Call(0, uintptr(unsafe.Pointer(barClass)), 0,
-		0x50000000, 48, 250, 410, 10, hwnd, 0, 0, 0)
+		0x50000000, uintptr(progress.X), uintptr(progress.Y), uintptr(progress.W), uintptr(progress.H), hwnd, 0, 0, 0)
 	if bar == 0 {
 		progressDestroy.Call(hwnd)
 		return 0, 0, errors.New("unable to create download progress bar")
 	}
-	progressSend.Call(bar, 0x0406, 0, 100)                          // PBM_SETRANGE32
-	progressSend.Call(bar, 0x2001, 0, progressColor(220, 231, 222)) // PBM_SETBKCOLOR
-	progressSend.Call(bar, 0x0409, 0, progressColor(35, 86, 65))    // PBM_SETBARCOLOR
+	progressSend.Call(bar, 0x0406, 0, 100)                               // PBM_SETRANGE32
+	progressSend.Call(bar, 0x2001, 0, uintptr(progress.Color&0xffffff))  // PBM_SETBKCOLOR
+	progressSend.Call(bar, 0x0409, 0, uintptr(layout.BarColor&0xffffff)) // PBM_SETBARCOLOR
 	r := progressClientRect(hwnd)
-	progressUser32.NewProc("MoveWindow").Call(bar, uintptr(progressScale(48, r.right, 720)), uintptr(progressScale(250, r.bottom, 400)), uintptr(progressScale(410, r.right, 720)), uintptr(progressScale(10, r.bottom, 400)), 1)
+	progressUser32.NewProc("MoveWindow").Call(bar, uintptr(progressScale(progress.X, r.right, layout.Width)), uintptr(progressScale(progress.Y, r.bottom, layout.Height)), uintptr(progressScale(progress.W, r.right, layout.Width)), uintptr(progressScale(progress.H, r.bottom, layout.Height)), 1)
 	return hwnd, bar, nil
 }
 
