@@ -26,6 +26,11 @@ func main() {
 	}
 
 	if len(os.Args) > 1 {
+		if os.Args[1] == "--installer" {
+			cutArg(1)
+			runEmbeddedInstaller()
+			return
+		}
 		arg := os.Args[1]
 		argsLen := len(os.Args)
 		if arg == "--repl-html" {

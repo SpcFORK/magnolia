@@ -1,5 +1,5 @@
-// Magnolia's network bootstrapper. The larger, animated installer is fetched
-// into a private temporary directory and verified before it is executed.
+// Magnolia's network bootstrapper downloads the clean Magnolia runtime once,
+// verifies it, then runs its built-in installer interface.
 package main
 
 import (
@@ -22,7 +22,7 @@ import (
 
 // Set by the release packaging script. Never accept these values from the
 // command line or from an unverified network manifest.
-var installerURL, installerSHA256, installerSize string
+var runtimeURL, runtimeSHA256, runtimeSize string
 
 const maxInstallerSize int64 = 128 << 20
 
@@ -133,8 +133,12 @@ func downloadClient() *http.Client {
 	}}
 }
 
-func run(args []string) error {
-	if _, _, err := validateConfig(installerURL, installerSHA256, installerSize); err != nil {
+func run(args []string) error { return runWithClient(args, downloadClient()) }
+
+// The client parameter permits a trusted local TLS server in integration tests;
+// production always uses downloadClient's HTTPS-only redirect policy.
+func runWithClient(args []string, client *http.Client) error {
+	if _, _, err := validateConfig(runtimeURL, runtimeSHA256, runtimeSize); err != nil {
 		return err
 	}
 	dir, err := os.MkdirTemp("", "magnolia-setup-*")
@@ -142,18 +146,18 @@ func run(args []string) error {
 		return fmt.Errorf("create temporary directory: %w", err)
 	}
 	defer os.RemoveAll(dir)
-	name := "setup"
+	name := "magnolia"
 	if runtime.GOOS == "windows" {
 		name += ".exe"
 	}
 	path := filepath.Join(dir, name)
-	client := downloadClient()
 	if err := withProgress(func(update func(int64, int64)) error {
-		return download(context.Background(), client, installerURL, installerSHA256, installerSize, path, update)
+		return download(context.Background(), client, runtimeURL, runtimeSHA256, runtimeSize, path, update)
 	}); err != nil {
 		return err
 	}
-	cmd := exec.Command(path, args...)
+	cmd := exec.Command(path, append([]string{"--installer"}, args...)...)
+	configureInstallerCommand(cmd)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
 	if err := cmd.Run(); err != nil {
 		return fmt.Errorf("installer did not complete: %w", err)

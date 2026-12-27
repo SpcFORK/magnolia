@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"debug/pe"
+	"encoding/binary"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -61,16 +62,10 @@ func TestOakInstallerPackedIntegration(t *testing.T) {
 		t.Fatalf("GUI launcher build: %v: %s", err, out)
 	}
 	setup := filepath.Join(dir, "setup.exe")
-	if out, err := run(nil, python, "tools/package-oak-installer.py", "--interp", target, "--output", filepath.Join(dir, "missing-launcher.exe")); err == nil || !strings.Contains(string(out), "requires --launcher") {
-		t.Fatalf("missing GUI launcher should be rejected: %v: %s", err, out)
-	}
-	if out, err := run(nil, python, "tools/package-oak-installer.py", "--interp", target, "--launcher", target, "--output", filepath.Join(dir, "console-launcher.exe")); err == nil || !strings.Contains(string(out), "requires --launcher") {
-		t.Fatalf("console launcher should be rejected: %v: %s", err, out)
-	}
-	if out, err := run(nil, python, "tools/package-oak-installer.py", "--interp", launcher, "--launcher", launcher, "--output", filepath.Join(dir, "gui-payload.exe")); err == nil || !strings.Contains(string(out), "console-subsystem") {
+	if out, err := run(nil, python, "tools/package-oak-installer.py", "--interp", launcher, "--output", filepath.Join(dir, "gui-payload.exe")); err == nil || !strings.Contains(string(out), "console-subsystem") {
 		t.Fatalf("GUI runtime payload should be rejected: %v: %s", err, out)
 	}
-	if out, err := run(nil, python, "tools/package-oak-installer.py", "--interp", target, "--launcher", launcher, "--output", setup); err != nil {
+	if out, err := run(nil, python, "tools/package-oak-installer.py", "--interp", target, "--output", setup); err != nil {
 		t.Fatalf("package: %v: %s", err, out)
 	}
 	f, err := pe.Open(setup)
@@ -96,21 +91,45 @@ func TestOakInstallerPackedIntegration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	launcherData, err := os.ReadFile(launcher)
-	if err != nil {
+	if len(packed) >= len(targetData)+(1<<20) {
+		t.Fatal("installer embeds a second runtime")
+	}
+	prefix := append([]byte(nil), packed[:len(targetData)]...)
+	peOffset := int(binary.LittleEndian.Uint32(prefix[60:]))
+	subsystem := peOffset + 24 + 68
+	if binary.LittleEndian.Uint16(prefix[subsystem:]) != 2 {
+		t.Fatal("GUI subsystem patch missing")
+	}
+	binary.LittleEndian.PutUint16(prefix[subsystem:], 3)
+	if !bytes.Equal(prefix, targetData) {
+		t.Fatal("Windows runtime is not exactly reconstructible")
+	}
+	if bytes.Contains(packed[len(targetData):], targetData) {
+		t.Fatal("VFS still embeds the runtime")
+	}
+	if out, err := run(nil, python, "tools/package-oak-installer.py", "--interp", setup, "--output", filepath.Join(dir, "nested.exe")); err == nil || !strings.Contains(string(out), "clean runtime") {
+		t.Fatalf("nested installer accepted: %v: %s", err, out)
+	}
+	if out, err := run(nil, python, "tools/package-web-installer.py", "--runtime", setup, "--url", "https://example.com/runtime", "--target", "windows-amd64", "--output", filepath.Join(dir, "nested-web.exe")); err == nil || !strings.Contains(string(out), "packed") {
+		t.Fatalf("web packer accepted installer payload: %v: %s", err, out)
+	}
+	if out, err := run(nil, python, "tools/package-web-installer.py", "--runtime", launcher, "--url", "https://example.com/runtime", "--target", "windows-amd64", "--output", filepath.Join(dir, "gui-web.exe")); err == nil || !strings.Contains(string(out), "console executable") {
+		t.Fatalf("web packer accepted GUI runtime: %v: %s", err, out)
+	}
+	signed := append([]byte(nil), targetData...)
+	binary.LittleEndian.PutUint32(signed[peOffset+24+144:], 1)
+	signedPath := filepath.Join(dir, "signed.exe")
+	if err := os.WriteFile(signedPath, signed, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.HasPrefix(packed, launcherData) {
-		t.Fatal("packed image does not start with GUI launcher")
-	}
-	if !bytes.Contains(packed[len(launcherData):], targetData) {
-		t.Fatal("packed VFS does not contain the console runtime")
+	if out, err := run(nil, python, "tools/package-oak-installer.py", "--interp", signedPath, "--output", filepath.Join(dir, "signed-setup.exe")); err == nil || !strings.Contains(string(out), "signed or checksummed") {
+		t.Fatalf("signed runtime accepted: %v: %s", err, out)
 	}
 	hostPacked := filepath.Join(dir, "host-packed")
 	if runtime.GOOS == "windows" {
 		hostPacked += ".exe"
 	}
-	if err := os.WriteFile(hostPacked, append(hostData, packed[len(launcherData):]...), 0755); err != nil {
+	if err := os.WriteFile(hostPacked, append(hostData, packed[len(targetData):]...), 0755); err != nil {
 		t.Fatal(err)
 	}
 	if out, err := run(nil, hostPacked, "--check-gui"); err != nil || strings.TrimSpace(string(out)) != "true" {
@@ -127,11 +146,18 @@ func TestOakInstallerPackedIntegration(t *testing.T) {
 		hostSetup += ".exe"
 	}
 	packageArgs := []string{"tools/package-oak-installer.py", "--interp", host, "--target", platform, "--output", hostSetup}
-	if platform == "windows-amd64" {
-		packageArgs = append(packageArgs, "--launcher", launcher)
-	}
 	if out, err := run(nil, python, packageArgs...); err != nil {
 		t.Fatalf("host package: %v: %s", err, out)
+	}
+	if out, err := run(nil, host, "--installer", "--install-to", filepath.Join(dir, "direct-runtime")); err != nil {
+		t.Fatalf("runtime built-in installer: %v: %s", err, out)
+	}
+	name := "magnolia"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	if installed, err := os.ReadFile(filepath.Join(dir, "direct-runtime", name)); err != nil || !bytes.Equal(installed, hostData) {
+		t.Fatalf("built-in installer did not install its clean image: %v", err)
 	}
 	if out, err := run(nil, hostSetup, "--inspect-payload"); err != nil || !strings.Contains(string(out), ":ok") {
 		t.Fatalf("payload inspection: %v: %s", err, out)
@@ -140,13 +166,12 @@ func TestOakInstallerPackedIntegration(t *testing.T) {
 	if out, err := run(nil, hostSetup, "--install-to", dest); err != nil {
 		t.Fatalf("installation: %v: %s", err, out)
 	}
-	name := "magnolia"
-	if runtime.GOOS == "windows" {
-		name += ".exe"
-	}
 	actual, err := os.ReadFile(filepath.Join(dest, name))
 	if err != nil || !bytes.Equal(actual, hostData) {
 		t.Fatalf("installed bytes mismatch: %v", err)
+	}
+	if out, err := run(nil, filepath.Join(dest, name), "eval", "1 + 1"); err != nil || strings.TrimSpace(string(out)) != "2" {
+		t.Fatalf("installed runtime did not execute: %v: %s", err, out)
 	}
 	notices, err := os.ReadFile(filepath.Join(dest, "magnolia-licenses.txt"))
 	if err != nil {

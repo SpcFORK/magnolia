@@ -203,6 +203,8 @@ func (c *Context) LoadBuiltins() {
 	c.LoadFunc("___runtime_move", c.rtMove)
 	c.LoadFunc("___runtime_lstat", c.rtLstat)
 	c.LoadFunc("___runtime_installer_add_path", c.rtInstallerAddPath)
+	c.LoadFunc("___runtime_installer_self_base", c.rtInstallerSelfBase)
+	c.LoadFunc("___runtime_installer_sha256", c.rtInstallerSHA256)
 	c.LoadFunc("___runtime_restore_file", c.rtRestoreFile)
 	c.LoadFunc("___runtime_chmod", c.rtChmod)
 	c.LoadFunc("___runtime_tempdir", c.rtTempDir)

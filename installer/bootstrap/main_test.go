@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -13,7 +14,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestDownloadVerified(t *testing.T) {
@@ -118,7 +121,7 @@ func TestBootstrapEndToEnd(t *testing.T) {
 	if testing.Short() || runtime.GOOS == "windows" {
 		t.Skip("builds a Unix bootstrapper and executes a shell fixture")
 	}
-	payload := []byte("#!/bin/sh\nprintf '%s' \"$1\" > \"$2\"\n")
+	payload := []byte("#!/bin/sh\n[ \"$1\" = --installer ] || exit 3\nprintf '%s' \"$2\" > \"$3\"\n")
 	sum := sha256.Sum256(payload)
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(payload) }))
 	defer server.Close()
@@ -128,7 +131,7 @@ func TestBootstrapEndToEnd(t *testing.T) {
 		t.Fatal(err)
 	}
 	binary := filepath.Join(dir, "bootstrap")
-	flags := fmt.Sprintf("-X=main.installerURL=%s -X=main.installerSHA256=%x -X=main.installerSize=%d", server.URL, sum, len(payload))
+	flags := fmt.Sprintf("-X=main.runtimeURL=%s -X=main.runtimeSHA256=%x -X=main.runtimeSize=%d", server.URL, sum, len(payload))
 	build := exec.Command("go", "build", "-ldflags="+flags, "-o", binary, ".")
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("build: %v: %s", err, out)
@@ -188,5 +191,108 @@ func TestProgressPercent(t *testing.T) {
 		if got != tc.want || valid != tc.valid {
 			t.Errorf("%d/%d: got %d,%v", tc.done, tc.total, got, valid)
 		}
+	}
+}
+
+// Exercise the real network launcher against a clean Magnolia runtime, not an
+// installer executable. The locally trusted TLS server also tests tampering.
+func TestWebLauncherInstallsCleanRuntime(t *testing.T) {
+	if testing.Short() || runtime.GOOS == "windows" {
+		t.Skip("builds the runtime and uses a local Unix TLS trust root")
+	}
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 unavailable")
+	}
+	platform := runtime.GOOS + "-" + runtime.GOARCH
+	switch platform {
+	case "linux-amd64", "linux-arm64", "darwin-amd64", "darwin-arm64":
+	default:
+		t.Skip("unsupported target")
+	}
+	dir := t.TempDir()
+	runtimePath := filepath.Join(dir, "runtime")
+	build := exec.Command("go", "build", "-o", runtimePath, "../..")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("runtime build: %v: %s", err, out)
+	}
+	raw, err := os.ReadFile(runtimePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tamper atomic.Bool
+	var requests atomic.Int32
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if tamper.Load() {
+			corrupted := append([]byte(nil), raw...)
+			corrupted[len(corrupted)-1] ^= 1
+			_, _ = w.Write(corrupted)
+			return
+		}
+		_, _ = w.Write(raw)
+	}))
+	defer server.Close()
+	cert := filepath.Join(dir, "test-ca.pem")
+	if err := os.WriteFile(cert, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	bootstrap := filepath.Join(dir, "web-setup")
+	pack := exec.Command(python, "../../tools/package-web-installer.py", "--runtime", runtimePath, "--target", platform, "--url", server.URL+"/magnolia", "--output", bootstrap)
+	if out, err := pack.CombinedOutput(); err != nil {
+		t.Fatalf("bootstrap package: %v: %s", err, out)
+	}
+	home := filepath.Join(dir, "home")
+	if err := os.Mkdir(home, 0700); err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(dir, "installed")
+	run := func(args ...string) ([]byte, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, bootstrap, args...)
+		cmd.Env = append(os.Environ(), "SSL_CERT_FILE="+cert, "HOME="+home)
+		out, err := cmd.CombinedOutput()
+		if ctx.Err() != nil {
+			t.Fatalf("bootstrap timed out: %s", out)
+		}
+		return out, err
+	}
+	out, err := run("--install-to", dest, "--add-to-path")
+	if err != nil || !strings.Contains(string(out), "100%") {
+		t.Fatalf("install: %v: %s", err, out)
+	}
+	installed, err := os.ReadFile(filepath.Join(dest, "magnolia"))
+	if err != nil || !bytes.Equal(installed, raw) {
+		t.Fatalf("installed runtime differs: %v", err)
+	}
+	notices, err := os.ReadFile(filepath.Join(dest, "magnolia-licenses.txt"))
+	if err != nil || !bytes.Contains(notices, []byte("internal/websocket/LICENSE")) {
+		t.Fatalf("notices missing: %v", err)
+	}
+	profile := filepath.Join(home, ".profile")
+	first, err := os.ReadFile(profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err = run("--install-to", dest, "--replace", "--add-to-path")
+	if err != nil {
+		t.Fatalf("replacement: %v: %s", err, out)
+	}
+	second, _ := os.ReadFile(profile)
+	if !bytes.Equal(first, second) {
+		t.Fatal("PATH duplicated")
+	}
+	if requests.Load() != 2 {
+		t.Fatalf("expected one raw runtime download per install, got %d", requests.Load())
+	}
+	tamper.Store(true)
+	rejected := filepath.Join(dir, "rejected")
+	out, err = run("--install-to", rejected)
+	if err == nil || !strings.Contains(string(out), "SHA-256 verification") {
+		t.Fatalf("corrupted runtime accepted: %v: %s", err, out)
+	}
+	if _, err := os.Stat(rejected); !os.IsNotExist(err) {
+		t.Fatal("tampered download reached installer")
 	}
 }

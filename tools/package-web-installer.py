@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Build a small bootstrapper pinned to an already-published installer.
+"""Build a small bootstrapper pinned to a published clean Magnolia runtime.
 
-Use the exact bytes uploaded at --url as --installer. The bootstrapper downloads
-those bytes to a temporary file, verifies size and SHA-256, then launches them.
+Use the exact bytes uploaded at --url as --runtime. The bootstrapper downloads
+those bytes once, verifies size and SHA-256, and runs its built-in setup.
 """
 import argparse
 import hashlib
@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parent.parent
 p = argparse.ArgumentParser(description=__doc__)
-p.add_argument('--installer', type=Path, required=True)
+p.add_argument('--runtime', type=Path, required=True)
 p.add_argument('--url', required=True)
 p.add_argument('--target', choices=['windows-amd64', 'linux-amd64', 'linux-arm64', 'darwin-amd64', 'darwin-arm64'], required=True)
 p.add_argument('--output', type=Path, required=True)
@@ -22,13 +22,18 @@ a = p.parse_args()
 u = urlsplit(a.url)
 if u.scheme != 'https' or not u.hostname or u.username or u.password or u.fragment or any(c.isspace() or c in "'\"\\" for c in a.url):
     p.error('URL must be HTTPS without credentials, whitespace or fragment')
-size = a.installer.stat().st_size
+size = a.runtime.stat().st_size
+with a.runtime.open('rb') as f:
+    f.seek(max(0, size - 10))
+    tail = f.read()
+if tail.endswith((b'oak \x19\x98\x10\x15', b'vfs \x01\x00\x00\x00', b'mgsnap\x01\x00\x00\x00')):
+    p.error('runtime must not be a packed or self-updated image')
 if not 0 < size <= 128 * 1024 * 1024:
-    p.error('installer must be between 1 byte and 128 MiB')
+    p.error('runtime must be between 1 byte and 128 MiB')
 if a.output.exists():
     p.error('output already exists')
-# A typo must not ship a bootstrapper that only downloads an incompatible file.
-with a.installer.open('rb') as f:
+# A typo must not ship a bootstrapper that downloads an incompatible runtime.
+with a.runtime.open('rb') as f:
     header = f.read(4096)
 goos, goarch = a.target.split('-')
 valid = False
@@ -41,16 +46,16 @@ elif goos == 'windows' and len(header) >= 64 and header[:2] == b'MZ':
     if 64 <= off and off + 94 <= len(header) and header[off:off+4] == b'PE\0\0':
         valid = (struct.unpack_from('<H', header, off+4)[0] == 0x8664 and
                  struct.unpack_from('<H', header, off+24)[0] == 0x20b and
-                 struct.unpack_from('<H', header, off+24+68)[0] == 2)
+                 struct.unpack_from('<H', header, off+24+68)[0] == 3)
 if not valid:
-    p.error('installer does not match the selected target (Windows must be a GUI executable)')
+    p.error('runtime does not match the selected target (Windows must be a console executable)')
 h = hashlib.sha256()
-with a.installer.open('rb') as f:
+with a.runtime.open('rb') as f:
     for chunk in iter(lambda: f.read(1024 * 1024), b''):
         h.update(chunk)
 env = dict(os.environ, GOOS=goos, GOARCH=goarch, CGO_ENABLED='0')
-flags = ['-s', '-w', '-X=main.installerURL=' + a.url,
-         '-X=main.installerSHA256=' + h.hexdigest(), '-X=main.installerSize=' + str(size)]
+flags = ['-s', '-w', '-X=main.runtimeURL=' + a.url,
+         '-X=main.runtimeSHA256=' + h.hexdigest(), '-X=main.runtimeSize=' + str(size)]
 if goos == 'windows':
     flags.append('-H=windowsgui')
 output = a.output.resolve()

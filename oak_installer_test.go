@@ -454,3 +454,26 @@ s.range(50) |> s.each(fn(_) f.step(a, 0.1))
 		}
 	}
 }
+
+func TestInstallerSelfPayloadRestoration(t *testing.T) {
+	const source = `
+s := import('installer')
+e := import('editbinary')
+pad := fn(n) e.repeat(char(0), n)
+pe := 'MZ' + pad(58) + bits([64, 0, 0, 0]) + 'PE' + pad(90) + bits([2, 0]) + pad(20)
+original := e.patch(pe, 156, bits([3, 0]))
+hash := ___runtime_installer_sha256(original)
+[
+ s.restoreSelfPayload({ type: :ok, value: pe, restoreOffset: 156, sha256: hash }, 'windows') = original,
+ s.restoreSelfPayload({ type: :ok, value: pe, restoreOffset: 155, sha256: hash }, 'windows') = ?,
+ s.restoreSelfPayload({ type: :ok, value: pe, restoreOffset: 156, sha256: 'bad' }, 'windows') = ?,
+ s.restoreSelfPayload({ type: :ok, value: 'short', restoreOffset: 156, sha256: hash }, 'windows') = ?,
+ s.restoreSelfPayload({ type: :ok, value: original, restoreOffset: -1, sha256: hash }, 'linux') = original,
+ s.restoreSelfPayload({ type: :ok, value: original + 'bad', restoreOffset: -1, sha256: hash }, 'linux') = ?
+]`
+	for _, bc := range []bool{false, true} {
+		if got := evalInstaller(t, source, bc).String(); got != "[true, true, true, true, true, true]" {
+			t.Fatalf("bytecode=%v: %s", bc, got)
+		}
+	}
+}
