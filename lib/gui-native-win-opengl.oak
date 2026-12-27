@@ -1,6 +1,7 @@
 // gui-native-win-opengl contains OpenGL 2D layer bootstrap helpers for Win32 windows.
 
 windows := import('windows')
+guiNativeWinFrame := import('gui-native-win-frame')
 { _default: _default } := import('gui-common')
 guiThread := import('gui-thread')
 
@@ -25,24 +26,14 @@ GL_LINEAR := 9729
 DIB_RGB_COLORS := 0
 BI_RGB := 0
 
-// --- GL extension proc resolution cache ---
-_glProcs := {}
-
-fn _glGetProc(name) if _glProcs.(name) != ? {
-	true -> _glProcs.(name)
-	_ -> {
-		cname := windows.cstr(name)
-		res := windows.opengl32('wglGetProcAddress', addr(cname))
-		if windows.callOk?(res) & res.r1 > 0 {
-			true -> {
-				_glProcs.(name) <- res.r1
-				res.r1
-			}
-			_ -> 0
-		}
-	}
+// wglGetProcAddress results may be specific to the current pixel format or
+// context, so do not share extension pointers across windows.
+fn _glValidProc(value) type(value) = :int & value > 3 & value != 4294967295 & value != -1
+fn _glGetProc(name) {
+ cname := windows.cstr(name)
+ res := windows.opengl32('wglGetProcAddress', addr(cname))
+ if windows.callOk?(res) & _glValidProc(res.r1) { true -> res.r1, _ -> 0 }
 }
-
 
 fn _initOpenGLWithContext(window, hdcHandle, chosen) {
 	ctx := windows.opengl32('wglCreateContext', hdcHandle)
@@ -203,8 +194,10 @@ fn _ensureGlFbo(window, dw, dh) if type(window._glFbo) = :int & window._glFbo > 
 		glBindRenderbuffer := _glGetProc('glBindRenderbuffer')
 		glRenderbufferStorage := _glGetProc('glRenderbufferStorage')
 		glFramebufferRenderbuffer := _glGetProc('glFramebufferRenderbuffer')
+		glBlitFramebuffer := _glGetProc('glBlitFramebuffer')
+		glCheckFramebufferStatus := _glGetProc('glCheckFramebufferStatus')
 
-		if glGenFramebuffers = 0 | glBindFramebuffer = 0 | glGenRenderbuffers = 0 | glBindRenderbuffer =
+		if glBlitFramebuffer = 0 | glCheckFramebufferStatus = 0 | glGenFramebuffers = 0 | glBindFramebuffer = 0 | glGenRenderbuffers = 0 | glBindRenderbuffer =
 			0 | glRenderbufferStorage = 0 | glFramebufferRenderbuffer = 0 {
 			true -> false
 			_ -> {
@@ -225,6 +218,8 @@ fn _ensureGlFbo(window, dw, dh) if type(window._glFbo) = :int & window._glFbo > 
 								windows.call(glDeleteRenderbuffers, 1, addr(rboArr))
 							}
 						}
+						window._glFbo <- 0
+						window._glRbo <- 0
 					}
 				}
 
@@ -247,13 +242,27 @@ fn _ensureGlFbo(window, dw, dh) if type(window._glFbo) = :int & window._glFbo > 
 								windows.call(glBindFramebuffer, GL_DRAW_FRAMEBUFFER, fbo)
 								windows.call(glFramebufferRenderbuffer, GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0
 									GL_RENDERBUFFER, rbo)
+								status := windows.call(glCheckFramebufferStatus, GL_DRAW_FRAMEBUFFER)
 								windows.call(glBindFramebuffer, GL_DRAW_FRAMEBUFFER, 0)
 								windows.call(glBindRenderbuffer, GL_RENDERBUFFER, 0)
-								window._glFbo <- fbo
-								window._glRbo <- rbo
-								window._glFboW <- dw
-								window._glFboH <- dh
-								true
+								if status.r1 = 36053 { // GL_FRAMEBUFFER_COMPLETE
+								 true -> {
+								  window._glFbo <- fbo
+								  window._glRbo <- rbo
+								  window._glFboW <- dw
+								  window._glFboH <- dh
+								  true
+								 }
+								 _ -> {
+								  delFbo := _glGetProc('glDeleteFramebuffers')
+								  delRbo := _glGetProc('glDeleteRenderbuffers')
+								  if delFbo > 0 -> windows.call(delFbo, 1, addr(fboOut))
+								  if delRbo > 0 -> windows.call(delRbo, 1, addr(rboOut))
+								  window._glFbo <- 0
+								  window._glRbo <- 0
+								  false
+								 }
+								}
 							}
 						}
 					}
@@ -286,10 +295,11 @@ fn _presentGlScaled(window, hdc, ctx, r) {
 			windows.writeU32(bmiPtr + 12, 1 + (32 << 16))
 			windows.writeU32(bmiPtr + 16, BI_RGB)
 
-			// Read design-resolution backbuffer
-			windows.gdi32('GetDIBits', window.frameHdc, window.frameBitmap, 0, dh, pixelBuf, bmiPtr
-				DIB_RGB_COLORS)
-
+			// Read design-resolution backbuffer only after deselecting it.
+			readback := guiNativeWinFrame.readBackbuffer(window, dw, dh, pixelBuf, bmiPtr)
+			if readback.type != :ok { true -> { presented: false, error: 'GDI readback failed', detail: readback }, _ -> {
+			// Ignore stale GL errors, but do not report a failed upload as presented.
+			windows.opengl32('glGetError')
 			glBindFramebuffer := _glGetProc('glBindFramebuffer')
 			glBlitFramebuffer := _glGetProc('glBlitFramebuffer')
 
@@ -322,9 +332,12 @@ fn _presentGlScaled(window, hdc, ctx, r) {
 
 			windows.call(glBindFramebuffer, GL_READ_FRAMEBUFFER, 0)
 
-			windows.gdi32('SwapBuffers', hdc)
-
-			{ presented: true }
+			glError := windows.opengl32('glGetError')
+			if glError.r1 != 0 { true -> { presented: false, error: 'OpenGL upload failed', detail: glError }, _ -> {
+			 swap := windows.gdi32('SwapBuffers', hdc)
+			 if windows.callOk?(swap) & swap.r1 > 0 { true -> { presented: true }, _ -> { presented: false, error: 'SwapBuffers failed', detail: swap } }
+			} }
+			} }
 		}
 	}
 }
@@ -368,18 +381,21 @@ fn presentFrameOpenGL(window) {
 									windows.writeU32(bmiPtr + 12, 1 + (32 << 16))
 									windows.writeU32(bmiPtr + 16, BI_RGB)
 
-									windows.gdi32('GetDIBits', window.frameHdc, window.frameBitmap, 0, h, pixelBuf, bmiPtr
-										DIB_RGB_COLORS)
-
+									readback := guiNativeWinFrame.readBackbuffer(window, w, h, pixelBuf, bmiPtr)
+									if readback.type != :ok { true -> { presented: false, error: 'GDI readback failed', detail: readback }, _ -> {
+									windows.opengl32('glGetError')
 									windows.opengl32('glViewport', 0, 0, w, h)
 									windows.opengl32('glPixelStorei', GL_UNPACK_ALIGNMENT, 4)
 									windows.opengl32('glClear', GL_COLOR_BUFFER_BIT)
 									windows.opengl32('glRasterPos2i', -1, -1)
 									windows.opengl32('glDrawPixels', w, h, GL_BGRA_EXT, GL_UNSIGNED_BYTE, pixelBuf)
 
-									windows.gdi32('SwapBuffers', hdc)
-
-									{ presented: true }
+									glError := windows.opengl32('glGetError')
+									if glError.r1 != 0 { true -> { presented: false, error: 'OpenGL upload failed', detail: glError }, _ -> {
+									 swap := windows.gdi32('SwapBuffers', hdc)
+									 if windows.callOk?(swap) & swap.r1 > 0 { true -> { presented: true }, _ -> { presented: false, error: 'SwapBuffers failed', detail: swap } }
+									} }
+									} }
 								}
 							}
 						}

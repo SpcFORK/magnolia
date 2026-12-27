@@ -141,7 +141,12 @@ fn _probeOpenGL() {
 	result
 }
 
-fn _probeVulkan() {
+// The current Vulkan FFI does not marshal all 64-bit non-dispatchable
+// handles and timeout arguments correctly on 32-bit Windows. Do not select it
+// there until that ABI is implemented and tested.
+fn _probeVulkan() if windows.ptrSize() != 8 {
+ true -> { available: false, backend: :gdi, library: windows.Vulkan1, detail: { type: :error, error: 'Vulkan presenter requires 64-bit Windows' } }
+ _ -> {
 	start := probeTime()
 	loaded := windows.loadDll(windows.Vulkan1)
 	result := if loaded.type {
@@ -179,6 +184,7 @@ fn _probeVulkan() {
 	}
 	_probeVulkanTiming <- probeTime() - start
 	result
+ }
 }
 
 cs _pendingProbe(library, backend) {
@@ -239,77 +245,9 @@ fn probeAllDlls() if _probeCacheReady {
 	}
 }
 
-// Fallback pipeline: attempts graphics backends in priority order.
-// Returns immediately when a working backend is found.
-// Vulkan -> OpenGL -> DDraw -> GDI
-fn probe2DGraphicsStack() {
-	_probeDdrawTiming <- 0.0
-	_probeD3d9Timing <- 0.0
-	_probeD3d11Timing <- 0.0
-	_probeOpenGLTiming <- 0.0
-	_probeVulkanTiming <- 0.0
-
-	// Try Vulkan first
-	vulkanProbe := _probeVulkan()
-	if vulkanProbe.available {
-		true -> {
-			opengl: _pendingProbe(windows.OpenGL32, :gdi)
-			vulkan: vulkanProbe
-			ddraw: _pendingDdrawProbe()
-			d3d9: _probeD3d9()
-			d3d11: _pendingProbe(windows.D3d11, :gdi)
-		}
-		_ -> {
-			// Vulkan unavailable, try OpenGL
-			openglProbe := _probeOpenGL()
-			if openglProbe.available {
-				true -> {
-					opengl: openglProbe
-					vulkan: _pendingProbe(windows.Vulkan1, :gdi)
-					ddraw: _pendingDdrawProbe()
-					d3d9: _probeD3d9()
-					d3d11: _pendingProbe(windows.D3d11, :gdi)
-				}
-				_ -> {
-					// OpenGL unavailable, try D3D11
-					d3d11Probe := _probeD3d11()
-					if d3d11Probe.available {
-						true -> {
-							opengl: _pendingProbe(windows.OpenGL32, :gdi)
-							vulkan: _pendingProbe(windows.Vulkan1, :gdi)
-							ddraw: _pendingDdrawProbe()
-							d3d9: _probeD3d9()
-							d3d11: d3d11Probe
-						}
-						_ -> {
-							// D3D11 unavailable, try DDraw
-							ddrawProbe := _probeDdraw()
-							if ddrawProbe.available {
-								true -> {
-									opengl: _pendingProbe(windows.OpenGL32, :gdi)
-									vulkan: _pendingProbe(windows.Vulkan1, :gdi)
-									ddraw: ddrawProbe
-									d3d9: _probeD3d9()
-									d3d11: _pendingProbe(windows.D3d11, :gdi)
-								}
-								_ -> {
-									// DDraw unavailable, fall through to GDI
-									{
-										opengl: _pendingProbe(windows.OpenGL32, :gdi)
-										vulkan: _pendingProbe(windows.Vulkan1, :gdi)
-										ddraw: _pendingDdrawProbe()
-										d3d9: _probeD3d9()
-										d3d11: _pendingProbe(windows.D3d11, :gdi)
-									}
-								}
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-}
+// Resolve every candidate needed for initialization fallback. A DLL probe is
+// only a capability hint; the real backend is selected after device setup.
+fn probe2DGraphicsStack() probeAllDlls()
 
 // GDI-only mode: no GPU DLL probes, all GPU backends return pending.
 // Used when layer2D='gdi' is explicitly requested to avoid expensive GPU probing.
@@ -347,37 +285,34 @@ cs probeNoGpu() {
 	}
 }
 
+// Normalize both documented string values and Oak atoms.
+fn normalize2D(value) if value {
+ 'vulkan', :vulkan -> :vulkan
+ 'opengl', :opengl -> :opengl
+ 'd3d11', :d3d11 -> :d3d11
+ 'ddraw', :ddraw -> :ddraw
+ 'gdi', :gdi -> :gdi
+ _ -> :auto
+}
+
 fn select2DLayer(opts, opengl, ddraw, vulkan, d3d11) {
-	requested := _default(opts.layer2D, _default(opts.layer2d, 'auto'))
-	if true {
-		requested == 'vulkan' -> if true {
-			vulkan.available -> :vulkan
-			opengl.available -> :opengl
-			_default(d3d11.available, false) -> :d3d11
-			ddraw.available -> :ddraw
-			_ -> :gdi
-		}
-		requested == 'opengl' -> if true {
-			opengl.available -> :opengl
-			ddraw.available -> :ddraw
-			_ -> :gdi
-		}
-		requested == 'd3d11' -> if true {
-			_default(d3d11.available, false) -> :d3d11
-			ddraw.available -> :ddraw
-			_ -> :gdi
-		}
-		requested == 'ddraw' -> if ddraw.available {
-			true -> :ddraw
-			_ -> :gdi
-		}
-		// In 'auto' mode prefer DDraw/GDI: Vulkan/OpenGL/D3D11 require driver init
-		// that can add slow probing / driver-init hangs.  Users can request
-		// 'vulkan'/'opengl'/'d3d11' explicitly.
-		requested == 'gdi' -> :gdi
-		ddraw.available -> :ddraw
-		_ -> :gdi
-	}
+ requested := normalize2D(_default(opts.layer2D, _default(opts.layer2d, 'auto')))
+ gl := _default(opengl.available, false)
+ vk := _default(vulkan.available, false)
+ dx := _default(d3d11.available, false)
+ dd := _default(ddraw.available, false)
+ if true {
+  requested = :vulkan -> if true { vk -> :vulkan, gl -> :opengl, dx -> :d3d11, dd -> :ddraw, _ -> :gdi }
+  requested = :opengl -> if true { gl -> :opengl, dx -> :d3d11, dd -> :ddraw, _ -> :gdi }
+  requested = :d3d11 -> if true { dx -> :d3d11, dd -> :ddraw, _ -> :gdi }
+  requested = :ddraw -> if dd { true -> :ddraw, _ -> :gdi }
+  requested = :gdi -> :gdi
+  _default(opts.vulkanAuto, false) & vk -> :vulkan
+  gl -> :opengl
+  dx -> :d3d11
+  dd -> :ddraw
+  _ -> :gdi
+ }
 }
 
 cs getProbeTimings() {
