@@ -1,49 +1,63 @@
-name: Finalize daily-21 release files
+name: Verify published daily-21 downloads
 on:
   push:
     branches: [arena/13fb0762-magnolia]
     paths: [.github/workflows/daily21-publish.yml]
 permissions:
   contents: read
-  actions: read
 jobs:
-  finalize-draft:
+  linux:
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    permissions:
-      contents: write
-      actions: read
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: e4e767c247d2358eadf931f3656825e548d8aa8b
-      - uses: actions/download-artifact@v4
-        with:
-          name: daily21-core
-          path: ${{ runner.temp }}/assets
-          run-id: 52165989555
-          github-token: ${{ github.token }}
-      - uses: actions/download-artifact@v4
-        with:
-          name: daily21-web
-          path: ${{ runner.temp }}/web
-          run-id: 52166763609
-          github-token: ${{ github.token }}
-      - name: Create notices and complete checksum manifest
+      - name: Verify all checksums and real Linux web install
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          (cd "$RUNNER_TEMP/assets" && sha256sum -c SHA256SUMS.txt)
-          cp "$RUNNER_TEMP/web/Magnolia-Setup-Web-Linux-x64" "$RUNNER_TEMP/web/Magnolia-Setup-Web-Windows-x64.exe" "$RUNNER_TEMP/assets/"
-          python3 - <<'PY'
-          import os
-          from pathlib import Path
-          files = ['LICENSE', 'OAK-LICENSE', 'internal/readline/LICENSE', 'internal/readline/LICENSE-Go', 'internal/readline/unix/LICENSE', 'internal/websocket/LICENSE', 'internal/websocket/LICENSE-Go']
-          out = Path(os.environ['RUNNER_TEMP']) / 'assets' / 'Magnolia-Licenses.txt'
-          out.write_bytes(b''.join(('===== ' + f + ' =====\n\n').encode() + Path(f).read_bytes() + b'\n\n' for f in files))
-          PY
-          (cd "$RUNNER_TEMP/assets" && sha256sum Magnolia-Runtime-Linux-x64 Magnolia-Runtime-Windows-x64.exe Magnolia-Setup-Linux-x64 Magnolia-Setup-Windows-x64.exe Magnolia-Setup-Web-Linux-x64 Magnolia-Setup-Web-Windows-x64.exe Magnolia-Licenses.txt > SHA256SUMS.txt)
-          gh release upload daily-21 "$RUNNER_TEMP/assets/Magnolia-Licenses.txt"
-          gh release upload daily-21 "$RUNNER_TEMP/assets/SHA256SUMS.txt" --clobber
+          mkdir -p "$RUNNER_TEMP/release" "$RUNNER_TEMP/home"
+          gh release download daily-21 --dir "$RUNNER_TEMP/release"
+          (cd "$RUNNER_TEMP/release" && sha256sum -c SHA256SUMS.txt)
+          chmod +x "$RUNNER_TEMP/release/Magnolia-Setup-Web-Linux-x64"
+          HOME="$RUNNER_TEMP/home" "$RUNNER_TEMP/release/Magnolia-Setup-Web-Linux-x64" --install-to "$RUNNER_TEMP/installed/bin" --add-to-path
+          HOME="$RUNNER_TEMP/home" "$RUNNER_TEMP/release/Magnolia-Setup-Web-Linux-x64" --install-to "$RUNNER_TEMP/installed/bin" --replace --add-to-path
+          cmp "$RUNNER_TEMP/release/Magnolia-Runtime-Linux-x64" "$RUNNER_TEMP/installed/bin/magnolia"
+          cmp "$RUNNER_TEMP/release/Magnolia-Licenses.txt" "$RUNNER_TEMP/installed/bin/magnolia-licenses.txt"
+          test "$(grep -c '^# Magnolia PATH (managed)$' "$RUNNER_TEMP/home/.profile")" = 1
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Verify and run Windows web installer from public release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          try {
+            New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/release" | Out-Null
+            gh release download daily-21 --dir "$env:RUNNER_TEMP/release" --pattern 'Magnolia-Setup-Web-Windows-x64.exe' --pattern 'Magnolia-Runtime-Windows-x64.exe' --pattern 'SHA256SUMS.txt'
+            if ($LASTEXITCODE -ne 0) { throw 'Release download failed' }
+            $expected = @{}
+            foreach ($line in Get-Content "$env:RUNNER_TEMP/release/SHA256SUMS.txt") {
+              $parts = $line -split '\s+', 2
+              if ($parts.Count -eq 2) { $expected[$parts[1].TrimStart('*')] = $parts[0].ToUpperInvariant() }
+            }
+            foreach ($name in @('Magnolia-Setup-Web-Windows-x64.exe','Magnolia-Runtime-Windows-x64.exe')) {
+              if ((Get-FileHash (Join-Path "$env:RUNNER_TEMP/release" $name)).Hash -ne $expected[$name]) { throw "Checksum mismatch: $name" }
+            }
+            $web = Join-Path "$env:RUNNER_TEMP/release" 'Magnolia-Setup-Web-Windows-x64.exe'
+            $dest = Join-Path $env:RUNNER_TEMP 'public web space 東京/bin'
+            function RunSetup($arguments) {
+              $proc = Start-Process -FilePath $web -ArgumentList $arguments -PassThru
+              if (-not $proc.WaitForExit(180000)) { $proc.Kill(); throw 'Web installer timed out' }
+              if ($proc.ExitCode -ne 0) { throw "Web installer failed: $($proc.ExitCode)" }
+            }
+            RunSetup @('--install-to', ('"' + $dest + '"'))
+            $raw = Join-Path "$env:RUNNER_TEMP/release" 'Magnolia-Runtime-Windows-x64.exe'
+            if ((Get-FileHash $raw).Hash -ne (Get-FileHash (Join-Path $dest 'magnolia.exe')).Hash) { throw 'Installed runtime mismatch' }
+            if (-not (Test-Path -LiteralPath (Join-Path $dest 'magnolia-licenses.txt'))) { throw 'License notices missing' }
+            RunSetup @('--check-window')
+          } catch { Write-Output "::error::$($_.Exception.Message)"; exit 1 }
