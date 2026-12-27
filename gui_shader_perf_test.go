@@ -320,3 +320,18 @@ sh.destroyAll()
 		}
 	}
 }
+
+func TestGUIPixelMaximumRunPlanning(t *testing.T) {
+	const src = `
+s := import('std')
+p := import('gui-pixels')
+xs := s.range(81920) |> s.map(fn(i) 4278190080 + i % 2)
+r := p.runs(4096, 20, xs)
+[r.type = :ok, len(r.value) = 81920, r.value.0.width = 1,
+ r.value.81919.x = 4095, r.value.81919.y = 19]`
+	for _, bc := range []bool{false, true} {
+		if got := evalInstaller(t, src, bc).String(); got != "[true, true, true, true, true]" {
+			t.Fatalf("bytecode=%v: %s", bc, got)
+		}
+	}
+}

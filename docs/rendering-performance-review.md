@@ -21,14 +21,16 @@ transparency, callbacks, or state changes.
 
 ## Changes and remaining opportunities
 
-- `gui-shader.renderBuffer` reads already-bounded pixels directly rather than
-  repeating a general bounds-checked function call for every pixel. Sparse
+- `gui-shader.renderBuffer` (also used by `gui-video`) reads already-bounded
+  pixels directly rather than repeating a general bounds-checked function call
+  for every pixel. Sparse
   pixels are still black, and exact horizontal runs are emitted in order.
 - `gui-pixels` plans the same validated, non-overlapping runs without building
   per-row index lists. X11 still groups these disjoint opaque runs by color.
 - Windows packed-image rendering submits a single top-down BGRX DIB, retaining
   the existing validated row-run implementation as a fallback. The ARGB input,
   full-image bounds check, opaque-only contract, and run-count metadata remain.
+  The same GUI path is used by `applet-gui` for bounded applet raster images.
 - WebGL shader programs are cached per context and source, and rebound after
   a different program is selected. Resource creation remains a web command;
   this is not proof of browser compilation, context-loss recovery, or GPU speed.
