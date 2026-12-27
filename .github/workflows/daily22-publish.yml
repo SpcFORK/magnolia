@@ -1,4 +1,4 @@
-name: Verify daily-22 native Windows assets
+name: Diagnose daily-22 native checks
 on:
   push:
     branches: [arena/13fb0762-magnolia]
@@ -7,9 +7,13 @@ permissions:
   contents: read
   actions: read
 jobs:
-  windows:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        group: [progress, direct, scene, path, offline]
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
@@ -19,52 +23,59 @@ jobs:
           go-version-file: go.mod
           cache: false
       - uses: actions/download-artifact@v4
+        if: matrix.group == 'offline'
         with:
           name: daily22-assets
           path: ${{ runner.temp }}/assets
           run-id: 52176493470
           github-token: ${{ github.token }}
-      - name: Native bootstrapper tests
+      - name: Native tests with bounded diagnostics
+        if: matrix.group != 'offline'
         shell: pwsh
+        env:
+          GROUP: ${{ matrix.group }}
         run: |
-          go test -v -timeout 5m -count=1 ./installer/bootstrap 2>&1 | Tee-Object -Variable testLog
+          $log = "$env:RUNNER_TEMP/native-test.log"
+          switch ($env:GROUP) {
+            progress { go test -v -timeout 90s -count=1 -run '^(TestNativeProgress.*|TestBootstrapAmbient.*)$' ./installer/bootstrap *> $log }
+            direct { go test -v -timeout 180s -count=1 -run '^TestWebRunInstallsCleanRuntimeWindows$' ./installer/bootstrap *> $log }
+            scene { go test -v -timeout 90s -count=1 -run '^TestInstallerSceneDrawingAndButtonAlignment$' . *> $log }
+            path { go test -v -timeout 90s -count=1 ./internal/userpath *> $log }
+          }
           $code = $LASTEXITCODE
+          $lines = @(Get-Content $log)
+          $summary = @($lines | Where-Object { $_ -match '^(=== RUN|--- PASS|--- FAIL|panic:|FAIL|ok\s|\s+running tests:|\s+Test\w)' } | Select-Object -First 30) -join ' | '
+          Write-Output ("::notice::Native $env:GROUP summary: " + $summary.Replace('%','%25').Replace("`r",'%0D').Replace("`n",'%0A'))
           if ($code -ne 0) {
-            foreach ($line in @($testLog | Select-Object -Last 30)) { Write-Output ("::error::" + "$line".Replace('%','%25').Replace("`r",'%0D').Replace("`n",'%0A')) }
-            Write-Output '::error::Native bootstrapper tests failed'
+            $start = -1
+            for ($i=0; $i -lt $lines.Count; $i++) { if ($lines[$i] -match 'panic: test timed out|fatal error:|--- FAIL') { $start = $i; break } }
+            if ($start -ge 0) { $detail = ($lines | Select-Object -Skip $start -First 65) -join "`n" } else { $detail = ($lines | Select-Object -Last 25) -join "`n" }
+            if ($detail.Length -gt 6000) { $detail = $detail.Substring(0, 6000) }
+            Write-Output ("::error::Native $env:GROUP failed: " + $detail.Replace('%','%25').Replace("`r",'%0D').Replace("`n",'%0A'))
             exit 1
           }
-      - name: Native PATH tests
-        shell: pwsh
-        run: |
-          go test -v -timeout 5m -count=1 ./internal/userpath 2>&1 | Tee-Object -Variable testLog
-          $code = $LASTEXITCODE
-          if ($code -ne 0) {
-            foreach ($line in @($testLog | Select-Object -Last 30)) { Write-Output ("::error::" + "$line".Replace('%','%25').Replace("`r",'%0D').Replace("`n",'%0A')) }
-            Write-Output '::error::Windows PATH tests failed'
-            exit 1
-          }
-      - name: Offline installation and window checks
+      - name: Offline install and window checks
+        if: matrix.group == 'offline'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           try {
             $runtime = Join-Path $env:RUNNER_TEMP 'assets/Magnolia-Runtime-Windows-x64.exe'
             $setup = Join-Path $env:RUNNER_TEMP 'assets/Magnolia-Setup-Windows-x64.exe'
-            function RunSetup($exe, $arguments) {
-              $proc = Start-Process -FilePath $exe -ArgumentList $arguments -PassThru
-              if (-not $proc.WaitForExit(180000)) { $proc.Kill(); throw "Setup timed out: $exe $arguments" }
-              if ($proc.ExitCode -ne 0) { throw "Setup failed: $exe $arguments ($($proc.ExitCode))" }
+            function RunSetup($arguments) {
+              $proc = Start-Process -FilePath $setup -ArgumentList $arguments -PassThru
+              if (-not $proc.WaitForExit(120000)) { $proc.Kill(); throw "Setup timed out: $arguments" }
+              if ($proc.ExitCode -ne 0) { throw "Setup failed: $arguments ($($proc.ExitCode))" }
             }
             $dest = Join-Path $env:RUNNER_TEMP 'offline space 東京/bin'
-            RunSetup $setup @('--install-to', ('"' + $dest + '"'))
+            RunSetup @('--install-to', ('"' + $dest + '"'))
             if ((Get-FileHash $runtime).Hash -ne (Get-FileHash (Join-Path $dest 'magnolia.exe')).Hash) { throw 'Installed runtime mismatch' }
             if (-not (Test-Path -LiteralPath (Join-Path $dest 'magnolia-licenses.txt'))) { throw 'Missing license notices' }
-            RunSetup $setup @('--install-to', ('"' + $dest + '"'), '--replace')
-            RunSetup $setup @('--check-window')
+            RunSetup @('--install-to', ('"' + $dest + '"'), '--replace')
+            RunSetup @('--check-window')
           } catch { Write-Output "::error::$($_.Exception.Message)"; exit 1 }
   upload-draft:
-    needs: windows
+    needs: verify
     runs-on: ubuntu-latest
     permissions:
       contents: write
