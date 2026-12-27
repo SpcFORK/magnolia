@@ -750,3 +750,69 @@ b := bits(w.contourPoints([{x: 490, y: -3}, {x: 720, y: 400}]))
 		}
 	}
 }
+
+// The live installer overlay must use the same geometry and presentation as
+// the standalone scene, with no clearing of the animated background.
+func TestInstallerRetainedUIParityAndHitTesting(t *testing.T) {
+	const src = `
+v := import('installer-view')
+u := import('installer-ui')
+sdk := import('ui-sdk')
+surface := import('ui-surface')
+s := import('std')
+state := { hover: :none, pressed: :none, focus: :none, status: :ready }
+m := v.createRetainedUI('C:/Magnolia/bin', 'Ready.', state)
+ops := v.controls('C:/Magnolia/bin', 'Ready.', state)
+dl := sdk.frameOverlay(m.app)
+match := len(ops) = len(dl) & s.every(s.range(len(ops)), fn(i) {
+ a := ops.(i)
+ b := dl.(i)
+ if a.shape = :text {
+  true -> b.op = surface.DRAW_OP.glyphRun & a.x = b.x & a.y = b.y & a.text = b.text & a.size = b.fontSize & a.weight = b.fontWeight & b.color = a.color + 4278190080
+  _ -> b.op = surface.DRAW_OP.rect & a.x = b.x & a.y = b.y & a.width = b.w & a.height = b.h & a.radius = b.radius & b.color = a.color + 4278190080
+ }
+})
+state.retained <- m
+hits := [v.hitTarget(356, 160, m), v.hitTarget(376, 173, m), v.hitTarget(458, 160, m), v.hitTarget(65, 267, m), v.hitTarget(48 + 166, 252, m)]
+press := v.pointerPress(state, 65, 267)
+release := v.pointerRelease(state, 65, 267)
+state.focus <- :browse
+state.status <- :error
+updated := u.sync(m, v.allControls('C:/東京/bin', 'Failed.', state))
+after := sdk.frameOverlay(m.app)
+errorText := s.some(after, fn(op) op.op = surface.DRAW_OP.glyphRun & op.text = 'Failed.' & op.color = v.ERROR + 4278190080)
+ring := s.some(after, fn(op) op.op = surface.DRAW_OP.rect & op.color = v.FOCUS + 4278190080)
+[match, hits.0 = :browse & hits.1 = :browse & hits.2 = :none & hits.3 = :install & hits.4 = :none, press, release = :install, updated.type = :ok, errorText, ring]`
+	for _, bc := range []bool{false, true} {
+		if got := evalInstaller(t, src, bc).String(); got != "[true, true, true, true, true, true, true]" {
+			t.Fatalf("bytecode=%v: %s", bc, got)
+		}
+	}
+}
+
+func TestInstallerRetainedUISyncCopiesAndValidates(t *testing.T) {
+	const src = `
+v := import('installer-view')
+u := import('installer-ui')
+sdk := import('ui-sdk')
+surface := import('ui-surface')
+s := import('std')
+state := { hover: :none, pressed: :none, focus: :none, status: :ready }
+desc := v.allControls('C:/old', 'Ready.', state)
+m := u.create(v.WIDTH, v.HEIGHT, desc)
+desc.4.text <- 'C:/new'
+changed := u.sync(m, desc)
+text := sdk.frameOverlay(m.app)
+seen := s.some(text, fn(op) op.op = surface.DRAW_OP.glyphRun & op.text = 'C:/new')
+bad := v.allControls('C:/bad', 'Ready.', state)
+bad.0.key <- 'wrong'
+failed := u.sync(m, bad)
+after := sdk.frameOverlay(m.app)
+kept := s.some(after, fn(op) op.op = surface.DRAW_OP.glyphRun & op.text = 'C:/new')
+[changed.type = :ok, seen, failed.type = :error, kept]`
+	for _, bc := range []bool{false, true} {
+		if got := evalInstaller(t, src, bc).String(); got != "[true, true, true, true]" {
+			t.Fatalf("bytecode=%v: %s", bc, got)
+		}
+	}
+}

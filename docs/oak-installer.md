@@ -11,7 +11,11 @@ On Windows x64, run `Magnolia-Setup-Windows-x64.exe`. The Oak application uses
 and select Install. The controls show hover, pressed and focus states; use
 Tab to move between Browse and Install, then Enter or Space to activate. Mouse
 activation occurs on release over the same control. The display-only path is
-changed with the folder picker. It installs `magnolia.exe` and
+changed with the folder picker. The main installer's controls use `ui-sdk`,
+`ui-core`, and `gui-drawlist` for retained layout, hit testing, and rendering;
+the animated background is composed beneath the UI overlay. The standalone
+network bootstrapper uses native Windows controls because the Magnolia runtime
+and its Oak UI libraries have not been downloaded yet. It installs `magnolia.exe` and
 `magnolia-licenses.txt`. After installation, the Windows GUI asks whether to add the folder to your
 **user** PATH. It does not change PATH unless you agree. Existing entries and
 the Windows registry value type are preserved; case and slash differences

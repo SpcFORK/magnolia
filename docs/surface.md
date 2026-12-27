@@ -97,14 +97,22 @@ validates the whole list and required callbacks before drawing, propagates
 callback errors of the form `{ type: :error, error: ... }`, and attempts to
 restore any active clips after a callback failure.
 
+`uiCore.drawOverlay(core)` and `uiSdk.frameOverlay(app)` emit content without
+clearing, so a host can paint an animated background first. `draw`/`frame`
+retain their existing clear behavior. Absolute-positioned nodes are laid out
+relative to the parent's content box and do not consume flex-flow space.
+`fontWeight` is an append-only surface property; custom DrawList hosts may
+provide `drawTextStyled` and `fillRoundedRect`, while older callbacks continue
+to receive the unstyled/rectangular fallback.
+
 `presentGUI` adapts clips to the translating `pushMask`/`popMask` interface
 on Windows and the web command queue. Web rendering still needs a host that
 implements the queued clip and translation commands. Linux masks do not yet
 provide real clipping, so Linux lists with scissors return an error before any
 drawing. The GUI's RGB primitives do not composite alpha: non-opaque surface
-colors are rejected rather than silently rendered opaque. Rounded rectangles,
-rounded borders, font sizes, and opacity are not yet faithfully presented;
-borders use rectangular approximations. UI text measurement is approximate,
+colors are rejected rather than silently rendered opaque. Filled rounded rectangles and per-run font size and weight are passed to the
+GUI backend when supported. Rounded borders remain rectangular approximations,
+and opacity is not composited. UI text measurement is approximate,
 and hit testing still selects painted nodes rather than interactive semantics.
 Native and browser clipping should be verified on actual hosts; the automated
 bridge tests check the web command stream, not browser pixels.
