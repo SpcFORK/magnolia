@@ -182,17 +182,24 @@ checks layout parity, not native screen-reader or DPI behavior.
 
 ## Animation profiling
 
-`tools/installer/benchmark.oak` measures the software background shader and
-contour geometry separately:
+`tools/installer/benchmark.oak` measures the software background shader,
+contour geometry, and cached contour reuse separately. The retained installer
+overlay can be measured with `tools/installer/benchmark-ui.oak`:
 
 ```sh
 go build -o /tmp/magnolia .
 /tmp/magnolia tools/installer/benchmark.oak
+/tmp/magnolia tools/installer/benchmark-ui.oak
+go test ./installer/bootstrap -run '^$' -bench BenchmarkBootstrapBackground -benchmem
 ```
 
 These timings do not include native drawing or installer startup. The 36×20
 fragment shader is scaled by GDI; contour strokes are rendered separately.
 Matching reference frames test both the Oak and bootstrapper implementations.
+Both implementations skip recalculating the time-independent part of the field.
+The main installer reuses its contours when the animation time is unchanged and
+its retained DrawList until the UI changes; the web bootstrapper reuses its
+bitmap across repaints and its two contour pens within each paint.
 
 The Windows installer targets a frame interval of 100 ms (rather than 250 ms)
 and reuses its bitmap on intervening repaint requests. The shader clock advances at

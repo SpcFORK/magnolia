@@ -82,17 +82,22 @@ func renderProgress(hdc uintptr, width, height int32, field *bootstrapAmbient, p
 		}
 		return size
 	}
-	// The contour layer uses the same time and equation as the Oak shader.
+	// Only two pen colors are used. Reuse them for all strokes in this paint,
+	// restoring the previous object after each stroke before deleting either.
+	lightPen, _, _ := progressGDI.NewProc("CreatePen").Call(0, 1, progressColor(171, 198, 184))
+	darkPen, _, _ := progressGDI.NewProc("CreatePen").Call(0, 1, progressColor(141, 180, 166))
 	for row := 0; row < 11; row++ {
-		color := progressColor(171, 198, 184)
+		pen := lightPen
 		if row%3 == 0 {
-			color = progressColor(141, 180, 166)
+			pen = darkPen
 		}
-		pen, _, _ := progressGDI.NewProc("CreatePen").Call(0, 1, color)
 		if pen == 0 {
 			continue
 		}
 		old, _, _ := progressGDI.NewProc("SelectObject").Call(hdc, pen)
+		if old == 0 || old == ^uintptr(0) {
+			continue
+		}
 		points := [24]struct{ x, y int32 }{}
 		for i := range points {
 			px := 490 + i*10
@@ -100,7 +105,12 @@ func renderProgress(hdc uintptr, width, height int32, field *bootstrapAmbient, p
 		}
 		progressGDI.NewProc("Polyline").Call(hdc, uintptr(unsafe.Pointer(&points[0])), uintptr(len(points)))
 		progressGDI.NewProc("SelectObject").Call(hdc, old)
-		progressGDI.NewProc("DeleteObject").Call(pen)
+	}
+	if lightPen != 0 {
+		progressGDI.NewProc("DeleteObject").Call(lightPen)
+	}
+	if darkPen != 0 {
+		progressGDI.NewProc("DeleteObject").Call(darkPen)
 	}
 	// Render the retained UI's text operations; the progress node is hosted
 	// by a native progress control for its accessibility semantics.

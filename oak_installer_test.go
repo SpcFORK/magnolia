@@ -863,3 +863,65 @@ s := import('ui-surface')
 		}
 	}
 }
+
+func TestInstallerBackgroundOptimizedParityAndContourCache(t *testing.T) {
+	const src = `
+v := import('installer-view')
+s := import('std')
+a := v.createAnimation()
+valid := { value: true }
+s.range(4) |> s.each(fn(frame) {
+ if frame = 1 -> s.range(12) |> s.each(fn(_) v.advanceAnimation(a))
+ if frame = 2 -> s.range(100) |> s.each(fn(_) v.advanceAnimation(a))
+ if frame = 3 -> a.time <- -7.25
+ expected := []
+ s.range(v.FIELD_HEIGHT) |> s.each(fn(y) s.range(v.FIELD_WIDTH) |> s.each(fn(x) {
+  c := v.backgroundColor(a, x, y)
+  expected << ((c >> 16) & 255)
+  expected << ((c >> 8) & 255)
+  expected << (c & 255)
+  expected << 0
+ }))
+ if v.backgroundBytes(a) != bits(expected) -> valid.value <- false
+})
+first := v.cachedContours(a)
+first.0.points.0.y <- 123456
+same := v.cachedContours(a).0.points.0.y = 123456
+v.advanceAnimation(a)
+next := v.cachedContours(a)
+[valid.value, same, next.0.points.0.y = v.contourY(0, 490, a), next.0.points.0.y != 123456, a._contourTime = a.time]`
+	for _, bc := range []bool{false, true} {
+		if got := evalInstaller(t, src, bc).String(); got != "[true, true, true, true, true]" {
+			t.Fatalf("bytecode=%v: %s", bc, got)
+		}
+	}
+}
+
+func TestInstallerRetainedUIOverlayCache(t *testing.T) {
+	const src = `
+v := import('installer-view')
+u := import('installer-ui')
+core := import('ui-core')
+s := import('std')
+surface := import('ui-surface')
+state := { hover: :none, pressed: :none, focus: :none, status: :ready }
+m := v.createRetainedUI('C:/old', 'Ready.', state)
+first := u._overlay(m)
+first.0._cacheProbe <- 123
+frame := m.app.core.frame
+same := u._overlay(m).0._cacheProbe = 123 & m.app.core.frame = frame + 1
+state.status <- :error
+u.sync(m, v.allControls('C:/new', 'Failed.', state))
+updated := u._overlay(m)
+changed := updated.0._cacheProbe = ? & s.some(updated, fn(op) op.text = 'Failed.' & op.color = v.ERROR + 4278190080)
+updated.0._cacheProbe <- 456
+core.setProp(m.app.core, m.nodes.0.id, 'bgColor', surface.rgb(10, 20, 30))
+external := u._overlay(m)
+invalidated := external.0._cacheProbe = ? & external.0.color = surface.rgb(10, 20, 30)
+[ same, changed, invalidated ]`
+	for _, bc := range []bool{false, true} {
+		if got := evalInstaller(t, src, bc).String(); got != "[true, true, true]" {
+			t.Fatalf("bytecode=%v: %s", bc, got)
+		}
+	}
+}
