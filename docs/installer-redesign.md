@@ -13,7 +13,7 @@ These are **offline renderings**, not screenshots from Windows or Linux:
 - [CPU-rendered frame](images/installer-preview.png)
 - [Flat ablation](images/installer-preview-flat.png)
 
-The development installer uses a newly written Magnolia effect in
+The daily-18 installer uses a newly written Magnolia effect in
 `lib/ambient-flow.oak`. It emits colored points into a changing two-dimensional
 flow and accumulates fading light in a bounded software framebuffer. The prior
 reference implementation remains available in Git history and in the already
@@ -32,8 +32,8 @@ input, or actual appearance. Measure end-to-end rendering on Windows before
 claiming a frame rate.
 
 The GUI launcher requests a client area matching the layout and avoids opening
-a console. A Windows runner measured the previous window's client area; this
-revised scene still requires native validation. The GUI prompts before
+a console. A Windows runner measured the client area and checked the bitmap path;
+interactive visual validation is still needed. The GUI prompts before
 replacing Magnolia's existing files, saves previous regular files in a uniquely
 named backup folder, and refuses symlinks and special files. It displays the
 full destination and error when installation fails. Linux remains terminal-only;
