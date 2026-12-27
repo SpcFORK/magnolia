@@ -1,0 +1,134 @@
+// Magnolia's network bootstrapper. The larger, animated installer is fetched
+// into a private temporary directory and verified before it is executed.
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"time"
+)
+
+// Set by the release packaging script. Never accept these values from the
+// command line or from an unverified network manifest.
+var installerURL, installerSHA256, installerSize string
+
+const maxInstallerSize int64 = 128 << 20
+
+func validateConfig(rawURL, digest, size string) (int64, []byte, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Fragment != "" {
+		return 0, nil, errors.New("installer URL must be HTTPS without credentials or a fragment")
+	}
+	hash, err := hex.DecodeString(digest)
+	if err != nil || len(hash) != sha256.Size {
+		return 0, nil, errors.New("invalid pinned installer SHA-256")
+	}
+	n, err := strconv.ParseInt(size, 10, 64)
+	if err != nil || n <= 0 || n > maxInstallerSize {
+		return 0, nil, errors.New("invalid pinned installer size")
+	}
+	return n, hash, nil
+}
+
+func download(ctx context.Context, client *http.Client, rawURL, digest, size, dest string) (err error) {
+	n, expected, err := validateConfig(rawURL, digest, size)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("download failed: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("download returned HTTP %d", resp.StatusCode)
+	}
+	if resp.ContentLength >= 0 && resp.ContentLength != n {
+		return errors.New("download size does not match pinned size")
+	}
+	f, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0700)
+	if err != nil {
+		return fmt.Errorf("create temporary installer: %w", err)
+	}
+	defer func() {
+		if err != nil {
+			os.Remove(dest)
+		}
+	}()
+	h := sha256.New()
+	count, copyErr := io.Copy(io.MultiWriter(f, h), io.LimitReader(resp.Body, n+1))
+	closeErr := f.Close()
+	if copyErr != nil {
+		return fmt.Errorf("download interrupted: %w", copyErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("saving download: %w", closeErr)
+	}
+	if count != n {
+		return errors.New("download size does not match pinned size")
+	}
+	if subtle.ConstantTimeCompare(h.Sum(nil), expected) != 1 {
+		return errors.New("download failed SHA-256 verification")
+	}
+	return nil
+}
+
+func downloadClient() *http.Client {
+	return &http.Client{Timeout: 10 * time.Minute, CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 || req.URL.Scheme != "https" || req.URL.User != nil {
+			return errors.New("unsafe download redirect")
+		}
+		return nil
+	}}
+}
+
+func run(args []string) error {
+	if _, _, err := validateConfig(installerURL, installerSHA256, installerSize); err != nil {
+		return err
+	}
+	dir, err := os.MkdirTemp("", "magnolia-setup-*")
+	if err != nil {
+		return fmt.Errorf("create temporary directory: %w", err)
+	}
+	defer os.RemoveAll(dir)
+	name := "setup"
+	if runtime.GOOS == "windows" {
+		name += ".exe"
+	}
+	path := filepath.Join(dir, name)
+	client := downloadClient()
+	if err := withProgress(func() error {
+		return download(context.Background(), client, installerURL, installerSHA256, installerSize, path)
+	}); err != nil {
+		return err
+	}
+	cmd := exec.Command(path, args...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("installer did not complete: %w", err)
+	}
+	return nil
+}
+
+func main() {
+	if err := run(os.Args[1:]); err != nil {
+		reportError(err.Error())
+		os.Exit(1)
+	}
+}

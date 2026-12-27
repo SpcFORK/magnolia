@@ -84,3 +84,32 @@ payload. Packaging uses the existing bounded packed-source VFS.
 `--inspect-payload` performs a diagnostic format/architecture check;
 `--check-gui` checks that GUI/Windows library entrypoints load without opening a
 window. Neither test proves the GUI works on the target OS.
+
+## Network bootstrapper (development)
+
+A separate, smaller bootstrapper can be built for a particular published
+installer. It requires internet access. It downloads the complete animated
+installer to a private temporary directory, checking its embedded byte count
+and SHA-256 before execution, and removes the temporary files after it exits.
+The full installer still downloads in its entirety; it is not executed directly
+from the network, and enough temporary disk space is needed. The bootstrapper
+itself must be obtained through a trusted channel; pinning the download does
+not authenticate the bootstrapper. Neither program is code-signed.
+
+First build and publish the full installer at a stable HTTPS URL. Then build
+the bootstrapper from **the exact uploaded file**:
+
+```sh
+python3 tools/package-web-installer.py \
+  --installer Magnolia-Setup-Linux-x64 \
+  --url https://example.com/releases/Magnolia-Setup-Linux-x64 \
+  --target linux-amd64 --output Magnolia-Setup-Web-Linux-x64
+```
+
+Use `windows-amd64` and a Windows installer for the Windows GUI bootstrapper.
+The URL, SHA-256, and file size are compiled in; updating the hosted file
+requires rebuilding and redistributing the bootstrapper. HTTPS redirects are
+allowed only to HTTPS, and downloads are capped at 128 MiB. Command-line
+arguments are passed to the downloaded installer. The bootstrapper does not
+independently change PATH: the selected full installer determines that
+behavior. Published daily-18 remains offline and does not modify PATH.

@@ -1,0 +1,146 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/pem"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+func TestDownloadVerified(t *testing.T) {
+	body := []byte("verified installer bytes")
+	sum := sha256.Sum256(body)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(body) }))
+	defer server.Close()
+	digest := hex.EncodeToString(sum[:])
+	for _, tc := range []struct {
+		name, digest, size string
+		wantError          bool
+	}{
+		{"valid", digest, fmt.Sprint(len(body)), false},
+		{"wrong digest", strings.Repeat("0", 64), fmt.Sprint(len(body)), true},
+		{"too short", digest, fmt.Sprint(len(body) + 1), true},
+		{"too long", digest, fmt.Sprint(len(body) - 1), true},
+		{"invalid digest", "no", fmt.Sprint(len(body)), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dest := filepath.Join(t.TempDir(), "setup")
+			err := download(context.Background(), server.Client(), server.URL, tc.digest, tc.size, dest)
+			if (err != nil) != tc.wantError {
+				t.Fatalf("download: %v", err)
+			}
+			b, readErr := os.ReadFile(dest)
+			if tc.wantError && !os.IsNotExist(readErr) {
+				t.Fatalf("failed download remains: %v", readErr)
+			}
+			if !tc.wantError && (readErr != nil || string(b) != string(body)) {
+				t.Fatalf("wrong data: %v", readErr)
+			}
+		})
+	}
+}
+
+func TestDownloadInterruptedAndExistingFile(t *testing.T) {
+	body := []byte("test")
+	sum := sha256.Sum256(body)
+	digest := hex.EncodeToString(sum[:])
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "4")
+		w.Write(body[:2])
+	}))
+	defer server.Close()
+	dest := filepath.Join(t.TempDir(), "setup")
+	if err := download(context.Background(), server.Client(), server.URL, digest, "4", dest); err == nil {
+		t.Fatal("interrupted download accepted")
+	}
+	if _, err := os.Stat(dest); !os.IsNotExist(err) {
+		t.Fatalf("partial file remains: %v", err)
+	}
+	if err := os.WriteFile(dest, []byte("existing"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := download(context.Background(), server.Client(), server.URL, digest, "4", dest); err == nil {
+		t.Fatal("existing file overwritten")
+	}
+	b, _ := os.ReadFile(dest)
+	if string(b) != "existing" {
+		t.Fatal("existing file changed")
+	}
+}
+
+func TestValidateConfig(t *testing.T) {
+	hash := strings.Repeat("a", 64)
+	for _, raw := range []string{"http://example.com/a", "https://user:pass@example.com/a", "https://example.com/a#fragment", "https:///missing"} {
+		if _, _, err := validateConfig(raw, hash, "4"); err == nil {
+			t.Errorf("accepted %q", raw)
+		}
+	}
+	for _, size := range []string{"0", "-1", "134217729", "bad"} {
+		if _, _, err := validateConfig("https://example.com/a", hash, size); err == nil {
+			t.Errorf("accepted size %q", size)
+		}
+	}
+}
+
+func TestRedirectPolicy(t *testing.T) {
+	policy := downloadClient().CheckRedirect
+	original, _ := http.NewRequest("GET", "https://example.com", nil)
+	for _, raw := range []string{"http://example.com/installer", "https://user@example.com/installer"} {
+		req, err := http.NewRequest("GET", raw, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if policy(req, []*http.Request{original}) == nil {
+			t.Errorf("accepted %s", raw)
+		}
+	}
+	next, _ := http.NewRequest("GET", "https://example.com/installer", nil)
+	if policy(next, []*http.Request{original}) != nil {
+		t.Fatal("safe redirect rejected")
+	}
+	if policy(next, make([]*http.Request, 10)) == nil {
+		t.Fatal("redirect limit not enforced")
+	}
+}
+
+// Build the real pinned executable, then fetch and execute an HTTPS test
+// payload. The only trust root added here is the local test server's cert.
+func TestBootstrapEndToEnd(t *testing.T) {
+	if testing.Short() || runtime.GOOS == "windows" {
+		t.Skip("builds a Unix bootstrapper and executes a shell fixture")
+	}
+	payload := []byte("#!/bin/sh\nprintf '%s' \"$1\" > \"$2\"\n")
+	sum := sha256.Sum256(payload)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(payload) }))
+	defer server.Close()
+	dir := t.TempDir()
+	cert := filepath.Join(dir, "test-ca.pem")
+	if err := os.WriteFile(cert, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: server.Certificate().Raw}), 0600); err != nil {
+		t.Fatal(err)
+	}
+	binary := filepath.Join(dir, "bootstrap")
+	flags := fmt.Sprintf("-X=main.installerURL=%s -X=main.installerSHA256=%x -X=main.installerSize=%d", server.URL, sum, len(payload))
+	build := exec.Command("go", "build", "-ldflags="+flags, "-o", binary, ".")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build: %v: %s", err, out)
+	}
+	marker := filepath.Join(dir, "result")
+	cmd := exec.Command(binary, "forwarded argument", marker)
+	cmd.Env = append(os.Environ(), "SSL_CERT_FILE="+cert)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("run: %v: %s", err, out)
+	}
+	data, err := os.ReadFile(marker)
+	if err != nil || string(data) != "forwarded argument" {
+		t.Fatalf("argument was not passed to child: %s: %v", data, err)
+	}
+}
