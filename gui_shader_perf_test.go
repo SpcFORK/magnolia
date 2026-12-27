@@ -198,3 +198,125 @@ fbmOk := s.every([-1, 0, 1, 4, 7], fn(oct) s.every([-2.25, 0.0, 1.75], fn(x) s.e
 		}
 	}
 }
+
+func TestGUIRenderBufferReferenceParity(t *testing.T) {
+	const src = `
+s := import('std')
+sh := import('gui-shader')
+draw := import('gui-draw')
+fn reference(window, buf, ox, oy) {
+ fn row(y) if y < buf.height -> {
+  fn col(x, start, width, color) if x >= buf.width {
+   true -> if width > 0 -> draw.fillRect(window, ox + start, oy + y, width, 1, color, ?, ?, true)
+   _ -> {
+    c := sh.getPixel(buf, x, y)
+    if c = color { true -> col(x + 1, start, width + 1, color), _ -> {
+     if width > 0 -> draw.fillRect(window, ox + start, oy + y, width, 1, color, ?, ?, true)
+     col(x + 1, x, 1, c)
+    } }
+   }
+  }
+  col(0, 0, 0, 0)
+  row(y + 1)
+ }
+ row(0)
+}
+cases := [{w: 0, h: 0}, {w: 1, h: 1}, {w: 7, h: 4}, {w: 15, h: 3}]
+ok := s.every(cases, fn(c) s.every([0, 1, 2], fn(mode) {
+ buf := sh.createBuffer(c.w, c.h)
+ s.range(c.h) |> s.each(fn(y) s.range(c.w) |> s.each(fn(x) {
+  if (x + y) % 4 != 0 -> sh.setPixel(buf, x, y, if mode = 0 { true -> 0, _ -> (x + mode * y) % 3 })
+ }))
+ a := { type: :ok, backend: :web, messages: [] }
+ b := { type: :ok, backend: :web, messages: [] }
+ reference(a, buf, 3, 7)
+ sh.renderBuffer(b, buf, 3, 7)
+ a.messages == b.messages
+}))
+ok`
+	for _, bc := range []bool{false, true} {
+		if got := evalInstaller(t, src, bc).String(); got != "true" {
+			t.Fatalf("bytecode=%v: %s", bc, got)
+		}
+	}
+}
+
+func TestGUIPixelRunAndDIBReferenceParity(t *testing.T) {
+	const src = `
+s := import('std')
+p := import('gui-pixels')
+image := import('gui-image')
+fn reference(width, height, pixels) {
+ rows := []
+ s.range(height) |> s.each(fn(y) {
+  start := 0
+  color := pixels.(y * width)
+  s.range(width) |> s.each(fn(x) {
+   next := pixels.(y * width + x)
+   if next != color -> {
+    rows << { x: start, y: y, width: x - start, argb: color }
+    start <- x
+    color <- next
+   }
+  })
+  rows << { x: start, y: y, width: width - start, argb: color }
+ })
+ rows
+}
+cases := [{w: 1, h: 1}, {w: 1, h: 4}, {w: 9, h: 1}, {w: 11, h: 7}]
+s.every(cases, fn(c) s.every([0, 1, 2, 3], fn(mode) {
+ colors := []
+ bytes := []
+ s.range(c.h) |> s.each(fn(y) s.range(c.w) |> s.each(fn(x) {
+  color := 4278190080 + if mode = 0 { true -> 0, _ -> ((x * mode + y) % 5) * 1118481 }
+  colors << color
+  bytes << (color & 255)
+  bytes << ((color >> 8) & 255)
+  bytes << ((color >> 16) & 255)
+  bytes << 0
+ }))
+ expected := reference(c.w, c.h, colors)
+ actual := p.runs(c.w, c.h, colors)
+ dib := image._dibData(c.w, colors)
+ actual.type = :ok & actual.value == expected & dib.runs = len(expected) & dib.pixels = bits(bytes)
+}))`
+	for _, bc := range []bool{false, true} {
+		if got := evalInstaller(t, src, bc).String(); got != "true" {
+			t.Fatalf("bytecode=%v: %s", bc, got)
+		}
+	}
+}
+
+func TestGUIShaderWebGLContextProgramReuse(t *testing.T) {
+	const src = `
+web := import('gui-web')
+sh := import('gui-shader')
+a := web.createWindowState('a', 10, 10, 16, false, {})
+b := web.createWindowState('b', 10, 10, 16, false, {})
+s1 := sh.Shader(?, { glslSource: 'fragment one' })
+s2 := sh.Shader(?, { glslSource: 'fragment two' })
+sh.render(a, s1, 0, 0, 10, 10)
+program1 := a.webgl.activeProgram
+sh.render(a, s2, 0, 0, 10, 10)
+program2 := a.webgl.activeProgram
+sh.render(a, s1, 0, 0, 10, 10)
+restored := a.webgl.activeProgram = program1 & program1 != program2 & len(a.webgl.programs) = 2
+sh.render(b, s1, 0, 0, 10, 10)
+separate := len(b.webgl.programs) = 1 & b.webgl.activeProgram.fragment.source = 'fragment one'
+sh.render(b, s1, 0, 0, 10, 10)
+reused := len(b.webgl.programs) = 1
+s1.glslSource <- 'updated fragment'
+sh.render(a, s1, 0, 0, 10, 10)
+updated := len(a.webgl.programs) = 3 & a.webgl.activeProgram.fragment.source = 'updated fragment'
+// An external program change must not leave the cached program unbound.
+web.webglUseProgram(a, program2)
+sh.render(a, s1, 0, 0, 10, 10)
+rebound := a.webgl.activeProgram.fragment.source = 'updated fragment' & len(a.webgl.programs) = 3
+sh.destroyAll()
+[restored, separate, reused, updated, rebound]`
+	for _, bc := range []bool{false, true} {
+		if got := evalInstaller(t, src, bc).String(); got != "[true, true, true, true, true]" {
+			t.Fatalf("bytecode=%v: %s", bc, got)
+		}
+	}
+}
