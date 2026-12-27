@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"hash/crc32"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -382,19 +383,14 @@ func TestInstallerBackgroundCoversCanvas(t *testing.T) {
 v := import('installer-view')
 s := import('std')
 a := v.createAnimation()
-a.pixels.0.r <- 1.0
-a.pixels.(v.FIELD_WIDTH - 1).g <- 1.0
-a.pixels.((v.FIELD_HEIGHT - 1) * v.FIELD_WIDTH).b <- 1.0
-a.pixels.(v.FIELD_WIDTH * v.FIELD_HEIGHT - 1).r <- 1.0
+v.advanceAnimation(a)
 ops := v.sceneFrame('folder', 'ready', a)
-marked := fn(x, y) s.some(ops, fn(op) op.pixel = true & op.x <= x & x < op.x + op.width & op.y <= y & y < op.y + op.height)
-[
- v.FIELD_WIDTH * v.FIELD_SCALE = v.WIDTH, v.FIELD_HEIGHT * v.FIELD_SCALE = v.HEIGHT,
- marked(0, 0), marked(v.WIDTH - 1, 0), marked(0, v.HEIGHT - 1), marked(v.WIDTH - 1, v.HEIGHT - 1),
- ops.0.shape = :rect, ops.(len(ops) - 1).shape = :text
-]`
+[ v.FIELD_WIDTH * v.FIELD_SCALE = v.WIDTH, v.FIELD_HEIGHT * v.FIELD_SCALE = v.HEIGHT,
+ ops.0.shape = :rect, ops.0.x = 0, ops.0.y = 0, ops.0.width = v.WIDTH, ops.0.height = v.HEIGHT,
+ v.backgroundColor(a, 0, 0) = v.BG,
+ s.some(ops, fn(op) op.shape = :polyline), ops.(len(ops) - 1).shape = :text ]`
 	for _, bc := range []bool{false, true} {
-		if got := evalInstaller(t, src, bc).String(); got != "[true, true, true, true, true, true, true, true]" {
+		if got := evalInstaller(t, src, bc).String(); got != "[true, true, true, true, true, true, true, true, true, true]" {
 			t.Fatalf("bytecode=%v: %s", bc, got)
 		}
 	}
@@ -405,12 +401,10 @@ func TestInstallerBackgroundBitmapBytes(t *testing.T) {
 v := import('installer-view')
 w := import('installer-win-background')
 a := v.createAnimation()
-a.pixels.0.r <- 1.0
-a.pixels.(v.FIELD_WIDTH * v.FIELD_HEIGHT - 1).b <- 1.0
 b := bits(v.backgroundBytes(a))
 n := len(b)
-[ n = v.FIELD_WIDTH * v.FIELD_HEIGHT * 4, b.0 = 22, b.1 = 19, b.2 = 58, b.3 = 0,
- b.(n - 4) = 174, b.(n - 3) = 19, b.(n - 2) = 18, b.(n - 1) = 0,
+[ n = v.FIELD_WIDTH * v.FIELD_HEIGHT * 4, b.0 = 246, b.1 = 249, b.2 = 249, b.3 = 0,
+ b.(n - 4) < 246, b.(n - 3) < 249, b.(n - 2) < 249, b.(n - 1) = 0,
  w.draw(0, v.FIELD_WIDTH, v.FIELD_HEIGHT, v.WIDTH, v.HEIGHT, bits(b)) = false ]`
 	for _, bc := range []bool{false, true} {
 		if got := evalInstaller(t, src, bc).String(); got != "[true, true, true, true, true, true, true, true, true, true]" {
@@ -485,17 +479,6 @@ s := import('std')
 sh := import('gui-shader')
 a := v.createAnimation()
 s.range(7) |> s.each(fn(_) v.advanceAnimation(a))
-// Exercise the full gain ramp and the extreme valid channel values.
-s.range(v.FIELD_WIDTH * v.FIELD_HEIGHT) |> s.each(fn(i) {
- c := a.pixels.(i)
- if i % 4 = 0 -> c.r <- 1.0
- if i % 7 = 0 -> c.g <- 1.0
- if i % 11 = 0 -> c.b <- 1.0
-})
-// Preserve the packed-color behavior even for externally modified pixels.
-a.pixels.0.r <- -1.0
-a.pixels.1.g <- 4.0
-a.pixels.2.b <- 3.0
 b := bits(v.backgroundBytes(a))
 ok := s.every(s.range(v.FIELD_WIDTH * v.FIELD_HEIGHT), fn(i) {
  color := v.backgroundColor(a, i % v.FIELD_WIDTH, int(i / v.FIELD_WIDTH))
@@ -703,6 +686,66 @@ loop.maybeRunFrame(window, frame, false, publish)
  window._nextFrameNt > nanotime() ]`
 	for _, bc := range []bool{false, true} {
 		if got := evalInstaller(t, src, bc).String(); got != "[true, true, true, true]" {
+			t.Fatalf("bytecode=%v: %s", bc, got)
+		}
+	}
+}
+
+// The bootstrapper and Oak installer ship the same fragment shader. These
+// reference CRCs are also checked by installer/bootstrap/ambient_test.go.
+func TestInstallerShaderMatchesBootstrapReference(t *testing.T) {
+	for _, steps := range []struct {
+		count int
+		want  uint32
+	}{{12, 0xf493b578}, {112, 0x4aa7c37e}} {
+		source := fmt.Sprintf(`v := import('installer-view')
+s := import('std')
+a := v.createAnimation()
+s.range(%d) |> s.each(fn(_) v.advanceAnimation(a))
+v.backgroundBytes(a)`, steps.count)
+		for _, bc := range []bool{false, true} {
+			value, ok := evalInstaller(t, source, bc).(*StringValue)
+			if !ok {
+				t.Fatal("shader did not return bytes")
+			}
+			if got := crc32.ChecksumIEEE([]byte(value.stringContent())); got != steps.want {
+				t.Fatalf("steps=%d bytecode=%v: checksum %08x, want %08x", steps.count, bc, got, steps.want)
+			}
+		}
+	}
+}
+
+func TestInstallerInteractionAnimation(t *testing.T) {
+	const src = `
+v := import('installer-view')
+u := { hover: :install, pressed: :none }
+v.interactionStep(u, true)
+a := u.installMix
+v.interactionStep(u, true)
+b := u.installMix
+u.pressed <- :install
+pressed := v.buttonColor(u, :install, v.ACCENT, v.ACCENT_HOVER, v.ACCENT_PRESSED)
+u.pressed <- :none
+v.interactionStep(u, false)
+c := u.installMix
+u.hover <- :none
+v.interactionStep(u, false)
+[ a > 0.0, a < 1.0, b > a, b < 1.0, pressed = v.ACCENT_PRESSED, c = 1.0, u.installMix = 0.0 ]`
+	for _, bc := range []bool{false, true} {
+		if got := evalInstaller(t, src, bc).String(); got != "[true, true, true, true, true, true, true]" {
+			t.Fatalf("bytecode=%v: %s", bc, got)
+		}
+	}
+}
+
+func TestInstallerContourPointEncoding(t *testing.T) {
+	const src = `
+w := import('installer-win-background')
+b := bits(w.contourPoints([{x: 490, y: -3}, {x: 720, y: 400}]))
+[len(b) = 16, b.0 = 234, b.1 = 1, b.4 = 253, b.5 = 255, b.6 = 255, b.7 = 255,
+ b.8 = 208, b.9 = 2, b.12 = 144, b.13 = 1, w.drawContours(0, []) = false]`
+	for _, bc := range []bool{false, true} {
+		if got := evalInstaller(t, src, bc).String(); got != "[true, true, true, true, true, true, true, true, true, true, true, true]" {
 			t.Fatalf("bytecode=%v: %s", bc, got)
 		}
 	}

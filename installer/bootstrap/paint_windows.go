@@ -78,7 +78,27 @@ func renderProgress(hdc uintptr, width, height int32, field *bootstrapAmbient, p
 		}
 		return size
 	}
-	white, muted := progressColor(244, 243, 248), progressColor(177, 177, 183)
+	// The contour layer uses the same time and equation as the Oak shader.
+	for row := 0; row < 11; row++ {
+		color := progressColor(171, 198, 184)
+		if row%3 == 0 {
+			color = progressColor(141, 180, 166)
+		}
+		pen, _, _ := progressGDI.NewProc("CreatePen").Call(0, 1, color)
+		if pen == 0 {
+			continue
+		}
+		old, _, _ := progressGDI.NewProc("SelectObject").Call(hdc, pen)
+		points := [24]struct{ x, y int32 }{}
+		for i := range points {
+			px := 490 + i*10
+			points[i].x, points[i].y = x(int32(px)), y(int32(contourY(row, px, field.t)))
+		}
+		progressGDI.NewProc("Polyline").Call(hdc, uintptr(unsafe.Pointer(&points[0])), uintptr(len(points)))
+		progressGDI.NewProc("SelectObject").Call(hdc, old)
+		progressGDI.NewProc("DeleteObject").Call(pen)
+	}
+	white, muted := progressColor(33, 47, 42), progressColor(93, 107, 99)
 	label := "Downloading Magnolia"
 	if percent >= 100 {
 		label = "Verifying download"

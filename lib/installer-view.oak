@@ -1,5 +1,6 @@
 // Installer presentation shared by native drawing and offline visualization.
-// The animated background uses Magnolia's ambient particle simulation.
+// A small software fragment shader shades the background; contour strokes are
+// generated from the same animation clock. No GPU or network is required.
 shader := import('gui-shader')
 std := import('std')
 flow := import('ambient-flow')
@@ -21,20 +22,23 @@ FIELD_SCALE := 20
 FIELD_X := 0
 FIELD_Y := 0
 
-BG := shader.packRGB(18, 19, 22)
-WHITE := shader.packRGB(244, 243, 248)
-MUTED := shader.packRGB(167, 168, 169)
-PANEL := shader.packRGB(39, 40, 43)
-ACCENT := shader.packRGB(226, 225, 231)
-ACCENT_HOVER := shader.packRGB(245, 244, 248)
-ACCENT_PRESSED := shader.packRGB(188, 187, 196)
-BORDER := shader.packRGB(70, 69, 81)
-FOCUS := shader.packRGB(192, 179, 224)
-BUTTON := shader.packRGB(57, 56, 66)
-BUTTON_HOVER := shader.packRGB(78, 75, 91)
-BUTTON_PRESSED := shader.packRGB(44, 42, 52)
-SUCCESS := shader.packRGB(163, 216, 185)
-ERROR := shader.packRGB(246, 167, 169)
+BG := shader.packRGB(249, 249, 246)
+WHITE := shader.packRGB(33, 47, 42) // primary ink
+MUTED := shader.packRGB(93, 107, 99)
+PANEL := shader.packRGB(255, 255, 253)
+ACCENT := shader.packRGB(35, 86, 65)
+ACCENT_HOVER := shader.packRGB(49, 110, 83)
+ACCENT_PRESSED := shader.packRGB(25, 65, 49)
+BORDER := shader.packRGB(211, 220, 213)
+FOCUS := shader.packRGB(56, 115, 85)
+BUTTON := shader.packRGB(237, 242, 237)
+BUTTON_HOVER := shader.packRGB(220, 234, 223)
+BUTTON_PRESSED := shader.packRGB(198, 222, 205)
+SUCCESS := shader.packRGB(35, 103, 65)
+ERROR := shader.packRGB(166, 48, 48)
+LIGHT := shader.packRGB(255, 255, 255)
+CONTOUR := shader.packRGB(171, 198, 184)
+CONTOUR_DARK := shader.packRGB(141, 180, 166)
 
 fn rect(x, y, w, h, color) { shape: :rect, x: x, y: y, width: w, height: h, color: color }
 fn pixelRect(x, y, w, h, color) { shape: :rect, x: x, y: y, width: w, height: h, color: color, pixel: true }
@@ -70,41 +74,47 @@ fn initialClientSize(workWidth, workHeight) {
 // Repaints must not make the simulation run faster than its fixed time step.
 fn animationDue(lastNs, hasPixels, nowNs) !hasPixels | nowNs - lastNs >= 100000000
 
-// The state owns a particle simulation and persistent software framebuffer. The flat variant removes the field only.
-fn createAnimation() flow.create(FIELD_WIDTH, FIELD_HEIGHT, 712021)
-fn advanceAnimation(animation) {
- flow.step(animation, 0.1)
- flow.render(animation, 0.1)
-}
-// Dim the field under the controls, with a gradual increase toward the right.
-// Both the Win32 bitmap and the portable rectangle fallback use this palette.
-FIELD_GAINS := std.range(FIELD_WIDTH) |> std.map(fn(x) 255.0 * (0.16 + 0.44 * flow.clamp((float(x * FIELD_SCALE) - 464.0) / 160.0, 0.0, 1.0)))
+// The background shader runs in software on a small top-down DIB. It is
+// deterministic and allocation-bounded, including when motion is disabled.
+fn createAnimation() { frame: 0, time: 0.0 }
+fn advanceAnimation(animation) { animation.frame <- animation.frame + 1, animation.time <- animation.time + 0.1 }
 fn backgroundColor(animation, x, y) {
- c := animation.pixels.(y * FIELD_WIDTH + x)
- gain := FIELD_GAINS.(x)
- r := int(int(c.r * gain) / 4) * 4
- g := int(int(c.g * gain) / 4) * 4
- b := int(int(c.b * gain) / 4) * 4
- shader.packRGB(18 + r, 19 + g, 22 + b)
+ blend := flow.clamp((float(x * FIELD_SCALE) - 420.0) / 160.0, 0.0, 1.0)
+ wave := (sin(float(x) * 0.12 + float(y) * 0.14 + animation.time * 0.45) + 1.0) * 0.5
+ shader.packRGB(249 - int(blend * (14.0 + 2.0 * wave)),
+  249 - int(blend * (7.0 + 2.0 * wave)), 246 - int(blend * (9.0 + 2.0 * wave)))
 }
-// Top-down BGRX pixels for a 32-bit DIB. The source dimensions are fixed and
-// every pixel is opaque, avoiding repeated GDI brush creation per background.
 fn backgroundBytes(animation) {
  data := []
  std.range(FIELD_HEIGHT) |> std.each(fn(y) std.range(FIELD_WIDTH) |> std.each(fn(x) {
-  c := animation.pixels.(y * FIELD_WIDTH + x)
-  gain := FIELD_GAINS.(x)
-  r := 18 + int(int(c.r * gain) / 4) * 4
-  g := 19 + int(int(c.g * gain) / 4) * 4
-  b := 22 + int(int(c.b * gain) / 4) * 4
-  color := r | (g << 8) | (b << 16)
-  data << ((color >> 16) & 255)
-  data << ((color >> 8) & 255)
-  data << (color & 255)
+  c := backgroundColor(animation, x, y)
+  data << ((c >> 16) & 255)
+  data << ((c >> 8) & 255)
+  data << (c & 255)
   data << 0
  }))
  bits(data)
 }
+// Smooth contour lines are a second layer of the software shader, kept out
+// of the form area. Both installers use the same equation and 100 ms clock.
+fn contourY(row, x, animation) {
+ t := if animation = ? { true -> 1.2, _ -> animation.time }
+ int(float(row * 42 - 30) + 22.0 * sin(float(x - 490) / 86.0 + t * 0.45 + float(row) * 0.23))
+}
+fn contours(animation) {
+ ops := []
+ std.range(11) |> std.each(fn(row) {
+  points := []
+  std.range(24) |> std.each(fn(i) {
+   x := 490 + i * 10
+   points << { x: x, y: contourY(row, x, animation) }
+  })
+  color := if row % 3 = 0 { true -> CONTOUR_DARK, _ -> CONTOUR }
+  ops << { shape: :polyline, points: points, color: color }
+ })
+ ops
+}
+
 fn sceneFrame(dir, message, animation, interaction?) {
  ops := [rect(0, 0, WIDTH, HEIGHT, BG)]
  if animation != ? -> std.range(FIELD_HEIGHT) |> std.each(fn(y) {
@@ -118,6 +128,7 @@ fn sceneFrame(dir, message, animation, interaction?) {
    }
   })
  })
+ contours(animation) |> std.each(fn(op) ops << op)
  controls(dir, message, interaction?) |> std.each(fn(op) ops << op)
  ops
 }
@@ -163,9 +174,23 @@ fn keyRelease(ui, key) if ui.keyDown & key = ui.activeKey {
  _ -> :none
 }
 fn blur(ui) { ui.keyDown <- false, ui.pressed <- :none }
+fn interactionStep(ui, animate) {
+ install := if ui.hover = :install { true -> 1.0, _ -> 0.0 }
+ browse := if ui.hover = :browse { true -> 1.0, _ -> 0.0 }
+ if animate {
+  true -> {
+   ui.installMix <- std.default(ui.installMix, 0.0) + (install - std.default(ui.installMix, 0.0)) * 0.4
+   ui.browseMix <- std.default(ui.browseMix, 0.0) + (browse - std.default(ui.browseMix, 0.0)) * 0.4
+  }
+  _ -> { ui.installMix <- install, ui.browseMix <- browse }
+ }
+}
 fn buttonColor(interaction, target, normal, hover, pressed) if interaction.pressed = target {
  true -> pressed
- _ -> if interaction.hover = target { true -> hover, _ -> normal }
+ _ -> {
+  mix := if target = :install { true -> interaction.installMix, _ -> interaction.browseMix }
+  if mix = ? { true -> if interaction.hover = target { true -> hover, _ -> normal }, _ -> shader.mix(normal, hover, mix) }
+ }
 }
 fn controls(dir, message, interaction?) {
  ui := if interaction? = ? { true -> { hover: :none, pressed: :none, focus: :none, status: :ready }, _ -> interaction? }
@@ -181,8 +206,7 @@ fn controls(dir, message, interaction?) {
  ops << text(376, 173, 'Browse', 12, 700, WHITE)
  if ui.focus = :install -> ops << round(INSTALL_X - 2, INSTALL_Y - 2, INSTALL_W + 4, INSTALL_H + 4, 7, FOCUS)
  ops << round(INSTALL_X, INSTALL_Y, INSTALL_W, INSTALL_H, 5, buttonColor(ui, :install, ACCENT, ACCENT_HOVER, ACCENT_PRESSED))
- ops << text(65, 267, 'Install', 12, 700, BG)
- ops << rect(48, 324, 410, 1, BORDER)
+ ops << text(65, 267, 'Install', 12, 700, LIGHT)
  statusColor := if ui.status { :error -> ERROR, :success -> SUCCESS, _ -> MUTED }
  ops << text(48, 336, headLabel(message, 56), 11, 400, statusColor)
  ops
@@ -209,7 +233,12 @@ fn drawFrame(gui, window, dir, message, animation, background?, interaction?) {
   _ -> false
  }
  if native {
-  true -> { drawOps(gui, window, controls(dir, message, interaction?)), :native }
+  true -> {
+   lines := contours(animation)
+   if !winBackground.drawContours(window.frameHdc, lines) -> drawOps(gui, window, lines)
+   drawOps(gui, window, controls(dir, message, interaction?))
+   :native
+  }
   _ -> { drawOps(gui, window, sceneFrame(dir, message, animation, interaction?)), :fallback }
  }
 }

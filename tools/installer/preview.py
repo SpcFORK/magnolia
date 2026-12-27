@@ -28,6 +28,9 @@ def render_svg(scene, width, height):
             out.append(f'<rect x="{op["x"]}" y="{op["y"]}" width="{op["width"]}" height="{op["height"]}" rx="{op["radius"]}" fill="{color}"/>')
         elif op["shape"] == "line":
             out.append(f'<line x1="{op["x1"]}" y1="{op["y1"]}" x2="{op["x2"]}" y2="{op["y2"]}" stroke="{color}"/>')
+        elif op["shape"] == "polyline":
+            points = " ".join(f'{p["x"]},{p["y"]}' for p in op["points"])
+            out.append(f'<polyline points="{points}" fill="none" stroke="{color}"/>')
         elif op["shape"] == "polygon":
             points = " ".join(f'{p["x"]},{p["y"]}' for p in op["points"])
             out.append(f'<polygon points="{points}" fill="{color}"/>')
@@ -75,6 +78,8 @@ def render_png(scene, width, height, path=None):
             draw.rounded_rectangle((x, y, x+w-1, y+h-1), radius=op["radius"], fill=color)
         elif op["shape"] == "line":
             draw.line((op["x1"], op["y1"], op["x2"], op["y2"]), fill=color)
+        elif op["shape"] == "polyline":
+            draw.line([(p["x"], p["y"]) for p in op["points"]], fill=color, width=1)
         elif op["shape"] == "polygon":
             draw.polygon([(p["x"], p["y"]) for p in op["points"]], fill=color)
         elif op["shape"] == "ellipse":

@@ -128,8 +128,9 @@ license notices are embedded in the runtime and installed alongside it.
 
 The progress bar measures bytes downloaded, not installation; at 100% the
 file is still verified before setup starts. On Windows the download screen now
-uses the same particle-field palette and a native progress control; its
-background is a small CPU renderer inside the bootstrapper, not a GPU shader.
+uses the same light, animated background and a native progress control. Both
+installers render their fragment shader in software; they do not require a GPU
+or graphics driver. Hover transitions use the same reduced-motion preference.
 The Windows download window does not yet offer cancellation; the network client
 has a ten-minute timeout. Linux and macOS continue to use terminal progress.
 The full runtime is downloaded,
@@ -157,29 +158,23 @@ assets retain their original architecture and are unchanged.
 
 ## Animation profiling
 
-`tools/installer/benchmark.oak` measures 20 particle steps, 20 framebuffer
-renders and 20 BGRX encodes after a 20-frame warmup. For example:
+`tools/installer/benchmark.oak` measures the software background shader and
+contour geometry separately:
 
 ```sh
 go build -o /tmp/magnolia .
 /tmp/magnolia tools/installer/benchmark.oak
-/tmp/magnolia profile tools/installer/benchmark.oak --pprof
 ```
 
-On one Linux interpreter host, three runs before the encoding change took
-approximately 59–61 ms per encode; afterwards they took 35–38 ms. In a
-separate paired run, particle rendering took 48.8–50.8 ms before inlining the
-channel clamps and 46.1–47.4 ms afterwards. Simulation stepping took about
-3–5 ms. These are microbenchmarks, not Windows GUI or startup timings; results
-vary with hardware and load. Tests compare the renderer's full framebuffer to
-the original equations and the encoder to the scene's packed colors. There is
-no GPU shader in this effect: it is a CPU particle field.
+These timings do not include native drawing or installer startup. The 36×20
+fragment shader is scaled by GDI; contour strokes are rendered separately.
+Matching reference frames test both the Oak and bootstrapper implementations.
 
 The Windows installer targets a frame interval of 100 ms (rather than 250 ms)
-and reuses its bitmap on intervening repaint requests. Simulation advances at
+and reuses its bitmap on intervening repaint requests. The shader clock advances at
 most once per 100 ms and does not catch up in a burst if rendering is slow, so
 the achieved frame rate and animation speed may be lower on slower machines.
-The main window uses a 36×20 software field, waits for Windows input instead
+The main window uses a 36×20 software shader, waits for Windows input instead
 of sleeping through it, and leaves a short dispatch window after slow frames.
 The web bootstrapper handles painting in its actual window procedure and
 coalesces animation ticks until the invalidated window has painted. This also

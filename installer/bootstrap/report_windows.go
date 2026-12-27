@@ -56,8 +56,8 @@ func createProgressWindow() (uintptr, uintptr, error) {
 		return 0, 0, errors.New("unable to create download progress bar")
 	}
 	progressSend.Call(bar, 0x0406, 0, 100)                          // PBM_SETRANGE32
-	progressSend.Call(bar, 0x2001, 0, progressColor(46, 44, 54))    // PBM_SETBKCOLOR
-	progressSend.Call(bar, 0x0409, 0, progressColor(226, 225, 231)) // PBM_SETBARCOLOR
+	progressSend.Call(bar, 0x2001, 0, progressColor(220, 231, 222)) // PBM_SETBKCOLOR
+	progressSend.Call(bar, 0x0409, 0, progressColor(35, 86, 65))    // PBM_SETBARCOLOR
 	r := progressClientRect(hwnd)
 	progressUser32.NewProc("MoveWindow").Call(bar, uintptr(progressScale(48, r.right, 720)), uintptr(progressScale(250, r.bottom, 400)), uintptr(progressScale(410, r.right, 720)), uintptr(progressScale(10, r.bottom, 400)), 1)
 	return hwnd, bar, nil

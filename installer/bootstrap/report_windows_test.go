@@ -111,9 +111,19 @@ func TestNativeProgressPaintToMemory(t *testing.T) {
 	renderProgress(hdc, 720, 400, field, 37)
 	progressGDI.NewProc("GdiFlush").Call()
 	pixels := unsafe.Slice((*byte)(unsafe.Pointer(data)), 720*400*4)
-	// The 0,0 cell is the dark base, with top-down BGRX byte order.
-	if pixels[0] != 22 || pixels[1] != 19 || pixels[2] != 18 {
+	// The 0,0 cell is the light base, with top-down BGRX byte order.
+	if pixels[0] != 246 || pixels[1] != 249 || pixels[2] != 249 {
 		t.Fatalf("background pixel = %v", pixels[:4])
+	}
+	// Real GDI output must change with the shader clock, not just its model.
+	frame := append([]byte(nil), pixels...)
+	for i := 0; i < 12; i++ {
+		field.step()
+	}
+	renderProgress(hdc, 720, 400, field, 37)
+	progressGDI.NewProc("GdiFlush").Call()
+	if string(frame) == string(pixels) {
+		t.Fatal("shader did not change the rendered window")
 	}
 	// Percent text changes while the background remains fixed.
 	before := append([]byte(nil), pixels...)
