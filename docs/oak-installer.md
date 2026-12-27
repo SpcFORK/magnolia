@@ -107,13 +107,16 @@ payload. Packaging uses the existing bounded packed-source VFS.
 `--check-gui` checks that GUI/Windows library entrypoints load without opening a
 window. Neither test proves the GUI works on the target OS.
 
-## Network bootstrapper (development)
+## Network bootstrapper
 
 A separate, smaller bootstrapper can be built for a particular published
 installer. It requires internet access. It downloads the complete animated
 installer to a private temporary directory, checking its embedded byte count
 and SHA-256 before execution, and removes the temporary files after it exits.
-The full installer still downloads in its entirety; it is not executed directly
+The progress bar shows downloaded bytes against the pinned download size; at
+100% the bootstrapper still verifies the file before launching the installer.
+The bar does not measure installation progress. The full installer still
+downloads in its entirety; it is not executed directly
 from the network, and enough temporary disk space is needed. The bootstrapper
 itself must be obtained through a trusted channel; pinning the download does
 not authenticate the bootstrapper. Neither program is code-signed.

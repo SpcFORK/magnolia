@@ -42,10 +42,44 @@ func validateConfig(rawURL, digest, size string) (int64, []byte, error) {
 	return n, hash, nil
 }
 
-func download(ctx context.Context, client *http.Client, rawURL, digest, size, dest string) (err error) {
+// progressPercent is based on the pinned length, not an untrusted response header.
+func progressPercent(done, total int64) (int, bool) {
+	if total <= 0 {
+		return 0, false
+	}
+	if done <= 0 {
+		return 0, true
+	}
+	if done >= total {
+		return 100, true
+	}
+	return int(done * 100 / total), true
+}
+
+// progressWriter counts bytes saved, rather than trusting server headers.
+// A complete transfer is still verified before the installer can be launched.
+type progressWriter struct {
+	dst         io.Writer
+	done, total int64
+	update      func(int64, int64)
+}
+
+func (w *progressWriter) Write(p []byte) (int, error) {
+	n, err := w.dst.Write(p)
+	w.done += int64(n)
+	if w.update != nil {
+		w.update(w.done, w.total)
+	}
+	return n, err
+}
+
+func download(ctx context.Context, client *http.Client, rawURL, digest, size, dest string, update func(int64, int64)) (err error) {
 	n, expected, err := validateConfig(rawURL, digest, size)
 	if err != nil {
 		return err
+	}
+	if update != nil {
+		update(0, n)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
@@ -72,7 +106,8 @@ func download(ctx context.Context, client *http.Client, rawURL, digest, size, de
 		}
 	}()
 	h := sha256.New()
-	count, copyErr := io.Copy(io.MultiWriter(f, h), io.LimitReader(resp.Body, n+1))
+	writer := &progressWriter{dst: io.MultiWriter(f, h), total: n, update: update}
+	count, copyErr := io.Copy(writer, io.LimitReader(resp.Body, n+1))
 	closeErr := f.Close()
 	if copyErr != nil {
 		return fmt.Errorf("download interrupted: %w", copyErr)
@@ -113,8 +148,8 @@ func run(args []string) error {
 	}
 	path := filepath.Join(dir, name)
 	client := downloadClient()
-	if err := withProgress(func() error {
-		return download(context.Background(), client, installerURL, installerSHA256, installerSize, path)
+	if err := withProgress(func(update func(int64, int64)) error {
+		return download(context.Background(), client, installerURL, installerSHA256, installerSize, path, update)
 	}); err != nil {
 		return err
 	}

@@ -34,7 +34,7 @@ func TestDownloadVerified(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dest := filepath.Join(t.TempDir(), "setup")
-			err := download(context.Background(), server.Client(), server.URL, tc.digest, tc.size, dest)
+			err := download(context.Background(), server.Client(), server.URL, tc.digest, tc.size, dest, nil)
 			if (err != nil) != tc.wantError {
 				t.Fatalf("download: %v", err)
 			}
@@ -59,7 +59,7 @@ func TestDownloadInterruptedAndExistingFile(t *testing.T) {
 	}))
 	defer server.Close()
 	dest := filepath.Join(t.TempDir(), "setup")
-	if err := download(context.Background(), server.Client(), server.URL, digest, "4", dest); err == nil {
+	if err := download(context.Background(), server.Client(), server.URL, digest, "4", dest, nil); err == nil {
 		t.Fatal("interrupted download accepted")
 	}
 	if _, err := os.Stat(dest); !os.IsNotExist(err) {
@@ -68,7 +68,7 @@ func TestDownloadInterruptedAndExistingFile(t *testing.T) {
 	if err := os.WriteFile(dest, []byte("existing"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := download(context.Background(), server.Client(), server.URL, digest, "4", dest); err == nil {
+	if err := download(context.Background(), server.Client(), server.URL, digest, "4", dest, nil); err == nil {
 		t.Fatal("existing file overwritten")
 	}
 	b, _ := os.ReadFile(dest)
@@ -142,5 +142,51 @@ func TestBootstrapEndToEnd(t *testing.T) {
 	data, err := os.ReadFile(marker)
 	if err != nil || string(data) != "forwarded argument" {
 		t.Fatalf("argument was not passed to child: %s: %v", data, err)
+	}
+}
+
+func TestDownloadReportsBytes(t *testing.T) {
+	body := []byte(strings.Repeat("Magnolia", 16384))
+	sum := sha256.Sum256(body)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		for offset := 0; offset < len(body); offset += 8192 {
+			_, _ = w.Write(body[offset : offset+8192])
+			w.(http.Flusher).Flush()
+		}
+	}))
+	defer server.Close()
+	var samples []int64
+	err := download(context.Background(), server.Client(), server.URL, fmt.Sprintf("%x", sum), fmt.Sprint(len(body)), filepath.Join(t.TempDir(), "setup"), func(done, total int64) {
+		if total != int64(len(body)) {
+			t.Errorf("incorrect total: %d", total)
+		}
+		samples = append(samples, done)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(samples) < 3 || samples[0] != 0 || samples[len(samples)-1] != int64(len(body)) {
+		t.Fatalf("bad progress samples: %v", samples)
+	}
+	for i := 1; i < len(samples); i++ {
+		if samples[i] < samples[i-1] {
+			t.Fatalf("progress decreased: %v", samples)
+		}
+	}
+}
+
+func TestProgressPercent(t *testing.T) {
+	for _, tc := range []struct {
+		done, total int64
+		want        int
+		valid       bool
+	}{
+		{0, 100, 0, true}, {42, 100, 42, true}, {100, 100, 100, true}, {101, 100, 100, true}, {-1, 100, 0, true}, {1, 0, 0, false},
+	} {
+		got, valid := progressPercent(tc.done, tc.total)
+		if got != tc.want || valid != tc.valid {
+			t.Errorf("%d/%d: got %d,%v", tc.done, tc.total, got, valid)
+		}
 	}
 }
