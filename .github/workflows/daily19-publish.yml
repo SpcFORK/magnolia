@@ -1,0 +1,96 @@
+name: Verify daily-19 installer
+on:
+  push:
+    branches: [arena/13fb0762-magnolia]
+    paths: [.github/workflows/daily19-publish.yml]
+permissions:
+  contents: read
+jobs:
+  build-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: c384b99f636affd6dc349fb94cd31610839f6d7e
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Build and test installers
+        run: |
+          set -euo pipefail
+          go test -count=1 -timeout 5m -run 'TestInstallerUser|TestInstallerPath|TestOakInstallerPackedIntegration' .
+          mkdir -p "$RUNNER_TEMP/assets" "$RUNNER_TEMP/testhome"
+          CGO_ENABLED=0 go build -o "$RUNNER_TEMP/magnolia" .
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -o "$RUNNER_TEMP/magnolia.exe" .
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -ldflags=-H=windowsgui -o "$RUNNER_TEMP/launcher.exe" .
+          python3 tools/package-oak-installer.py --target linux-amd64 --interp "$RUNNER_TEMP/magnolia" --output "$RUNNER_TEMP/assets/Magnolia-Setup-Linux-x64"
+          python3 tools/package-oak-installer.py --target windows-amd64 --interp "$RUNNER_TEMP/magnolia.exe" --launcher "$RUNNER_TEMP/launcher.exe" --output "$RUNNER_TEMP/assets/Magnolia-Setup-Windows-x64.exe"
+          HOME="$RUNNER_TEMP/testhome" "$RUNNER_TEMP/assets/Magnolia-Setup-Linux-x64" --install-to "$RUNNER_TEMP/install/bin" --add-to-path
+          HOME="$RUNNER_TEMP/testhome" "$RUNNER_TEMP/assets/Magnolia-Setup-Linux-x64" --install-to "$RUNNER_TEMP/install/bin" --replace --add-to-path
+          test "$(grep -c '^# Magnolia PATH (managed)$' "$RUNNER_TEMP/testhome/.profile")" = 1
+          cmp "$RUNNER_TEMP/magnolia" "$RUNNER_TEMP/install/bin/magnolia"
+          (cd "$RUNNER_TEMP/assets" && sha256sum Magnolia-Setup-Linux-x64 Magnolia-Setup-Windows-x64.exe > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: daily19-offline
+          path: ${{ runner.temp }}/assets/*
+          if-no-files-found: error
+  windows-test:
+    needs: build-test
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: c384b99f636affd6dc349fb94cd31610839f6d7e
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: daily19-offline
+          path: ${{ runner.temp }}/assets
+      - name: Native isolated registry and setup verification
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          go test -v -count=1 -timeout 5m -run '^TestInstallerUser' . 2>&1 | Tee-Object -Variable log
+          if ($LASTEXITCODE -ne 0) {
+            foreach ($line in $log | Select-Object -Last 15) { Write-Output "::error::$line" }
+            exit 1
+          }
+          $setup = Join-Path $env:RUNNER_TEMP 'assets/Magnolia-Setup-Windows-x64.exe'
+          function RunSetup($arguments) {
+            $proc = Start-Process -FilePath $setup -ArgumentList $arguments -PassThru
+            if (-not $proc.WaitForExit(180000)) { $proc.Kill(); throw 'Setup timed out' }
+            if ($proc.ExitCode -ne 0) { throw "Setup failed: $($proc.ExitCode)" }
+          }
+          try {
+            $dest = Join-Path $env:RUNNER_TEMP 'test space 東京/bin'
+            RunSetup @('--install-to', ('"' + $dest + '"'))
+            if (-not (Test-Path -LiteralPath (Join-Path $dest 'magnolia.exe'))) { throw 'Installed binary missing' }
+            RunSetup @('--install-to', ('"' + $dest + '"'), '--replace')
+            RunSetup @('--check-window')
+          } catch {
+            Write-Output "::error::$($_.Exception.Message)"
+            exit 1
+          }
+  upload-draft:
+    needs: [build-test, windows-test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: daily19-offline
+          path: assets
+      - name: Upload assets to draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release upload daily-19 assets/Magnolia-Setup-Linux-x64 assets/Magnolia-Setup-Windows-x64.exe assets/SHA256SUMS.txt
