@@ -1,4 +1,4 @@
-name: Verify daily-19 installer
+name: Verify daily-19 network bootstrapper
 on:
   push:
     branches: [arena/13fb0762-magnolia]
@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 jobs:
-  build-test:
+  build-linux-test:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -17,69 +17,70 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
-      - name: Build and test installers
+      - name: Build pinned bootstrapper
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          go test -count=1 -timeout 5m -run 'TestInstallerUser|TestInstallerPath|TestOakInstallerPackedIntegration' .
-          mkdir -p "$RUNNER_TEMP/assets" "$RUNNER_TEMP/testhome"
-          CGO_ENABLED=0 go build -o "$RUNNER_TEMP/magnolia" .
-          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -o "$RUNNER_TEMP/magnolia.exe" .
-          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -ldflags=-H=windowsgui -o "$RUNNER_TEMP/launcher.exe" .
-          python3 tools/package-oak-installer.py --target linux-amd64 --interp "$RUNNER_TEMP/magnolia" --output "$RUNNER_TEMP/assets/Magnolia-Setup-Linux-x64"
-          python3 tools/package-oak-installer.py --target windows-amd64 --interp "$RUNNER_TEMP/magnolia.exe" --launcher "$RUNNER_TEMP/launcher.exe" --output "$RUNNER_TEMP/assets/Magnolia-Setup-Windows-x64.exe"
-          HOME="$RUNNER_TEMP/testhome" "$RUNNER_TEMP/assets/Magnolia-Setup-Linux-x64" --install-to "$RUNNER_TEMP/install/bin" --add-to-path
-          HOME="$RUNNER_TEMP/testhome" "$RUNNER_TEMP/assets/Magnolia-Setup-Linux-x64" --install-to "$RUNNER_TEMP/install/bin" --replace --add-to-path
+          go test -count=1 ./installer/bootstrap
+          mkdir -p "$RUNNER_TEMP/source" "$RUNNER_TEMP/web"
+          gh release download daily-19 --dir "$RUNNER_TEMP/source" --pattern 'Magnolia-Setup-*' --pattern 'SHA256SUMS.txt'
+          (cd "$RUNNER_TEMP/source" && sha256sum -c SHA256SUMS.txt)
+          python3 tools/package-web-installer.py --installer "$RUNNER_TEMP/source/Magnolia-Setup-Linux-x64" --url https://github.com/SpcFORK/magnolia/releases/download/daily-19/Magnolia-Setup-Linux-x64 --target linux-amd64 --output "$RUNNER_TEMP/web/Magnolia-Setup-Web-Linux-x64"
+          python3 tools/package-web-installer.py --installer "$RUNNER_TEMP/source/Magnolia-Setup-Windows-x64.exe" --url https://github.com/SpcFORK/magnolia/releases/download/daily-19/Magnolia-Setup-Windows-x64.exe --target windows-amd64 --output "$RUNNER_TEMP/web/Magnolia-Setup-Web-Windows-x64.exe"
+      - name: Exercise verified Linux network install with PATH
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/testhome"
+          chmod +x "$RUNNER_TEMP/source/Magnolia-Setup-Linux-x64"
+          "$RUNNER_TEMP/source/Magnolia-Setup-Linux-x64" --install-to "$RUNNER_TEMP/offline/bin"
+          HOME="$RUNNER_TEMP/testhome" "$RUNNER_TEMP/web/Magnolia-Setup-Web-Linux-x64" --install-to "$RUNNER_TEMP/online/bin" --add-to-path
+          cmp "$RUNNER_TEMP/offline/bin/magnolia" "$RUNNER_TEMP/online/bin/magnolia"
+          cmp "$RUNNER_TEMP/offline/bin/magnolia-licenses.txt" "$RUNNER_TEMP/online/bin/magnolia-licenses.txt"
           test "$(grep -c '^# Magnolia PATH (managed)$' "$RUNNER_TEMP/testhome/.profile")" = 1
-          cmp "$RUNNER_TEMP/magnolia" "$RUNNER_TEMP/install/bin/magnolia"
-          (cd "$RUNNER_TEMP/assets" && sha256sum Magnolia-Setup-Linux-x64 Magnolia-Setup-Windows-x64.exe > SHA256SUMS.txt)
+          (cd "$RUNNER_TEMP/web" && sha256sum Magnolia-Setup-Web-Linux-x64 Magnolia-Setup-Web-Windows-x64.exe > SHA256SUMS-WEB.txt)
       - uses: actions/upload-artifact@v4
         with:
-          name: daily19-offline
-          path: ${{ runner.temp }}/assets/*
+          name: daily19-web
+          path: ${{ runner.temp }}/web/*
           if-no-files-found: error
   windows-test:
-    needs: build-test
+    needs: build-linux-test
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: c384b99f636affd6dc349fb94cd31610839f6d7e
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: false
       - uses: actions/download-artifact@v4
         with:
-          name: daily19-offline
-          path: ${{ runner.temp }}/assets
-      - name: Native isolated registry and setup verification
+          name: daily19-web
+          path: ${{ runner.temp }}/web
+      - name: Exercise real Windows download and native GUI
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           $ErrorActionPreference = 'Stop'
-          go test -v -count=1 -timeout 5m -run '^TestInstallerUser' . 2>&1 | Tee-Object -Variable log
-          if ($LASTEXITCODE -ne 0) {
-            foreach ($line in $log | Select-Object -Last 15) { Write-Output "::error::$line" }
-            exit 1
-          }
-          $setup = Join-Path $env:RUNNER_TEMP 'assets/Magnolia-Setup-Windows-x64.exe'
-          function RunSetup($arguments) {
-            $proc = Start-Process -FilePath $setup -ArgumentList $arguments -PassThru
-            if (-not $proc.WaitForExit(180000)) { $proc.Kill(); throw 'Setup timed out' }
-            if ($proc.ExitCode -ne 0) { throw "Setup failed: $($proc.ExitCode)" }
-          }
           try {
-            $dest = Join-Path $env:RUNNER_TEMP 'test space 東京/bin'
-            RunSetup @('--install-to', ('"' + $dest + '"'))
-            if (-not (Test-Path -LiteralPath (Join-Path $dest 'magnolia.exe'))) { throw 'Installed binary missing' }
-            RunSetup @('--install-to', ('"' + $dest + '"'), '--replace')
-            RunSetup @('--check-window')
-          } catch {
-            Write-Output "::error::$($_.Exception.Message)"
-            exit 1
-          }
-  upload-draft:
-    needs: [build-test, windows-test]
+            New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/source" | Out-Null
+            gh release download daily-19 --dir "$env:RUNNER_TEMP/source" --pattern 'Magnolia-Setup-Windows-x64.exe'
+            if ($LASTEXITCODE -ne 0) { throw 'Cannot download offline installer' }
+            function RunSetup($exe, $arguments) {
+              $proc = Start-Process -FilePath $exe -ArgumentList $arguments -PassThru
+              if (-not $proc.WaitForExit(180000)) { $proc.Kill(); throw "Setup timed out: $exe" }
+              if ($proc.ExitCode -ne 0) { throw "Setup failed: $exe ($($proc.ExitCode))" }
+            }
+            $online = Join-Path $env:RUNNER_TEMP 'online/bin'
+            $offline = Join-Path $env:RUNNER_TEMP 'offline/bin'
+            $web = Join-Path $env:RUNNER_TEMP 'web/Magnolia-Setup-Web-Windows-x64.exe'
+            RunSetup "$env:RUNNER_TEMP/source/Magnolia-Setup-Windows-x64.exe" @('--install-to', ('"' + $offline + '"'))
+            RunSetup $web @('--install-to', ('"' + $online + '"'))
+            foreach ($name in @('magnolia.exe', 'magnolia-licenses.txt')) {
+              if ((Get-FileHash (Join-Path $online $name)).Hash -ne (Get-FileHash (Join-Path $offline $name)).Hash) { throw "Mismatch: $name" }
+            }
+            RunSetup $web @('--check-window')
+          } catch { Write-Output "::error::$($_.Exception.Message)"; exit 1 }
+  upload:
+    needs: [build-linux-test, windows-test]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -87,10 +88,10 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: daily19-offline
-          path: assets
-      - name: Upload assets to draft
+          name: daily19-web
+          path: web
+      - name: Upload network assets
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release upload daily-19 assets/Magnolia-Setup-Linux-x64 assets/Magnolia-Setup-Windows-x64.exe assets/SHA256SUMS.txt
+        run: gh release upload daily-19 web/Magnolia-Setup-Web-Linux-x64 web/Magnolia-Setup-Web-Windows-x64.exe web/SHA256SUMS-WEB.txt
