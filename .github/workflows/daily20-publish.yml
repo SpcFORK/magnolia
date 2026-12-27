@@ -1,0 +1,106 @@
+name: Verify daily-20 network installer
+on:
+  push:
+    branches: [arena/13fb0762-magnolia]
+    paths: [.github/workflows/daily20-publish.yml]
+permissions:
+  contents: read
+jobs:
+  build-linux-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 46f31411c7997b9377504492701185f9d9d3b744
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Build and test network installers
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          go test -count=1 ./installer/bootstrap
+          mkdir -p "$RUNNER_TEMP/source" "$RUNNER_TEMP/web" "$RUNNER_TEMP/testhome"
+          gh release download daily-19 --dir "$RUNNER_TEMP/source" --pattern 'Magnolia-Setup-Linux-x64' --pattern 'Magnolia-Setup-Windows-x64.exe' --pattern 'SHA256SUMS.txt'
+          (cd "$RUNNER_TEMP/source" && sha256sum -c SHA256SUMS.txt)
+          python3 tools/package-web-installer.py --installer "$RUNNER_TEMP/source/Magnolia-Setup-Linux-x64" --url https://github.com/SpcFORK/magnolia/releases/download/daily-19/Magnolia-Setup-Linux-x64 --target linux-amd64 --output "$RUNNER_TEMP/web/Magnolia-Setup-Web-Linux-x64"
+          python3 tools/package-web-installer.py --installer "$RUNNER_TEMP/source/Magnolia-Setup-Windows-x64.exe" --url https://github.com/SpcFORK/magnolia/releases/download/daily-19/Magnolia-Setup-Windows-x64.exe --target windows-amd64 --output "$RUNNER_TEMP/web/Magnolia-Setup-Web-Windows-x64.exe"
+          chmod +x "$RUNNER_TEMP/source/Magnolia-Setup-Linux-x64"
+          "$RUNNER_TEMP/source/Magnolia-Setup-Linux-x64" --install-to "$RUNNER_TEMP/offline/bin"
+          HOME="$RUNNER_TEMP/testhome" "$RUNNER_TEMP/web/Magnolia-Setup-Web-Linux-x64" --install-to "$RUNNER_TEMP/online/bin" --add-to-path 2>"$RUNNER_TEMP/progress.txt"
+          grep -q '100%' "$RUNNER_TEMP/progress.txt"
+          cmp "$RUNNER_TEMP/offline/bin/magnolia" "$RUNNER_TEMP/online/bin/magnolia"
+          cmp "$RUNNER_TEMP/offline/bin/magnolia-licenses.txt" "$RUNNER_TEMP/online/bin/magnolia-licenses.txt"
+          test "$(grep -c '^# Magnolia PATH (managed)$' "$RUNNER_TEMP/testhome/.profile")" = 1
+          (cd "$RUNNER_TEMP/web" && sha256sum Magnolia-Setup-Web-Linux-x64 Magnolia-Setup-Web-Windows-x64.exe > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: daily20-web
+          path: ${{ runner.temp }}/web/*
+          if-no-files-found: error
+  windows-test:
+    needs: build-linux-test
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 46f31411c7997b9377504492701185f9d9d3b744
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: daily20-web
+          path: ${{ runner.temp }}/web
+      - name: Test progress control and real download
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          go test -v -count=1 -timeout 3m ./installer/bootstrap 2>&1 | Tee-Object -Variable log
+          if ($LASTEXITCODE -ne 0) {
+            foreach ($line in $log | Select-Object -Last 15) { Write-Output "::error::$line" }
+            exit 1
+          }
+          try {
+            New-Item -ItemType Directory -Force "$env:RUNNER_TEMP/source" | Out-Null
+            gh release download daily-19 --dir "$env:RUNNER_TEMP/source" --pattern 'Magnolia-Setup-Windows-x64.exe'
+            if ($LASTEXITCODE -ne 0) { throw 'Cannot download offline installer' }
+            function RunSetup($exe, $arguments) {
+              $proc = Start-Process -FilePath $exe -ArgumentList $arguments -PassThru
+              if (-not $proc.WaitForExit(180000)) { $proc.Kill(); throw "Setup timed out: $exe" }
+              if ($proc.ExitCode -ne 0) { throw "Setup failed: $exe ($($proc.ExitCode))" }
+            }
+            $online = Join-Path $env:RUNNER_TEMP 'online/bin'
+            $offline = Join-Path $env:RUNNER_TEMP 'offline/bin'
+            $web = Join-Path $env:RUNNER_TEMP 'web/Magnolia-Setup-Web-Windows-x64.exe'
+            RunSetup "$env:RUNNER_TEMP/source/Magnolia-Setup-Windows-x64.exe" @('--install-to', ('"' + $offline + '"'))
+            RunSetup $web @('--install-to', ('"' + $online + '"'))
+            foreach ($name in @('magnolia.exe', 'magnolia-licenses.txt')) {
+              if ((Get-FileHash (Join-Path $online $name)).Hash -ne (Get-FileHash (Join-Path $offline $name)).Hash) { throw "Mismatch: $name" }
+            }
+            RunSetup $web @('--check-window')
+          } catch { Write-Output "::error::$($_.Exception.Message)"; exit 1 }
+  upload:
+    needs: [build-linux-test, windows-test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: daily20-web
+          path: web
+      - name: Upload to draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release upload daily-20 web/Magnolia-Setup-Web-Linux-x64 web/Magnolia-Setup-Web-Windows-x64.exe web/SHA256SUMS.txt
