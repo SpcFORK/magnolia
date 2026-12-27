@@ -37,7 +37,7 @@ interactive visual validation is still needed. The GUI prompts before
 replacing Magnolia's existing files, saves previous regular files in a uniquely
 named backup folder, and refuses symlinks and special files. It displays the
 full destination and error when installation fails. Linux remains terminal-only;
-no installer changes PATH. See [installer behavior](oak-installer.md) for
+the published daily-18 installer does not change PATH. See [installer behavior](oak-installer.md) for
 recovery limitations.
 
 ## Reproduce the visualization and ablation
@@ -60,7 +60,8 @@ not Windows frame-rate measurements.
   Windows registry value type and entries; use safe, idempotent file updates
   for the chosen Unix shell profile. Report partial installation and PATH
   failures separately, and explain when new terminals pick up changes. The
-  current `installer-path` library only plans values; it writes nothing.
+  `installer-path` library remains a planner; the installer now uses a separate
+  user-consented runtime helper for persistence.
 - Implement a working Linux GUI with actual X11 event handling and a usable
   directory selection or text entry, plus a headless fallback. Linux native GUI
   requires cgo, X11 libraries, and a display; the published Linux runtime was

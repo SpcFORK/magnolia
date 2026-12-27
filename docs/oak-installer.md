@@ -7,11 +7,19 @@ checkout, a network connection, or administrator privileges** to run it.
 
 On Windows x64, run `Magnolia-Setup-Windows-x64.exe`. The Oak application uses
 `GUI`, the Windows backend and the Windows folder picker. Choose a destination
-and select Install. It installs `magnolia.exe` and `magnolia-licenses.txt`. The
-installer does not change PATH, register an uninstaller, create shortcuts,
-change the registry, or install graphics/audio dependencies. Add the chosen
-folder to PATH manually. To uninstall, remove those two files and your PATH
-entry.
+and select Install. It installs `magnolia.exe` and `magnolia-licenses.txt`.
+After installation, the Windows GUI asks whether to add the folder to your
+**user** PATH. It does not change PATH unless you agree. Existing entries and
+the Windows registry value type are preserved; case and slash differences
+are checked to avoid adding the same entry again. Variable expansion, symlink
+resolution, and equivalent short names are not used for this comparison. A
+notification failure is reported separately. New applications may need to be
+started before they see the updated PATH. The installer does not register an
+uninstaller, create shortcuts, or install graphics/audio dependencies. To
+uninstall, remove the installed files and any PATH entry you approved.
+
+These PATH changes apply to installers built from the updated source. The
+published daily-18 installer does **not** change PATH.
 
 The Windows installer uses a GUI-subsystem launcher, so Explorer does not
 create a console window. It embeds a separate console-subsystem Magnolia
@@ -29,8 +37,22 @@ interface rather than a GUI:
 
 ```sh
 chmod +x Magnolia-Setup-Linux-x64
-./Magnolia-Setup-Linux-x64 --install-to "$HOME/.local/bin"
+./Magnolia-Setup-Linux-x64 --install-to "$HOME/.local/bin" --add-to-path
 ```
+
+`--add-to-path` is optional. On Linux and macOS it maintains a marked block
+in `~/.profile`, preserving other content and adding the directory only when
+it is not already a complete PATH entry. The block updates when installing to
+a different directory and safely quotes shell-special characters. It applies
+to shells that read `~/.profile`; shells configured to skip it (including
+some bash and zsh configurations) need manual setup. Existing shells are not
+changed. Symlink and special-file profiles are refused. The profile update
+checks for intervening edits but cannot eliminate races with concurrent
+writers; do not edit it during installation. On Windows, an opted-in update
+modifies only `HKEY_CURRENT_USER\Environment\Path` and preserves existing
+entries. No compare-and-swap is available for the registry value, so do not
+modify PATH in another application during installation. In all cases, an
+install can succeed while the separate PATH update fails; the command reports this and exits with status 2.
 
 `--install-to DIRECTORY` also works on Windows. No files are changed before
 confirmation in the GUI or the explicit terminal command. If either Magnolia file exists, the GUI asks before replacement. The explicit

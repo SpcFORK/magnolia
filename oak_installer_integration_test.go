@@ -172,4 +172,59 @@ func TestOakInstallerPackedIntegration(t *testing.T) {
 		t.Fatalf("incorrect old binary backup: %v", err)
 	}
 
+	if runtime.GOOS != "windows" {
+		home := filepath.Join(dir, "user-home")
+		if err := os.Mkdir(home, 0700); err != nil {
+			t.Fatal(err)
+		}
+		env := []string{"HOME=" + home}
+		profile := filepath.Join(home, ".profile")
+		optOut := filepath.Join(dir, "without-path")
+		if out, err := run(env, hostSetup, "--install-to", optOut); err != nil {
+			t.Fatalf("opt-out install: %v: %s", err, out)
+		}
+		if _, err := os.Lstat(profile); !os.IsNotExist(err) {
+			t.Fatal("opt-out changed profile")
+		}
+		optIn := filepath.Join(dir, "path space and 'quote'")
+		if out, err := run(env, hostSetup, "--install-to", optIn, "--add-to-path"); err != nil {
+			t.Fatalf("PATH opt-in: %v: %s", err, out)
+		}
+		first, err := os.ReadFile(profile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out, err := run(env, hostSetup, "--install-to", optIn, "--add-to-path", "--replace"); err != nil {
+			t.Fatalf("PATH repeat: %v: %s", err, out)
+		}
+		second, _ := os.ReadFile(profile)
+		if !bytes.Equal(first, second) {
+			t.Fatal("repeat altered PATH profile")
+		}
+		if out, err := run(env, hostSetup, "--install-to", optIn, "--replace", "--replace"); err == nil {
+			t.Fatalf("duplicate option accepted: %s", out)
+		}
+		if err := os.Remove(profile); err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(home, "untouched")
+		if err := os.WriteFile(target, []byte("keep"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, profile); err != nil {
+			t.Fatal(err)
+		}
+		failureDest := filepath.Join(dir, "path-failure")
+		out, err := run(env, hostSetup, "--install-to", failureDest, "--add-to-path")
+		if err == nil || !strings.Contains(string(out), "Magnolia is installed") {
+			t.Fatalf("missing partial failure: %v %s", err, out)
+		}
+		if _, err := os.Stat(filepath.Join(failureDest, name)); err != nil {
+			t.Fatalf("binary not installed on PATH failure: %v", err)
+		}
+		contents, _ := os.ReadFile(target)
+		if string(contents) != "keep" {
+			t.Fatal("profile symlink target changed")
+		}
+	}
 }
