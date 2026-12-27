@@ -179,6 +179,11 @@ The Windows installer targets a frame interval of 100 ms (rather than 250 ms)
 and reuses its bitmap on intervening repaint requests. Simulation advances at
 most once per 100 ms and does not catch up in a burst if rendering is slow, so
 the achieved frame rate and animation speed may be lower on slower machines.
+The main window uses a 36×20 software field, waits for Windows input instead
+of sleeping through it, and leaves a short dispatch window after slow frames.
+The web bootstrapper handles painting in its actual window procedure and
+coalesces animation ticks until the invalidated window has painted. This also
+allows Windows to request a repaint synchronously during window operations.
 Its default client area is 900×500 logical pixels when the work area permits,
 with smaller sizes on constrained displays; the 720×400 scene continues to
 scale to the client. Both Windows screens query the system client-area animation

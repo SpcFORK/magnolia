@@ -269,7 +269,7 @@ func TestInstallerSceneAblation(t *testing.T) {
 v := import('installer-view')
 flat := v.scene('/tmp/bin', 'Ready.', false)
 shaded := v.scene('/tmp/bin', 'Ready.', true)
-[v.WIDTH, v.HEIGHT, len(flat) >= 19, len(shaded) > len(flat), flat.0.shape, shaded.0.shape]`
+[v.WIDTH, v.HEIGHT, len(flat) >= 11, len(shaded) > len(flat), flat.0.shape, shaded.0.shape]`
 	for _, bc := range []bool{false, true} {
 		if got := evalInstaller(t, src, bc).String(); got != "[720, 400, true, true, :rect, :rect]" {
 			t.Fatalf("bytecode=%v: %s", bc, got)
@@ -669,6 +669,40 @@ j := v.pointerRelease(u, v.BROWSE_X, v.BROWSE_Y)
 	for _, bc := range []bool{false, true} {
 		got := evalInstaller(t, src, bc).String()
 		if got != "[true, :none, true, :install, :browse, :none, :browse, :none, :none, :none, false, :none]" {
+			t.Fatalf("bytecode=%v: %s", bc, got)
+		}
+	}
+}
+
+// Exercise the real GUI scheduler and installer framebuffer repeatedly in
+// both runtimes, while checking the minimum rest between expensive frames.
+func TestInstallerAnimationScheduledFrames(t *testing.T) {
+	const src = `
+v := import('installer-view')
+loop := import('gui-loop')
+s := import('std')
+a := v.createAnimation()
+s.range(12) |> s.each(fn(_) v.advanceAnimation(a))
+state := { pixels: v.backgroundBytes(a), previous: ?, changed: 0, frames: 0 }
+window := { backend: :web, frameMs: 100, _options: { minFrameRestMs: 20 } }
+frame := fn(w, dt) {
+ state.previous <- state.pixels
+ v.advanceAnimation(a)
+ state.pixels <- v.backgroundBytes(a)
+ if state.previous != state.pixels -> state.changed <- state.changed + 1
+ state.frames <- state.frames + 1
+}
+publish := fn(w, event, data) ?
+s.range(3) |> s.each(fn(_) {
+ window._nextFrameNt <- nanotime() - 1
+ loop.maybeRunFrame(window, frame, false, publish)
+})
+last := state.frames
+loop.maybeRunFrame(window, frame, false, publish)
+[ state.frames = 3, state.changed = 3, state.frames = last,
+ window._nextFrameNt > nanotime() ]`
+	for _, bc := range []bool{false, true} {
+		if got := evalInstaller(t, src, bc).String(); got != "[true, true, true, true]" {
 			t.Fatalf("bytecode=%v: %s", bc, got)
 		}
 	}

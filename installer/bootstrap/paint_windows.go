@@ -78,19 +78,13 @@ func renderProgress(hdc uintptr, width, height int32, field *bootstrapAmbient, p
 		}
 		return size
 	}
-	white, muted, accent := progressColor(244, 243, 248), progressColor(167, 168, 169), progressColor(207, 195, 247)
-	progressText(hdc, x(48), y(25), "MAGNOLIA  /  SETUP", fontSize(11), 700, accent)
-	progressText(hdc, x(48), y(60), "Preparing Magnolia", fontSize(25), 700, white)
-	progressText(hdc, x(48), y(100), "A little more room to create.", fontSize(12), 400, muted)
-	progressText(hdc, x(48), y(159), "GETTING THINGS READY", fontSize(11), 700, muted)
-	progressText(hdc, x(48), y(184), "Downloading the installer", fontSize(17), 600, white)
-	detail := "An internet connection is required."
+	white, muted := progressColor(244, 243, 248), progressColor(177, 177, 183)
+	label := "Downloading Magnolia"
 	if percent >= 100 {
-		detail = "Download complete. Checking files..."
+		label = "Verifying download"
 	}
-	progressText(hdc, x(48), y(214), detail, fontSize(12), 400, muted)
-	progressText(hdc, x(48), y(258), fmt.Sprintf("%d%%", percent), fontSize(13), 700, white)
-	progressText(hdc, x(48), y(336), "Setup will open automatically when ready.", fontSize(11), 400, muted)
+	progressText(hdc, x(48), y(115), label, fontSize(24), 600, white)
+	progressText(hdc, x(48), y(222), fmt.Sprintf("%d%%", percent), fontSize(12), 400, muted)
 }
 
 // Respect Windows' client-area animation preference when available.

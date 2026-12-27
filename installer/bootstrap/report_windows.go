@@ -4,6 +4,7 @@ import (
 	"errors"
 	"runtime"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -41,7 +42,7 @@ func createProgressWindow() (uintptr, uintptr, error) {
 		return 0, 0, errors.New("unable to initialize the download progress control")
 	}
 	class, _ := syscall.UTF16PtrFromString("STATIC")
-	text, _ := syscall.UTF16PtrFromString("Downloading Magnolia Setup. An internet connection is required.")
+	text, _ := syscall.UTF16PtrFromString("Magnolia Setup")
 	hwnd, _, _ := progressCreate.Call(0, uintptr(unsafe.Pointer(class)), uintptr(unsafe.Pointer(text)),
 		0x12c00000, 0x80000000, 0x80000000, 720, 440, 0, 0, 0, 0)
 	if hwnd == 0 {
@@ -49,55 +50,80 @@ func createProgressWindow() (uintptr, uintptr, error) {
 	}
 	barClass, _ := syscall.UTF16PtrFromString("msctls_progress32")
 	bar, _, _ := progressCreate.Call(0, uintptr(unsafe.Pointer(barClass)), 0,
-		0x50000000, 48, 290, 410, 14, hwnd, 0, 0, 0)
+		0x50000000, 48, 250, 410, 10, hwnd, 0, 0, 0)
 	if bar == 0 {
 		progressDestroy.Call(hwnd)
 		return 0, 0, errors.New("unable to create download progress bar")
 	}
 	progressSend.Call(bar, 0x0406, 0, 100)                          // PBM_SETRANGE32
 	progressSend.Call(bar, 0x2001, 0, progressColor(46, 44, 54))    // PBM_SETBKCOLOR
-	progressSend.Call(bar, 0x0409, 0, progressColor(207, 195, 247)) // PBM_SETBARCOLOR
+	progressSend.Call(bar, 0x0409, 0, progressColor(226, 225, 231)) // PBM_SETBARCOLOR
 	r := progressClientRect(hwnd)
-	progressUser32.NewProc("MoveWindow").Call(bar, uintptr(progressScale(48, r.right, 720)), uintptr(progressScale(290, r.bottom, 400)), uintptr(progressScale(410, r.right, 720)), uintptr(progressScale(14, r.bottom, 400)), 1)
+	progressUser32.NewProc("MoveWindow").Call(bar, uintptr(progressScale(48, r.right, 720)), uintptr(progressScale(250, r.bottom, 400)), uintptr(progressScale(410, r.right, 720)), uintptr(progressScale(10, r.bottom, 400)), 1)
 	return hwnd, bar, nil
 }
 
 // Keep a responsive native status window visible while the download runs. No
 // downloaded code is executed until the worker has verified its digest.
 func withProgress(fn func(func(int64, int64)) error) error {
+	return withProgressAnimation(fn, progressAnimationsEnabled())
+}
+
+func withProgressAnimation(fn func(func(int64, int64)) error, animate bool) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	hwnd, bar, err := createProgressWindow()
 	if err != nil {
 		return err
 	}
+	view, err := installProgressView(hwnd, bar)
+	if err != nil {
+		progressDestroy.Call(hwnd)
+		return err
+	}
 	getMessage := progressUser32.NewProc("GetMessageW")
 	translate := progressUser32.NewProc("TranslateMessage")
 	dispatch := progressUser32.NewProc("DispatchMessageW")
 	post := progressUser32.NewProc("PostMessageW")
-	invalidate := progressUser32.NewProc("InvalidateRect")
-	field := newBootstrapAmbient()
-	percent := 0
-	if progressAnimationsEnabled() {
-		progressUser32.NewProc("SetTimer").Call(hwnd, 1, 100, 0)
+	progressUser32.NewProc("InvalidateRect").Call(hwnd, 0, 0)
+
+	// A coalesced posted frame cannot be starved behind the low-priority
+	// WM_TIMER queue. Simulation and painting remain on the window thread.
+	stop := make(chan struct{})
+	tickerDone := make(chan struct{})
+	if animate {
+		go func() {
+			defer close(tickerDone)
+			ticker := time.NewTicker(100 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stop:
+					return
+				case <-ticker.C:
+					if view.pending.CompareAndSwap(false, true) {
+						if ok, _, _ := post.Call(hwnd, progressFrameMessage, 0, 0); ok == 0 {
+							view.pending.Store(false)
+						}
+					}
+				}
+			}
+		}()
+	} else {
+		close(tickerDone)
 	}
-	defer progressUser32.NewProc("KillTimer").Call(hwnd, 1)
-	invalidate.Call(hwnd, 0, 0)
 	done := make(chan error, 1)
 	go func() {
 		last := -1
 		err := fn(func(done, total int64) {
 			percent, ok := progressPercent(done, total)
-			if !ok {
-				return
-			}
-			if percent != last {
-				post.Call(hwnd, 0x8002, uintptr(percent), 0)
+			if ok && percent != last {
+				post.Call(hwnd, progressValueMessage, uintptr(percent), 0)
 				last = percent
 			}
 		})
 		done <- err
-		post.Call(hwnd, 0x8001, 0, 0)
+		post.Call(hwnd, progressDoneMessage, 0, 0)
 	}()
 	var msg progressMessage
 	for {
@@ -105,28 +131,15 @@ func withProgress(fn func(func(int64, int64)) error) error {
 		if int32(result) <= 0 {
 			break
 		}
-		if msg.hwnd == hwnd {
-			switch msg.message {
-			case 0x8001: // download finished
-				progressDestroy.Call(hwnd)
-				return <-done
-			case 0x8002: // queued progress update; Win32 calls stay on this thread
-				percent = int(msg.wParam)
-				progressSend.Call(bar, 0x0402, uintptr(percent), 0) // PBM_SETPOS
-				invalidate.Call(hwnd, 0, 0)
-				continue
-			case 0x0113: // WM_TIMER
-				field.step()
-				invalidate.Call(hwnd, 0, 0)
-				continue
-			case 0x000f: // WM_PAINT
-				paintProgressWindow(hwnd, field, percent)
-				continue
-			}
+		if msg.hwnd == hwnd && msg.message == progressDoneMessage {
+			break
 		}
 		translate.Call(uintptr(unsafe.Pointer(&msg)))
 		dispatch.Call(uintptr(unsafe.Pointer(&msg)))
 	}
+	close(stop)
+	<-tickerDone
+	removeProgressView(view)
 	progressDestroy.Call(hwnd)
 	return <-done
 }

@@ -50,7 +50,17 @@ func TestNativeProgressCallbackMovesBar(t *testing.T) {
 			return nil
 		})
 	}()
-	defer close(release)
+	defer func() {
+		close(release)
+		select {
+		case err := <-finished:
+			if err != nil {
+				t.Error(err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("progress window did not stop")
+		}
+	}()
 	select {
 	case <-ready:
 	case err := <-finished:
@@ -59,7 +69,7 @@ func TestNativeProgressCallbackMovesBar(t *testing.T) {
 		t.Fatal("progress window did not start")
 	}
 	class, _ := syscall.UTF16PtrFromString("STATIC")
-	title, _ := syscall.UTF16PtrFromString("Downloading Magnolia Setup. An internet connection is required.")
+	title, _ := syscall.UTF16PtrFromString("Magnolia Setup")
 	barClass, _ := syscall.UTF16PtrFromString("msctls_progress32")
 	find := progressUser32.NewProc("FindWindowW")
 	child := progressUser32.NewProc("FindWindowExW")
@@ -111,5 +121,88 @@ func TestNativeProgressPaintToMemory(t *testing.T) {
 	progressGDI.NewProc("GdiFlush").Call()
 	if string(before) == string(pixels) {
 		t.Fatal("progress update did not change rendered text")
+	}
+}
+
+// Exercise the real window procedure, not just the off-screen renderer. The
+// ticker must lead to dispatched paints even while the worker is blocked.
+func TestNativeProgressAnimationAndRepaint(t *testing.T) {
+	for _, animate := range []bool{true, false} {
+		t.Run(map[bool]string{true: "animated", false: "reduced-motion"}[animate], func(t *testing.T) {
+			ready, release, finished := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+			go func() {
+				finished <- withProgressAnimation(func(update func(int64, int64)) error {
+					update(37, 100)
+					close(ready)
+					<-release
+					return nil
+				}, animate)
+			}()
+			defer func() {
+				close(release)
+				select {
+				case err := <-finished:
+					if err != nil {
+						t.Error(err)
+					}
+				case <-time.After(5 * time.Second):
+					t.Error("window did not stop")
+				}
+			}()
+			select {
+			case <-ready:
+			case err := <-finished:
+				t.Fatalf("window failed: %v", err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("window did not start")
+			}
+			class, _ := syscall.UTF16PtrFromString("STATIC")
+			title, _ := syscall.UTF16PtrFromString("Magnolia Setup")
+			hwnd, _, _ := progressUser32.NewProc("FindWindowW").Call(uintptr(unsafe.Pointer(class)), uintptr(unsafe.Pointer(title)))
+			value, ok := progressViews.Load(hwnd)
+			if !ok {
+				t.Fatal("window procedure not installed")
+			}
+			view := value.(*progressView)
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) && view.paints.Load() == 0 {
+				time.Sleep(10 * time.Millisecond)
+			}
+			if view.paints.Load() == 0 {
+				t.Fatal("initial paint missing")
+			}
+			before := view.paints.Load()
+			// WM_PAINT sent synchronously is not removed by the GetMessage loop.
+			// It must still be handled by the window procedure.
+			progressUser32.NewProc("InvalidateRect").Call(hwnd, 0, 0)
+			progressSend.Call(hwnd, 0x000f, 0, 0)
+			if view.paints.Load() <= before {
+				t.Fatal("synchronous repaint was not handled")
+			}
+			if animate {
+				deadline = time.Now().Add(5 * time.Second)
+				for time.Now().Before(deadline) && view.paintedTick.Load() < 2 {
+					time.Sleep(10 * time.Millisecond)
+				}
+				if view.paintedTick.Load() < 2 {
+					t.Fatalf("animation paints missing, ticks=%d painted=%d", view.ticks.Load(), view.paintedTick.Load())
+				}
+			} else {
+				time.Sleep(300 * time.Millisecond)
+				if view.ticks.Load() != 0 {
+					t.Fatal("reduced-motion window animated")
+				}
+			}
+		})
+	}
+}
+
+func TestNativeProgressAnimatedPixels(t *testing.T) {
+	field := newBootstrapAmbient()
+	before := field.background()
+	field.step()
+	after := field.background()
+	if before == after {
+		t.Fatal("animation did not change the displayed DIB pixels")
 	}
 }
