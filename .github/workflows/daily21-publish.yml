@@ -1,0 +1,100 @@
+name: Verify daily-21 clean runtimes and offline installers
+on:
+  push:
+    branches: [arena/13fb0762-magnolia]
+    paths: [.github/workflows/daily21-publish.yml]
+permissions:
+  contents: read
+jobs:
+  build-linux-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: e4e767c247d2358eadf931f3656825e548d8aa8b
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Build and verify clean and offline images
+        run: |
+          set -euo pipefail
+          go test -count=1 -timeout 5m -run 'TestInstallerSelf|TestInstallerUser|TestOakInstallerPackedIntegration' .
+          go test -count=1 -timeout 5m ./installer/bootstrap
+          mkdir -p "$RUNNER_TEMP/assets" "$RUNNER_TEMP/home"
+          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o "$RUNNER_TEMP/assets/Magnolia-Runtime-Linux-x64" .
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -o "$RUNNER_TEMP/assets/Magnolia-Runtime-Windows-x64.exe" .
+          python3 tools/package-oak-installer.py --target linux-amd64 --interp "$RUNNER_TEMP/assets/Magnolia-Runtime-Linux-x64" --output "$RUNNER_TEMP/assets/Magnolia-Setup-Linux-x64"
+          python3 tools/package-oak-installer.py --target windows-amd64 --interp "$RUNNER_TEMP/assets/Magnolia-Runtime-Windows-x64.exe" --output "$RUNNER_TEMP/assets/Magnolia-Setup-Windows-x64.exe"
+          HOME="$RUNNER_TEMP/home" "$RUNNER_TEMP/assets/Magnolia-Setup-Linux-x64" --install-to "$RUNNER_TEMP/installed/bin" --add-to-path
+          HOME="$RUNNER_TEMP/home" "$RUNNER_TEMP/assets/Magnolia-Setup-Linux-x64" --install-to "$RUNNER_TEMP/installed/bin" --replace --add-to-path
+          cmp "$RUNNER_TEMP/assets/Magnolia-Runtime-Linux-x64" "$RUNNER_TEMP/installed/bin/magnolia"
+          test "$("$RUNNER_TEMP/installed/bin/magnolia" eval '1 + 1')" = 2
+          test "$(grep -c '^# Magnolia PATH (managed)$' "$RUNNER_TEMP/home/.profile")" = 1
+          (cd "$RUNNER_TEMP/assets" && sha256sum Magnolia-Runtime-Linux-x64 Magnolia-Runtime-Windows-x64.exe Magnolia-Setup-Linux-x64 Magnolia-Setup-Windows-x64.exe > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: daily21-core
+          path: ${{ runner.temp }}/assets/*
+          if-no-files-found: error
+  windows-test:
+    needs: build-linux-test
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: e4e767c247d2358eadf931f3656825e548d8aa8b
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: daily21-core
+          path: ${{ runner.temp }}/assets
+      - name: Native direct-stream and offline verification
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          go test -v -timeout 5m -count=1 ./installer/bootstrap | Tee-Object -Variable testLog
+          if ($LASTEXITCODE -ne 0) {
+            foreach ($line in @($testLog | Select-Object -Last 20)) { Write-Output ("::error::" + "$line".Replace('%','%25').Replace("`r",'%0D').Replace("`n",'%0A')) }
+            exit 1
+          }
+          try {
+            $runtime = Join-Path $env:RUNNER_TEMP 'assets/Magnolia-Runtime-Windows-x64.exe'
+            $setup = Join-Path $env:RUNNER_TEMP 'assets/Magnolia-Setup-Windows-x64.exe'
+            function RunSetup($exe, $arguments) {
+              $proc = Start-Process -FilePath $exe -ArgumentList $arguments -PassThru
+              if (-not $proc.WaitForExit(180000)) { $proc.Kill(); throw "Setup timed out: $exe" }
+              if ($proc.ExitCode -ne 0) { throw "Setup failed: $exe ($($proc.ExitCode))" }
+            }
+            $offline = Join-Path $env:RUNNER_TEMP 'offline space 東京/bin'
+            $direct = Join-Path $env:RUNNER_TEMP 'direct/bin'
+            RunSetup $setup @('--install-to', ('"' + $offline + '"'))
+            RunSetup $runtime @('--installer', '--install-to', ('"' + $direct + '"'))
+            foreach ($dest in @($offline, $direct)) {
+              if ((Get-FileHash $runtime).Hash -ne (Get-FileHash (Join-Path $dest 'magnolia.exe')).Hash) { throw "Runtime mismatch: $dest" }
+              if (-not (Test-Path -LiteralPath (Join-Path $dest 'magnolia-licenses.txt'))) { throw "Missing notices: $dest" }
+            }
+            RunSetup $setup @('--install-to', ('"' + $offline + '"'), '--replace')
+            RunSetup $setup @('--check-window')
+          } catch { Write-Output "::error::$($_.Exception.Message)"; exit 1 }
+  upload-draft:
+    needs: [build-linux-test, windows-test]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: daily21-core
+          path: assets
+      - name: Upload verified assets to draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release upload daily-21 assets/Magnolia-Runtime-Linux-x64 assets/Magnolia-Runtime-Windows-x64.exe assets/Magnolia-Setup-Linux-x64 assets/Magnolia-Setup-Windows-x64.exe assets/SHA256SUMS.txt
