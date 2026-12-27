@@ -385,9 +385,8 @@ not modify the clock. Determinism assumes the fragment and its uniforms are
 pure and unchanged; caller callbacks can still use randomness or wall time.
 
 `gui.shaderDrawRaster` uses `drawPackedImageData`: on web it emits one
-`:image_data` / `:argb32` command for a host bridge to implement; native X11
-uses color-batched row runs. Windows uses one top-down DIB blit, falling back
-to bounded row runs if the blit is unavailable. The complete image must fit inside the
+`:image_data` / `:argb32` command for a host bridge to implement; native X11 and
+Windows use bounded row-run fallbacks. The complete image must fit inside the
 window. This is opaque RGB presentation, not alpha compositing, a GPU upload,
 or a retained UI image node; clipping/transforms are not guaranteed by every
 host. Native drawing and browser pixels still require real-host verification.

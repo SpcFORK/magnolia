@@ -241,11 +241,10 @@ ok`
 	}
 }
 
-func TestGUIPixelRunAndDIBReferenceParity(t *testing.T) {
+func TestGUIPixelRunReferenceParity(t *testing.T) {
 	const src = `
 s := import('std')
 p := import('gui-pixels')
-image := import('gui-image')
 fn reference(width, height, pixels) {
  rows := []
  s.range(height) |> s.each(fn(y) {
@@ -266,19 +265,13 @@ fn reference(width, height, pixels) {
 cases := [{w: 1, h: 1}, {w: 1, h: 4}, {w: 9, h: 1}, {w: 11, h: 7}]
 s.every(cases, fn(c) s.every([0, 1, 2, 3], fn(mode) {
  colors := []
- bytes := []
  s.range(c.h) |> s.each(fn(y) s.range(c.w) |> s.each(fn(x) {
   color := 4278190080 + if mode = 0 { true -> 0, _ -> ((x * mode + y) % 5) * 1118481 }
   colors << color
-  bytes << (color & 255)
-  bytes << ((color >> 8) & 255)
-  bytes << ((color >> 16) & 255)
-  bytes << 0
  }))
  expected := reference(c.w, c.h, colors)
  actual := p.runs(c.w, c.h, colors)
- dib := image._dibData(c.w, colors)
- actual.type = :ok & actual.value == expected & dib.runs = len(expected) & dib.pixels = bits(bytes)
+ actual.type = :ok & actual.value == expected
 }))`
 	for _, bc := range []bool{false, true} {
 		if got := evalInstaller(t, src, bc).String(); got != "true" {
