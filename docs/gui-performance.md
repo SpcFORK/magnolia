@@ -7,6 +7,44 @@ GUI renderer. The historical numeric estimates below are illustrative, not
 reproducible benchmark results or performance guarantees. Measure the actual
 backend and workload before claiming improvement.
 
+## CPU shader-to-GUI profiling
+
+`tools/bench-gui-shader.oak` measures a deterministic 64×40 CPU shader at
+resolution 4 over five iterations. Build two revisions and interleave runs:
+
+```sh
+/path/to/baseline --no-hints tools/bench-gui-shader.oak
+/path/to/current --no-hints tools/bench-gui-shader.oak
+/path/to/current profile tools/bench-gui-shader.oak --detail --scope=_fillBufferCell --limit=20
+```
+
+On one Linux interpreter host, three paired runs measured shader raster baking
+at **50–55 ms/frame before and 32–35 ms/frame after** replacing repeated
+pixel lookup and channel helpers with a bounded linear conversion. The
+benchmark's *modeled* native validation and horizontal-run planning measured
+42–45 ms/frame before and 21–26 ms/frame after removing duplicate validation.
+The model performs the same validation/planning steps; it does not call a native
+display. Results depend on the machine, frame content and shader. These are
+CPU microbenchmarks, not GPU, FPS, GDI, X11, web presentation or startup
+measurements. The generic native drawing path still uses rectangle runs.
+
+Raster tests compare sample order, missing pixels, invalid fragment values,
+partial cells and packed ARGB output against the former conversion. GUI image
+entry points continue to validate dimensions, viewport and every pixel; callers
+must not mutate the input list concurrently during validation or drawing.
+Native interactive and DPI validation is still needed.
+
+Additional reproducible CPU workloads are `tools/bench-shader-buffer.oak` and
+`tools/bench-shader-noise.oak`. On the same Linux host, three interleaved runs
+of five resolution-4 buffer renders were 61–71 ms before vs 30–48 ms after the
+clipped-cell fast path; negative origins retain the old checked path. For 4,000
+noise calls, reusing fractional parts measured 192–237 ms before vs 175–211 ms
+after; 500 fbm calls measured 108–136 ms vs 94–106 ms. Checksums matched.
+Results are noisy, workload-specific CPU interpreter measurements, not native
+presentation or GPU timing. Reference tests cover buffer edges and negative
+coordinates plus noise/fbm parity in interpreter and bytecode modes.
+See [profiling.md](profiling.md) for detailed profiler overhead and boundaries.
+
 ## Optimizations Applied
 
 ### 1. Projection Parameter Caching (gui-raster.oak)

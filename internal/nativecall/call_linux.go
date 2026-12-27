@@ -1,7 +1,6 @@
 //go:build linux && cgo
 
-package main
-
+package nativecall
 
 /*
 #include <stdint.h>
@@ -38,11 +37,11 @@ import "C"
 
 import "syscall"
 
-// oakJITCallSupported reports whether oakSyscallN can invoke an arbitrary
+// JITCallSupported reports whether Call can invoke an arbitrary
 // native function pointer (required by the ___runtime_jit_call builtin).
-const oakJITCallSupported = true
+const JITCallSupported = true
 
-func oakSyscallN(trap uintptr, args ...uintptr) (uintptr, uintptr, syscall.Errno) {
+func Call(trap uintptr, args ...uintptr) (uintptr, uintptr, syscall.Errno) {
 	if trap == 0 {
 		return 0, 0, syscall.EINVAL
 	}

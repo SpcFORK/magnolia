@@ -24,7 +24,16 @@ BG := shader.packRGB(18, 19, 22)
 WHITE := shader.packRGB(244, 243, 248)
 MUTED := shader.packRGB(167, 168, 169)
 PANEL := shader.packRGB(39, 40, 43)
-PURPLE := shader.packRGB(218, 218, 216)
+ACCENT := shader.packRGB(207, 195, 247)
+ACCENT_HOVER := shader.packRGB(224, 214, 255)
+ACCENT_PRESSED := shader.packRGB(175, 158, 226)
+BORDER := shader.packRGB(70, 69, 81)
+FOCUS := shader.packRGB(210, 198, 255)
+BUTTON := shader.packRGB(57, 56, 66)
+BUTTON_HOVER := shader.packRGB(78, 75, 91)
+BUTTON_PRESSED := shader.packRGB(44, 42, 52)
+SUCCESS := shader.packRGB(163, 216, 185)
+ERROR := shader.packRGB(246, 167, 169)
 
 fn rect(x, y, w, h, color) { shape: :rect, x: x, y: y, width: w, height: h, color: color }
 fn pixelRect(x, y, w, h, color) { shape: :rect, x: x, y: y, width: w, height: h, color: color, pixel: true }
@@ -45,6 +54,20 @@ fn headLabel(s, maxBytes) if len(s) <= maxBytes {
  true -> s
  _ -> std.slice(s, 0, previousBoundary(s, maxBytes - 3)) + '...'
 }
+
+// A larger default while leaving room for window chrome on small displays.
+// Dimensions are in the same DPI-virtualized units as the monitor work area.
+fn initialClientSize(workWidth, workHeight) {
+ availableW := flow.clamp(workWidth - 80, 1, 900)
+ availableH := flow.clamp(workHeight - 80, 1, 500)
+ scale := flow.clamp(float(availableW) / 900.0, 0.001, 1.0)
+ heightScale := float(availableH) / 500.0
+ if heightScale < scale -> scale <- heightScale
+ { width: int(900.0 * scale), height: int(500.0 * scale) }
+}
+
+// Repaints must not make the simulation run faster than its fixed time step.
+fn animationDue(lastNs, hasPixels, nowNs) !hasPixels | nowNs - lastNs >= 100000000
 
 // The state owns a particle simulation and persistent software framebuffer. The flat variant removes the field only.
 fn createAnimation() flow.create(FIELD_WIDTH, FIELD_HEIGHT, 712021)
@@ -68,15 +91,20 @@ fn backgroundColor(animation, x, y) {
 fn backgroundBytes(animation) {
  data := []
  std.range(FIELD_HEIGHT) |> std.each(fn(y) std.range(FIELD_WIDTH) |> std.each(fn(x) {
-  c := backgroundColor(animation, x, y)
-  data << shader.colorB(c)
-  data << shader.colorG(c)
-  data << shader.colorR(c)
+  c := animation.pixels.(y * FIELD_WIDTH + x)
+  gain := FIELD_GAINS.(x)
+  r := 18 + int(int(c.r * gain) / 4) * 4
+  g := 19 + int(int(c.g * gain) / 4) * 4
+  b := 22 + int(int(c.b * gain) / 4) * 4
+  color := r | (g << 8) | (b << 16)
+  data << ((color >> 16) & 255)
+  data << ((color >> 8) & 255)
+  data << (color & 255)
   data << 0
  }))
  bits(data)
 }
-fn sceneFrame(dir, message, animation) {
+fn sceneFrame(dir, message, animation, interaction?) {
  ops := [rect(0, 0, WIDTH, HEIGHT, BG)]
  if animation != ? -> std.range(FIELD_HEIGHT) |> std.each(fn(y) {
   run := { start: 0, color: BG }
@@ -89,21 +117,80 @@ fn sceneFrame(dir, message, animation) {
    }
   })
  })
- controls(dir, message) |> std.each(fn(op) ops << op)
+ controls(dir, message, interaction?) |> std.each(fn(op) ops << op)
  ops
 }
-fn controls(dir, message) {
+// Pointer and keyboard use the exact same inclusive geometry.
+fn hitTarget(x, y) if true {
+ x >= BROWSE_X & x <= BROWSE_X + BROWSE_W & y >= BROWSE_Y & y <= BROWSE_Y + BROWSE_H -> :browse
+ x >= INSTALL_X & x <= INSTALL_X + INSTALL_W & y >= INSTALL_Y & y <= INSTALL_Y + INSTALL_H -> :install
+ _ -> :none
+}
+fn nextFocus(current) if current = :browse { true -> :install, _ -> :browse }
+// State transitions are shared by the native event handlers and tests.
+fn pointerPress(ui, x, y) {
+ ui.keyDown <- false
+ ui.pressed <- hitTarget(x, y)
+ if ui.pressed != :none -> ui.focus <- ui.pressed
+ ui.pressed != :none
+}
+fn pointerRelease(ui, x, y) {
+ target := hitTarget(x, y)
+ pressed := ui.pressed
+ ui.pressed <- :none
+ if target != :none & target = pressed { true -> target, _ -> :none }
+}
+fn pointerLeave(ui) {
+ ui.hover <- :none
+ if !ui.keyDown -> ui.pressed <- :none
+}
+fn keyPress(ui, key) {
+ if key = 9 -> ui.focus <- nextFocus(ui.focus)
+ if (key = 13 | key = 32) & !ui.keyDown -> {
+  ui.keyDown <- true
+  ui.activeKey <- key
+  ui.pressed <- ui.focus
+ }
+}
+fn keyRelease(ui, key) if ui.keyDown & key = ui.activeKey {
+ true -> {
+  target := ui.pressed
+  ui.keyDown <- false
+  ui.pressed <- :none
+  if target != :none & target = ui.focus { true -> target, _ -> :none }
+ }
+ _ -> :none
+}
+fn blur(ui) { ui.keyDown <- false, ui.pressed <- :none }
+fn buttonColor(interaction, target, normal, hover, pressed) if interaction.pressed = target {
+ true -> pressed
+ _ -> if interaction.hover = target { true -> hover, _ -> normal }
+}
+fn controls(dir, message, interaction?) {
+ ui := if interaction? = ? { true -> { hover: :none, pressed: :none, focus: :none, status: :ready }, _ -> interaction? }
  ops := []
- ops << text(48, 50, 'Install Magnolia', 25, 700, WHITE)
- ops << text(48, 113, 'Install location', 12, 400, MUTED)
- ops << round(48, 155, 410, 52, 5, PANEL)
+ // A quiet header and divider preserve the particle field as the visual focus.
+ ops << round(48, 23, 16, 16, 5, ACCENT)
+ ops << text(53, 24, 'M', 9, 700, BG)
+ ops << text(72, 25, 'MAGNOLIA  /  SETUP', 10, 700, MUTED)
+ ops << text(48, 55, 'Install Magnolia', 25, 700, WHITE)
+ ops << text(48, 91, 'A little more room to create.', 12, 400, MUTED)
+ ops << text(48, 131, 'INSTALL LOCATION', 10, 700, MUTED)
+ ops << round(48, 155, 410, 52, 7, BORDER)
+ ops << round(49, 156, 408, 50, 6, PANEL)
  ops << text(61, 173, tailLabel(dir, 32), 12, 400, WHITE)
- ops << round(BROWSE_X, BROWSE_Y, BROWSE_W, BROWSE_H, 5, shader.packRGB(59, 60, 63))
- ops << text(376, 173, 'Browse', 12, 400, WHITE)
- ops << text(48, 220, 'Optional user PATH update after install.', 11, 400, MUTED)
- ops << round(INSTALL_X, INSTALL_Y, INSTALL_W, INSTALL_H, 5, PURPLE)
- ops << text(65, 267, 'Install', 13, 700, BG)
- ops << text(48, 337, headLabel(message, 56), 11, 400, MUTED)
+ if ui.focus = :browse -> ops << round(BROWSE_X - 2, BROWSE_Y - 2, BROWSE_W + 4, BROWSE_H + 4, 7, FOCUS)
+ ops << round(BROWSE_X, BROWSE_Y, BROWSE_W, BROWSE_H, 5, buttonColor(ui, :browse, BUTTON, BUTTON_HOVER, BUTTON_PRESSED))
+ ops << text(376, 173, 'Browse', 12, 700, WHITE)
+ ops << text(48, 220, 'You can choose to update PATH after installation.', 11, 400, MUTED)
+ if ui.focus = :install -> ops << round(INSTALL_X - 2, INSTALL_Y - 2, INSTALL_W + 4, INSTALL_H + 4, 7, FOCUS)
+ ops << round(INSTALL_X, INSTALL_Y, INSTALL_W, INSTALL_H, 5, buttonColor(ui, :install, ACCENT, ACCENT_HOVER, ACCENT_PRESSED))
+ ops << text(65, 267, 'Install Magnolia', 12, 700, BG)
+ ops << text(235, 269, 'Browse or press Tab to navigate', 10, 400, MUTED)
+ ops << rect(48, 324, 410, 1, BORDER)
+ statusColor := if ui.status { :error -> ERROR, :success -> SUCCESS, _ -> MUTED }
+ ops << round(48, 340, 6, 6, 3, statusColor)
+ ops << text(62, 336, headLabel(message, 54), 11, 400, statusColor)
  ops
 }
 
@@ -119,14 +206,17 @@ fn drawOps(gui, window, ops) ops |> std.each(fn(op) {
   _ -> gui.draw(window, op)
  }
 })
-fn drawFrame(gui, window, dir, message, animation) {
+fn drawFrame(gui, window, dir, message, animation, background?, interaction?) {
  native := if window.backend = :windows & animation != ? {
-  true -> winBackground.draw(window.frameHdc, FIELD_WIDTH, FIELD_HEIGHT, WIDTH, HEIGHT, backgroundBytes(animation))
+  true -> {
+   pixels := if background? = ? { true -> backgroundBytes(animation), _ -> background? }
+   winBackground.draw(window.frameHdc, FIELD_WIDTH, FIELD_HEIGHT, WIDTH, HEIGHT, pixels)
+  }
   _ -> false
  }
  if native {
-  true -> { drawOps(gui, window, controls(dir, message)), :native }
-  _ -> { drawOps(gui, window, sceneFrame(dir, message, animation)), :fallback }
+  true -> { drawOps(gui, window, controls(dir, message, interaction?)), :native }
+  _ -> { drawOps(gui, window, sceneFrame(dir, message, animation, interaction?)), :fallback }
  }
 }
 

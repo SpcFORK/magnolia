@@ -1,6 +1,6 @@
 //go:build !windows
 
-package main
+package userpath
 
 import (
 	"bytes"
@@ -42,7 +42,8 @@ func installerProfileContents(old []byte, dir string) ([]byte, error) {
 	return append(result, block...), nil
 }
 
-func installerAddUserPath(dir string) (bool, string, error) {
+// Add updates the current user's PATH after explicit user consent.
+func Add(dir string) (bool, string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil || !filepath.IsAbs(home) {
 		return false, "", errors.New("cannot determine an absolute home directory")

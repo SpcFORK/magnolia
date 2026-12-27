@@ -1,6 +1,6 @@
 //go:build linux && cgo
 
-package main
+package nativecall
 
 /*
 #cgo LDFLAGS: -ldl
@@ -25,7 +25,7 @@ var linuxProcMu sync.Mutex
 var linuxLibraries = map[string]unsafe.Pointer{}
 var linuxProcedures = map[string]uintptr{}
 
-func lookupSysProc(library, name string) (uintptr, error) {
+func Lookup(library, name string) (uintptr, error) {
 	if library == "" || name == "" {
 		return 0, fmt.Errorf("empty shared library or symbol")
 	}

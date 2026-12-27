@@ -1,6 +1,6 @@
 //go:build windows
 
-package main
+package nativecall
 
 import (
 	"fmt"
@@ -14,7 +14,7 @@ var (
 	dllCache     = map[string]*syscall.LazyDLL{}
 )
 
-func lookupSysProc(library, name string) (uintptr, error) {
+func Lookup(library, name string) (uintptr, error) {
 	cacheKey := library + "\x00" + name
 
 	sysProcMu.Lock()

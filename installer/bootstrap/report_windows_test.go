@@ -81,3 +81,35 @@ func TestNativeProgressCallbackMovesBar(t *testing.T) {
 	}
 	t.Fatal("download callback did not update the progress control")
 }
+
+func TestNativeProgressPaintToMemory(t *testing.T) {
+	hdc, _, _ := progressGDI.NewProc("CreateCompatibleDC").Call(0)
+	if hdc == 0 {
+		t.Fatal("cannot create memory DC")
+	}
+	defer progressGDI.NewProc("DeleteDC").Call(hdc)
+	info := progressBitmapInfo{size: 40, width: 720, height: -400, planes: 1, bitCount: 32}
+	var data uintptr
+	bitmap, _, _ := progressGDI.NewProc("CreateDIBSection").Call(hdc, uintptr(unsafe.Pointer(&info)), 0, uintptr(unsafe.Pointer(&data)), 0, 0)
+	if bitmap == 0 || data == 0 {
+		t.Fatal("cannot create DIB section")
+	}
+	defer progressGDI.NewProc("DeleteObject").Call(bitmap)
+	old, _, _ := progressGDI.NewProc("SelectObject").Call(hdc, bitmap)
+	defer progressGDI.NewProc("SelectObject").Call(hdc, old)
+	field := newBootstrapAmbient()
+	renderProgress(hdc, 720, 400, field, 37)
+	progressGDI.NewProc("GdiFlush").Call()
+	pixels := unsafe.Slice((*byte)(unsafe.Pointer(data)), 720*400*4)
+	// The 0,0 cell is the dark base, with top-down BGRX byte order.
+	if pixels[0] != 22 || pixels[1] != 19 || pixels[2] != 18 {
+		t.Fatalf("background pixel = %v", pixels[:4])
+	}
+	// Percent text changes while the background remains fixed.
+	before := append([]byte(nil), pixels...)
+	renderProgress(hdc, 720, 400, field, 88)
+	progressGDI.NewProc("GdiFlush").Call()
+	if string(before) == string(pixels) {
+		t.Fatal("progress update did not change rendered text")
+	}
+}

@@ -12,6 +12,17 @@ var progressCreate = progressUser32.NewProc("CreateWindowExW")
 var progressSend = progressUser32.NewProc("SendMessageW")
 var progressDestroy = progressUser32.NewProc("DestroyWindow")
 
+// MSG uses pointer-sized HWND/WPARAM/LPARAM with natural Windows alignment.
+type progressMessage struct {
+	hwnd    uintptr
+	message uint32
+	wParam  uintptr
+	lParam  uintptr
+	time    uint32
+	x, y    int32
+	private uint32
+}
+
 func reportError(message string) {
 	text, err := syscall.UTF16PtrFromString(message)
 	if err != nil {
@@ -32,18 +43,22 @@ func createProgressWindow() (uintptr, uintptr, error) {
 	class, _ := syscall.UTF16PtrFromString("STATIC")
 	text, _ := syscall.UTF16PtrFromString("Downloading Magnolia Setup. An internet connection is required.")
 	hwnd, _, _ := progressCreate.Call(0, uintptr(unsafe.Pointer(class)), uintptr(unsafe.Pointer(text)),
-		0x10c00000, 0x80000000, 0x80000000, 460, 140, 0, 0, 0, 0)
+		0x12c00000, 0x80000000, 0x80000000, 720, 440, 0, 0, 0, 0)
 	if hwnd == 0 {
 		return 0, 0, errors.New("unable to open download progress window")
 	}
 	barClass, _ := syscall.UTF16PtrFromString("msctls_progress32")
 	bar, _, _ := progressCreate.Call(0, uintptr(unsafe.Pointer(barClass)), 0,
-		0x50000000, 15, 45, 415, 24, hwnd, 0, 0, 0)
+		0x50000000, 48, 290, 410, 14, hwnd, 0, 0, 0)
 	if bar == 0 {
 		progressDestroy.Call(hwnd)
 		return 0, 0, errors.New("unable to create download progress bar")
 	}
-	progressSend.Call(bar, 0x0406, 0, 100) // PBM_SETRANGE32
+	progressSend.Call(bar, 0x0406, 0, 100)                          // PBM_SETRANGE32
+	progressSend.Call(bar, 0x2001, 0, progressColor(46, 44, 54))    // PBM_SETBKCOLOR
+	progressSend.Call(bar, 0x0409, 0, progressColor(207, 195, 247)) // PBM_SETBARCOLOR
+	r := progressClientRect(hwnd)
+	progressUser32.NewProc("MoveWindow").Call(bar, uintptr(progressScale(48, r.right, 720)), uintptr(progressScale(290, r.bottom, 400)), uintptr(progressScale(410, r.right, 720)), uintptr(progressScale(14, r.bottom, 400)), 1)
 	return hwnd, bar, nil
 }
 
@@ -60,6 +75,14 @@ func withProgress(fn func(func(int64, int64)) error) error {
 	translate := progressUser32.NewProc("TranslateMessage")
 	dispatch := progressUser32.NewProc("DispatchMessageW")
 	post := progressUser32.NewProc("PostMessageW")
+	invalidate := progressUser32.NewProc("InvalidateRect")
+	field := newBootstrapAmbient()
+	percent := 0
+	if progressAnimationsEnabled() {
+		progressUser32.NewProc("SetTimer").Call(hwnd, 1, 100, 0)
+	}
+	defer progressUser32.NewProc("KillTimer").Call(hwnd, 1)
+	invalidate.Call(hwnd, 0, 0)
 	done := make(chan error, 1)
 	go func() {
 		last := -1
@@ -69,26 +92,40 @@ func withProgress(fn func(func(int64, int64)) error) error {
 				return
 			}
 			if percent != last {
-				post.Call(bar, 0x0402, uintptr(percent), 0)
+				post.Call(hwnd, 0x8002, uintptr(percent), 0)
 				last = percent
-			} // PBM_SETPOS
+			}
 		})
 		done <- err
 		post.Call(hwnd, 0x8001, 0, 0)
 	}()
-	// MSG fits in 64 bytes on both supported pointer sizes.
-	var msg [64]byte
+	var msg progressMessage
 	for {
-		result, _, _ := getMessage.Call(uintptr(unsafe.Pointer(&msg[0])), 0, 0, 0)
+		result, _, _ := getMessage.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0)
 		if int32(result) <= 0 {
 			break
 		}
-		offset := unsafe.Sizeof(uintptr(0))
-		if *(*uint32)(unsafe.Pointer(&msg[offset])) == 0x8001 {
-			break
+		if msg.hwnd == hwnd {
+			switch msg.message {
+			case 0x8001: // download finished
+				progressDestroy.Call(hwnd)
+				return <-done
+			case 0x8002: // queued progress update; Win32 calls stay on this thread
+				percent = int(msg.wParam)
+				progressSend.Call(bar, 0x0402, uintptr(percent), 0) // PBM_SETPOS
+				invalidate.Call(hwnd, 0, 0)
+				continue
+			case 0x0113: // WM_TIMER
+				field.step()
+				invalidate.Call(hwnd, 0, 0)
+				continue
+			case 0x000f: // WM_PAINT
+				paintProgressWindow(hwnd, field, percent)
+				continue
+			}
 		}
-		translate.Call(uintptr(unsafe.Pointer(&msg[0])))
-		dispatch.Call(uintptr(unsafe.Pointer(&msg[0])))
+		translate.Call(uintptr(unsafe.Pointer(&msg)))
+		dispatch.Call(uintptr(unsafe.Pointer(&msg)))
 	}
 	progressDestroy.Call(hwnd)
 	return <-done

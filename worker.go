@@ -327,6 +327,8 @@ func (c *Context) oakWorkerSpawn(args []Value) (Value, *runtimeError) {
 	child.currentFile = file
 	child.eng.entryFile = file
 	child.eng.entrySource = src
+	child.eng.argsOverride = c.eng.argsOverride
+	child.eng.detailProfile.Store(c.eng.detailProfile.Load())
 	child.eng.self = link
 	child.eng.entryDone = make(chan struct{})
 	child.eng.concurrent = true

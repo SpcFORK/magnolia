@@ -269,9 +269,9 @@ func TestInstallerSceneAblation(t *testing.T) {
 v := import('installer-view')
 flat := v.scene('/tmp/bin', 'Ready.', false)
 shaded := v.scene('/tmp/bin', 'Ready.', true)
-[v.WIDTH, v.HEIGHT, len(flat), len(shaded) > len(flat), flat.0.shape, shaded.0.shape]`
+[v.WIDTH, v.HEIGHT, len(flat) >= 19, len(shaded) > len(flat), flat.0.shape, shaded.0.shape]`
 	for _, bc := range []bool{false, true} {
-		if got := evalInstaller(t, src, bc).String(); got != "[720, 400, 11, true, :rect, :rect]" {
+		if got := evalInstaller(t, src, bc).String(); got != "[720, 400, true, true, :rect, :rect]" {
 			t.Fatalf("bytecode=%v: %s", bc, got)
 		}
 	}
@@ -473,6 +473,202 @@ hash := ___runtime_installer_sha256(original)
 ]`
 	for _, bc := range []bool{false, true} {
 		if got := evalInstaller(t, source, bc).String(); got != "[true, true, true, true, true, true]" {
+			t.Fatalf("bytecode=%v: %s", bc, got)
+		}
+	}
+}
+
+func TestInstallerBackgroundEncodingMatchesScene(t *testing.T) {
+	const src = `
+v := import('installer-view')
+s := import('std')
+sh := import('gui-shader')
+a := v.createAnimation()
+s.range(7) |> s.each(fn(_) v.advanceAnimation(a))
+// Exercise the full gain ramp and the extreme valid channel values.
+s.range(v.FIELD_WIDTH * v.FIELD_HEIGHT) |> s.each(fn(i) {
+ c := a.pixels.(i)
+ if i % 4 = 0 -> c.r <- 1.0
+ if i % 7 = 0 -> c.g <- 1.0
+ if i % 11 = 0 -> c.b <- 1.0
+})
+// Preserve the packed-color behavior even for externally modified pixels.
+a.pixels.0.r <- -1.0
+a.pixels.1.g <- 4.0
+a.pixels.2.b <- 3.0
+b := bits(v.backgroundBytes(a))
+ok := s.every(s.range(v.FIELD_WIDTH * v.FIELD_HEIGHT), fn(i) {
+ color := v.backgroundColor(a, i % v.FIELD_WIDTH, int(i / v.FIELD_WIDTH))
+ b.(i * 4) = sh.colorB(color) & b.(i * 4 + 1) = sh.colorG(color) &
+ b.(i * 4 + 2) = sh.colorR(color) & b.(i * 4 + 3) = 0
+})
+[ok, len(b) = v.FIELD_WIDTH * v.FIELD_HEIGHT * 4]`
+	for _, bc := range []bool{false, true} {
+		if got := evalInstaller(t, src, bc).String(); got != "[true, true]" {
+			t.Fatalf("bytecode=%v: %s", bc, got)
+		}
+	}
+}
+
+func TestInstallerInitialClientSize(t *testing.T) {
+	const src = `
+v := import('installer-view')
+a := v.initialClientSize(1920, 1080)
+b := v.initialClientSize(800, 600)
+c := v.initialClientSize(600, 400)
+[a.width = 900, a.height = 500, b.width = 720, b.height = 400,
+ c.width <= 520, c.height <= 320, c.width > 0, c.height > 0]`
+	for _, bc := range []bool{false, true} {
+		if got := evalInstaller(t, src, bc).String(); got != "[true, true, true, true, true, true, true, true]" {
+			t.Fatalf("bytecode=%v: %s", bc, got)
+		}
+	}
+}
+
+func TestInstallerAnimationCadence(t *testing.T) {
+	const src = `
+v := import('installer-view')
+[ v.animationDue(0, false, 0), !v.animationDue(100, true, 100),
+ !v.animationDue(100, true, 100000099), v.animationDue(100, true, 100000100),
+ v.animationDue(100, true, 900000000), !v.animationDue(100, true, 99) ]`
+	for _, bc := range []bool{false, true} {
+		if got := evalInstaller(t, src, bc).String(); got != "[true, true, true, true, true, true]" {
+			t.Fatalf("bytecode=%v: %s", bc, got)
+		}
+	}
+}
+
+// Compare every framebuffer channel against the original render equations,
+// including edge clipping and saturation, in both execution modes.
+func TestInstallerAmbientRenderMatchesReference(t *testing.T) {
+	const src = `
+f := import('ambient-flow')
+s := import('std')
+fn refLight(a, x, y, p, w) if x >= 0 & y >= 0 & x < a.width & y < a.height -> {
+ c := a.pixels.(y * a.width + x)
+ c.r <- f.clamp(c.r + p.r * w, 0.0, 1.0)
+ c.g <- f.clamp(c.g + p.g * w, 0.0, 1.0)
+ c.b <- f.clamp(c.b + p.b * w, 0.0, 1.0)
+}
+fn refSplat(a, x, y, p, opacity) if x >= 0.0 & y >= 0.0 & x < 1.0 & y < 1.0 -> {
+ px := int(x * float(a.width))
+ py := int(y * float(a.height))
+ refLight(a, px, py, p, opacity)
+ refLight(a, px - 1, py, p, opacity * 0.25)
+ refLight(a, px + 1, py, p, opacity * 0.25)
+ refLight(a, px, py - 1, p, opacity * 0.25)
+ refLight(a, px, py + 1, p, opacity * 0.25)
+}
+fn refRender(a, dt) {
+ fade := f.clamp(1.0 - 1.05 * dt, 0.0, 1.0)
+ a.pixels |> s.each(fn(c) { c.r <- c.r * fade, c.g <- c.g * fade, c.b <- c.b * fade })
+ a.particles |> s.each(fn(p) {
+  opacity := 0.13 * f.clamp(1.0 - p.age / p.life, 0.0, 1.0)
+  refSplat(a, (p.oldx + p.x) * 0.5, (p.oldy + p.y) * 0.5, p, opacity)
+  refSplat(a, p.x, p.y, p, opacity)
+ })
+}
+a := f.create(24, 18, 123)
+b := f.create(24, 18, 123)
+s.range(8) |> s.each(fn(_) { f.step(a, 0.1), f.step(b, 0.1), f.render(a, 0.1), refRender(b, 0.1) })
+p := { r: 0.7, g: -0.4, b: 2.0 }
+s.range(4) |> s.each(fn(i) {
+ x := i % 2 * 23
+ y := int(i / 2) * 17
+ refLight(b, x, y, p, 2.0)
+ f.addLight(a, x, y, p, 2.0)
+ refLight(b, x, y, p, -0.5)
+ f.addLight(a, x, y, p, -0.5)
+})
+s.every(s.range(24 * 18), fn(i) {
+ c := a.pixels.(i)
+ d := b.pixels.(i)
+ c.r = d.r & c.g = d.g & c.b = d.b
+})`
+	for _, bc := range []bool{false, true} {
+		if got := evalInstaller(t, src, bc).String(); got != "true" {
+			t.Fatalf("bytecode=%v: %s", bc, got)
+		}
+	}
+}
+
+func TestInstallerPathBuiltinBridge(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix profile test; Windows registry behavior is tested in internal/userpath")
+	}
+	for _, bc := range []bool{false, true} {
+		home := t.TempDir()
+		t.Setenv("HOME", home)
+		dir := filepath.Join(home, "magnolia", "bin")
+		src := fmt.Sprintf(`a := ___runtime_installer_add_path(%s)
+b := ___runtime_installer_add_path(%s)
+[a.type, a.changed, b.type, b.changed]`, oakQuote(dir), oakQuote(dir))
+		if got := evalInstaller(t, src, bc).String(); got != "[:ok, true, :ok, false]" {
+			t.Fatalf("bytecode=%v: %s", bc, got)
+		}
+		data, err := os.ReadFile(filepath.Join(home, ".profile"))
+		if err != nil || !strings.Contains(string(data), dir) {
+			t.Fatalf("bytecode=%v: profile missing destination: %q %v", bc, data, err)
+		}
+	}
+}
+
+func TestInstallerInteractionStates(t *testing.T) {
+	const src = `
+v := import('installer-view')
+s := import('std')
+base := { hover: :none, pressed: :none, focus: :none, status: :ready }
+hot := { hover: :install, pressed: :none, focus: :browse, status: :ready }
+down := { hover: :install, pressed: :install, focus: :install, status: :error }
+fn installColor(ui) {
+ matches := s.filter(v.controls('C:/Magnolia', 'Ready.', ui), fn(op) op.shape = :roundedRect & op.x = v.INSTALL_X & op.y = v.INSTALL_Y & op.width = v.INSTALL_W & op.height = v.INSTALL_H)
+ matches.0.color
+}
+[
+ v.hitTarget(v.BROWSE_X, v.BROWSE_Y) = :browse,
+ v.hitTarget(v.BROWSE_X + v.BROWSE_W, v.BROWSE_Y + v.BROWSE_H) = :browse,
+ v.hitTarget(v.INSTALL_X + 1, v.INSTALL_Y + 1) = :install,
+ v.hitTarget(v.INSTALL_X - 1, v.INSTALL_Y) = :none,
+ v.nextFocus(:none) = :browse, v.nextFocus(:browse) = :install,
+ v.nextFocus(:install) = :browse,
+ installColor(base) = v.ACCENT, installColor(hot) = v.ACCENT_HOVER,
+ installColor(down) = v.ACCENT_PRESSED,
+ len(v.controls('C:/Magnolia', 'Ready.', hot)) = len(v.controls('C:/Magnolia', 'Ready.', base)) + 1,
+ s.some(v.controls('C:/Magnolia', 'Oops', down), fn(op) op.shape = :text & op.text = 'Oops' & op.color = v.ERROR)
+]`
+	for _, bc := range []bool{false, true} {
+		got := evalInstaller(t, src, bc).String()
+		if got != "[true, true, true, true, true, true, true, true, true, true, true, true]" {
+			t.Fatalf("bytecode=%v: %s", bc, got)
+		}
+	}
+}
+
+func TestInstallerInputTransitions(t *testing.T) {
+	const src = `
+v := import('installer-view')
+u := { hover: :none, pressed: :none, focus: :none, keyDown: false, activeKey: 0 }
+a := v.pointerPress(u, v.BROWSE_X, v.BROWSE_Y)
+b := v.pointerRelease(u, 0, 0)
+c := v.pointerPress(u, v.INSTALL_X, v.INSTALL_Y)
+d := v.pointerRelease(u, v.INSTALL_X, v.INSTALL_Y)
+v.keyPress(u, 9)
+e := u.focus
+v.keyPress(u, 13)
+v.keyPress(u, 13)
+f := v.keyRelease(u, 32)
+g := v.keyRelease(u, 13)
+h := v.keyRelease(u, 13)
+v.keyPress(u, 32)
+v.blur(u)
+i := v.keyRelease(u, 32)
+v.pointerPress(u, v.BROWSE_X, v.BROWSE_Y)
+v.pointerLeave(u)
+j := v.pointerRelease(u, v.BROWSE_X, v.BROWSE_Y)
+[a, b, c, d, e, f, g, h, i, j, u.keyDown, u.pressed]`
+	for _, bc := range []bool{false, true} {
+		got := evalInstaller(t, src, bc).String()
+		if got != "[true, :none, true, :install, :browse, :none, :browse, :none, :none, :none, false, :none]" {
 			t.Fatalf("bytecode=%v: %s", bc, got)
 		}
 	}

@@ -125,6 +125,15 @@ See the [installation guide](docs/install.md) and
 To run without installing, use `go run . <file-or-command>`. The legacy
 `build.bat` is a separate optional packaging workflow, not the installer.
 
+### Repository layout
+
+The root Go files make up the executable and interpreter package; `lib/`
+contains Oak libraries, `cmd/` the Oak commands, and `test/` the Oak test suite.
+`internal/` holds Go components, including platform calls and installer PATH
+handling; `tools/` contains developer and packaging utilities. Documentation,
+samples and installer sources live in `docs/`, `samples/` and `installer/`.
+Use `go test ./...` to include tests in internal packages as well as the root.
+
 ### Quick Start
 
 ```sh

@@ -3,6 +3,8 @@ package main
 import (
 	"os"
 	"strings"
+
+	"github.com/spcfork/magnolia/internal/allocprof"
 )
 
 func cutArg(index int) {
@@ -10,7 +12,7 @@ func cutArg(index int) {
 }
 
 func main() {
-	defer magAllocProfileAtExit()
+	defer allocprof.AtExit()
 
 	if runPackFile() {
 		return

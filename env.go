@@ -930,6 +930,9 @@ func (c *Context) oakKeys(args []Value) (Value, *runtimeError) {
 
 func (c *Context) oakArgs(_ []Value) (Value, *runtimeError) {
 	goArgs := os.Args
+	if c.eng.argsOverride != nil {
+		goArgs = c.eng.argsOverride
+	}
 	args := make(ListValue, len(goArgs))
 	for i, arg := range goArgs {
 		args[i] = MakeString(arg)

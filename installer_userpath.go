@@ -2,7 +2,8 @@ package main
 
 import (
 	"fmt"
-	"strings"
+
+	"github.com/spcfork/magnolia/internal/userpath"
 )
 
 // This runtime primitive is called only after the user requests a PATH update.
@@ -14,24 +15,9 @@ func (c *Context) rtInstallerAddPath(args []Value) (Value, *runtimeError) {
 	if !ok {
 		return nil, &runtimeError{reason: "___runtime_installer_add_path expects a string"}
 	}
-	changed, warning, err := installerAddUserPath(dir.stringContent())
+	changed, warning, err := userpath.Add(dir.stringContent())
 	if err != nil {
 		return errObj(fmt.Sprintf("PATH update failed: %v", err)), nil
 	}
 	return ObjectValue{"type": AtomValue("ok"), "changed": BoolValue(changed), "warning": MakeString(warning)}, nil
-}
-
-// The comparison deliberately does not expand variables or resolve links.
-func installerWindowsPathValue(existing, dir string) (string, bool) {
-	key := func(s string) string { return strings.TrimRight(strings.ReplaceAll(s, "/", "\\"), "\\") }
-	for _, entry := range strings.Split(existing, ";") {
-		if strings.EqualFold(key(entry), key(dir)) {
-			return existing, false
-		}
-	}
-	sep := ";"
-	if existing == "" || strings.HasSuffix(existing, ";") {
-		sep = ""
-	}
-	return existing + sep + dir, true
 }

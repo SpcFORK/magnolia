@@ -1,4 +1,4 @@
-package main
+package allocprof
 
 // MAGALLOC churn instrumentation — env-gated, zero overhead when unset.
 //
@@ -19,7 +19,8 @@ import (
 	"runtime/pprof"
 )
 
-func magAllocProfileAtExit() {
+// AtExit writes the opt-in allocation profile and statistics on normal exit.
+func AtExit() {
 	if p := os.Getenv("MAGALLOC"); p != "" {
 		if f, err := os.Create(p); err == nil {
 			runtime.GC()

@@ -144,13 +144,9 @@ const (
 	// locals[s] == imm, else jumps i32.
 	opEqLocalConstJumpTrue opcode = 70 // u16 slot, i32 imm, i32 else-target
 
-	// Wave 2c (TODO-28b, measured): statement-position property/index writes
-	// push the assigned value only for the block loop to POP it — sieve's
-	// `sieve.(k) <- false` (14.6M SET_PROP + matching POPs) and lru's pointer
-	// relinks pay two dispatches for nothing. The block-compile peephole
-	// rewrites the SET|POP pair into the no-result op + NOP (same byte
-	// length, no jump fixups). A trailing bare `GET_PROP; POP` (dead element
-	// read) elides to two NOPs entirely.
+	// Statement-position property/index writes need no result. The compiler
+	// emits these directly, without attempting to identify opcodes by scanning
+	// trailing raw bytes (which can mistake instruction operands for opcodes).
 	opSetPropStmt      opcode = 71 // pop val, pop key, pop obj; set; no push
 	opSetPropConstStmt opcode = 72 // u16 key idx; pop val, pop obj; set; no push
 
@@ -575,8 +571,7 @@ type compiler struct {
 	// skips the value push (and the loop skips the POP). compileNodeTail
 	// clears the flag on entry so only the DIRECT statement node opts in —
 	// nested expressions (call args, conditions, if-arm values) always push.
-	stmtFlag    bool
-	stmtNoValue bool
+	stmtFlag bool
 	// TODO-28d: enclosing function identity (name + arity) for the
 	// opCallSelf self-recursion fusion; pushed/popped by emitFunctionBody.
 	fnCtxStack []fnSelfCtx
@@ -775,37 +770,21 @@ func (co *compiler) resolveUpvalue(name string) bool {
 // assignment that opted into statement mode) so the caller can skip the
 // POP. TODO-28b.
 func (co *compiler) compileStmtExpr(expr astNode) bool {
-	co.stmtFlag = true
-	co.stmtNoValue = false
-	co.compileNode(expr)
-	co.stmtFlag = false
-	return co.stmtNoValue
-}
-
-// elideSetPropResult rewrites a statement-trailing `SET_PROP|SET_PROP_CONST;
-// POP` pair into the no-result variant + NOP (same byte length — no jump
-// fixups). TODO-28b: assignment-as-statement discards the assigned value,
-// so the push/pop round-trip is pure dispatch overhead. Call AFTER the
-// block loop emitted the statement and its POP. A trailing bare
-// `GET_PROP; POP` (dead element read) elides to two NOPs.
-func (co *compiler) elideSetPropResult() {
-	n := len(co.code)
-	if n < 2 || co.code[n-1] != byte(opPop) {
-		return
-	}
-	switch co.code[n-2] {
-	case byte(opSetProp):
-		co.code[n-2] = byte(opSetPropStmt)
-		co.code[n-1] = byte(opNop)
-	case byte(opGetProp):
-		co.code[n-2] = byte(opNop)
-		co.code[n-1] = byte(opNop)
-	default:
-		if n >= 3 && co.code[n-3] == byte(opSetPropConst) {
-			co.code[n-3] = byte(opSetPropConstStmt)
-			co.code[n-1] = byte(opNop)
+	// Determine the stack effect from the direct statement, not from mutable
+	// compiler state: compiling its RHS can recursively compile more statements
+	// (including function bodies) and must not overwrite this decision.
+	noValue := false
+	if assignment, ok := expr.(assignmentNode); ok {
+		switch assignment.left.(type) {
+		case identifierNode, propertyAccessNode:
+			noValue = true
 		}
 	}
+	previous := co.stmtFlag
+	co.stmtFlag = true
+	co.compileNode(expr)
+	co.stmtFlag = previous
+	return noValue
 }
 
 // fnSelfCtx identifies the function whose body is being compiled (for the
@@ -1117,9 +1096,6 @@ func (co *compiler) compileNodeTail(node astNode, isTail bool) {
 		}
 
 	case assignmentNode:
-		if wasStmt {
-			co.stmtNoValue = true
-		}
 		co.compileAssignment(n, wasStmt)
 
 	case propertyAccessNode:
@@ -1199,7 +1175,6 @@ func (co *compiler) compileNodeTail(node astNode, isTail bool) {
 					if !co.compileStmtExpr(expr) {
 						co.emitOp(opPop)
 					}
-					co.elideSetPropResult()
 				}
 			}
 		}
@@ -2402,7 +2377,6 @@ func compileNodesInto(co *compiler, nodes []astNode) {
 			if !co.compileStmtExpr(node) {
 				co.emitOp(opPop)
 			}
-			co.elideSetPropResult()
 		} else {
 			co.compileNode(node)
 		}

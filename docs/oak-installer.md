@@ -8,8 +8,11 @@ an offline installer. This describes the current source, not older releases.
 
 On Windows x64, run `Magnolia-Setup-Windows-x64.exe`. The Oak application uses
 `GUI`, the Windows backend and the Windows folder picker. Choose a destination
-and select Install. It installs `magnolia.exe` and `magnolia-licenses.txt`.
-After installation, the Windows GUI asks whether to add the folder to your
+and select Install. The controls show hover, pressed and focus states; use
+Tab to move between Browse and Install, then Enter or Space to activate. Mouse
+activation occurs on release over the same control. The display-only path is
+changed with the folder picker. It installs `magnolia.exe` and
+`magnolia-licenses.txt`. After installation, the Windows GUI asks whether to add the folder to your
 **user** PATH. It does not change PATH unless you agree. Existing entries and
 the Windows registry value type are preserved; case and slash differences
 are checked to avoid adding the same entry again. Variable expansion, symlink
@@ -124,7 +127,12 @@ runtime. It does not download or launch a second packaged installer. Required
 license notices are embedded in the runtime and installed alongside it.
 
 The progress bar measures bytes downloaded, not installation; at 100% the
-file is still verified before setup starts. The full runtime is downloaded,
+file is still verified before setup starts. On Windows the download screen now
+uses the same particle-field palette and a native progress control; its
+background is a small CPU renderer inside the bootstrapper, not a GPU shader.
+The Windows download window does not yet offer cancellation; the network client
+has a ten-minute timeout. Linux and macOS continue to use terminal progress.
+The full runtime is downloaded,
 and enough temporary disk space is needed. The bootstrapper itself must be
 obtained through a trusted channel: pinning the runtime does not authenticate
 the bootstrapper. The bootstrapper and runtime are not code-signed.
@@ -146,3 +154,43 @@ bootstrapper. HTTPS redirects are allowed only to HTTPS, and downloads are
 capped at 128 MiB. Setup arguments such as `--install-to` and `--add-to-path`
 are passed to the runtime's installer mode. Existing daily-19 and daily-20
 assets retain their original architecture and are unchanged.
+
+## Animation profiling
+
+`tools/installer/benchmark.oak` measures 20 particle steps, 20 framebuffer
+renders and 20 BGRX encodes after a 20-frame warmup. For example:
+
+```sh
+go build -o /tmp/magnolia .
+/tmp/magnolia tools/installer/benchmark.oak
+/tmp/magnolia profile tools/installer/benchmark.oak --pprof
+```
+
+On one Linux interpreter host, three runs before the encoding change took
+approximately 59–61 ms per encode; afterwards they took 35–38 ms. In a
+separate paired run, particle rendering took 48.8–50.8 ms before inlining the
+channel clamps and 46.1–47.4 ms afterwards. Simulation stepping took about
+3–5 ms. These are microbenchmarks, not Windows GUI or startup timings; results
+vary with hardware and load. Tests compare the renderer's full framebuffer to
+the original equations and the encoder to the scene's packed colors. There is
+no GPU shader in this effect: it is a CPU particle field.
+
+The Windows installer targets a frame interval of 100 ms (rather than 250 ms)
+and reuses its bitmap on intervening repaint requests. Simulation advances at
+most once per 100 ms and does not catch up in a burst if rendering is slow, so
+the achieved frame rate and animation speed may be lower on slower machines.
+Its default client area is 900×500 logical pixels when the work area permits,
+with smaller sizes on constrained displays; the 720×400 scene continues to
+scale to the client. Both Windows screens query the system client-area animation
+preference at startup and use a pre-warmed still field when animation is off.
+The custom-drawn installer controls are keyboard operable but do not yet expose
+native accessibility elements to screen readers; high-contrast support also
+needs work. Native interactive testing across DPI settings, keyboard focus,
+monitor arrangements, occlusion and resizing is still needed to assess
+presentation.
+
+A bytecode stack-underflow found during testing has been fixed in the compiler.
+`magnolia -b tools/installer/bytecode-regression.oak` exercises the original
+case; interpreter and bytecode executions should both print `[true, true]`.
+Compiler regression tests also check nested assignments, destructuring, and
+statement stack balance.

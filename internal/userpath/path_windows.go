@@ -1,4 +1,4 @@
-package main
+package userpath
 
 import (
 	"errors"
@@ -14,7 +14,8 @@ var installerAdvapi = syscall.NewLazyDLL("advapi32.dll")
 var installerRegSetValue = installerAdvapi.NewProc("RegSetValueExW")
 var installerBroadcast = syscall.NewLazyDLL("user32.dll").NewProc("SendMessageTimeoutW")
 
-func installerAddUserPath(dir string) (bool, string, error) {
+// Add updates the current user's PATH after explicit user consent.
+func Add(dir string) (bool, string, error) {
 	if !filepath.IsAbs(dir) || strings.ContainsAny(dir, ";%\"<>|?*\x00\r\n") {
 		return false, "", errors.New("PATH directory must be an absolute Windows path without reserved characters")
 	}

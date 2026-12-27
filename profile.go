@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"runtime/pprof"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -16,25 +17,64 @@ import (
 // statement wall table, slowest first. Complements the dev-side cost lab
 // (bench/cost) with an Oak-facing command:
 //
-//   --vm      additionally run the program through the bytecode VM on a
-//             fresh context and report interpreter-vs-VM wall times
-//   --pprof   capture runtime/pprof CPU + heap profiles next to the input
-//             (<file>.cpu.pprof / <file>.heap.pprof) for `go tool pprof`
+//	--vm      additionally run the program through the bytecode VM on a
+//	          fresh context and report interpreter-vs-VM wall times
+//	--pprof   capture runtime/pprof CPU + heap profiles next to the input
+//	          (<file>.cpu.pprof / <file>.heap.pprof) for `go tool pprof`
 //
-// Statement rows carry line + node kind. Programs are evaluated statement
-// by statement in one scope, so semantics match a plain run.
+// Legacy mode evaluates top-level statements individually and preloads libraries.
+// Detailed mode uses normal macro preprocessing and a single evaluator run.
 func runProfile() {
 	args := os.Args[2:]
 	useVM := false
 	doPprof := false
+	detail := false
+	detailOptions := detailedProfileOptions{limit: 50}
+	detailFlag := false
 	path := ""
-	for _, a := range args {
+	for i, a := range args {
+		if a == "--" {
+			detailOptions.programArgs = append([]string(nil), args[i+1:]...)
+			detailFlag = true
+			break
+		}
 		switch a {
 		case "--vm":
 			useVM = true
 		case "--pprof":
 			doPprof = true
+		case "--detail":
+			detail = true
 		default:
+			if strings.HasPrefix(a, "--file=") {
+				detailOptions.fileFilter = strings.TrimPrefix(a, "--file=")
+				detailFlag = true
+				continue
+			}
+			if strings.HasPrefix(a, "--scope=") {
+				detailOptions.scopeFilter = strings.TrimPrefix(a, "--scope=")
+				detailFlag = true
+				continue
+			}
+			if strings.HasPrefix(a, "--json=") {
+				detailOptions.jsonPath = strings.TrimPrefix(a, "--json=")
+				if detailOptions.jsonPath == "" {
+					fmt.Println("profile: --json requires a file path")
+					os.Exit(2)
+				}
+				detailFlag = true
+				continue
+			}
+			if strings.HasPrefix(a, "--limit=") {
+				n, err := strconv.Atoi(strings.TrimPrefix(a, "--limit="))
+				if err != nil || n < 0 {
+					fmt.Println("profile: --limit must be a nonnegative integer")
+					os.Exit(2)
+				}
+				detailOptions.limit = n
+				detailFlag = true
+				continue
+			}
 			if strings.HasPrefix(a, "--") {
 				fmt.Println("profile: unknown flag " + a)
 				os.Exit(2)
@@ -47,8 +87,20 @@ func runProfile() {
 		}
 	}
 	if path == "" {
-		fmt.Println("usage: magnolia profile <file.oak> [--vm] [--pprof]")
+		fmt.Println("usage: magnolia profile <file.oak> [--vm] [--pprof] [--detail] [--file=TEXT] [--scope=TEXT] [--limit=N] [--json=FILE] [-- ARG...]")
 		os.Exit(2)
+	}
+	if detailFlag && !detail {
+		fmt.Println("profile: --file, --scope, --limit, --json and -- arguments require --detail")
+		os.Exit(2)
+	}
+	if detail {
+		detailOptions.vm, detailOptions.pprof = useVM, doPprof
+		if err := runDetailedProfile(path, detailOptions); err != nil {
+			fmt.Fprintln(os.Stderr, "profile:", err)
+			os.Exit(1)
+		}
+		return
 	}
 	src, err := os.ReadFile(path)
 	if err != nil {
