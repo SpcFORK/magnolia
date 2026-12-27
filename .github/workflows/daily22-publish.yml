@@ -1,63 +1,13 @@
-name: Build and verify daily-22 prerelease
+name: Verify daily-22 native Windows assets
 on:
   push:
     branches: [arena/13fb0762-magnolia]
     paths: [.github/workflows/daily22-publish.yml]
 permissions:
   contents: read
+  actions: read
 jobs:
-  build:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: 634f3c98ecd8115b4ce8a926299eff4a1445a7c5
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: false
-      - name: Test, build and package release files
-        shell: bash
-        run: |
-          set -euo pipefail
-          go test -short -count=1 -timeout 5m -run 'TestInstaller(Scene|Labels|Motion|Ambient|Folder|Path|Background|Input|Interaction)|TestOakInstaller|TestShader(BufferFillReference|NoiseReferenceParity|RasterReferenceParity)|TestDetailedProfile' .
-          go test -count=1 -timeout 5m ./installer/bootstrap ./internal/userpath ./internal/nativecall
-          mkdir -p "$RUNNER_TEMP/assets" "$RUNNER_TEMP/home"
-          A="$RUNNER_TEMP/assets"
-          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o "$A/Magnolia-Runtime-Linux-x64" .
-          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -o "$A/Magnolia-Runtime-Windows-x64.exe" .
-          python3 tools/package-oak-installer.py --target linux-amd64 --interp "$A/Magnolia-Runtime-Linux-x64" --output "$A/Magnolia-Setup-Linux-x64"
-          python3 tools/package-oak-installer.py --target windows-amd64 --interp "$A/Magnolia-Runtime-Windows-x64.exe" --output "$A/Magnolia-Setup-Windows-x64.exe"
-          HOME="$RUNNER_TEMP/home" "$A/Magnolia-Setup-Linux-x64" --install-to "$RUNNER_TEMP/install/bin" --add-to-path
-          HOME="$RUNNER_TEMP/home" "$A/Magnolia-Setup-Linux-x64" --install-to "$RUNNER_TEMP/install/bin" --replace --add-to-path
-          cmp "$A/Magnolia-Runtime-Linux-x64" "$RUNNER_TEMP/install/bin/magnolia"
-          test "$("$RUNNER_TEMP/install/bin/magnolia" eval '1 + 1')" = 2
-          test "$(grep -c '^# Magnolia PATH (managed)$' "$RUNNER_TEMP/home/.profile")" = 1
-          python3 tools/package-web-installer.py --runtime "$A/Magnolia-Runtime-Linux-x64" --url https://github.com/SpcFORK/magnolia/releases/download/daily-22/Magnolia-Runtime-Linux-x64 --target linux-amd64 --output "$A/Magnolia-Setup-Web-Linux-x64"
-          python3 tools/package-web-installer.py --runtime "$A/Magnolia-Runtime-Windows-x64.exe" --url https://github.com/SpcFORK/magnolia/releases/download/daily-22/Magnolia-Runtime-Windows-x64.exe --target windows-amd64 --output "$A/Magnolia-Setup-Web-Windows-x64.exe"
-          python3 - <<'PY'
-          import hashlib, os
-          from pathlib import Path
-          a = Path(os.environ['RUNNER_TEMP']) / 'assets'
-          for suffix in ('Linux-x64', 'Windows-x64.exe'):
-              raw = a / ('Magnolia-Runtime-' + suffix)
-              web = a / ('Magnolia-Setup-Web-' + suffix)
-              data = web.read_bytes()
-              assert ('https://github.com/SpcFORK/magnolia/releases/download/daily-22/' + raw.name).encode() in data
-              assert hashlib.sha256(raw.read_bytes()).hexdigest().encode() in data
-              assert len(data) < 10 * 1024 * 1024
-          files = ['LICENSE', 'OAK-LICENSE', 'internal/readline/LICENSE', 'internal/readline/LICENSE-Go', 'internal/readline/unix/LICENSE', 'internal/websocket/LICENSE', 'internal/websocket/LICENSE-Go']
-          (a / 'Magnolia-Licenses.txt').write_bytes(b''.join(('===== ' + f + ' =====\n\n').encode() + Path(f).read_bytes() + b'\n\n' for f in files))
-          PY
-          (cd "$A" && sha256sum Magnolia-Runtime-Linux-x64 Magnolia-Runtime-Windows-x64.exe Magnolia-Setup-Linux-x64 Magnolia-Setup-Windows-x64.exe Magnolia-Setup-Web-Linux-x64 Magnolia-Setup-Web-Windows-x64.exe Magnolia-Licenses.txt > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
-      - uses: actions/upload-artifact@v4
-        with:
-          name: daily22-assets
-          path: ${{ runner.temp }}/assets/*
-          if-no-files-found: error
   windows:
-    needs: build
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
@@ -72,40 +22,60 @@ jobs:
         with:
           name: daily22-assets
           path: ${{ runner.temp }}/assets
-      - name: Native Windows bootstrapper and offline installation tests
+          run-id: 52176493470
+          github-token: ${{ github.token }}
+      - name: Native bootstrapper tests
+        shell: pwsh
+        run: |
+          go test -v -timeout 5m -count=1 ./installer/bootstrap 2>&1 | Tee-Object -Variable testLog
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            foreach ($line in @($testLog | Select-Object -Last 30)) { Write-Output ("::error::" + "$line".Replace('%','%25').Replace("`r",'%0D').Replace("`n",'%0A')) }
+            Write-Output '::error::Native bootstrapper tests failed'
+            exit 1
+          }
+      - name: Native PATH tests
+        shell: pwsh
+        run: |
+          go test -v -timeout 5m -count=1 ./internal/userpath 2>&1 | Tee-Object -Variable testLog
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            foreach ($line in @($testLog | Select-Object -Last 30)) { Write-Output ("::error::" + "$line".Replace('%','%25').Replace("`r",'%0D').Replace("`n",'%0A')) }
+            Write-Output '::error::Windows PATH tests failed'
+            exit 1
+          }
+      - name: Offline installation and window checks
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          go test -v -timeout 5m -count=1 ./installer/bootstrap | Tee-Object -Variable testLog
-          if ($LASTEXITCODE -ne 0) {
-            foreach ($line in @($testLog | Select-Object -Last 25)) { Write-Output ("::error::" + "$line".Replace('%','%25').Replace("`r",'%0D').Replace("`n",'%0A')) }
-            exit 1
-          }
-          go test -v -timeout 5m -count=1 ./internal/userpath
-          if ($LASTEXITCODE -ne 0) { throw 'Windows PATH tests failed' }
-          $runtime = Join-Path $env:RUNNER_TEMP 'assets/Magnolia-Runtime-Windows-x64.exe'
-          $setup = Join-Path $env:RUNNER_TEMP 'assets/Magnolia-Setup-Windows-x64.exe'
-          function RunSetup($exe, $arguments) {
-            $proc = Start-Process -FilePath $exe -ArgumentList $arguments -PassThru
-            if (-not $proc.WaitForExit(180000)) { $proc.Kill(); throw "Setup timed out: $exe" }
-            if ($proc.ExitCode -ne 0) { throw "Setup failed: $exe ($($proc.ExitCode))" }
-          }
-          $dest = Join-Path $env:RUNNER_TEMP 'offline space 東京/bin'
-          RunSetup $setup @('--install-to', ('"' + $dest + '"'))
-          if ((Get-FileHash $runtime).Hash -ne (Get-FileHash (Join-Path $dest 'magnolia.exe')).Hash) { throw 'Installed runtime mismatch' }
-          if (-not (Test-Path -LiteralPath (Join-Path $dest 'magnolia-licenses.txt'))) { throw 'Missing license notices' }
-          RunSetup $setup @('--install-to', ('"' + $dest + '"'), '--replace')
-          RunSetup $setup @('--check-window')
+          try {
+            $runtime = Join-Path $env:RUNNER_TEMP 'assets/Magnolia-Runtime-Windows-x64.exe'
+            $setup = Join-Path $env:RUNNER_TEMP 'assets/Magnolia-Setup-Windows-x64.exe'
+            function RunSetup($exe, $arguments) {
+              $proc = Start-Process -FilePath $exe -ArgumentList $arguments -PassThru
+              if (-not $proc.WaitForExit(180000)) { $proc.Kill(); throw "Setup timed out: $exe $arguments" }
+              if ($proc.ExitCode -ne 0) { throw "Setup failed: $exe $arguments ($($proc.ExitCode))" }
+            }
+            $dest = Join-Path $env:RUNNER_TEMP 'offline space 東京/bin'
+            RunSetup $setup @('--install-to', ('"' + $dest + '"'))
+            if ((Get-FileHash $runtime).Hash -ne (Get-FileHash (Join-Path $dest 'magnolia.exe')).Hash) { throw 'Installed runtime mismatch' }
+            if (-not (Test-Path -LiteralPath (Join-Path $dest 'magnolia-licenses.txt'))) { throw 'Missing license notices' }
+            RunSetup $setup @('--install-to', ('"' + $dest + '"'), '--replace')
+            RunSetup $setup @('--check-window')
+          } catch { Write-Output "::error::$($_.Exception.Message)"; exit 1 }
   upload-draft:
-    needs: [build, windows]
+    needs: windows
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
     steps:
       - uses: actions/download-artifact@v4
         with:
           name: daily22-assets
           path: assets
+          run-id: 52176493470
+          github-token: ${{ github.token }}
       - name: Upload verified files to draft
         env:
           GH_TOKEN: ${{ github.token }}
