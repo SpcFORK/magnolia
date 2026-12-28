@@ -279,3 +279,32 @@ needs actual callee and helper identity guards, correct mutation and callback
 argument/escape behavior, error parity, legacy bytecode compatibility and
 benchmarks against the generic fallback. The broader library audit and
 physical browser/GPU/platform checks remain incomplete.
+
+## Non-escaping bridged callback frames
+
+Interpreter-to-bytecode callbacks with fixed arity, no inner function literals,
+and sufficient slab space now use a non-escaping VM locals window. The window
+is initialized per call and cleared afterwards; escaping closures, variadic
+callbacks, and oversized frames still use the heap path. Re-entrant callbacks
+still use a separate VM. Name-based captured-variable operations and tail
+calls between distinct closures of the same template are covered by regression
+tests. This does not restore the unsafe HOF shortcuts or generated-Go fusion.
+
+On one Linux x86-64 host, three alternating 200 ms Go microbenchmark pairs
+(`BenchmarkBytecodeBridgedCallback`, excluding compilation and VM setup) gave:
+
+| Callback | Before median (range) | After median (range) | Allocations before → after |
+| --- | --- | --- | --- |
+| fixed-arity, non-escaping | 145.6 ns (134.4–150.8) | 53.79 ns (53.69–60.51) | 2 / 80 B → 0 / 0 B |
+| returns an inner closure | 216.3 ns (214.5–221.3) | 215.9 ns (204.9–227.4) | 3 / 128 B → 3 / 128 B |
+| variadic | 182.2 ns (174.2–183.7) | 200.5 ns (173.5–200.9) | 3 / 120 B → 3 / 120 B |
+
+The latter results overlap and are not evidence of a win; the small guard may
+add overhead. A five-sample interleaved **whole-process** `bench/macro-query`
+run, including startup, produced bytecode medians of 862.4 ms before and
+861.0 ms after (ranges 782.1–880.1 and 805.2–873.3 ms). Generated C, Goose,
+and C++ medians were 20.34, 1.95, and 2.51 ms, respectively. All reported
+`query=666733332`. Different allocation and evaluation strategies limit those
+cross-language comparisons. The callback microbenchmark is a localized win,
+not a demonstrated end-to-end speedup; generated-Go's fusion regression
+remains open. Results will vary with host load and compiler versions.

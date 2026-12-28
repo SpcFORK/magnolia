@@ -2842,6 +2842,36 @@ func (vm *VM) wrapClosureForInterop(cv *closureVal) BuiltinFnValue {
 func (vm *VM) callClosure(cv *closureVal, args []Value) (Value, *runtimeError) {
 	ft := &vm.chunk.functions[cv.fnIdx]
 
+	// A callback with no inner closures and no rest argument can use the
+	// same non-escaping slab frames as an ordinary VM call. Escaping scopes,
+	// variadic callbacks, and frames that do not fit retain the heap path.
+	if !ft.needsHeapScope && !ft.hasRestArg && ft.arity <= ft.localCount {
+		base := vm.localSP
+		end := base + ft.localCount + vmSlabHeadroom
+		if end <= len(vm.localsSlab) {
+			locals := vm.localsSlab[base : base+ft.localCount : end]
+			for i := range locals {
+				locals[i] = null
+			}
+			n := ft.arity
+			if len(args) < n {
+				n = len(args)
+			}
+			copy(locals[:n], args[:n])
+			vm.localSP = end
+			vm.frames = append(vm.frames, callFrame{
+				returnPC: len(vm.chunk.code), baseSlot: vm.sp, fnIdx: cv.fnIdx,
+				locals: locals, baseLocal: base, parentScope: cv.parentScope,
+			})
+			vm.pc = ft.offset
+			result, err := vm.run()
+			// The retained child VM must not pin the last callback's values.
+			// No scope can reference this window: needsHeapScope was false.
+			clear(vm.localsSlab[base:end])
+			return result, err
+		}
+	}
+
 	locals := make([]Value, ft.localCount)
 	for i := range locals {
 		locals[i] = null
@@ -2975,9 +3005,8 @@ func (vm *VM) run() (Value, *runtimeError) {
 		defer vm.dumpDispatch()
 	}
 
-	// Skip expensive top-level allocation when we're already inside a frame
-	// (e.g., callClosure for callback dispatch). The frame has its own locals
-	// and scope, so topLocals/topScope are never accessed.
+	// Skip top-level allocation when already inside a callback frame. Its
+	// locals and captured scope are carried by the frame, including slab frames.
 	var topLocals []Value
 	var topScope *vmScope
 
@@ -3412,23 +3441,16 @@ func (vm *VM) run() (Value, *runtimeError) {
 			nameIdx := vm.fetchU16()
 			name := vm.chunk.constants[nameIdx].str
 			scope := vm.currentScope(topScope)
+			searchScope := scope
+			if frame := vm.currentFrame(); frame != nil {
+				if frame.scope != nil && frame.scope.parent != nil {
+					searchScope = frame.scope.parent
+				} else if frame.scope == nil && frame.parentScope != nil {
+					searchScope = frame.parentScope
+				}
+			}
 			found := false
-			if scope != nil {
-				// For a function frame, start searching from the parent scope
-				// (the closure's captured scope), not the current function's scope.
-				// Slab frames carry the captured scope in frame.parentScope.
-				frame := vm.currentFrame()
-				var searchScope *vmScope
-				if frame != nil {
-					if frame.scope != nil {
-						searchScope = frame.scope.parent
-					} else {
-						searchScope = frame.parentScope
-					}
-				}
-				if searchScope == nil {
-					searchScope = scope
-				}
+			if searchScope != nil {
 				if val, ok := searchScope.get(name); ok && val != nil && val != null {
 					vm.push(val)
 					found = true
@@ -3447,20 +3469,15 @@ func (vm *VM) run() (Value, *runtimeError) {
 			nameIdx := vm.fetchU16()
 			name := vm.chunk.constants[nameIdx].str
 			val := vm.pop()
-			scope := vm.currentScope(topScope)
-			if scope != nil {
-				frame := vm.currentFrame()
-				var searchScope *vmScope
-				if frame != nil {
-					if frame.scope != nil {
-						searchScope = frame.scope.parent
-					} else {
-						searchScope = frame.parentScope
-					}
+			searchScope := vm.currentScope(topScope)
+			if frame := vm.currentFrame(); frame != nil {
+				if frame.scope != nil && frame.scope.parent != nil {
+					searchScope = frame.scope.parent
+				} else if frame.scope == nil && frame.parentScope != nil {
+					searchScope = frame.parentScope
 				}
-				if searchScope == nil {
-					searchScope = scope
-				}
+			}
+			if searchScope != nil {
 				searchScope.set(name, val)
 			}
 
@@ -4746,6 +4763,10 @@ func (vm *VM) run() (Value, *runtimeError) {
 						if frame.scope != nil {
 							frame.scope.values = locals
 							frame.scope.parent = fn.parentScope
+						} else {
+							// The same template can be instantiated with a different
+							// capture; preserve the actual callee's lexical parent.
+							frame.parentScope = fn.parentScope
 						}
 						vm.pc = ft.offset
 					} else {
