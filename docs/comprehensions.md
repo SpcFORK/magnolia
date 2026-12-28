@@ -69,6 +69,48 @@ are not converted into these error values. As with `:array`, an error value
 returned by a filter is not true, and an error value returned as an indexed or
 zip projection is just an output element; `:flat_map` requires a list instead.
 
+## Short-circuit queries
+
+```oak
+hasLarge := comprehend(:some, x, [1, 2, 3], x > 2) // true
+allPositive := comprehend(:every, x, [1, 2, 3], x > 0) // true
+position := comprehend(:find_index, i, x, [10, 20, 30], i > 0 & x >= 20) // 1
+
+bytes := comprehend(:buffer_new, 2)
+comprehend(:buffer_set, bytes, 0, 7)
+comprehend(:buffer_set, bytes, 1, 9)
+hasNine := comprehend(:buffer_some, byte, bytes, byte = 9) // true
+allNonzero := comprehend(:buffer_every, byte, bytes, byte != 0) // true
+bytePosition := comprehend(:buffer_find_index, i, byte, bytes, i = 1 & byte = 9) // 1
+```
+
+`:some` and `:every` take an item binder, source, and predicate. `:find_index`
+takes distinct index and item binders, source, and predicate; the index is the
+original zero-based position. The corresponding `:buffer_*` forms use the same
+signatures but require a managed buffer and provide integer bytes. Each binder
+must be an identifier other than `_`; indexed binders must differ. Source
+expressions evaluate once. A source of the wrong type returns an error value
+with `kind: :comprehension` without running the predicate.
+
+Before any predicate runs, list inputs are shallow-snapshotted and buffer bytes
+are copied. Predicates run left-to-right on that snapshot, only `true` matches,
+and no further predicate runs once the answer is known. `:some` stops at the
+first match; `:every` stops at the first non-match; `:find_index` stops at the
+first match and returns its index. A miss returns `-1`. Empty sources return
+`false`, `true`, and `-1`, respectively, without calling the predicate.
+Mutations of the source during a predicate do not change the visited sequence;
+objects in a list remain shared because the snapshot is shallow. Error objects
+returned by predicates are not `true` and do not cause implicit error
+propagation. Runtime exceptions propagate normally.
+
+Short-circuiting applies to predicates, not snapshot creation: each query
+reads and allocates a snapshot of the whole source first. Buffer snapshotting
+also builds an index list. These are eager, not streaming or zero-copy; no
+stack-safety or performance advantage over library functions is implied.
+Concurrent mutation during snapshot creation is not atomic. Standalone
+Virtual-Bytecode requires callers to supply managed-buffer builtins through
+`opts.globals`, as for the other buffer forms.
+
 ## Reduce and scan
 
 ```oak

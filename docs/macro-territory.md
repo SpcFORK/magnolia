@@ -1,9 +1,10 @@
 # Built-in macro territory: scoped candidates
 
-This is a design survey, not an announcement of implemented forms or a full
-library audit. The proposed spellings below do **not** work today. The current
-contracts are in [comprehensions](comprehensions.md), [built-in macros](builtin-macros.md)
-and [foreign inputs](foreign-imports.md). The goal is to find capabilities
+This is a design survey, not a full library audit. The short-circuit query
+forms below are implemented; other proposed spellings do **not** work today.
+The current contracts are in [comprehensions](comprehensions.md),
+[built-in macros](builtin-macros.md) and [foreign inputs](foreign-imports.md).
+The goal is to find capabilities
 that benefit from binders, selective evaluation, or literal validation—not to
 reserve names for functions or claim that syntax rewrites are faster.
 
@@ -26,10 +27,10 @@ runtime helper can be useful without being a macro.
 
 ### 1. Short-circuiting list queries
 
-**Proposed:** `comprehend(:some, item, source, predicate)`, `:every` with the
+**Implemented:** `comprehend(:some, item, source, predicate)`, `:every` with the
 same shape, and `comprehend(:find_index, index, item, source, predicate)`.
 
-Candidate contract: evaluate the source once; reject a non-list with a
+Contract: evaluate the source once; reject a non-list with a
 `:comprehension` error; shallow-snapshot it; test from left to right and stop
 calling the predicate as soon as the answer is known. Only `true` matches.
 For empty input, `:some` is `false`, `:every` is `true`, and `:find_index` is
@@ -50,19 +51,19 @@ the live list. Do not mechanically replace it or promise a GUI speedup.
 
 ### 2. Buffer queries and folds
 
-**Proposed:** indexed `:buffer_find_index`, `:buffer_some`, `:buffer_every`,
-and `:buffer_reduce` / `:buffer_scan`, mirroring the list contracts with bytes
-in `0..255`. The indexed query spelling and whether indexed fold binders are
-needed require a small API decision before implementation. Use distinct
-identifier binders, single evaluation of source and initial expression, and
-explicit empty/miss behavior.
+**Implemented:** `:buffer_find_index`, `:buffer_some` and `:buffer_every`,
+mirroring the list query contracts with bytes in `0..255`. **Proposed:**
+`:buffer_reduce` and `:buffer_scan`; whether indexed fold binders are needed
+requires a small API decision before implementation. Use distinct identifier
+binders, single evaluation of source and initial expression, and explicit
+empty/miss behavior.
 
 These fill a real gap: current `:buffer` and `:buffer_indexed` always produce
 a new buffer and store snapshots and projected values in temporary lists;
-`:reduce` and `:scan` currently accept lists, not managed buffers. A query or
-fold could avoid building a projected output, while a scan still necessarily
-allocates an output sequence. If snapshot semantics are retained, it still
-allocates and reads the whole input first; do not label it zero-copy, streaming,
+`:reduce` and `:scan` currently accept lists, not managed buffers. The new
+queries avoid building a projected output. A proposed fold could do so too,
+while a scan still necessarily allocates an output sequence. The queries still
+allocate and read the whole input first; do not label them zero-copy, streaming,
 or a memory optimization without measurement. A separate live/streaming
 contract would need explicit mutation and concurrency rules.
 
@@ -165,7 +166,6 @@ view, and is not a sandbox.
    differential tests for its actual input domain and benchmark representative
    startup, memory and hot-path workloads. Do not infer a speedup from syntax.
 
-**Recommended next slice:** specify and implement the list short-circuit
-queries and managed-buffer counterparts, with cross-backend mutation and
-short-circuit fixtures. Then choose a single explicit result protocol for
-error-aware traversal before adding `:try_*` forms.
+**Recommended next slice:** decide the buffer-fold binder contract and choose
+a single explicit result protocol for error-aware traversal before adding
+`:try_*` forms. Keep the short-circuit query fixtures as regression gates.
