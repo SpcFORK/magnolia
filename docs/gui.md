@@ -2,6 +2,8 @@
 
 ## Overview
 
+New to this stack? Start with the [GUI and retained UI guide](gui-ui-guide.md).
+
 `GUI` provides a simple cross-platform middleware layer for lightweight window work.
 
 Backends:

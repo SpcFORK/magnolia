@@ -455,6 +455,10 @@ See [docs/thread.md](docs/thread.md) and [docs/async-event-bus.md](docs/async-ev
 
 ---
 
+The [GUI and retained UI guide](docs/gui-ui-guide.md) explains a complete frame,
+platform limitations, input and presentation. The [library inventory](docs/library-index.md)
+links top-level modules to existing documentation.
+
 ### 🔧 Transpile Middleware & AST Macros
 
 A plugin architecture for AST transformations during the build process, plus first-class AST macros for compile-time metaprogramming.

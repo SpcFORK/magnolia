@@ -43,6 +43,32 @@ func TestMacroBuildIntegration(t *testing.T) {
 	build := func(entry string) ([]byte, error) {
 		return run(cli, "--no-hints", "build", "--entry", entry, "--output", bundle)
 	}
+	controlOut := "['Ada', 'healthy', 'open', [1, 16, 0], 'using example', ['example']]\n"
+	if out, err := build("samples/builtin-macros.oak"); err != nil {
+		t.Fatalf("built-in control macro bundle: %v\n%s", err, out)
+	}
+	if out, err := run(cli, "--no-hints", bundle); err != nil || string(out) != controlOut {
+		t.Fatalf("built-in control macro bundle execution: %v\n%s", err, out)
+	}
+	controlGo := filepath.Join(dir, "builtin-control.go")
+	if out, err := run(cli, "--no-hints", "build", "--go", "--entry", "samples/builtin-macros.oak", "--output", controlGo); err != nil {
+		t.Fatalf("built-in control Go build: %v\n%s", err, out)
+	}
+	if out, err := run(goTool, "run", controlGo); err != nil || string(out) != controlOut {
+		t.Fatalf("built-in control Go execution: %v\n%s", err, out)
+	}
+	if gcc, err := exec.LookPath("gcc"); err == nil && runtime.GOOS != "windows" {
+		controlC, exe := filepath.Join(dir, "builtin-control.c"), filepath.Join(dir, "builtin-control")
+		if out, err := run(cli, "--no-hints", "build", "--c", "--entry", "samples/builtin-macros.oak", "--output", controlC); err != nil {
+			t.Fatalf("built-in control C build: %v\n%s", err, out)
+		}
+		if out, err := run(gcc, "-O0", controlC, "-o", exe, "-lm", "-pthread"); err != nil {
+			t.Fatalf("built-in control C compile: %v\n%s", err, out)
+		}
+		if out, err := run(exe); err != nil || string(out) != controlOut {
+			t.Fatalf("built-in control C execution: %v\n%s", err, out)
+		}
+	}
 	// The tree walker and native bytecode VM expand declarations before execution.
 	for _, flags := range [][]string{{"--no-hints"}, {"--no-hints", "--bytecode"}} {
 		args := append(append([]string{}, flags...), "samples/macro-schema.oak")
@@ -383,6 +409,13 @@ print(string([inline(next()), x, mixed(2, x), !inline(x = 2), discard(next())]))
 		}
 		if out, err := run(node, classJS); err != nil || string(out) != "42" {
 			t.Fatalf("web class execution: %v\n%s", err, out)
+		}
+		controlJS := filepath.Join(dir, "builtin-control.js")
+		if out, err := run(cli, "--no-hints", "build", "--web", "--entry", "samples/builtin-macros.oak", "--output", controlJS); err != nil {
+			t.Fatalf("built-in control web build: %v\n%s", err, out)
+		}
+		if out, err := run(node, controlJS); err != nil || string(out) != controlOut {
+			t.Fatalf("built-in control web execution: %v\n%s", err, out)
 		}
 		lowJS := filepath.Join(dir, "low-level.js")
 		if out, err := run(cli, "--no-hints", "build", "--web", "--entry", "samples/comprehend-low-level.oak", "--output", lowJS); err != nil {

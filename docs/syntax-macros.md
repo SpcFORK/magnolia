@@ -157,6 +157,8 @@ This implementation does not establish parity for every backend or platform;
 limitations. `mc` is a reserved word, so existing variables named `mc` need to
 be renamed.
 
+The built-in control and data forms are documented in [built-in macros](builtin-macros.md), including their name-reservation and cleanup limitations.
+
 The built-in `comprehend(...)` macro needs no declaration. For array/object
 comprehensions and entity construction, see [comprehensions](comprehensions.md).
 

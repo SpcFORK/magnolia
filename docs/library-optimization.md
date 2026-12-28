@@ -125,3 +125,16 @@ token cases. A generated-C crash in this fixture was traced to the runtime
 slicing a string as a list; the runtime now handles string slices and the
 fixture runs on C too. This targeted coverage is not evidence that all
 tokenizer workloads are supported by every backend.
+
+## Built-in macros and GUI startup
+
+The new control/data forms prioritize explicit semantics, not automatic speed.
+A trial that rewrote renderer-status branching to `match` made the GUI import
+load the macro runtime on that path and was removed: in four interleaved Linux
+runs of the headless `samples/ui-guide.oak`, that build took 0.488–0.525 s
+versus 0.413–0.479 s for the earlier binary. A build without that GUI rewrite
+subsequently took 0.424–0.456 s versus 0.412–0.448 s for the earlier binary.
+These are coarse fresh-process wall times on one host, include interpreter
+startup and command generation, and are not native frame timings or a general
+performance claim. This is why existing hot paths are not mechanically
+rewritten to use the new forms without workload-specific measurements.

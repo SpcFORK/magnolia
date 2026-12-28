@@ -11,7 +11,7 @@ evens := comprehend(:array, n, numbers, n % 2 = 0, n * n)
 Its arguments are preserved as syntax during expansion, rather than evaluated
 at compile time. Generated array and object comprehensions call the
 `comprehensions` runtime module. Run the complete example with
-`magnolia samples/comprehensions.oak`.
+`magnolia samples/comprehensions.oak`. Pair it with the [built-in control and data macros](builtin-macros.md) for validation, branching and structured result handling.
 
 ## Array
 

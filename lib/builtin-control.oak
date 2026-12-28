@@ -1,0 +1,186 @@
+// Runtime support for builtin-control-macros. Not a general exception handler.
+std := import('std')
+fn _error(message) { type: :error, kind: :validation, error: message }
+
+// Cases alternate literal values and no-argument thunks. Passing each thunk
+// directly also lets the Virtual runtimes adapt closures to host callbacks.
+fn selectCase(value, fallback, cases...) {
+ state := { found: false, value: ? }
+ std.range(int(len(cases) / 2)) |> std.each(fn(i) if !state.found & value = cases.(i * 2) -> {
+  state.found <- true
+  chosen := cases.(i * 2 + 1)
+  state.value <- chosen()
+ })
+ if state.found { true -> state.value, _ -> fallback() }
+}
+fn guardResult(result, body) if type(result) != :object | (result.type != :ok & result.type != :error) {
+ true -> _error('guard expects an ok or error result')
+ _ -> if result.type = :error { true -> result, _ -> body(result.value) }
+}
+fn withResource(result, body, cleanup) if type(result) != :object | (result.type != :ok & result.type != :error) {
+ true -> _error('with_resource expects an ok or error acquisition result')
+ _ -> if result.type = :error {
+  true -> result
+  _ -> {
+   value := body(result.value)
+   cleanup(result.value)
+   value
+  }
+ }
+}
+
+// Rules: exactly one type atom, optional :required, [:default, value], and
+// numeric [:min, number]/[:max, number]. Unknown and contradictory rules fail.
+fn validateRecord(value, schema) if type(value) != :object | type(schema) != :object {
+ true -> _error('validate expects record and schema objects')
+ _ -> {
+  valueKeys := keys(value)
+  if std.contains?(valueKeys, '__proto__') { true -> _error('record field __proto__ is not supported'), _ -> {
+  out := std.clone(value)
+  state := { error: ? }
+  keys(schema) |> std.each(fn(field) if state.error = ? -> {
+   rules := schema.(field)
+   if field = '__proto__' { true -> state.error <- _error('schema field __proto__ is not supported'), _ -> if type(rules) != :list {
+    true -> state.error <- _error('schema field ' + field + ' must be a rule list')
+    _ -> {
+     ruleState := { expected: ?, required: false, hasDefault: false, default: ?, min: ?, max: ?, error: ? }
+     rules |> std.each(fn(rule) if ruleState.error = ? -> if type(rule) = :atom {
+      true -> if std.contains?([:string, :int, :float, :bool, :list, :object, :atom], rule) {
+       true -> if ruleState.expected != ? { true -> ruleState.error <- 'duplicate type rule', _ -> ruleState.expected <- rule }
+       _ -> if rule = :required {
+        true -> if ruleState.required { true -> ruleState.error <- 'duplicate required rule', _ -> ruleState.required <- true }
+        _ -> ruleState.error <- 'unknown rule'
+       }
+      }
+      _ -> if type(rule) != :list | len(rule) != 2 {
+       true -> ruleState.error <- 'invalid rule'
+       _ -> if rule.(0) {
+        :default -> if ruleState.hasDefault { true -> ruleState.error <- 'duplicate default rule', _ -> { ruleState.hasDefault <- true, ruleState.default <- rule.(1) } }
+        :min -> if ruleState.min != ? | (type(rule.(1)) != :int & type(rule.(1)) != :float) { true -> ruleState.error <- 'invalid min rule', _ -> ruleState.min <- rule.(1) }
+        :max -> if ruleState.max != ? | (type(rule.(1)) != :int & type(rule.(1)) != :float) { true -> ruleState.error <- 'invalid max rule', _ -> ruleState.max <- rule.(1) }
+        _ -> ruleState.error <- 'unknown rule'
+       }
+      }
+     })
+     if ruleState.expected = ? -> ruleState.error <- 'missing type rule'
+     if ruleState.required & ruleState.hasDefault -> ruleState.error <- 'required and default cannot be combined'
+     if (ruleState.min != ? | ruleState.max != ?) & ruleState.expected != :int & ruleState.expected != :float -> ruleState.error <- 'bounds require numeric type'
+     if ruleState.min != ? & ruleState.max != ? & ruleState.min > ruleState.max -> ruleState.error <- 'min exceeds max'
+     present := std.contains?(valueKeys, field)
+     if !present & ruleState.hasDefault -> { out.(field) <- ruleState.default, present <- true }
+     if ruleState.error != ? -> state.error <- _error('schema field ' + field + ': ' + ruleState.error)
+     if state.error = ? & !present & ruleState.required -> state.error <- _error('missing required field ' + field)
+     if state.error = ? & present & type(out.(field)) != ruleState.expected -> state.error <- _error('invalid type for field ' + field)
+     if state.error = ? & present & ruleState.min != ? & out.(field) < ruleState.min -> state.error <- _error('field below minimum: ' + field)
+     if state.error = ? & present & ruleState.max != ? & out.(field) > ruleState.max -> state.error <- _error('field above maximum: ' + field)
+    }
+   } }
+  })
+  if state.error = ? { true -> { type: :ok, value: out }, _ -> state.error }
+  } }
+ }
+}
+
+// Literal state tables are validated at expansion and copied into the machine.
+fn checkMachine(initial, states, transitions) if type(initial) != :string | type(states) != :list | type(transitions) != :list {
+ true -> _error('state_machine expects a string and two lists')
+ _ -> if len(states) < 1 | len(states) > 64 | len(transitions) > 256 {
+  true -> _error('state_machine allows 1 to 64 states and at most 256 transitions')
+  _ -> {
+   seen := []
+   err := { value: ? }
+   states |> std.each(fn(s) if type(s) != :string | s = '' | std.contains?(seen, s) {
+    true -> err.value <- _error('invalid or duplicate state')
+    _ -> seen << s
+   })
+   if !std.contains?(states, initial) -> err.value <- _error('initial state is not declared')
+   pairs := []
+   transitions |> std.each(fn(t) if err.value = ? -> if type(t) != :list | len(t) != 3 {
+    true -> err.value <- _error('transition must contain source, event, and destination')
+    _ -> {
+     if type(t.0) != :string | type(t.1) != :string | type(t.2) != :string | t.1 = '' | !std.contains?(states, t.0) | !std.contains?(states, t.2) -> err.value <- _error('invalid transition')
+     pairs |> std.each(fn(p) if p.0 = t.0 & p.1 = t.1 -> err.value <- _error('duplicate transition'))
+     pairs << [t.0, t.1]
+    }
+   })
+   if err.value = ? { true -> { type: :ok }, _ -> err.value }
+  }
+ }
+}
+fn makeMachine(initial, states, transitions) {
+ table := transitions |> std.map(fn(t) std.clone(t))
+ { initial: initial, step: fn(state, event) {
+  selected := { found: false, value: state }
+  table |> std.each(fn(t) if !selected.found & t.0 = state & t.1 = event -> { selected.found <- true, selected.value <- t.2 })
+  selected.value
+ } }
+}
+
+fn _width(kind) if kind { :u8 -> 1, :u16 -> 2, :u32 -> 4, _ -> 0 }
+fn checkLayout(fields) if type(fields) != :list | len(fields) < 1 | len(fields) > 64 {
+ true -> _error('binary_layout expects 1 to 64 fields')
+ _ -> {
+  names := []
+  err := { value: ? }
+  fields |> std.each(fn(f) if err.value = ? -> if type(f) != :list | (len(f) != 2 & len(f) != 3) {
+   true -> err.value <- _error('binary field must be [name, type, optional byte order]')
+   _ -> if type(f.0) != :string | f.0 = '' | f.0 = '__proto__' | std.contains?(names, f.0) | _width(f.1) = 0 {
+    true -> err.value <- _error('invalid or duplicate binary field')
+    _ -> if (_width(f.1) = 1 & len(f) != 2) | (_width(f.1) > 1 & (len(f) != 3 | (f.2 != :little_endian & f.2 != :big_endian))) {
+     true -> err.value <- _error('multi-byte fields require explicit byte order')
+     _ -> names << f.0
+    }
+   }
+  })
+  if err.value = ? { true -> { type: :ok }, _ -> err.value }
+ }
+}
+fn makeLayout(fields) {
+ fields := fields |> std.map(fn(f) std.clone(f))
+ size := { value: 0 }
+ fields |> std.each(fn(f) size.value <- size.value + _width(f.1))
+ {
+  size: size.value
+  decode: fn(buffer) if type(buffer) != :string | len(buffer) != size.value {
+   true -> _error('binary input must have exactly the layout size')
+   _ -> {
+    record := {}
+    offset := { value: 0 }
+    fields |> std.each(fn(f) {
+     width := _width(f.1)
+     acc := { value: 0, factor: 1 }
+     std.range(width) |> std.each(fn(i) {
+      index := if f.2 = :big_endian { true -> offset.value + width - 1 - i, _ -> offset.value + i }
+      acc.value <- acc.value + codepoint(buffer.(index)) * acc.factor
+      acc.factor <- acc.factor * 256
+     })
+     record.(f.0) <- acc.value
+     offset.value <- offset.value + width
+    })
+    { type: :ok, value: record }
+   }
+  }
+  encode: fn(record) if type(record) != :object {
+   true -> _error('binary encode expects an object')
+   _ -> {
+    bytes := []
+    error := { value: ? }
+    fields |> std.each(fn(f) if error.value = ? -> {
+     width := _width(f.1)
+     max := if width { 1 -> 255, 2 -> 65535, _ -> 4294967295 }
+     n := record.(f.0)
+     if type(n) != :int | n < 0 | n > max {
+      true -> error.value <- _error('invalid value for binary field ' + f.0)
+      _ -> {
+       parts := []
+       val := { value: n }
+       std.range(width) |> std.each(fn(_) { parts << (val.value % 256), val.value <- int(val.value / 256) })
+       std.range(width) |> std.each(fn(i) bytes << parts.(if f.2 = :big_endian { true -> width - 1 - i, _ -> i }))
+      }
+     }
+    })
+    if error.value = ? { true -> { type: :ok, value: bits(bytes) }, _ -> error.value }
+   }
+  }
+ }
+}

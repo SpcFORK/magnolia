@@ -4,12 +4,13 @@ import "fmt"
 
 // preprocessMacros uses the same Oak expansion pass as the builder. It runs
 // only for macro declarations, persisted declarations, or a bare builtin
-// macro call, so unrelated programs keep their original positions.
+// macro call, so unrelated programs keep their original positions. Bare built-in
+// names are syntactically reserved; property calls and declarations are not.
 func (c *Context) preprocessMacros(program string, tokens []token, fileName string) (string, Value, error) {
 	found := false
 	for i, tok := range tokens {
 		isDeclaration := tok.kind == mcKeyword && (i == 0 || tokens[i-1].kind != colon || (i+1 < len(tokens) && tokens[i+1].kind == identifier))
-		isBuiltinMacro := tok.kind == identifier && (tok.payload == "comprehend" || tok.payload == "foreign") && i+1 < len(tokens) && tokens[i+1].kind == leftParen && (i == 0 || (tokens[i-1].kind != dot && tokens[i-1].kind != fnKeyword && tokens[i-1].kind != mcKeyword && tokens[i-1].kind != csKeyword))
+		isBuiltinMacro := tok.kind == identifier && (tok.payload == "comprehend" || tok.payload == "foreign" || tok.payload == "match" || tok.payload == "guard" || tok.payload == "with_resource" || tok.payload == "validate" || tok.payload == "state_machine" || tok.payload == "binary_layout") && i+1 < len(tokens) && tokens[i+1].kind == leftParen && (i == 0 || (tokens[i-1].kind != dot && tokens[i-1].kind != fnKeyword && tokens[i-1].kind != mcKeyword && tokens[i-1].kind != csKeyword))
 		if isDeclaration || isBuiltinMacro {
 			found = true
 			break
