@@ -1,5 +1,10 @@
 # Magnolia-Hyper: Architectural Optimization Plan to Surpass Goose, C++, and Rust
 
+> Update: the previously completed bytecode in-frame, generated-C and
+> generated-Go HOF optimizations have been disabled for correctness. Its historical TODO-12 measurements and completion
+> notes below no longer describe the current bytecode runtime; see
+> [HOF correctness and performance](library-optimization.md#hof-correctness-and-the-cost-of-disabling-an-unsafe-fast-path).
+
 > **Status:** Living Architecture & Implementation Blueprint (v2 — ablation-verified)
 > **Scope:** Go Host Runtime (`eval.go`, `bytecode.go`, `optimize.go`, `env.go`), Unified Middle-End IR (`lib/mir.oak`), Native & Systems Backends (`lib/codegen-c.oak`, `lib/codegen-go.oak`, `lib/codegen-native.oak`, `lib/assembler.oak`, `lib/linker.oak`), Polyglot Transpilers (`lib/build.oak`, `lib/runtime-codegen.oak`, `lib/wasm-vm.oak`), and Heterogeneous SIMD/GPU Offload (`lib/gpu.oak`, `lib/gui-shader-codegen.oak`).
 >

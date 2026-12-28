@@ -213,10 +213,11 @@ thread-safe. In three alternating bytecode process pairs on this host,
 | 300 candidate 63-element quantization maps | 180–188 ms | 96–104 ms |
 
 These are microbenchmarks of synthetic call-site alternatives, not the actual
-reverted library edits; checksums matched. Direct `std.reduce`/`std.map` can
-still be much faster because their bytecode calls have in-frame specialization,
-whereas comprehension callbacks cross into interpreter helpers. Large workloads
-are dominated by per-element work, so the smaller initial VM does not imply a
+reverted library edits; checksums matched. Direct `std.reduce`/`std.map`
+were much faster in those measurements because their bytecode calls then had
+in-frame specialization, whereas comprehension callbacks crossed into
+interpreter helpers. That unsafe specialization has since been disabled, as
+described below. Large workloads are dominated by per-element work, so the smaller initial VM does not imply a
 universal speedup. The repeatable cross-language workload in
 [`bench/macro-query`](../bench/macro-query/README.md) produced the same checksum
 in all five samples. Median whole-process times on this host were 995 ms
@@ -227,3 +228,54 @@ allocation/evaluation strategies and Goose used GCC `-O2` while C++/generated C
 used `-O3 -march=native`. These results emphatically do **not** establish a win
 over Goose or C++; further profiling and in-VM collection specialization are
 needed. Goose compiler revision was `55c1b44`.
+
+
+## HOF correctness and the cost of disabling an unsafe fast path
+
+The previous bytecode compiler specialized any object property named `map`,
+`filter`, `each`, or `reduce` with a literal callback, without checking the
+callee. Custom functions were silently replaced with standard-library behavior.
+Its loop also fixed the input length before the first callback, whereas
+`std.map`, `filter`, `each`, and `reduce` observe live input and reevaluate
+length. The old string-map shortcut suppressed errors for incompatible values.
+
+New source uses ordinary calls. For compatibility, old `HOF_*` bytecode ops
+reconstruct the callback and dispatch the actual captured callee instead of
+running the old loop; regression tests exercise custom and standard callees,
+all four legacy ops, callback capture, absent serialized ASTs and live mutation.
+This is a **correctness fix with a performance cost**. In three interleaved
+bytecode pairs using `tools/bench-macro-candidates.oak`, direct `std.reduce`
+(400 folds of 63 items) rose from 2.0–7.5 ms to 49.7–88.9 ms, and direct
+`std.map` (300 maps of 63 items) rose from 6.4–8.1 ms to 54.6–97.2 ms.
+The host was noisy; all checksums matched. In a separate five-pair
+cross-language query diagnostic, medians were 825 → 815 ms before → after,
+with overlapping ranges (803–858 and 781–865 ms); this workload does not
+exercise the disabled optimization directly. Those query samples used an
+intermediate binary with the old loop unreachable but not yet removed.
+
+The C generator had the same last-property-name issue: for example,
+`custom.map(...)` was fused as though it called `std.map`. HOF chain fusion
+is disabled there too; dynamic calls now pass the cross-backend fixture,
+including reassignment of `std.map`. The generated-Go fusion similarly
+assumed that a std-looking alias still contained the original function; a
+three-argument `std.range` repro returned a mapped list instead of the
+rebound function’s `333`. That fusion is disabled as well. Three alternating
+whole-process pairs of generated-Go `bench/todo04/oak/pipe.oak` (200 repetitions
+on 20,000 integers) had medians 12.8 → 2,656 ms, ranges 11.3–13.9 →
+2,597–2,829 ms; both printed `pipe=133346667`. This is a substantial loss on
+that workload and a reason to develop a genuinely guarded replacement.
+
+Seven alternating whole-process pairs on
+`bench/macro-query` with `cc -O3 -march=native` had medians 14.2 → 19.2 ms
+(ranges 13.9–14.8 and 18.8–20.0 ms), checksum identical. A five-sample run
+of the full diagnostic after the bytecode and C changes gave medians 952 ms (interpreter),
+835 → 849 ms (bytecode before → after), 20.9 ms (current generated C),
+1.94 ms (Goose) and 2.36 ms (C++). These workloads differ in allocation and
+optimization, and native startup is substantial; neither comparison establishes
+a speedup over Goose or C++.
+
+Do not re-enable an in-frame or fused path based only on a name. A future fast path
+needs actual callee and helper identity guards, correct mutation and callback
+argument/escape behavior, error parity, legacy bytecode compatibility and
+benchmarks against the generic fallback. The broader library audit and
+physical browser/GPU/platform checks remain incomplete.

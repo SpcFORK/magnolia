@@ -435,9 +435,9 @@ nested(500)
 }
 
 // Pipe-fusion workloads: std.map/filter chains with literal fnNode callbacks.
-// The bytecode engine compiles these into in-frame opHOF* loops (TODO-12);
-// the tree-walker runs the std.oak FnValue loops with per-element closure
-// calls (§7.8, §11.2 pipe_fusion row).
+// Both engines currently use the actual std.oak callee. The old in-frame
+// HOF optimization was disabled because spelling alone did not prove callee
+// identity or preserve live iteration semantics.
 func BenchmarkEvalPreparsedPipeFusion(b *testing.B) {
 	benchEvalPreparsed(b, `
 std := import('std')
