@@ -125,6 +125,15 @@ See the [installation guide](docs/install.md) and
 To run without installing, use `go run . <file-or-command>`. The legacy
 `build.bat` is a separate optional packaging workflow, not the installer.
 
+### Repository layout
+
+The root Go files make up the executable and interpreter package; `lib/`
+contains Oak libraries, `cmd/` the Oak commands, and `test/` the Oak test suite.
+`internal/` holds Go components, including platform calls and installer PATH
+handling; `tools/` contains developer and packaging utilities. Documentation,
+samples and installer sources live in `docs/`, `samples/` and `installer/`.
+Use `go test ./...` to include tests in internal packages as well as the root.
+
 ### Quick Start
 
 ```sh
@@ -445,6 +454,10 @@ eb.emit('player:join', { name: 'Alice' })
 See [docs/thread.md](docs/thread.md) and [docs/async-event-bus.md](docs/async-event-bus.md).
 
 ---
+
+The [GUI and retained UI guide](docs/gui-ui-guide.md) explains a complete frame,
+platform limitations, input and presentation. The [library inventory](docs/library-index.md)
+links top-level modules to existing documentation.
 
 ### 🔧 Transpile Middleware & AST Macros
 
@@ -872,11 +885,12 @@ magnolia/
 │   ├── windows*.oak      #   Windows platform bindings
 │   ├── Linux*.oak        #   Linux platform bindings
 │   └── ...               #   crypto, compression, math, etc.
-├── docs/                 # Comprehensive documentation (~107 files)
+├── docs/                 # Documentation, timeline, upstream Oak notes, archived reports
+├── assets/               # Project assets (e.g. Windows icon)
 ├── samples/              # Example programs (~67 files)
 ├── test/                 # Unit & generative tests (~50 test files)
 ├── www/                  # Website source
-├── build/                # Build output
+├── build/                # Ignored build output and generated reports
 ├── Makefile              # Unix build/test/install targets
 └── build.bat             # Windows build script
 ```
@@ -884,6 +898,13 @@ magnolia/
 ---
 
 ## Development
+
+The root Go files form one `main` package; its internal tests use unexported
+runtime symbols, and its embedded Oak directories are relative to that package.
+They cannot be moved into subdirectories independently without restructuring
+the package and its build/test entry points. Generated build binaries and the
+`magnolia hints` edit ledger belong in the ignored `build/` directory. The
+project history and older reports are under `docs/` and `docs/archive/`.
 
 ### Build & Test Commands
 
@@ -899,7 +920,7 @@ magnolia/
 | `make test-wasm` | Test the native Wasm engine's restricted integer profile (no WABT) |
 | `make test-wasm-wabt` | Optional external generated-WAT assembly/validation (requires WABT; not execution) |
 | `make test-pack` | Test pack functionality |
-| `make build` | Cross-platform release builds |
+| `make build` | Cross-platform release builds in `build/` |
 | `make build-linux` / `make build-darwin` / `make build-windows` | OS-specific builds |
 | `make fmt` / `make f` | Format files with unstaged changes |
 | `make install` | Install `magnolia` for the current user |

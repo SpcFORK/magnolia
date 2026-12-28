@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // ---------------------------------------------------------------------------
@@ -83,10 +84,10 @@ const (
 	// u16 function-template index of the literal fnNode callback. The VM
 	// runs the callback as a plain frame between iterations (no child VM,
 	// no closure allocation); opReturn drives the iteration state machine.
-	opHOFMap    opcode = 56 // pop subject; push list/str of f(elem, i)
-	opHOFFilter opcode = 57 // pop subject; push elements where f(elem, i) == true
-	opHOFEach   opcode = 58 // pop subject; call f(elem, i); push null
-	opHOFReduce opcode = 59 // pop seed, pop subject; push f(acc, elem, i) fold
+	opHOFMap    opcode = 56 // legacy: call captured map-shaped callee with callback template
+	opHOFFilter opcode = 57 // legacy: call captured filter-shaped callee
+	opHOFEach   opcode = 58 // legacy: call captured each-shaped callee
+	opHOFReduce opcode = 59 // legacy: call captured reduce-shaped callee
 
 	// Superinstruction (M1 TODO-10, §7.5): fuses the ubiquitous comparison-
 	// match prologue `LOAD_LOCAL s; CONST_INT imm; LT; DUP; CONST_TRUE; EQ;
@@ -144,13 +145,9 @@ const (
 	// locals[s] == imm, else jumps i32.
 	opEqLocalConstJumpTrue opcode = 70 // u16 slot, i32 imm, i32 else-target
 
-	// Wave 2c (TODO-28b, measured): statement-position property/index writes
-	// push the assigned value only for the block loop to POP it — sieve's
-	// `sieve.(k) <- false` (14.6M SET_PROP + matching POPs) and lru's pointer
-	// relinks pay two dispatches for nothing. The block-compile peephole
-	// rewrites the SET|POP pair into the no-result op + NOP (same byte
-	// length, no jump fixups). A trailing bare `GET_PROP; POP` (dead element
-	// read) elides to two NOPs entirely.
+	// Statement-position property/index writes need no result. The compiler
+	// emits these directly, without attempting to identify opcodes by scanning
+	// trailing raw bytes (which can mistake instruction operands for opcodes).
 	opSetPropStmt      opcode = 71 // pop val, pop key, pop obj; set; no push
 	opSetPropConstStmt opcode = 72 // u16 key idx; pop val, pop obj; set; no push
 
@@ -488,12 +485,17 @@ func deserializeFunctionTable(data []byte) ([]funcTemplate, error) {
 			}
 		}
 
+		// MGB v2 does not serialize the compiler's closure-capture metadata.
+		// Conservatively retain a heap scope for every deserialized function:
+		// a nested closure may capture its locals even when its body is not
+		// available here for the usual AST-based needsHeapScope analysis.
 		fns = append(fns, funcTemplate{
-			offset:     offset,
-			arity:      arity,
-			localCount: localCount,
-			hasRestArg: hasRestArg,
-			localNames: localNames,
+			offset:         offset,
+			arity:          arity,
+			localCount:     localCount,
+			hasRestArg:     hasRestArg,
+			localNames:     localNames,
+			needsHeapScope: true,
 		})
 	}
 	return fns, nil
@@ -575,8 +577,7 @@ type compiler struct {
 	// skips the value push (and the loop skips the POP). compileNodeTail
 	// clears the flag on entry so only the DIRECT statement node opts in —
 	// nested expressions (call args, conditions, if-arm values) always push.
-	stmtFlag    bool
-	stmtNoValue bool
+	stmtFlag bool
 	// TODO-28d: enclosing function identity (name + arity) for the
 	// opCallSelf self-recursion fusion; pushed/popped by emitFunctionBody.
 	fnCtxStack []fnSelfCtx
@@ -775,37 +776,21 @@ func (co *compiler) resolveUpvalue(name string) bool {
 // assignment that opted into statement mode) so the caller can skip the
 // POP. TODO-28b.
 func (co *compiler) compileStmtExpr(expr astNode) bool {
-	co.stmtFlag = true
-	co.stmtNoValue = false
-	co.compileNode(expr)
-	co.stmtFlag = false
-	return co.stmtNoValue
-}
-
-// elideSetPropResult rewrites a statement-trailing `SET_PROP|SET_PROP_CONST;
-// POP` pair into the no-result variant + NOP (same byte length — no jump
-// fixups). TODO-28b: assignment-as-statement discards the assigned value,
-// so the push/pop round-trip is pure dispatch overhead. Call AFTER the
-// block loop emitted the statement and its POP. A trailing bare
-// `GET_PROP; POP` (dead element read) elides to two NOPs.
-func (co *compiler) elideSetPropResult() {
-	n := len(co.code)
-	if n < 2 || co.code[n-1] != byte(opPop) {
-		return
-	}
-	switch co.code[n-2] {
-	case byte(opSetProp):
-		co.code[n-2] = byte(opSetPropStmt)
-		co.code[n-1] = byte(opNop)
-	case byte(opGetProp):
-		co.code[n-2] = byte(opNop)
-		co.code[n-1] = byte(opNop)
-	default:
-		if n >= 3 && co.code[n-3] == byte(opSetPropConst) {
-			co.code[n-3] = byte(opSetPropConstStmt)
-			co.code[n-1] = byte(opNop)
+	// Determine the stack effect from the direct statement, not from mutable
+	// compiler state: compiling its RHS can recursively compile more statements
+	// (including function bodies) and must not overwrite this decision.
+	noValue := false
+	if assignment, ok := expr.(assignmentNode); ok {
+		switch assignment.left.(type) {
+		case identifierNode, propertyAccessNode:
+			noValue = true
 		}
 	}
+	previous := co.stmtFlag
+	co.stmtFlag = true
+	co.compileNode(expr)
+	co.stmtFlag = previous
+	return noValue
 }
 
 // fnSelfCtx identifies the function whose body is being compiled (for the
@@ -1117,9 +1102,6 @@ func (co *compiler) compileNodeTail(node astNode, isTail bool) {
 		}
 
 	case assignmentNode:
-		if wasStmt {
-			co.stmtNoValue = true
-		}
 		co.compileAssignment(n, wasStmt)
 
 	case propertyAccessNode:
@@ -1199,7 +1181,6 @@ func (co *compiler) compileNodeTail(node astNode, isTail bool) {
 					if !co.compileStmtExpr(expr) {
 						co.emitOp(opPop)
 					}
-					co.elideSetPropResult()
 				}
 			}
 		}
@@ -1930,36 +1911,8 @@ func (co *compiler) compileFunction(n *fnNode) {
 	}
 }
 
-// hofCallbackFnIdx compiles a literal fnNode callback argument into a
-// registered function template and returns its index, for opHOF* ops.
-// Returns ok=false for non-fnNode arguments (fast path not applicable).
-func (co *compiler) hofCallbackFnIdx(arg astNode) (int, bool) {
-	switch cb := arg.(type) {
-	case fnNode:
-		// The callback is an inner fnNode of the enclosing function: its
-		// body may capture enclosing locals, so the enclosing function must
-		// heap-scope its frames (TODO-08 induction). The HOF fast path
-		// bypasses compileNode(fnNode), which is where the normal marking
-		// happens — without this mark, callbacks defined inside a slab-frame
-		// function silently resolve captured locals to null (TODO-14 fix).
-		if len(co.fnScopeFlags) > 0 {
-			co.fnScopeFlags[len(co.fnScopeFlags)-1] = true
-		}
-		return co.emitFunctionBody(&cb), true
-	case *fnNode:
-		if len(co.fnScopeFlags) > 0 {
-			co.fnScopeFlags[len(co.fnScopeFlags)-1] = true
-		}
-		return co.emitFunctionBody(cb), true
-	}
-	return 0, false
-}
-
 // emitFunctionBody compiles a fn definition body and registers its function
-// template, returning the template index. Shared by inline closure literals
-// (which then emit opClosure themselves) and HOF in-frame callbacks (whose
-// templates are referenced directly by opHOF* ops — no closure allocation,
-// M1 TODO-12 §7.8).
+// template, returning the template index for an inline closure literal.
 func (co *compiler) emitFunctionBody(n *fnNode) int {
 	// NOTE: Do NOT capture fnIdx here — inner function compilations
 	// will register their templates first, shifting the index.
@@ -2148,60 +2101,10 @@ func (co *compiler) compileFnCallTail(n fnCallNode, isTail bool) {
 		return
 	}
 
-	// In-frame HOF loops (M1 TODO-12, §7.8): std map/filter/each/reduce called
-	// with a literal fnNode callback compile to dedicated ops that run the
-	// callback as an in-frame loop — no closure allocation, no per-element
-	// accumulator `<<` churn, no child VMs. The callee (identifier or
-	// property access such as std.map) is evaluated first and left for the
-	// op to pop, so both `map(...)` and `std.map(...)` shapes specialize;
-	// shadowed identifiers keep the generic call.
-	if n.restArg == nil {
-		hofTarget := ""
-		switch fnExpr := n.fn.(type) {
-		case identifierNode:
-			if co.resolveLocal(fnExpr.payload) < 0 && !co.resolveUpvalue(fnExpr.payload) {
-				hofTarget = fnExpr.payload
-			}
-		case propertyAccessNode:
-			if id, ok := fnExpr.right.(identifierNode); ok {
-				if _, ok2 := fnExpr.left.(identifierNode); ok2 {
-					hofTarget = id.payload
-				}
-			}
-		}
-		switch hofTarget {
-		case "map", "filter", "each":
-			if len(n.args) == 2 {
-				if fnIdx, ok2 := co.hofCallbackFnIdx(n.args[1]); ok2 {
-					// stack: [callee, subject]
-					co.compileNode(n.fn)
-					co.compileNode(n.args[0])
-					switch hofTarget {
-					case "map":
-						co.emitOp(opHOFMap)
-					case "filter":
-						co.emitOp(opHOFFilter)
-					default:
-						co.emitOp(opHOFEach)
-					}
-					co.emitU16(fnIdx)
-					return
-				}
-			}
-		case "reduce":
-			if len(n.args) == 3 {
-				if fnIdx, ok2 := co.hofCallbackFnIdx(n.args[2]); ok2 {
-					// stack: [callee, subject, seed]
-					co.compileNode(n.fn)
-					co.compileNode(n.args[0])
-					co.compileNode(n.args[1])
-					co.emitOp(opHOFReduce)
-					co.emitU16(fnIdx)
-					return
-				}
-			}
-		}
-	}
+	// Do not specialize a call solely from a map/filter/each/reduce spelling.
+	// The callee and the standard-library helpers are mutable, and std's
+	// iteration observes live inputs. An in-frame loop needs guards for all
+	// of these semantics; ordinary calls are correct until those exist.
 
 	// Builtin-looking names use ordinary callee resolution. Even an unbound
 	// name in this chunk can refer to a binding installed by an earlier Eval,
@@ -2402,7 +2305,6 @@ func compileNodesInto(co *compiler, nodes []astNode) {
 			if !co.compileStmtExpr(node) {
 				co.emitOp(opPop)
 			}
-			co.elideSetPropResult()
 		} else {
 			co.compileNode(node)
 		}
@@ -2722,9 +2624,6 @@ type VM struct {
 	// restore localSP in O(1). Zero heap allocations per slab call.
 	localsSlab []Value
 	localSP    int
-	// hofStack drives in-frame higher-order-function loops (opHOF*). Each
-	// entry is one active HOF whose callback frame is currently executing.
-	hofStack []hofState
 	// dispatch counts per opcode when --trace-dispatch is set (nil = off,
 	// so the production loop pays one nil check).
 	dispatch   []uint64
@@ -2743,246 +2642,6 @@ type knownCallEntry struct {
 	callee      *closureVal
 	fnIdx       int
 	parentScope *vmScope
-}
-
-// hofKind enumerates the in-frame HOF loop shapes.
-type hofKind byte
-
-const (
-	hofMap hofKind = iota
-	hofFilter
-	hofEach
-	hofReduce
-)
-
-// hofState is the iteration state of one active in-frame HOF loop. The
-// callback runs as a plain VM frame; opReturn detects the callback frame by
-// index (frameIdx == len(frames) after pop), accumulates, and either pushes
-// the next iteration's frame or finishes the loop.
-type hofState struct {
-	kind      hofKind
-	fnIdx     int
-	sub       *ListValue   // list subject (element source)
-	sstr      *StringValue // string subject (element source)
-	acc       *ListValue   // list result accumulator (map/filter)
-	sacc      *StringValue // string result accumulator (map/filter)
-	accNull   bool         // map over string saw a non-string/int result → overall null
-	seed      Value        // reduce accumulator (current value)
-	frame     callFrame    // prepared callback frame, re-pushed per iteration
-	frameIdx  int          // vm.frames index the callback frame occupies
-	i, n      int          // iteration index and subject length
-	returnPC  int          // pc right after the opHOF* instruction
-	baseLocal int          // slab window base of the callback frame; -1 heap
-}
-
-// elemAt returns the subject element at index i (list element or 1-char
-// string), matching std's xs.(i) index access.
-func (st *hofState) elemAt(i int) Value {
-	if st.sub != nil {
-		return (*st.sub)[i]
-	}
-	return MakeSingleByteString((*st.sstr)[i])
-}
-
-// hofFillArgs writes the callback's arguments into the frame's locals window:
-// (elem, i) for map/filter/each, (acc, elem, i) for reduce. Slots beyond the
-// callback's arity stay null (normalizeCallArgs padding semantics).
-func (vm *VM) hofFillArgs(st *hofState) {
-	locals := st.frame.locals
-	for j := range locals {
-		locals[j] = null
-	}
-	idxVal := makeIntValue(int64(st.i))
-	switch st.kind {
-	case hofReduce:
-		if len(locals) > 0 {
-			locals[0] = st.seed
-		}
-		if len(locals) > 1 {
-			locals[1] = st.elemAt(st.i)
-		}
-		if len(locals) > 2 {
-			locals[2] = idxVal
-		}
-	default:
-		if len(locals) > 0 {
-			locals[0] = st.elemAt(st.i)
-		}
-		if len(locals) > 1 {
-			locals[1] = idxVal
-		}
-	}
-}
-
-// hofRefresh prepares the callback frame for the next iteration. Self-tail
-// recursion and same-shape reuse keep the original locals slice; a non-self
-// tail call inside the callback swaps frame.locals to a foreign slice that
-// may be captured, so heap frames get a fresh locals + scope (slab windows
-// are always private — opReturn freed them before we get here).
-func (vm *VM) hofRefresh(st *hofState) {
-	if st.baseLocal >= 0 {
-		vm.localSP = st.baseLocal + len(st.frame.locals) + vmSlabHeadroom
-	} else if st.frame.fnIdx != st.fnIdx {
-		locals := make([]Value, len(st.frame.locals))
-		for j := range locals {
-			locals[j] = null
-		}
-		st.frame.locals = locals
-		if st.frame.scope != nil {
-			st.frame.scope = &vmScope{names: st.frame.scope.names, values: locals, parent: st.frame.scope.parent}
-		}
-	}
-	vm.hofFillArgs(st)
-}
-
-// hofAccumulate folds one callback return value into the loop state.
-func (st *hofState) hofAccumulate(retVal Value) {
-	switch st.kind {
-	case hofMap:
-		if st.acc != nil {
-			*st.acc = append(*st.acc, retVal)
-		} else {
-			switch r := retVal.(type) {
-			case *StringValue:
-				*st.sacc = append(*st.sacc, *r...)
-			case IntValue:
-				*st.sacc = append(*st.sacc, byte(r))
-			default:
-				// acc << x on a string with a non-string/int result yields
-				// null, which poisons the rest of the std loop.
-				st.accNull = true
-			}
-		}
-	case hofFilter:
-		if bv, ok := retVal.(BoolValue); ok && bool(bv) {
-			if st.acc != nil {
-				*st.acc = append(*st.acc, st.elemAt(st.i))
-			} else {
-				*st.sacc = append(*st.sacc, (*st.sstr)[st.i])
-			}
-		}
-	case hofReduce:
-		st.seed = retVal
-	}
-}
-
-// hofResult computes the loop's final return value, mirroring std semantics:
-// map/filter return the accumulator, each returns null, reduce returns the
-// final accumulator.
-func (st *hofState) hofResult() Value {
-	switch st.kind {
-	case hofMap:
-		if st.acc != nil {
-			return st.acc
-		}
-		if st.accNull {
-			return null
-		}
-		return st.sacc
-	case hofFilter:
-		if st.acc != nil {
-			return st.acc
-		}
-		return st.sacc
-	case hofEach:
-		return null
-	default:
-		return st.seed
-	}
-}
-
-// hofStart classifies the subject and either (a) starts the in-frame loop by
-// pushing the first callback frame (returns started=true), (b) finishes
-// immediately for empty subjects by pushing the result (started=false), or
-// (c) falls back to the generic std-lib call for unsupported subjects
-// (started=false). Mirrors lib/std.oak exactly (M1 TODO-12, §7.8).
-func (vm *VM) hofStart(kind hofKind, fnIdx int, subject, seed, callee Value, topScope *vmScope) (bool, *runtimeError) {
-	ft := &vm.chunk.functions[fnIdx]
-	curScope := vm.currentScope(topScope)
-	st := hofState{kind: kind, fnIdx: fnIdx, seed: seed, baseLocal: -1}
-	finish := func(result Value) (bool, *runtimeError) {
-		vm.push(result)
-		return false, nil
-	}
-	switch s := subject.(type) {
-	case *ListValue:
-		st.sub = s
-		st.n = len(*s)
-		if kind == hofMap || kind == hofFilter {
-			acc := make(ListValue, 0, st.n)
-			st.acc = &acc
-		}
-	case *StringValue:
-		st.sstr = s
-		st.n = len(*s)
-		if kind == hofMap || kind == hofFilter {
-			st.sacc = &StringValue{}
-		}
-	default:
-		// Unsupported subject: exact std semantics via the generic path,
-		// calling the same callee value the op popped off the stack.
-		callback := &closureVal{fnIdx: fnIdx, parentScope: curScope, defn: ft.defn}
-		var args []Value
-		if kind == hofReduce {
-			args = []Value{subject, seed, callback}
-		} else {
-			args = []Value{subject, callback}
-		}
-		res, err := vm.genericCall(callee, args)
-		if err != nil {
-			return false, err
-		}
-		return finish(res)
-	}
-	if st.n == 0 {
-		return finish(st.hofResult())
-	}
-	st.returnPC = vm.pc
-	// Build the first callback frame (slab window when possible).
-	if !ft.needsHeapScope && !ft.hasRestArg {
-		if base := vm.localSP; base+ft.localCount+vmSlabHeadroom <= len(vm.localsSlab) {
-			window := vm.localsSlab[base : base+ft.localCount : base+ft.localCount+vmSlabHeadroom]
-			st.baseLocal = base
-			st.frame = callFrame{
-				returnPC:    st.returnPC,
-				baseSlot:    vm.sp,
-				fnIdx:       fnIdx,
-				locals:      window,
-				scope:       nil,
-				baseLocal:   base,
-				parentScope: curScope,
-			}
-			vm.hofFillArgs(&st)
-			vm.localSP = base + ft.localCount + vmSlabHeadroom
-			st.frameIdx = len(vm.frames)
-			vm.hofStack = append(vm.hofStack, st)
-			vm.frames = append(vm.frames, vm.hofStack[len(vm.hofStack)-1].frame)
-			vm.pc = ft.offset
-			return true, nil
-		}
-	}
-	locals := make([]Value, ft.localCount)
-	for j := range locals {
-		locals[j] = null
-	}
-	st.frame = callFrame{
-		returnPC:    st.returnPC,
-		baseSlot:    vm.sp,
-		fnIdx:       fnIdx,
-		locals:      locals,
-		scope:       nil,
-		baseLocal:   -1,
-		parentScope: curScope,
-	}
-	if ft.needsHeapScope {
-		st.frame.scope = &vmScope{names: ft.localNames, values: locals, parent: curScope}
-	}
-	vm.hofFillArgs(&st)
-	st.frameIdx = len(vm.frames)
-	vm.hofStack = append(vm.hofStack, st)
-	vm.frames = append(vm.frames, vm.hofStack[len(vm.hofStack)-1].frame)
-	vm.pc = ft.offset
-	return true, nil
 }
 
 // vmSlabSlots is the per-VM locals slab size. Frames that do not fit fall
@@ -3032,7 +2691,6 @@ func acquireVM(chunk *bytecodeChunk, ctx *Context) *VM {
 	vm.initLocals = nil
 	vm.outerScope = nil
 	vm.localSP = 0
-	vm.hofStack = vm.hofStack[:0]
 	return vm
 }
 
@@ -3047,64 +2705,11 @@ func releaseVM(vm *VM) {
 		vm.localsSlab[i] = nil
 	}
 	vm.localSP = 0
-	// Clear HOF loop states (hold Value references).
-	for i := range vm.hofStack {
-		vm.hofStack[i].frame.locals = nil
-		vm.hofStack[i].sub = nil
-		vm.hofStack[i].sstr = nil
-		vm.hofStack[i].acc = nil
-		vm.hofStack[i].sacc = nil
-		vm.hofStack[i].seed = nil
-	}
-	vm.hofStack = vm.hofStack[:0]
 	vm.chunk = nil
 	vm.ctx = nil
 	vm.initLocals = nil
 	vm.outerScope = nil
 	vmPool.Put(vm)
-}
-
-// genericCall invokes callee with args outside the fast-path frame machinery:
-// bytecode closures run in a pooled child VM (bridged scopes), Oak AST
-// closures and arbitrary callables dispatch through the tree-walker. Used by
-// opHOF* for subjects the in-frame loops do not support, preserving exact
-// std-lib semantics (M1 TODO-12 §7.8).
-func (vm *VM) genericCall(callee Value, args []Value) (Value, *runtimeError) {
-	switch fn := callee.(type) {
-	case *closureVal:
-		if fn.defn != nil {
-			chunk := vm.ctx.getOrCompileChunk(fn.defn)
-			initVals := normalizeCallArgs(len(fn.defn.args), args)
-			if fn.defn.restArg != "" {
-				var restList ListValue
-				if len(args) > len(fn.defn.args) {
-					restList = ListValue(args[len(fn.defn.args):])
-				} else {
-					restList = ListValue{}
-				}
-				initVals = append(initVals[:len(fn.defn.args)], &restList)
-			}
-			sub := acquireVM(chunk, vm.ctx)
-			sub.initLocals = initVals
-			sub.outerScope = fn.parentScope
-			res, err := sub.run()
-			releaseVM(sub)
-			return res, err
-		}
-		if fn.call != nil {
-			return fn.call(args)
-		}
-		return vm.ctx.evalFnCall(callee, false, args)
-	case BuiltinFnValue:
-		if !fn.shallowArgs {
-			for i, a := range args {
-				args[i] = vm.interopValue(a)
-			}
-		}
-		return fn.fn(args)
-	default:
-		return vm.ctx.evalFnCall(callee, false, args)
-	}
 }
 
 func (vm *VM) push(v Value) {
@@ -3237,6 +2842,36 @@ func (vm *VM) wrapClosureForInterop(cv *closureVal) BuiltinFnValue {
 func (vm *VM) callClosure(cv *closureVal, args []Value) (Value, *runtimeError) {
 	ft := &vm.chunk.functions[cv.fnIdx]
 
+	// A callback with no inner closures and no rest argument can use the
+	// same non-escaping slab frames as an ordinary VM call. Escaping scopes,
+	// variadic callbacks, and frames that do not fit retain the heap path.
+	if !ft.needsHeapScope && !ft.hasRestArg && ft.arity <= ft.localCount {
+		base := vm.localSP
+		end := base + ft.localCount + vmSlabHeadroom
+		if end <= len(vm.localsSlab) {
+			locals := vm.localsSlab[base : base+ft.localCount : end]
+			for i := range locals {
+				locals[i] = null
+			}
+			n := ft.arity
+			if len(args) < n {
+				n = len(args)
+			}
+			copy(locals[:n], args[:n])
+			vm.localSP = end
+			vm.frames = append(vm.frames, callFrame{
+				returnPC: len(vm.chunk.code), baseSlot: vm.sp, fnIdx: cv.fnIdx,
+				locals: locals, baseLocal: base, parentScope: cv.parentScope,
+			})
+			vm.pc = ft.offset
+			result, err := vm.run()
+			// The retained child VM must not pin the last callback's values.
+			// No scope can reference this window: needsHeapScope was false.
+			clear(vm.localsSlab[base:end])
+			return result, err
+		}
+	}
+
 	locals := make([]Value, ft.localCount)
 	for i := range locals {
 		locals[i] = null
@@ -3326,11 +2961,33 @@ func (vm *VM) ensureClosureCallable(cv *closureVal) {
 	}
 	chunk := vm.chunk
 	ctx := vm.ctx
-	childVM := newVM(chunk, ctx)
+	// Most bridged callbacks need only a small slab. A full VM reserves a
+	// much larger slab for deep Oak programs; calls that outgrow this one
+	// safely fall back to heap frames using the existing VM machinery.
+	childVM := &VM{
+		chunk: chunk, ctx: ctx,
+		stack: make([]Value, 128), frames: make([]callFrame, 0, 16),
+		localsSlab: make([]Value, 1024),
+	}
+	if traceDispatchEnabled {
+		childVM.dispatch = make([]uint64, len(opcodeNames))
+	}
+	var active atomic.Bool
 	cv.call = func(args []Value) (Value, *runtimeError) {
-		childVM.sp = 0
-		childVM.frames = childVM.frames[:0]
-		return childVM.callClosure(cv, args)
+		if active.CompareAndSwap(false, true) {
+			defer active.Store(false)
+			childVM.sp = 0
+			childVM.frames = childVM.frames[:0]
+			childVM.localSP = 0
+			return childVM.callClosure(cv, args)
+		}
+		// Recursive or concurrent invocation must not reset the active VM.
+		nested := acquireVM(chunk, ctx)
+		defer releaseVM(nested)
+		if traceDispatchEnabled && len(nested.dispatch) != len(opcodeNames) {
+			nested.dispatch = make([]uint64, len(opcodeNames))
+		}
+		return nested.callClosure(cv, args)
 	}
 }
 
@@ -3348,9 +3005,8 @@ func (vm *VM) run() (Value, *runtimeError) {
 		defer vm.dumpDispatch()
 	}
 
-	// Skip expensive top-level allocation when we're already inside a frame
-	// (e.g., callClosure for callback dispatch). The frame has its own locals
-	// and scope, so topLocals/topScope are never accessed.
+	// Skip top-level allocation when already inside a callback frame. Its
+	// locals and captured scope are carried by the frame, including slab frames.
 	var topLocals []Value
 	var topScope *vmScope
 
@@ -3694,21 +3350,34 @@ func (vm *VM) run() (Value, *runtimeError) {
 			}
 
 		case opHOFMap, opHOFFilter, opHOFEach, opHOFReduce:
+			// Legacy chunks may contain the former spelling-based HOF ops.
+			// Reconstruct the callback and make an ordinary call, preserving
+			// the captured callee and the source's live-iteration behavior.
 			fnIdx := vm.fetchU16()
-			kind := hofKind(op - opHOFMap)
+			if fnIdx >= len(vm.chunk.functions) {
+				return nil, vm.vmError("HOF: invalid callback function index")
+			}
 			var seed Value
-			if kind == hofReduce {
-				// stack: [callee, subject, seed] (seed emitted last)
+			if op == opHOFReduce {
 				seed = vm.pop()
 			}
 			subject := vm.pop()
 			callee := vm.pop()
-			started, hErr := vm.hofStart(kind, fnIdx, subject, seed, callee, topScope)
-			if hErr != nil {
-				return nil, hErr
+			callback := &closureVal{fnIdx: fnIdx, parentScope: vm.currentScope(topScope), defn: vm.chunk.functions[fnIdx].defn}
+			args := []Value{subject, callback}
+			if op == opHOFReduce {
+				args = []Value{subject, seed, callback}
 			}
-			if started {
+			if fn, ok := callee.(*closureVal); ok {
+				vm.push(callee)
+				for _, arg := range args {
+					vm.push(arg)
+				}
+				vm.callClosureFn(fn.fnIdx, fn.parentScope, len(args), 1)
 				continue
+			}
+			if err := vm.callGeneralValue(callee, args); err != nil {
+				return nil, err
 			}
 
 		case opLoadUpvalFast, opStoreUpvalFast:
@@ -3772,23 +3441,16 @@ func (vm *VM) run() (Value, *runtimeError) {
 			nameIdx := vm.fetchU16()
 			name := vm.chunk.constants[nameIdx].str
 			scope := vm.currentScope(topScope)
+			searchScope := scope
+			if frame := vm.currentFrame(); frame != nil {
+				if frame.scope != nil && frame.scope.parent != nil {
+					searchScope = frame.scope.parent
+				} else if frame.scope == nil && frame.parentScope != nil {
+					searchScope = frame.parentScope
+				}
+			}
 			found := false
-			if scope != nil {
-				// For a function frame, start searching from the parent scope
-				// (the closure's captured scope), not the current function's scope.
-				// Slab frames carry the captured scope in frame.parentScope.
-				frame := vm.currentFrame()
-				var searchScope *vmScope
-				if frame != nil {
-					if frame.scope != nil {
-						searchScope = frame.scope.parent
-					} else {
-						searchScope = frame.parentScope
-					}
-				}
-				if searchScope == nil {
-					searchScope = scope
-				}
+			if searchScope != nil {
 				if val, ok := searchScope.get(name); ok && val != nil && val != null {
 					vm.push(val)
 					found = true
@@ -3807,20 +3469,15 @@ func (vm *VM) run() (Value, *runtimeError) {
 			nameIdx := vm.fetchU16()
 			name := vm.chunk.constants[nameIdx].str
 			val := vm.pop()
-			scope := vm.currentScope(topScope)
-			if scope != nil {
-				frame := vm.currentFrame()
-				var searchScope *vmScope
-				if frame != nil {
-					if frame.scope != nil {
-						searchScope = frame.scope.parent
-					} else {
-						searchScope = frame.parentScope
-					}
+			searchScope := vm.currentScope(topScope)
+			if frame := vm.currentFrame(); frame != nil {
+				if frame.scope != nil && frame.scope.parent != nil {
+					searchScope = frame.scope.parent
+				} else if frame.scope == nil && frame.parentScope != nil {
+					searchScope = frame.parentScope
 				}
-				if searchScope == nil {
-					searchScope = scope
-				}
+			}
+			if searchScope != nil {
 				searchScope.set(name, val)
 			}
 
@@ -4630,31 +4287,6 @@ func (vm *VM) run() (Value, *runtimeError) {
 				// Slab frame: O(1) bulk "free" by restoring the slab pointer.
 				vm.localSP = frame.baseLocal
 			}
-			// In-frame HOF loop step (M1 TODO-12, §7.8): if the frame that
-			// just returned was an opHOF* callback, accumulate and iterate
-			// (or finish) instead of returning to the call site.
-			if hs := len(vm.hofStack); hs > 0 && vm.hofStack[hs-1].frameIdx == len(vm.frames) {
-				st := &vm.hofStack[hs-1]
-				st.hofAccumulate(retVal)
-				st.i++
-				if st.i < st.n {
-					// Re-push the same prepared callback frame for the next
-					// element; refresh its locals window in place.
-					vm.hofRefresh(st)
-					vm.frames = append(vm.frames, st.frame)
-					vm.pc = vm.chunk.functions[st.fnIdx].offset
-					continue
-				}
-				// Loop finished: free the slab window and push the result.
-				if st.baseLocal >= 0 {
-					vm.localSP = st.baseLocal
-				}
-				result := st.hofResult()
-				vm.hofStack = vm.hofStack[:hs-1]
-				vm.push(result)
-				vm.pc = st.returnPC
-				continue
-			}
 			vm.push(retVal)
 
 		case opCallSpread:
@@ -5131,6 +4763,10 @@ func (vm *VM) run() (Value, *runtimeError) {
 						if frame.scope != nil {
 							frame.scope.values = locals
 							frame.scope.parent = fn.parentScope
+						} else {
+							// The same template can be instantiated with a different
+							// capture; preserve the actual callee's lexical parent.
+							frame.parentScope = fn.parentScope
 						}
 						vm.pc = ft.offset
 					} else {
@@ -5544,8 +5180,12 @@ func (vm *VM) callBuiltin(idx int, args []Value) (Value, *runtimeError) {
 			return AtomValue("object"), nil
 		case *closureVal:
 			return AtomValue("function"), nil
-		case FnValue, BuiltinFnValue:
+		case FnValue, BuiltinFnValue, ClassValue:
 			return AtomValue("function"), nil
+		case BufValue:
+			return AtomValue("buf"), nil
+		case PointerValue:
+			return AtomValue("pointer"), nil
 		default:
 			return AtomValue("null"), nil
 		}

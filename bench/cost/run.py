@@ -115,9 +115,49 @@ def compare(current, baseline, threshold):
     return changes
 
 
+def checked_driver_values(fixture, n):
+    """Reject fixture metadata that could alter generated Go source or paths."""
+    name = fixture.get("name")
+    want = fixture.get("expected")
+    count = fixture.get("entities_per_batch")
+    if not isinstance(name, str) or not re.fullmatch(r"[a-z][a-z0-9_]{0,63}", name):
+        raise ValueError("invalid fixture name")
+    if type(want) is not int or not -(1 << 63) <= want < (1 << 63):
+        raise ValueError("invalid fixture expected value")
+    if type(count) is not int or not 0 < count <= 1000000:
+        raise ValueError("invalid fixture entity count")
+    if type(n) is not int or not 0 < n <= 1000000:
+        raise ValueError("invalid fixture batch size")
+    return name, want, count
+
+
+def validate_inventory(inventory, fixture_dir):
+    """Check exporter metadata before it is used in paths or generated code."""
+    if not isinstance(inventory, dict) or inventory.get("schema") != 1:
+        raise ValueError("unsupported fixture inventory")
+    fixtures = inventory.get("fixtures")
+    if not isinstance(fixtures, list) or not fixtures:
+        raise ValueError("fixture inventory is empty")
+    root = fixture_dir.resolve(strict=True)
+    names = set()
+    for fixture in fixtures:
+        if not isinstance(fixture, dict):
+            raise ValueError("invalid fixture")
+        name, _, _ = checked_driver_values(fixture, inventory.get("n"))
+        if name in names:
+            raise ValueError("duplicate fixture name")
+        names.add(name)
+        source = fixture.get("source")
+        if not isinstance(source, str):
+            raise ValueError("invalid fixture source")
+        path = Path(source).resolve(strict=True)
+        if path.parent != root or path.name != name + ".oak" or not path.is_file():
+            raise ValueError("fixture source escapes its export directory")
+
+
 def aot_driver(fixture, n):
     # Benchmark initialization, export lookup and validation are outside timer.
-    name, want, count = fixture["name"], fixture["expected"], fixture["entities_per_batch"]
+    name, want, count = checked_driver_values(fixture, n)
     return f'''package main
 import "testing"
 var entityCostAOTSink OakValue
@@ -186,6 +226,31 @@ def write_report(report, output):
     (output / "report.md").write_text("\n".join(lines) + "\n")
 
 
+def valid_benchtime(value):
+    """Validate Go's supported positive benchtime forms in linear time.
+
+    Keep the historical CLI grammar: ASCII digits, no leading zero on a
+    nonzero integer part, a nonempty fractional part, and a known unit.
+    """
+    unit = next((unit for unit in ("ns", "us", "ms", "s", "m", "x")
+                 if value.endswith(unit)), None)
+    if unit is None:
+        return False
+    number = value[:-len(unit)]
+    parts = number.split(".")
+    if len(parts) > 2 or not parts[0] or any(c < "0" or c > "9" for c in parts[0]):
+        return False
+    integer = parts[0]
+    if integer != "0" and integer[0] == "0":
+        return False
+    if len(parts) == 1:
+        return integer != "0"
+    fraction = parts[1]
+    if not fraction or any(c < "0" or c > "9" for c in fraction):
+        return False
+    return integer != "0" or any(c != "0" for c in fraction)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True, help="new artifact directory (never overwritten)")
@@ -202,7 +267,7 @@ def main():
     args = parser.parse_args()
     if args.fail_on_regression and not args.baseline:
         parser.error("--fail-on-regression requires --baseline")
-    if args.count < 1 or not re.fullmatch(r"(?:[1-9][0-9]*(?:\.[0-9]+)?|0\.[0-9]*[1-9][0-9]*)(?:ns|us|ms|s|m|x)", args.benchtime):
+    if args.count < 1 or not valid_benchtime(args.benchtime):
         parser.error("positive --count and --benchtime duration/iteration count required")
     if not math.isfinite(args.regression_threshold) or args.regression_threshold < 0:
         parser.error("--regression-threshold must be finite and nonnegative")
@@ -225,6 +290,7 @@ def main():
     export_env = dict(env, MAGNOLIA_ENTITY_EXPORT=str(output / "fixtures"))
     run([testbin, "-test.run=^TestEntityCost(Oracles|Export)$", "-test.count=1"], output / "oracles.log", env=export_env)
     inventory = json.loads((output / "fixtures/inventory.json").read_text())
+    validate_inventory(inventory, output / "fixtures")
     fixtures = [f for f in inventory["fixtures"] if args.filter in f["name"]]
     # No profiles or timed benchmarks until every requested backend has built.
     executables = []

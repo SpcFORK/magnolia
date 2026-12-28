@@ -1,6 +1,7 @@
 // gui-native-win-vulkan-present contains per-frame Vulkan presentation logic.
 
 windows := import('windows')
+guiNativeWinFrame := import('gui-native-win-frame')
 guiThread := import('gui-thread')
 {
 	VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO: VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO
@@ -31,7 +32,7 @@ guiThread := import('gui-thread')
 	_default: _default
 } := import('gui-native-win-vulkan-constants')
 
-fn presentFrameVulkan(window) if _default(window._vkSwapchainReady, false) {
+fn _presentFrameVulkan(window) if _default(window._vkSwapchainReady, false) {
 	_ -> { presented: false, error: 'swapchain not ready' }
 	true -> if window._res != ? & !(type(window._vkScaleImage) = :int & window._vkScaleImage > 0) {
 		// Resolution scaling active but no intermediate image — decline to GDI
@@ -43,12 +44,6 @@ fn presentFrameVulkan(window) if _default(window._vkSwapchainReady, false) {
 			inst := window.vulkanInstance
 			is64 := windows.ptrSize() = 8
 			ps := windows.ptrSize()
-
-			// Wait for previous frame's fence
-			fenceBuf := bits(_vkZeros(ps))
-			_vkWritePtr(addr(fenceBuf), window._vkFence)
-			windows.vulkan1('vkWaitForFences', dev, 1, addr(fenceBuf), 1, 4294967295)
-			windows.vulkan1('vkResetFences', dev, 1, addr(fenceBuf))
 
 			// Acquire next image
 			acquireNext := _vkGetProc(inst, 'vkAcquireNextImageKHR')
@@ -72,19 +67,10 @@ fn presentFrameVulkan(window) if _default(window._vkSwapchainReady, false) {
 							swapW := window._vkSwapExtent.width
 							swapH := window._vkSwapExtent.height
 
-							// Copy GDI backbuffer pixels into staging buffer via GetDIBits
-							bmiPtr := window._vkBmiPtr
-							windows.writeU32(bmiPtr + 0, 40)
-							windows.writeU32(bmiPtr + 4, stagingW)
-							windows.writeU32(bmiPtr + 8, stagingH)
-							windows.writeU32(bmiPtr + 12, 1 + (32 << 16))
-							windows.writeU32(bmiPtr + 16, BI_RGB)
-							windows.gdi32('GetDIBits', window.frameHdc, window.frameBitmap, 0, stagingH
-								window._vkStagingMapped, bmiPtr, DIB_RGB_COLORS)
-
 							// Record command buffer
 							cmdBuf := window._vkCmdBuf
-							windows.vulkan1('vkResetCommandBuffer', cmdBuf, 0)
+							cmdReset := windows.vulkan1('vkResetCommandBuffer', cmdBuf, 0)
+							if !_vkCallOk?(cmdReset) { true -> { presented: false, error: 'vkResetCommandBuffer failed', detail: cmdReset }, _ -> {
 
 							beginSize := if is64 { true -> 32, _ -> 16 }
 							beginInfo := bits(_vkZeros(beginSize))
@@ -93,7 +79,8 @@ fn presentFrameVulkan(window) if _default(window._vkSwapchainReady, false) {
 								true -> windows.writeU32(addr(beginInfo) + 16, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)
 								_ -> windows.writeU32(addr(beginInfo) + 8, VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)
 							}
-							windows.vulkan1('vkBeginCommandBuffer', cmdBuf, addr(beginInfo))
+							cmdBegin := windows.vulkan1('vkBeginCommandBuffer', cmdBuf, addr(beginInfo))
+							if !_vkCallOk?(cmdBegin) { true -> { presented: false, error: 'vkBeginCommandBuffer failed', detail: cmdBegin }, _ -> {
 
 							// Barrier: swapchain image undefined -> transfer_dst
 							barrierSize := if is64 { true -> 72, _ -> 48 }
@@ -259,7 +246,8 @@ fn presentFrameVulkan(window) if _default(window._vkSwapchainReady, false) {
 								}
 							}
 
-							windows.vulkan1('vkEndCommandBuffer', cmdBuf)
+							cmdEnd := windows.vulkan1('vkEndCommandBuffer', cmdBuf)
+							if !_vkCallOk?(cmdEnd) { true -> { presented: false, error: 'vkEndCommandBuffer failed', detail: cmdEnd }, _ -> {
 
 							// Submit
 							submitSize := if is64 { true -> 72, _ -> 36 }
@@ -298,6 +286,12 @@ fn presentFrameVulkan(window) if _default(window._vkSwapchainReady, false) {
 								}
 							}
 
+							fenceBuf := bits(_vkZeros(ps))
+							_vkWritePtr(addr(fenceBuf), window._vkFence)
+							reset := windows.vulkan1('vkResetFences', dev, 1, addr(fenceBuf))
+							if !_vkCallOk?(reset) {
+							 true -> { presented: false, error: 'vkResetFences failed', detail: reset }
+							 _ -> {
 							queueSubmit := windows.vulkan1('vkQueueSubmit', queue, 1, subP, window._vkFence)
 							if _vkCallOk?(queueSubmit) {
 								_ -> { presented: false, error: 'vkQueueSubmit failed', detail: queueSubmit }
@@ -343,9 +337,49 @@ fn presentFrameVulkan(window) if _default(window._vkSwapchainReady, false) {
 									}
 								}
 							}
+							} }
+							} } // end command buffer
+							} } // begin command buffer
+							} } // reset command buffer
 						}
 					}
 				}
 			}
 	} }
+}
+
+// Wait before touching the persistently mapped staging buffer: the previous
+// submission may still be reading it. Do not reset until ready to submit.
+fn _waitVulkanFence(window) {
+ fence := bits(_vkZeros(windows.ptrSize()))
+ _vkWritePtr(addr(fence), window._vkFence)
+ waited := windows.vulkan1('vkWaitForFences', window.vulkanDevice, 1, addr(fence), 1, 4294967295)
+ if _vkCallOk?(waited) { true -> { type: :ok }, _ -> { type: :error, error: 'Vulkan fence wait failed or timed out', detail: waited } }
+}
+
+// Failures cause the dispatch policy to stop using this swapchain.
+
+fn presentFrameVulkan(window) if !_default(window._vkSwapchainReady, false) {
+ true -> { presented: false, error: 'swapchain not ready' }
+ _ -> if window._res != ? & !(type(window._vkScaleImage) = :int & window._vkScaleImage > 0) {
+  true -> { presented: false, error: 'Vulkan scaling image unavailable' }
+  _ -> {
+   fence := _waitVulkanFence(window)
+   if fence.type != :ok { true -> { presented: false, error: fence.error, detail: fence }, _ -> {
+   w := _default(window._vkStagingW, window._vkSwapExtent.width)
+   h := _default(window._vkStagingH, window._vkSwapExtent.height)
+   bmi := window._vkBmiPtr
+   windows.writeU32(bmi + 0, 40)
+   windows.writeU32(bmi + 4, w)
+   windows.writeU32(bmi + 8, h)
+   windows.writeU32(bmi + 12, 1 + (32 << 16))
+   windows.writeU32(bmi + 16, BI_RGB)
+   readback := guiNativeWinFrame.readBackbuffer(window, w, h, window._vkStagingMapped, bmi)
+   if readback.type != :ok {
+    true -> { presented: false, error: 'GDI readback failed', detail: readback }
+    _ -> _presentFrameVulkan(window)
+   }
+   } }
+  }
+ }
 }

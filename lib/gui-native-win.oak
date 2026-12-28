@@ -14,6 +14,7 @@ guiNativeWinD3d11 := import('gui-native-win-d3d11')
 guiNativeWinVulkan := import('gui-native-win-vulkan')
 guiNativeWinOpenGL := import('gui-native-win-opengl')
 guiNativeWinProbe := import('gui-native-win-probe')
+guiPresentPolicy := import('gui-present-policy')
 guiCanvas := import('gui-canvas')
 _nwImportT2 := nanotime()
 { time: _cwsTime } := import('std')
@@ -182,140 +183,74 @@ SWP_NOOWNERZORDER := 512
 // It is called lazily from beginFrame on the first rendered frame, after the
 // Win32 message pump has started.  Deferring avoids Vulkan ICD / OpenGL driver
 // calls that can block or deadlock when no message loop is running yet.
-fn _fallbackPresenterAfterVulkanFailure(state) if true {
-	state.layers.twoD.opengl.available -> :opengl
-	state.layers.twoD.ddraw.available -> :ddraw
-	_ -> :gdi
+fn _fallbackAfterVulkan(state) if true {
+ _default(state.layers.twoD.opengl.available, false) -> :opengl
+ _default(state.layers.twoD.d3d11.available, false) -> :d3d11
+ _default(state.layers.twoD.ddraw.available, false) -> :ddraw
+ _ -> :gdi
 }
-
+fn _fallbackAfterOpenGL(state) if true {
+ _default(state.layers.twoD.d3d11.available, false) -> :d3d11
+ _default(state.layers.twoD.ddraw.available, false) -> :ddraw
+ _ -> :gdi
+}
+fn _fallbackAfterD3d11(state) if _default(state.layers.twoD.ddraw.available, false) {
+ true -> :ddraw
+ _ -> :gdi
+}
+fn _initFallback(state, from, next, detail) {
+ state.layers.twoD.fallback <- { from: from, to: next, reason: 'presenter initialization failed', detail: detail }
+ state.layers.twoD.staged <- { requested: from, active: false }
+ state.presenterBackend <- next
+ state.layers.twoD.selected <- next
+ state.layers.twoD.init <- _init2DLayer(state)
+}
 fn _handleVulkan2DInit(state) {
-	state.layers.twoD.vulkanInit <- state.layers.twoD.init
-	if state.layers.twoD.init.type = :ok {
-		true -> {
-			state.vulkanInstance <- _default(state.layers.twoD.init.instance, 0)
-			state.vulkanSurface <- _default(state.layers.twoD.init.surface, 0)
-			state.vulkanPhysicalDevice <- _default(state.layers.twoD.init.selectedPhysicalDevice, 0)
-			state.vulkanQueueFamily <- _default(state.layers.twoD.init.selectedQueueFamily, -1)
-			state.layers.twoD.staged <- {
-				requested: :vulkan
-				active: true
-			}
-
-			// Create logical device + swapchain for Vulkan present
-			scInit := guiNativeWinVulkan.initVulkanSwapchain(state)
-			if scInit.type = :ok {
-				true -> {
-					state.layers.twoD.vulkanSwapchainInit <- scInit
-				}
-				_ -> {
-					// Swapchain creation failed; bootstrap OpenGL as fallback presenter
-					state.layers.twoD.vulkanSwapchainInit <- scInit
-					if state.openglContext = 0 & _default(state.layers.twoD.opengl.available, false) {
-						true -> {
-							glInit := guiNativeWinOpenGL.initOpenGL2DLayer(state)
-							if glInit.type = :ok -> {
-								state.openglContext <- _default(glInit.context, 0)
-								state.openglPixelFormat <- _default(glInit.pixelFormat, 0)
-								state.layers.twoD.openglInit <- glInit
-							}
-						}
-					}
-				}
-			}
-		}
-		_ -> {
-			fallbackTo := _fallbackPresenterAfterVulkanFailure(state)
-			state.layers.twoD.fallback <- {
-				from: :vulkan
-				to: fallbackTo
-				reason: 'Vulkan initialization failed; using fallback presenter'
-				detail: state.layers.twoD.init
-			}
-			state.presenterBackend <- fallbackTo
-			state.layers.twoD.selected <- fallbackTo
-			state.layers.twoD.staged <- {
-				requested: :vulkan
-				active: false
-			}
-			state.layers.twoD.init <- _init2DLayer(state)
-		}
-	}
+ initial := state.layers.twoD.init
+ state.layers.twoD.vulkanInit <- initial
+ if initial.type = :ok {
+  true -> {
+   state.vulkanInstance <- _default(initial.instance, 0)
+   state.vulkanSurface <- _default(initial.surface, 0)
+   state.vulkanPhysicalDevice <- _default(initial.selectedPhysicalDevice, 0)
+   state.vulkanQueueFamily <- _default(initial.selectedQueueFamily, -1)
+   scInit := guiNativeWinVulkan.initVulkanSwapchain(state)
+   state.layers.twoD.vulkanSwapchainInit <- scInit
+   if scInit.type = :ok & _default(state._vkSwapchainReady, false) {
+    true -> state.layers.twoD.staged <- { requested: :vulkan, active: false }
+    _ -> {
+     guiNativeWinVulkan.destroyVulkanSwapchain(state)
+     guiNativeWinClose.cleanupVulkan(state)
+     _initFallback(state, :vulkan, _fallbackAfterVulkan(state), scInit)
+    }
+   }
+  }
+  _ -> _initFallback(state, :vulkan, _fallbackAfterVulkan(state), initial)
+ }
 }
-
 fn _handleOpenGL2DInit(state) {
-	state.layers.twoD.openglInit <- state.layers.twoD.init
-	if state.layers.twoD.init.type = :ok {
-		true -> {
-			state.openglContext <- _default(state.layers.twoD.init.context, 0)
-			state.openglPixelFormat <- _default(state.layers.twoD.init.pixelFormat, 0)
-			state.layers.twoD.staged <- {
-				requested: :opengl
-				active: true
-			}
-		}
-		_ -> {
-			state.layers.twoD.fallback <- if state.layers.twoD.ddraw.available {
-				true -> {
-					from: :opengl
-					to: :ddraw
-					reason: 'OpenGL initialization failed; using DirectDraw presenter fallback'
-					detail: state.layers.twoD.init
-				}
-				_ -> {
-					from: :opengl
-					to: :gdi
-					reason: 'OpenGL initialization failed; using GDI presenter fallback'
-					detail: state.layers.twoD.init
-				}
-			}
-			state.presenterBackend <- state.layers.twoD.fallback.to
-			state.layers.twoD.selected <- state.layers.twoD.fallback.to
-			state.layers.twoD.staged <- {
-				requested: :opengl
-				active: false
-			}
-			state.layers.twoD.init <- _init2DLayer(state)
-		}
-	}
+ initial := state.layers.twoD.init
+ state.layers.twoD.openglInit <- initial
+ if initial.type = :ok & _default(initial.context, 0) > 0 {
+  true -> {
+   state.openglContext <- initial.context
+   state.openglPixelFormat <- _default(initial.pixelFormat, 0)
+   state.layers.twoD.staged <- { requested: :opengl, active: false }
+  }
+  _ -> _initFallback(state, :opengl, _fallbackAfterOpenGL(state), initial)
+ }
 }
-
 fn _handleD3d11Init(state) {
-	state.layers.twoD.d3d11Init <- state.layers.twoD.init
-	if state.layers.twoD.init.type = :ok {
-		true -> {
-			state.layers.twoD.staged <- {
-				requested: :d3d11
-				active: true
-			}
-		}
-		_ -> {
-			state.layers.twoD.fallback <- if state.layers.twoD.ddraw.available {
-				true -> {
-					from: :d3d11
-					to: :ddraw
-					reason: 'Direct3D 11 initialization failed; using DirectDraw presenter fallback'
-					detail: state.layers.twoD.init
-				}
-				_ -> {
-					from: :d3d11
-					to: :gdi
-					reason: 'Direct3D 11 initialization failed; using GDI presenter fallback'
-					detail: state.layers.twoD.init
-				}
-			}
-			state.presenterBackend <- state.layers.twoD.fallback.to
-			state.layers.twoD.selected <- state.layers.twoD.fallback.to
-			state.layers.twoD.staged <- {
-				requested: :d3d11
-				active: false
-			}
-			state.layers.twoD.init <- _init2DLayer(state)
-		}
-	}
+ initial := state.layers.twoD.init
+ state.layers.twoD.d3d11Init <- initial
+ if initial.type = :ok & _default(state._d3d11Ready, false) {
+  true -> state.layers.twoD.staged <- { requested: :d3d11, active: false }
+  _ -> _initFallback(state, :d3d11, _fallbackAfterD3d11(state), initial)
+ }
 }
 
 fn _finalize2DInit(state) {
-	if state.layers.twoD.init.type = :error | (state.layers.twoD.init.type = :warn & !_default(state.layers.twoD.init.primarySurfaceCreated, false)) {
+	if state.presenterBackend = :ddraw & (state.layers.twoD.init.type = :error | (state.layers.twoD.init.type = :warn & !_default(state.layers.twoD.init.primarySurfaceCreated, false))) {
 		true -> {
 			state.presenterBackend <- :gdi
 			state.layers.twoD.selected <- :gdi
@@ -347,6 +282,10 @@ fn _finalize3DInit(state) if state.layers.threeD.init.type = :error | state.laye
 }
 
 fn _runLayerInit(state) {
+	requested := guiNativeWinProbe.normalize2D(state.layers.twoD.requested)
+	if requested != :auto & requested != state.presenterBackend -> {
+		state.layers.twoD.fallback <- { from: requested, to: state.presenterBackend, reason: 'requested presenter unavailable during probe' }
+	}
 	state.layers.twoD.init <- _init2DLayer(state)
 	if state.presenterBackend = :vulkan -> _handleVulkan2DInit(state)
 	if state.presenterBackend = :opengl -> _handleOpenGL2DInit(state)
@@ -396,7 +335,7 @@ fn createWindowState(title, width, height, options, className, frameMs, updateOn
 	_t0 := _cwsTime()
 	opts := _default(options, {})
 	dllLoadModeRaw := _default(opts.dllLoadMode, _default(opts.dllLoad, 'sync'))
-	requestedLayer2D := _default(opts.layer2D, _default(opts.layer2d, 'auto'))
+	requestedLayer2D := guiNativeWinProbe.normalize2D(_default(opts.layer2D, _default(opts.layer2d, 'auto')))
 	requestedLayer3D := _default(opts.layer3D, _default(opts.layer3d, 'auto'))
 	dllLoadMode := if dllLoadModeRaw {
 		'async', 'deferred', 'lazy' -> 'async'
@@ -407,7 +346,7 @@ fn createWindowState(title, width, height, options, className, frameMs, updateOn
 	// Avoid expensive GPU DLL probes if not requested or in gdi mode.
 	// For GDI mode, use pending probes to avoid blocking window creation;
 	// D3D9 will be probed asynchronously in background after creation.
-	_deferD3d9 := if requestedLayer2D = 'gdi' {
+	_deferD3d9 := if requestedLayer2D = :gdi {
 		true -> true
 		_ -> false
 	}
@@ -416,9 +355,9 @@ fn createWindowState(title, width, height, options, className, frameMs, updateOn
 		// Explicit GDI: no GPU probes needed, defer D3D9 to background.
 		_deferD3d9 -> guiNativeWinProbe.probeNoGpu()
 		// Explicit DDraw: probe DDraw but skip expensive GPU probes.
-		requestedLayer2D = 'ddraw' -> guiNativeWinProbe.probe2DGraphicsStack()
+		requestedLayer2D = :ddraw -> guiNativeWinProbe.probe2DGraphicsStack()
 		// Auto mode: use fast fallback stack.
-		requestedLayer2D = 'auto' -> guiNativeWinProbe.probe2DGraphicsStack()
+		requestedLayer2D = :auto -> guiNativeWinProbe.probe2DGraphicsStack()
 		_ -> guiNativeWinProbe.probeAllDlls()
 	}
 	_t2 := _cwsTime()
@@ -429,14 +368,15 @@ fn createWindowState(title, width, height, options, className, frameMs, updateOn
 	d3d11 := _default(probes.d3d11, { available: false, backend: :gdi })
 	layer2D := guiNativeWinProbe.select2DLayer(opts, opengl, ddraw, vulkan, d3d11)
 	layer3D := guiNativeWinProbe.select3DLayer(opts, d3d9)
-	classStyle := windows.CS_HREDRAW | windows.CS_VREDRAW | if layer2D = :opengl | layer2D = :vulkan | layer2D = :d3d11 {
+	mayUseGpu := requestedLayer2D != :gdi & requestedLayer2D != :ddraw
+	classStyle := windows.CS_HREDRAW | windows.CS_VREDRAW | if mayUseGpu {
 		true -> windows.CS_OWNDC
 		_ -> 0
 	}
 	// If the selected layer requires CS_OWNDC (OpenGL/Vulkan) and the caller
 	// supplied the pre-registered default class name, fall back to a unique
 	// class name so RegisterClassExW is called with the correct style flags.
-	effectiveClassName := if className = windows.DefaultClassName & (layer2D = :opengl | layer2D = :vulkan | layer2D = :d3d11) {
+	effectiveClassName := if className = windows.DefaultClassName & mayUseGpu {
 		true -> 'MagnoliaGUIWindowClass_' + string(nanotime())
 		_ -> className
 	}
@@ -502,6 +442,8 @@ fn createWindowState(title, width, height, options, className, frameMs, updateOn
 							frameHeight: 0
 							_forceNextFrame: false
 							presenterBackend: layer2D
+							lastPresentedBackend: ?
+							lastPresentResult: ?
 							ddrawPrimarySurface: 0
 							openglContext: 0
 							openglPixelFormat: 0
@@ -978,37 +920,16 @@ fn endFrame(window) if window.frameHdc > 0 & window.frameTargetHdc > 0 {
 	true -> {
 		// Composite floating canvases onto the back-buffer before presenting.
 		guiCanvas.compositeAll(window)
-		// Direct dispatch to active presenter backend (avoids calling all 3 every frame)
-		if window.presenterBackend {
-			:opengl -> {
-				result := guiNativeWinPresent.presentFrameViaOpenGL(window)
-				if !result.presented -> guiNativeWinPresent.presentFrameViaGdi(window)
-			}
-			:ddraw -> {
-				result := guiNativeWinDdraw.presentFrameViaDdraw(window)
-				if !result.presented -> guiNativeWinPresent.presentFrameViaGdi(window)
-			}
-			:d3d11 -> {
-				result := guiNativeWinD3d11.presentFrameViaD3d11(window)
-				if !_default(result.presented, false) -> guiNativeWinPresent.presentFrameViaGdi(window)
-			}
-			:vulkan -> if _default(window._vkSwapchainReady, false) {
-				true -> {
-					vkResult := guiNativeWinVulkan.presentFrameVulkan(window)
-					if !_default(vkResult.presented, false) {
-						true -> if type(window.openglContext) = :int & window.openglContext > 0 {
-							true -> {
-								glFallback := guiNativeWinOpenGL.presentFrameOpenGL(window)
-								if !glFallback.presented -> guiNativeWinPresent.presentFrameViaGdi(window)
-							}
-							_ -> guiNativeWinPresent.presentFrameViaGdi(window)
-						}
-					}
-				}
-				_ -> guiNativeWinPresent.presentFrameViaGdi(window)
-			}
-			_ -> guiNativeWinPresent.presentFrameViaGdi(window)
-		}
+		guiPresentPolicy.present(window, {
+		 vulkan: guiNativeWinVulkan.presentFrameVulkan
+		 opengl: guiNativeWinOpenGL.presentFrameOpenGL
+		 d3d11: guiNativeWinD3d11.presentFrameViaD3d11
+		 ddraw: guiNativeWinDdraw.presentFrameViaDdraw
+		 gdi: fn(w) {
+		  r := guiNativeWinPresent.presentFrameViaGdi(w)
+		  { presented: windows.callOk?(r) & _default(r.r1, 0) > 0, detail: r }
+		 }
+		})
 		windows.gdi32('GdiFlush')
 		windows.releaseDC(window.hwnd, window.frameTargetHdc)
 		window.frameTargetHdc <- 0

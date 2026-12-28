@@ -21,7 +21,7 @@ Parameters
 
 Layer options
 
-- `options.layer2D` / `options.layer2d`: `auto` (default), `vulkan`, `opengl`, `ddraw`, or `gdi`
+- `options.layer2D` / `options.layer2d`: `auto` (default), `vulkan`, `opengl`, `d3d11`, `ddraw`, or `gdi`
 - `options.vulkanAuto`: opt-in Vulkan selection in `auto` mode (default: `false`)
 - `options.dllLoadMode`: `sync` (default) or `async` for background DLL capability probing
 - `options.layer3D` / `options.layer3d`: `auto` (default), `d3d9`, `cpu`, or `none`
@@ -56,16 +56,17 @@ Window state fields
 Notes
 
 - Prefer using the generic `GUI` facade; import this module when you need Win32-specific features.
-- On Windows, the presenter probes `ddraw.dll` and enables a DDraw-assisted path when available; it falls back to the GDI blit path automatically when DDraw is unavailable.
-- When DDraw is selected, initialization first attempts `DirectDrawCreateEx` and then falls back to legacy `DirectDrawCreate` before declaring init failure.
-- If DirectDraw initialization is degraded (for example, object creation succeeds but primary surface bootstrap fails), the backend now automatically falls back to GDI for stable presentation.
-- Vulkan 2D is available alongside OpenGL and can be requested explicitly with `layer2D: 'vulkan'`.
-- Default 2D auto selection favors stable presenters (`opengl -> ddraw -> gdi`). Set `options.vulkanAuto: true` to allow Vulkan selection through `auto`.
-- Vulkan support initializes an instance with `VK_KHR_surface` + `VK_KHR_win32_surface`, validates at least one physical device, and bootstraps a Win32 surface before activation; presentation still uses the existing OpenGL/DDraw/GDI present paths.
-- Vulkan activation now also requires finding a queue family that supports both graphics and presentation for the created Win32 surface.
-- Even when Vulkan bootstrap succeeds, Magnolia currently stages Vulkan state and uses a stable fallback presenter for actual frame display until swapchain-based Vulkan present is implemented.
-- OpenGL-selected windows currently keep context/bootstrap state but present frames through the stable GDI blit path while full OpenGL present is staged.
-- `SwapBuffers` is intentionally avoided in this staged path; on double-buffered pixel formats it swaps front/back buffers and can expose an unrendered (white) back buffer when actual OpenGL drawing is not yet active.
+- `auto` probes candidates and prefers OpenGL, D3D11, DirectDraw, then GDI;
+  `vulkanAuto: true` adds Vulkan first. Explicit requests try the requested
+  backend first and then fall back. GDI-only windows skip GPU probing.
+- A DLL probe does not prove a usable device. Initializers run on the first
+  frame; Vulkan must create its device and swapchain before selection succeeds.
+- `gui.rendererInfo(window)` distinguishes the selected candidate from the last
+  presenter that reported a successful frame. Per-frame failure switches to
+  GDI and records the cause. Actual output still needs a real-host visual test.
+- The Vulkan, OpenGL and D3D11 paths read back the GDI backbuffer and upload it
+  to the respective presenter. They are not GPU-native vector renderers.
+  Vulkan selection is currently restricted to 64-bit Windows.
 - Window classes for Vulkan/OpenGL selection now include `CS_OWNDC` to improve device-context stability on Windows.
 - The registered Win32 window class uses a null background brush (`hbrBackground = 0`) so frame clears are controlled by the renderer and do not flash the system background between presents.
 - When DirectDraw has a primary surface, `endFrame` attempts present via `IDirectDrawSurface7::GetDC` and GDI blit to that surface. If this per-frame present fails, the backend immediately falls back to GDI blit path for subsequent frames.

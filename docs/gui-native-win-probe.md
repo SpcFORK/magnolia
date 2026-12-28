@@ -2,9 +2,10 @@
 
 ## Overview
 
-`gui-native-win-probe` detects which GPU/graphics backends are available on the current system by loading DLLs at runtime. It supports a Vulkan → OpenGL → DirectDraw → GDI fallback chain and caches the result so subsequent `createWindow` calls pay no probe cost.
-
-This module is part of the native Windows GUI backend and is not intended for direct use in application code. Backend selection is triggered automatically by `gui-native-win` when a window is created.
+`gui-native-win-probe` checks DLL entry points for Windows presenter
+candidates and caches the results. A successful probe is not proof that device
+initialization or frame presentation will work. Vulkan is not selected on
+32-bit Windows because the current FFI does not cover its full ABI.
 
 ## Import
 
@@ -15,30 +16,12 @@ probe := import('gui-native-win-probe')
 
 ## Functions
 
-### `probe2DGraphicsStack(layer2D?)`
+### `probe2DGraphicsStack()`
 
-Probes available 2D graphics backends and returns the best available one. Backends are tested in this order: Vulkan → OpenGL → DirectDraw → GDI. Stops at the first working backend.
-
-When `layer2D` is `'auto'`, `?`, or omitted, the full fallback chain runs. Pass an explicit backend atom (`:vulkan`, `:opengl`, `:ddraw`, `:gdi`) to skip straight to that backend.
-
-Results are cached after the first call; subsequent calls return the cached value immediately.
-
-Returns a probe result object:
-
-```oak
-{
-    backend: :vulkan | :opengl | :ddraw | :gdi
-    available: true | false
-    library: string
-    handle: int
-    // backend-specific extra fields
-}
-```
-
-```oak
-result := probe2DGraphicsStack()
-printf('selected backend: {{0}}', result.backend)
-```
+Returns the cached per-backend DLL probe set (`opengl`, `vulkan`, `d3d11`,
+`ddraw`, and `d3d9`). `select2DLayer` applies the requested preference to that
+set. `auto` prefers OpenGL, D3D11, DirectDraw and GDI; setting `vulkanAuto: true`
+tries Vulkan first. Actual initialization and frame presentation are separate.
 
 ### `probe2DGdiOnly()`
 
@@ -46,10 +29,10 @@ Returns a GDI-only probe result without loading any GPU DLL. Use this when the c
 
 ```oak
 result := probe2DGdiOnly()
-// => { backend: :gdi, available: true }
+// => per-backend probe records; GPU candidates are pending
 ```
 
-### `probeTimings()`
+### `getProbeTimings()`
 
 Returns an object with the wall-clock time in seconds spent on each individual DLL probe:
 
@@ -63,6 +46,6 @@ Returns an object with the wall-clock time in seconds spent on each individual D
 ```
 
 ```oak
-t := probeTimings()
+t := getProbeTimings()
 printf('vulkan probe: {{0}}s', t.vulkan)
 ```

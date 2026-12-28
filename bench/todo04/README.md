@@ -1,5 +1,10 @@
 # TODO-04 Cross-Language Benchmark Suite (plan §2.2, §6.3, §11.1)
 
+> Historical measurements: bytecode in-frame, generated-C and generated-Go
+> HOF fusion described below have been disabled for correctness. See
+> [the current performance notes](../../docs/library-optimization.md#hof-correctness-and-the-cost-of-disabling-an-unsafe-fast-path)
+> before using these numbers.
+
 Differential-oracle benchmark harness comparing, on identical workloads:
 
 | variant | engine | notes |

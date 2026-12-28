@@ -201,6 +201,11 @@ func (c *Context) LoadBuiltins() {
 	c.LoadFunc("___runtime_realpath", c.rtRealpath)
 	c.LoadFunc("___runtime_selfexe", c.rtSelfExe)
 	c.LoadFunc("___runtime_move", c.rtMove)
+	c.LoadFunc("___runtime_lstat", c.rtLstat)
+	c.LoadFunc("___runtime_installer_add_path", c.rtInstallerAddPath)
+	c.LoadFunc("___runtime_installer_self_base", c.rtInstallerSelfBase)
+	c.LoadFunc("___runtime_installer_sha256", c.rtInstallerSHA256)
+	c.LoadFunc("___runtime_restore_file", c.rtRestoreFile)
 	c.LoadFunc("___runtime_chmod", c.rtChmod)
 	c.LoadFunc("___runtime_tempdir", c.rtTempDir)
 	c.LoadFunc("___runtime_sockets", c.rtSockets)
@@ -542,6 +547,25 @@ func (c *Context) oakStdlibs(args []Value) (Value, *runtimeError) {
 	obj := make(map[string]Value)
 	for name, source := range allStdlibSources() {
 		obj[name] = MakeString(source)
+	}
+	// Virtual consumes this inventory to resolve standard-library source.
+	// Use the same snapshot precedence and aliases as normal imports.
+	for path := range c.eng.snapshotFiles {
+		if !strings.HasSuffix(path, ".oak") {
+			continue
+		}
+		name := strings.TrimSuffix(strings.TrimPrefix(path, "lib/"), ".oak")
+		if name == "" {
+			continue
+		}
+		if source, ok := snapshotLibSourceFrom(c.eng.snapshotFiles, name); ok {
+			obj[name] = MakeString(string(source))
+		}
+	}
+	for alias := range stdlibAliases {
+		if source, ok := snapshotLibSourceFrom(c.eng.snapshotFiles, alias); ok {
+			obj[alias] = MakeString(string(source))
+		}
 	}
 	return ObjectValue(obj), nil
 }
@@ -925,6 +949,9 @@ func (c *Context) oakKeys(args []Value) (Value, *runtimeError) {
 
 func (c *Context) oakArgs(_ []Value) (Value, *runtimeError) {
 	goArgs := os.Args
+	if c.eng.argsOverride != nil {
+		goArgs = c.eng.argsOverride
+	}
 	args := make(ListValue, len(goArgs))
 	for i, arg := range goArgs {
 		args[i] = MakeString(arg)
@@ -4026,6 +4053,9 @@ func (c *Context) rtLib(args []Value) (Value, *runtimeError) {
 	switch arg := args[0].(type) {
 	case *StringValue:
 		libName := arg.stringContent()
+		if source, ok := snapshotLibSourceFrom(c.eng.snapshotFiles, libName); ok {
+			return MakeString(string(source)), nil
+		}
 		if libSource, ok := stdlibSource(libName); ok {
 			return MakeString(libSource), nil
 		}
@@ -4046,7 +4076,8 @@ func (c *Context) rtIsLib(args []Value) (Value, *runtimeError) {
 	switch arg := args[0].(type) {
 	case *StringValue:
 		libName := arg.stringContent()
-		return BoolValue(stdlibExists(libName)), nil
+		_, snapshot := snapshotLibSourceFrom(c.eng.snapshotFiles, libName)
+		return BoolValue(snapshot || stdlibExists(libName)), nil
 	default:
 		return nil, &runtimeError{
 			reason: fmt.Sprintf("Mismatched types in call ___runtime_lib?(%s)", args[0]),
@@ -4117,11 +4148,102 @@ func (c *Context) rtSysInfo(_ []Value) (Value, *runtimeError) {
 	}, nil
 }
 
-// rtRealpath resolves a path to its absolute, symlink-resolved form so
-// Oak-side guards (e.g. the hints CD guard) can confine writes to the REAL
-// working directory even when path components — or the walked directory
-// itself — are symlinks. Returns "" when the path is not a string;
-// callers must treat "" as refuse-by-default.
+// realPathForWrite resolves existing ancestors even when the final path does
+// not exist. A dangling link or other resolution failure is not a safe path.
+// This is a path check, not an atomic defense against concurrent replacement.
+func realPathForWrite(p string) string {
+	if p == "" {
+		return ""
+	}
+	var abs string
+	if filepath.IsAbs(p) {
+		abs = p
+	} else {
+		// Drive-relative paths on Windows have per-drive semantics, not cwd semantics.
+		if filepath.VolumeName(p) != "" {
+			return ""
+		}
+		cwd, err := os.Getwd()
+		if err != nil {
+			return ""
+		}
+		abs = cwd + string(filepath.Separator) + p
+	}
+	if rp, err := filepath.EvalSymlinks(abs); err == nil {
+		return rp
+	}
+	// Walk parent traversals from the physical root instead of cleaning them
+	// lexically across symlinks. A traversal through a missing component is
+	// ambiguous and is refused.
+	parts := strings.Split(filepath.ToSlash(abs), "/")
+	hasParent := false
+	for _, part := range parts {
+		if part == ".." {
+			hasParent = true
+			break
+		}
+	}
+	if hasParent {
+		volume := filepath.VolumeName(abs)
+		current := volume + string(filepath.Separator)
+		missing := false
+		for _, part := range strings.Split(filepath.ToSlash(abs[len(volume):]), "/") {
+			switch part {
+			case "", ".":
+				continue
+			case "..":
+				if missing {
+					return ""
+				}
+				info, err := os.Stat(current)
+				if err != nil || !info.IsDir() {
+					return ""
+				}
+				current = filepath.Dir(current)
+			default:
+				next := filepath.Join(current, part)
+				if missing {
+					current = next
+					continue
+				}
+				if rp, err := filepath.EvalSymlinks(next); err == nil {
+					current = rp
+					continue
+				}
+				if _, err := os.Lstat(next); !os.IsNotExist(err) {
+					return ""
+				}
+				missing = true
+				current = next
+			}
+		}
+		return current
+	}
+	current := filepath.Clean(abs)
+	var missing []string
+	for {
+		if rp, err := filepath.EvalSymlinks(current); err == nil {
+			for i := len(missing) - 1; i >= 0; i-- {
+				rp = filepath.Join(rp, missing[i])
+			}
+			return rp
+		}
+		// If the entry exists, resolution failed for another reason (including
+		// a dangling link). Do not turn it into a lexical path.
+		if _, err := os.Lstat(current); !os.IsNotExist(err) {
+			return ""
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return ""
+		}
+		missing = append(missing, filepath.Base(current))
+		current = parent
+	}
+}
+
+// rtRealpath returns a symlink-resolved absolute path, including the nearest
+// existing ancestor for a missing leaf. An empty string means resolution failed.
 func (c *Context) rtRealpath(args []Value) (Value, *runtimeError) {
 	if err := c.requireArgLen("___runtime_realpath", args, 1); err != nil {
 		return nil, err
@@ -4130,15 +4252,7 @@ func (c *Context) rtRealpath(args []Value) (Value, *runtimeError) {
 	if !ok {
 		return MakeString(""), nil
 	}
-	abs, absErr := filepath.Abs(string(*p))
-	if absErr != nil {
-		return MakeString(""), nil
-	}
-	rp, evalErr := filepath.EvalSymlinks(abs)
-	if evalErr != nil {
-		return MakeString(abs), nil
-	}
-	return MakeString(rp), nil
+	return MakeString(realPathForWrite(string(*p))), nil
 }
 
 // rtSelfExe returns the absolute path of the running executable, so
@@ -4150,6 +4264,46 @@ func (c *Context) rtSelfExe(_ []Value) (Value, *runtimeError) {
 		return MakeString(""), nil
 	}
 	return MakeString(exePath), nil
+}
+
+// rtLstat classifies an installation target without following final symlinks.
+func (c *Context) rtLstat(args []Value) (Value, *runtimeError) {
+	if err := c.requireArgLen("___runtime_lstat", args, 1); err != nil {
+		return nil, err
+	}
+	path, ok := args[0].(*StringValue)
+	if !ok {
+		return nil, &runtimeError{reason: "___runtime_lstat expects a string"}
+	}
+	info, err := os.Lstat(path.stringContent())
+	if os.IsNotExist(err) {
+		return ObjectValue{"type": AtomValue("missing")}, nil
+	}
+	if err != nil {
+		return errObj(fmt.Sprintf("Could not inspect %s: %s", path.stringContent(), err)), nil
+	}
+	if info.Mode().IsRegular() {
+		return ObjectValue{"type": AtomValue("file")}, nil
+	}
+	return ObjectValue{"type": AtomValue("other")}, nil
+}
+
+// rtRestoreFile restores a backup without overwriting an existing destination.
+// If hard links are unavailable, the caller retains the backup for recovery.
+func (c *Context) rtRestoreFile(args []Value) (Value, *runtimeError) {
+	if err := c.requireArgLen("___runtime_restore_file", args, 2); err != nil {
+		return nil, err
+	}
+	src, ok1 := args[0].(*StringValue)
+	dst, ok2 := args[1].(*StringValue)
+	if !ok1 || !ok2 {
+		return nil, &runtimeError{reason: "___runtime_restore_file expects two strings"}
+	}
+	if err := os.Link(src.stringContent(), dst.stringContent()); err != nil {
+		return BoolValue(false), nil
+	}
+	// Keep both names if removal fails. Neither copy is overwritten.
+	return BoolValue(os.Remove(src.stringContent()) == nil), nil
 }
 
 // rtMove renames src to dst (atomic same-filesystem replace). Self-update

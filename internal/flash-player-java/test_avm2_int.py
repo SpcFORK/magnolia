@@ -43,6 +43,18 @@ def swf_for(cases):
     data=rect+b'\x00\x18\x01\x00'+tag(69,struct.pack('<I',8))+tag(82,b'\0'*5+abc)+tag(1,b'')+tag(0,b'')
     return b'FWS'+bytes([10])+struct.pack('<I',len(data)+8)+data
 
+def has_ruffle_error(data):
+    # Equivalent to the old case-insensitive markers, but avoid repeated
+    # backtracking on arbitrarily long lines containing many "avm2" tokens.
+    lowered=data.lower()
+    if any(marker in lowered for marker in (b'verifyerror', b'panic', b'failed to parse')):
+        return True
+    for line in lowered.split(b'\n'):
+        start=line.find(b'avm2')
+        if start >= 0 and line.find(b'error', start+4) >= 0:
+            return True
+    return False
+
 def ruffle_trace(binary,swf,expected,swf_version=10):
     if sha(binary)!=RUFFLE_SHA: raise ValueError('Ruffle executable hash differs')
     xvfb=shutil.which('xvfb-run')
@@ -67,7 +79,7 @@ def ruffle_trace(binary,swf,expected,swf_version=10):
         values=[int(x) for x in lines]
         if values!=expected: raise ValueError('Ruffle AVM2 trace mismatch: '+repr((values,expected,clean[-3000:])))
         if ('Loaded SWF version '+str(swf_version)).encode() not in clean: raise ValueError('Ruffle did not identify generated SWF')
-        if re.search(rb'(?i)(verifyerror|avm2.*error|panic|failed to parse)',clean): raise ValueError('Ruffle AVM2 reported error')
+        if has_ruffle_error(clean): raise ValueError('Ruffle AVM2 reported error')
         return values
     finally:
         selector.close()

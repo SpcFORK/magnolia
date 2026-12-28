@@ -2,6 +2,8 @@
 
 ## Overview
 
+New to this stack? Start with the [GUI and retained UI guide](gui-ui-guide.md).
+
 `GUI` provides a simple cross-platform middleware layer for lightweight window work.
 
 Backends:
@@ -187,13 +189,21 @@ Optional frame batching helpers.
     and flush/release once per frame, which reduces flicker and intermittent
     draw stalls.
 - Windows layer selection options are available via `createWindow(..., options)`:
-    - `options.layer2D`: `auto` (default), `vulkan`, `opengl`, `ddraw`, `gdi`
-    - `options.vulkanAuto`: allow `auto` to select Vulkan when available (default `false`)
-    - `options.dllLoadMode`: `sync` (default) or `async` for background DLL probing
-        - `options.layer3D`: `auto` (default), `d3d9`, `cpu`, `none`
-    Selected capabilities are exposed on `window.layers` when using the Windows backend.
-    Vulkan selection currently bootstraps Vulkan instance/surface state but still uses a stable fallback presenter for frame display.
-- On Linux they are safe no-ops for API consistency.
+    - `options.layer2D`: `auto` (default), `vulkan`, `opengl`, `d3d11`, `ddraw`, `gdi` (strings or atoms).
+    - `options.vulkanAuto`: allow `auto` to try Vulkan first (default `false`).
+    - `options.dllLoadMode`: `sync` (default) or `async` for background DLL probing.
+    - `options.layer3D`: `auto` (default), `d3d9`, `cpu`, `none`.
+
+    Windows `auto` tries OpenGL, D3D11, DirectDraw, then GDI; `vulkanAuto`
+    adds Vulkan first. A DLL probe is only a candidate: actual initialization
+    and presentation can fail. `gui.rendererInfo(window)` distinguishes the
+    selected candidate from `lastPresented`, records failures and fallbacks,
+    and reports `:pending` until a frame is presented. Vulkan is currently
+    limited to 64-bit Windows. The 2D GPU presenters upload a GDI backbuffer;
+    that is not the same as GPU-native geometry rendering.
+- On Linux drawing uses X11; Vulkan/OpenGL native presenters are not implemented.
+  `rendererInfo` reports the X11 fallback instead of claiming GPU selection.
+  macOS has no native GUI backend here and window creation reports unsupported.
 - On Web, `beginFrame` clears the command list and records `:frame_begin`.
   `endFrame` records `:frame_end`, then synchronously calls the optional
   `webFrameBridge(commands)` with a shallow copy of `window.messages`,
@@ -201,7 +211,15 @@ Optional frame batching helpers.
   objects are not, so the host should not mutate them. Copying the list takes
   time and memory proportional to its length. Bridge exceptions are not caught. `webBridge` still receives its individual `gui-web` records,
   including the frame markers. Hosts using both callbacks must avoid drawing
-  the same operation twice. No browser drawing occurs without a host bridge.
+  the same operation twice. No browser drawing occurs without a host bridge;
+  `rendererInfo` reports `:web_commands` / `:host_unconfirmed`, not a proven
+  WebGL context or completed GPU frame.
+
+To inspect a specific request on a real host, run `magnolia
+samples/renderer-selection.oak vulkan` (or `opengl`, `d3d11`, `ddraw`, `gdi`,
+`auto`). The diagnostic reports the candidate and result after a frame; inspect
+visual output separately. GPU drivers can fail or hang during initialization;
+use `layer2D: 'gdi'` to skip GPU probing on Windows.
 
 ### `close(window)`
 

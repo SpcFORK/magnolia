@@ -125,3 +125,214 @@ token cases. A generated-C crash in this fixture was traced to the runtime
 slicing a string as a list; the runtime now handles string slices and the
 fixture runs on C too. This targeted coverage is not evidence that all
 tokenizer workloads are supported by every backend.
+
+## Built-in macros and GUI startup
+
+The new control/data forms prioritize explicit semantics, not automatic speed.
+A trial that rewrote renderer-status branching to `match` made the GUI import
+load the macro runtime on that path and was removed: in four interleaved Linux
+runs of the headless `samples/ui-guide.oak`, that build took 0.488–0.525 s
+versus 0.413–0.479 s for the earlier binary. A build without that GUI rewrite
+subsequently took 0.424–0.456 s versus 0.412–0.448 s for the earlier binary.
+These are coarse fresh-process wall times on one host, include interpreter
+startup and command generation, and are not native frame timings or a general
+performance claim. This is why existing hot paths are not mechanically
+rewritten to use the new forms without workload-specific measurements.
+
+## Generated-bytecode closure safety (MGB v2)
+
+The MGB v2 function table does not store `needsHeapScope`. The Go VM loader
+now conservatively enables a heap scope for every loaded function, preserving
+captured locals and escaped closures without changing the on-disk format.
+`test/bytecode-closure-bundle.integration.oak` and the configuration VFS
+composition exercise the actual builder and loader. Native source bytecode
+retains its existing selective allocation optimization.
+
+`go test . -run '^TestMGBV2FunctionScopes$' -bench '^BenchmarkMGBV2ScopeFrameCost$' -benchtime=500ms -count=2 -cpu=1`
+compares 2,000 capture-free calls using the same Go-compiled bytecode with
+only the frame-scope flag changed (not a whole-program MGB benchmark). On one
+Linux amd64 Xeon host, slab frames measured 764–771 µs and 6 allocations per
+operation; conservative heap frames measured 859–879 µs and 4,006 allocations.
+These two noisy samples illustrate a real allocation/performance tradeoff, not
+an end-to-end guarantee. Future format metadata or safe bytecode analysis may
+recover the optimization; correctness does not depend on it. Generated Oak
+run with `-b` has a separate known issue. The MGB builder now opts into the Go
+VM's signed 64-bit constant pool for large integer literals; the WASM/Virtual
+compiler remains on its previous 32-bit path.
+
+## Macro call sites and bridged callbacks
+
+A trial converted CSV header validation, style-token filtering, the FIR sum and
+AI quantization to the corresponding comprehension forms. The four edits were
+**not retained**: three interleaved baseline/candidate process pairs using
+`tools/bench-macro-migrations.oak` found, for example, the 400 early-invalid
+CSV checks at 47–61 → 58–67 ms in the tree walker and 51–64 → 55–85 ms in
+bytecode; 200 style compilations at 66–70 → 77–99 ms and 63–65 → 72–83 ms.
+The other short samples were noisy or regressed on at least one mode. Both
+binaries in that comparison used the same pooled-callback experiment; only
+the candidate contained the four library edits. Checksums matched. Timings
+exclude import/expansion and are not a whole-application benchmark.
+
+A second CSV trial used `:some` with 16 independent length buckets:
+equal names have equal lengths, and equality stays list-based rather than using
+potentially hazardous host object keys. The buckets add overhead for small or
+early-invalid inputs, and equally sized names can still require quadratic
+comparisons. On the 40-header valid case, three process pairs measured 140–142
+→ 121–130 ms (tree walker) and 140–148 → 120–130 ms (bytecode) for 80
+validations, excluding startup. The early-duplicate case went 47–55 → 61–67
+ms and 46–55 → 56–59 ms for 400 validations. A tiny fresh-process example
+(including startup and imports) had five-sample medians 96.8 → 101.5 ms.
+In three more pairs with 40 equal-length valid names, 80 validations took
+133–139 → 165–189 ms (tree walker) and 135–140 → 148–152 ms (bytecode).
+The paired binaries had the same callback implementation and differed in CSV
+code (apart from an inactive dispatch-tracing fallback). Because the revised
+version regressed startup, early errors and equal-length inputs, it too was
+reverted; the actual call-site differential fixture remains.
+
+The WAT assembler's two `:find_index` trial rewrites were reverted. In-process
+measurements were inconclusive; whole-process runs of
+`tools/bench-wat-macro-candidate.oak` had medians 155 → 1,737 ms on this host
+(five pairs, including startup), with otherwise different callback implementations
+in bytecode-capable binaries. The folded zero-label `br_table` now returns an
+error rather than entering an unbounded unsigned-LEB loop.
+
+A separate bytecode bottleneck was allocating a full VM and 65,536-slot locals
+slab for each callback bridged into an interpreter helper. Bridged callbacks
+now normally reuse a smaller 1,024-slot slab; overflow already falls back to
+heap frames. Recursive or concurrent re-entry of the same callback uses a
+separate pooled VM instead of resetting the active one. This fixes a reproduced
+reentrant-result bug; it is not a claim that shared callback state is generally
+thread-safe. In three alternating bytecode process pairs on this host,
+`tools/bench-macro-candidates.oak` measured:
+
+| Diagnostic workload | Before | After |
+| --- | ---: | ---: |
+| 400 early-invalid header candidate searches | 183–193 ms | 56–69 ms |
+| 200 candidate style filters | 174–186 ms | 45–55 ms |
+| 400 candidate 63-element folds | 266–273 ms | 154–175 ms |
+| 300 candidate 63-element quantization maps | 180–188 ms | 96–104 ms |
+
+These are microbenchmarks of synthetic call-site alternatives, not the actual
+reverted library edits; checksums matched. Direct `std.reduce`/`std.map`
+were much faster in those measurements because their bytecode calls then had
+in-frame specialization, whereas comprehension callbacks crossed into
+interpreter helpers. That unsafe specialization has since been disabled, as
+described below. Large workloads are dominated by per-element work, so the smaller initial VM does not imply a
+universal speedup. The repeatable cross-language workload in
+[`bench/macro-query`](../bench/macro-query/README.md) produced the same checksum
+in all five samples. Median whole-process times on this host were 995 ms
+(interpreter), 833 → 831 ms (bytecode before → after), 15.7 ms (generated C),
+1.94 ms (Goose) and 2.53 ms (C++). Native process startup is a large fraction
+of those short timings; the three source implementations have different
+allocation/evaluation strategies and Goose used GCC `-O2` while C++/generated C
+used `-O3 -march=native`. These results emphatically do **not** establish a win
+over Goose or C++; further profiling and in-VM collection specialization are
+needed. Goose compiler revision was `55c1b44`.
+
+
+## HOF correctness and the cost of disabling an unsafe fast path
+
+The previous bytecode compiler specialized any object property named `map`,
+`filter`, `each`, or `reduce` with a literal callback, without checking the
+callee. Custom functions were silently replaced with standard-library behavior.
+Its loop also fixed the input length before the first callback, whereas
+`std.map`, `filter`, `each`, and `reduce` observe live input and reevaluate
+length. The old string-map shortcut suppressed errors for incompatible values.
+
+New source uses ordinary calls. For compatibility, old `HOF_*` bytecode ops
+reconstruct the callback and dispatch the actual captured callee instead of
+running the old loop; regression tests exercise custom and standard callees,
+all four legacy ops, callback capture, absent serialized ASTs and live mutation.
+This is a **correctness fix with a performance cost**. In three interleaved
+bytecode pairs using `tools/bench-macro-candidates.oak`, direct `std.reduce`
+(400 folds of 63 items) rose from 2.0–7.5 ms to 49.7–88.9 ms, and direct
+`std.map` (300 maps of 63 items) rose from 6.4–8.1 ms to 54.6–97.2 ms.
+The host was noisy; all checksums matched. In a separate five-pair
+cross-language query diagnostic, medians were 825 → 815 ms before → after,
+with overlapping ranges (803–858 and 781–865 ms); this workload does not
+exercise the disabled optimization directly. Those query samples used an
+intermediate binary with the old loop unreachable but not yet removed.
+
+The C generator had the same last-property-name issue: for example,
+`custom.map(...)` was fused as though it called `std.map`. HOF chain fusion
+is disabled there too; dynamic calls now pass the cross-backend fixture,
+including reassignment of `std.map`. The generated-Go fusion similarly
+assumed that a std-looking alias still contained the original function; a
+three-argument `std.range` repro returned a mapped list instead of the
+rebound function’s `333`. That fusion is disabled as well. Three alternating
+whole-process pairs of generated-Go `bench/todo04/oak/pipe.oak` (200 repetitions
+on 20,000 integers) had medians 12.8 → 2,656 ms, ranges 11.3–13.9 →
+2,597–2,829 ms; both printed `pipe=133346667`. This is a substantial loss on
+that workload and a reason to develop a genuinely guarded replacement.
+
+Seven alternating whole-process pairs on
+`bench/macro-query` with `cc -O3 -march=native` had medians 14.2 → 19.2 ms
+(ranges 13.9–14.8 and 18.8–20.0 ms), checksum identical. A five-sample run
+of the full diagnostic after the bytecode and C changes gave medians 952 ms (interpreter),
+835 → 849 ms (bytecode before → after), 20.9 ms (current generated C),
+1.94 ms (Goose) and 2.36 ms (C++). These workloads differ in allocation and
+optimization, and native startup is substantial; neither comparison establishes
+a speedup over Goose or C++.
+
+Do not re-enable an in-frame or fused path based only on a name. A future fast path
+needs actual callee and helper identity guards, correct mutation and callback
+argument/escape behavior, error parity, legacy bytecode compatibility and
+benchmarks against the generic fallback. The broader library audit and
+physical browser/GPU/platform checks remain incomplete.
+
+## Non-escaping bridged callback frames
+
+Interpreter-to-bytecode callbacks with fixed arity, no inner function literals,
+and sufficient slab space now use a non-escaping VM locals window. The window
+is initialized per call and cleared afterwards; escaping closures, variadic
+callbacks, and oversized frames still use the heap path. Re-entrant callbacks
+still use a separate VM. Name-based captured-variable operations and tail
+calls between distinct closures of the same template are covered by regression
+tests. This does not restore the unsafe HOF shortcuts or generated-Go fusion.
+
+On one Linux x86-64 host, three alternating 200 ms Go microbenchmark pairs
+(`BenchmarkBytecodeBridgedCallback`, excluding compilation and VM setup) gave:
+
+| Callback | Before median (range) | After median (range) | Allocations before → after |
+| --- | --- | --- | --- |
+| fixed-arity, non-escaping | 145.6 ns (134.4–150.8) | 53.79 ns (53.69–60.51) | 2 / 80 B → 0 / 0 B |
+| returns an inner closure | 216.3 ns (214.5–221.3) | 215.9 ns (204.9–227.4) | 3 / 128 B → 3 / 128 B |
+| variadic | 182.2 ns (174.2–183.7) | 200.5 ns (173.5–200.9) | 3 / 120 B → 3 / 120 B |
+
+The latter results overlap and are not evidence of a win; the small guard may
+add overhead. A five-sample interleaved **whole-process** `bench/macro-query`
+run, including startup, produced bytecode medians of 862.4 ms before and
+861.0 ms after (ranges 782.1–880.1 and 805.2–873.3 ms). Generated C, Goose,
+and C++ medians were 20.34, 1.95, and 2.51 ms, respectively. All reported
+`query=666733332`. Different allocation and evaluation strategies limit those
+cross-language comparisons. The callback microbenchmark is a localized win,
+not a demonstrated end-to-end speedup; generated-Go's fusion regression
+remains open. Results will vary with host load and compiler versions.
+
+### Plan for recovering generated-Go HOF performance
+
+The disabled fusion cannot be made safe merely by checking the property name
+or even the final callee: module properties and helpers are mutable, source
+expressions must execute once, and each map/filter/reduce phase has observable
+ordering. A conservative implementation should proceed in stages:
+
+1. Record baseline profiles and differential traces for representative chains,
+   including mutable aliases, reassigned helper functions and range, live list
+   growth, non-list inputs, error ordering, overflow, callback side effects,
+   and callback/seed/source expressions with side effects.
+2. Design exact runtime identity guards for every function/helper the fast path
+   bypasses. Evaluate the original callee and arguments in their original order
+   exactly once; a guard failure must dispatch those captured values normally.
+   Do not read stale mirror globals or synthesize a range in place of a call.
+3. Initially optimize only demonstrably pure, total callbacks and compatible
+   numeric types, preserving phase order and iteration semantics. Guards must
+   cover input representation, dynamic helper identity and mutations; do not
+   fuse a chain whose intermediate allocations, exceptions, or callbacks are
+   observable. Extend eligibility only with targeted differential tests.
+4. Compare alternating baseline/candidate whole-process benchmarks, including
+   short, large, and mutation-heavy cases, and check checksums on every run.
+   Keep changes only when they improve relevant workloads without regressions.
+
+No such guarded fusion is enabled by this plan. The generated-Go `pipe`
+regression remains open; the callback-frame optimization above addresses a
+different bytecode path and does not recover that benchmark.

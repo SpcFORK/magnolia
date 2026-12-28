@@ -54,7 +54,9 @@ GoReserved := [
 	'switch', 'type', 'var', 'nil', 'true', 'false', 'iota'
 	'append', 'cap', 'close', 'complex', 'copy', 'delete', 'imag'
 	'len', 'make', 'new', 'panic', 'print', 'println', 'real', 'recover'
-	'error', 'string', 'bool', 'int', 'float64', 'byte', 'rune'
+	'error', 'string', 'bool', 'int', 'int8', 'int16', 'int32', 'int64'
+	'uint', 'uint8', 'uint16', 'uint32', 'uint64', 'uintptr'
+	'float32', 'float64', 'complex64', 'complex128', 'byte', 'rune'
 	'any', 'comparable', 'rand', 'min', 'max', 'clear'
 	// package-level names Go reserves for itself
 	'init', 'main'
@@ -937,7 +939,8 @@ GoStdNatives := [
 	'func __oak_div(a, b OakValue) OakValue {'
 	'\tif x, y, _, _, isInt := __oak_num2(a, b); isInt {'
 	'\t\tif y == 0 { return int(0) }'
-	'\t\treturn int(x / y)'
+	'\t\tif x % y == 0 { return int(x / y) }'
+	'\t\treturn float64(x) / float64(y)'
 	'\t}'
 	'\treturn __oak_to_float(a) / __oak_to_float(b)'
 	'}'
@@ -1271,7 +1274,8 @@ GoStdNatives := [
 	'\treturn nil'
 	'})'
 	'var ___runtime_sys_info OakValue = OakFn(func(__oak_args ...OakValue) OakValue {'
-	'\treturn OakObject{"os": runtime.GOOS, "cpus": runtime.NumCPU()}'
+	'\tcwd, _ := os.Getwd()'
+	'\treturn OakObject{"os": runtime.GOOS, "arch": runtime.GOARCH, "cpus": runtime.NumCPU(), "cwd": cwd}'
 	'})'
 	'var ___runtime_sockets OakValue = OakFn(func(__oak_args ...OakValue) OakValue { return OakObject{"sockets": __mgL(), "websockets": __mgL()} })'
 	'var ___runtime_close_all OakValue = OakFn(func(__oak_args ...OakValue) OakValue { return OakObject{"sockets": 0, "websockets": 0} })'
@@ -2140,16 +2144,101 @@ var ___runtime_selfexe OakValue = OakFn(func(args ...OakValue) OakValue {
 	return p
 })
 
-var ___runtime_realpath OakValue = OakFn(func(args ...OakValue) OakValue {
-	p, _ := __oak_str_arg(args, 0)
-	abs, err := fpath.Abs(p)
-	if err != nil {
+func __oak_realpath_for_write(p string) string {
+	if p == "" {
 		return ""
+	}
+	var abs string
+	if fpath.IsAbs(p) {
+		abs = p
+	} else {
+		// Drive-relative paths on Windows have per-drive semantics, not cwd semantics.
+		if fpath.VolumeName(p) != "" {
+			return ""
+		}
+		cwd, err := os.Getwd()
+		if err != nil {
+			return ""
+		}
+		abs = cwd + string(fpath.Separator) + p
 	}
 	if rp, err := fpath.EvalSymlinks(abs); err == nil {
 		return rp
 	}
-	return abs
+	// Walk parent traversals from the physical root instead of cleaning them
+	// lexically across symlinks. A traversal through a missing component is
+	// ambiguous and is refused.
+	parts := strings.Split(fpath.ToSlash(abs), "/")
+	hasParent := false
+	for _, part := range parts {
+		if part == ".." {
+			hasParent = true
+			break
+		}
+	}
+	if hasParent {
+		volume := fpath.VolumeName(abs)
+		current := volume + string(fpath.Separator)
+		missing := false
+		for _, part := range strings.Split(fpath.ToSlash(abs[len(volume):]), "/") {
+			switch part {
+			case "", ".":
+				continue
+			case "..":
+				if missing {
+					return ""
+				}
+				info, err := os.Stat(current)
+				if err != nil || !info.IsDir() {
+					return ""
+				}
+				current = fpath.Dir(current)
+			default:
+				next := fpath.Join(current, part)
+				if missing {
+					current = next
+					continue
+				}
+				if rp, err := fpath.EvalSymlinks(next); err == nil {
+					current = rp
+					continue
+				}
+				if _, err := os.Lstat(next); !os.IsNotExist(err) {
+					return ""
+				}
+				missing = true
+				current = next
+			}
+		}
+		return current
+	}
+	current := fpath.Clean(abs)
+	var missing []string
+	for {
+		if rp, err := fpath.EvalSymlinks(current); err == nil {
+			for i := len(missing) - 1; i >= 0; i-- {
+				rp = fpath.Join(rp, missing[i])
+			}
+			return rp
+		}
+		// If the entry exists, resolution failed for another reason (including
+		// a dangling link). Do not turn it into a lexical path.
+		if _, err := os.Lstat(current); !os.IsNotExist(err) {
+			return ""
+		}
+		parent := fpath.Dir(current)
+		if parent == current {
+			return ""
+		}
+		missing = append(missing, fpath.Base(current))
+		current = parent
+	}
+}
+
+var ___runtime_realpath OakValue = OakFn(func(args ...OakValue) OakValue {
+	p, ok := __oak_str_arg(args, 0)
+	if !ok { return "" }
+	return __oak_realpath_for_write(p)
 })
 
 var ___runtime_chmod OakValue = OakFn(func(args ...OakValue) OakValue {
@@ -2539,7 +2628,7 @@ fn _tvOK(node, rec, tnames, cmp?) if node.type {
 		_ -> rec.bindings.(node.val).kind = :param & rec.bindings.(node.val).type = :unknown
 	}
 	:binary -> if node.op {
-		:plus, :minus, :times, :divide, :modulus, :rshift, :and, :or, :xor -> !cmp? & _tvOK(node.left, rec, tnames, false) & _tvOK(node.right, rec, tnames, false)
+		:plus, :minus, :times, :modulus, :rshift, :and, :or, :xor -> !cmp? & _tvOK(node.left, rec, tnames, false) & _tvOK(node.right, rec, tnames, false)
 		:eq, :neq, :less, :greater, :leq, :geq -> cmp? & _tvOK(node.left, rec, tnames, false) & _tvOK(node.right, rec, tnames, false)
 		_ -> false
 	}
@@ -2879,7 +2968,7 @@ fn g12ElTy(e) if e.type {
 		:eq, :neq, :less -> g12CmpTy(e)
 		:greater, :leq, :geq -> g12CmpTy(e)
 		:plus, :minus, :times -> g12ArithTy(e)
-		:divide, :modulus -> g12ArithTy(e)
+		:modulus -> g12ArithTy(e)
 		_ -> ''
 	}
 	_ -> ''
@@ -3099,7 +3188,7 @@ fn g12Intish(e, mm) if e.type {
 	}
 	:binary -> if e.op {
 		:plus, :minus, :times -> g12Intish(e.left, mm) & g12Intish(e.right, mm)
-		:divide, :modulus -> g12Intish(e.left, mm) & g12Intish(e.right, mm)
+		:modulus -> g12Intish(e.left, mm) & g12Intish(e.right, mm)
 		_ -> false
 	}
 	_ -> false
@@ -3148,7 +3237,7 @@ fn g12ElTyP(e, pm) if e.type {
 		:eq, :neq, :less -> g12CmpTyP(e, pm)
 		:greater, :leq, :geq -> g12CmpTyP(e, pm)
 		:plus, :minus, :times -> g12ArithTyP(e, pm)
-		:divide, :modulus -> g12ArithTyP(e, pm)
+		:modulus -> g12ArithTyP(e, pm)
 		_ -> ''
 	}
 	_ -> ''
@@ -4499,118 +4588,10 @@ fn renderGoBundle(bundleNode) {
 	// --- TODO-15 v2: MIR-typed fast companions -----------------------------
 	// Collect user-module body nodes (runtime libs are native stubs) and run
 	// the MIR analysis to find int-only functions worth monomorphizing.
-	// ---- build-time jit.specialize lowering (TODO-28e; mirrors the C
-	// backend's TODO-26 pre-pass) ------------------------------------------
-	// X.specialize(srcString, bindsObjectLiteral) with a single-fn source
-	// becomes an object literal {call, call_many, compileNs, free, addr}
-	// over the SUBSTITUTED kernel AST — the bundle needs no ___runtime_jit_*
-	// host builtins. Top-level module statements only; deeper sites keep
-	// the dynamic path (the bridge stub returns a proper error object).
-	fn specSub(n2, binds) if true {
-		n2 == ? -> n2
-		n2.type == :identifier -> if binds.(n2.val) != ? {
-			true -> binds.(n2.val)
-			_ -> n2
-		}
-		n2.type == :binary -> { type: :binary, tok: n2.tok, op: n2.op, left: specSub(n2.left, binds), right: specSub(n2.right, binds) }
-		n2.type == :unary -> { type: :unary, tok: n2.tok, op: n2.op, right: specSub(n2.right, binds) }
-		n2.type == :propertyAccess -> { type: :propertyAccess, tok: n2.tok, left: specSub(n2.left, binds), right: if n2.right.type {
-			:block -> specSub(n2.right, binds)
-			_ -> n2.right
-		} }
-		n2.type == :block -> { type: :block, tok: n2.tok, exprs: n2.exprs |> map(fn(e) specSub(e, binds)) }
-		n2.type == :list -> { type: :list, tok: n2.tok, elems: n2.elems |> map(fn(e) specSub(e, binds)) }
-		n2.type == :object -> { type: :object, tok: n2.tok, entries: n2.entries |> map(fn(en) { key: en.key, val: specSub(en.val, binds) }) }
-		n2.type == :ifExpr -> { type: :ifExpr, tok: n2.tok, cond: specSub(n2.cond, binds), branches: n2.branches |> map(fn(br) { target: br.target, body: specSub(br.body, binds) }) }
-		n2.type == :assignment -> { type: :assignment, tok: n2.tok, local?: n2.local?, left: specSub(n2.left, binds), right: specSub(n2.right, binds) }
-		n2.type == :fnCall -> { type: :fnCall, tok: n2.tok, function: n2.function, args: n2.args |> map(fn(a) specSub(a, binds)), restArg: n2.restArg }
-		_ -> n2
-	}
-	fn specRewrite(node) {
-		specSt := { kf: ?, n: 0 }
-		nodes := synx.parse(node.args.0.val)
-		nodes |> each(fn(x) if x.type {
-			:function -> specSt.kf <- x
-			_ -> specSt.n <- specSt.n + 1
-		})
-		if true {
-			specSt.kf == ?, specSt.n != 0 -> ?
-			_ -> {
-				kern := specSt.kf
-				binds := {}
-				ents := if node.args.1.entries {
-					? -> []
-					_ -> node.args.1.entries
-				}
-				ents |> each(fn(en) binds.(en.key.val) <- en.val)
-				kparams := if kern.args {
-					? -> []
-					_ -> kern.args
-				}
-				unbound := []
-				kparams |> each(fn(p) if binds.(p) = ? {
-					true -> unbound << p
-				})
-				litCall := { type: :function, tok: kern.tok, name: '', args: unbound, body: specSub(kern.body, binds), restArg: '' }
-				// call_many: pre-sized range(len(xs)) + indexed writes
-				// (append is immutable concat in every backend)
-				mn := {}
-				keys(binds) |> each(fn(k) mn.(k) <- binds.(k))
-				elemName := if len(unbound) > 0 {
-					true -> unbound.0
-					_ -> '?'
-				}
-				mn.(elemName) <- { type: :propertyAccess, tok: kern.tok, left: { type: :identifier, tok: kern.tok, val: 'xs' }, right: { type: :block, tok: kern.tok, exprs: [{ type: :identifier, tok: kern.tok, val: 'i' }] } }
-				elemBody := specSub(kern.body, mn)
-				outDecl := { type: :assignment, tok: kern.tok, left: { type: :identifier, tok: kern.tok, val: 'specAccOut' }, right: { type: :fnCall, tok: kern.tok, function: { type: :identifier, tok: kern.tok, val: 'range' }, args: [{ type: :fnCall, tok: kern.tok, function: { type: :identifier, tok: kern.tok, val: 'len' }, args: [{ type: :identifier, tok: kern.tok, val: 'xs' }], restArg: ? }], restArg: ? } }
-				outDecl.local? <- true
-				outPush := { type: :assignment, tok: kern.tok, left: { type: :propertyAccess, tok: kern.tok, left: { type: :identifier, tok: kern.tok, val: 'specAccOut' }, right: { type: :block, tok: kern.tok, exprs: [{ type: :identifier, tok: kern.tok, val: 'i' }] } }, right: elemBody }
-				lpCall := { type: :fnCall, tok: kern.tok, function: { type: :identifier, tok: kern.tok, val: 'lp' }, args: [{ type: :binary, tok: kern.tok, op: :plus, left: { type: :identifier, tok: kern.tok, val: 'i' }, right: { type: :int, tok: kern.tok, val: 1 } }], restArg: ? }
-				lpFn := { type: :function, tok: kern.tok, name: 'lp', args: ['i'], body: { type: :ifExpr, tok: kern.tok, cond: { type: :binary, tok: kern.tok, op: :less, left: { type: :identifier, tok: kern.tok, val: 'i' }, right: { type: :fnCall, tok: kern.tok, function: { type: :identifier, tok: kern.tok, val: 'len' }, args: [{ type: :identifier, tok: kern.tok, val: 'xs' }], restArg: ? } }, branches: [
-					{ target: { type: :bool, tok: kern.tok, val: true }, body: { type: :block, tok: kern.tok, exprs: [outPush, lpCall] } }
-					{ target: { type: :empty, tok: kern.tok }, body: { type: :null, tok: kern.tok } }
-				] }, restArg: '' }
-				manyBody := { type: :block, tok: kern.tok, exprs: [outDecl, lpFn, { type: :fnCall, tok: kern.tok, function: { type: :identifier, tok: kern.tok, val: 'lp' }, args: [{ type: :int, tok: kern.tok, val: 0 }], restArg: ? }, { type: :identifier, tok: kern.tok, val: 'specAccOut' }] }
-				litMany := { type: :function, tok: kern.tok, name: '', args: ['xs'], body: manyBody, restArg: '' }
-				litFree := { type: :function, tok: kern.tok, name: '', args: [], body: { type: :int, tok: kern.tok, val: 0 }, restArg: '' }
-				node.type <- :object
-				node.entries <- [
-					{ key: { type: :identifier, tok: kern.tok, val: 'call' }, val: litCall }
-					{ key: { type: :identifier, tok: kern.tok, val: 'call_many' }, val: litMany }
-					{ key: { type: :identifier, tok: kern.tok, val: 'compileNs' }, val: { type: :int, tok: kern.tok, val: 0 } }
-					{ key: { type: :identifier, tok: kern.tok, val: 'free' }, val: litFree }
-					{ key: { type: :identifier, tok: kern.tok, val: 'addr' }, val: { type: :int, tok: kern.tok, val: 0 } }
-				]
-				node
-			}
-		}
-	}
-	fn specTryLowerG(node) {
-		ok := node.function.type = :propertyAccess & node.function.right.type = :identifier & node.function.right.val = 'specialize' & len(node.args) = 2
-		if ok {
-			true -> if node.args.0.type = :string {
-				true -> if node.args.1.type = :object {
-					true -> specRewrite(node)
-				}
-			}
-		}
-		?
-	}
+	// A property named `specialize` is not proof of JIT identity. Keep
+	// the original dynamic call, including receiver and argument effects.
 	if bundleNode.type = :block & bundleNode.exprs != ? {
 		true -> {
-			bundleNode.exprs |> each(fn(e) if e.type = :fnCall & e.function.type = :identifier & e.function.val = '__oak_modularize' {
-				true -> if len(e.args) > 1 & e.args.1.type = :function & e.args.1.body.type = :block & e.args.1.body.exprs != ? {
-					true -> e.args.1.body.exprs |> each(fn(stmt) {
-						target := if stmt.type = :assignment {
-							true -> stmt.right
-							_ -> stmt
-						}
-						if target.type = :fnCall & target.function.type = :propertyAccess {
-							true -> specTryLowerG(target)
-						}
-					})
-				}
-			})
 			mirNodes := []
 			topAll := []
 			fn appendAll(dst, xs, i) if true {
@@ -4642,6 +4623,13 @@ fn renderGoBundle(bundleNode) {
 			if bundleNode.type = :block & bundleNode.exprs != ? {
 				true -> gatherInto(bundleNode.exprs, 0)
 			}
+			// The current proof tables are keyed by bare names, not module or
+			// lexical binding identity. Separate modules can define different
+			// functions and globals with the same name. Disable those fast paths
+			// for multi-module bundles until their guards are scope-aware.
+			moduleCount := { value: 0 }
+			bundleNode.exprs |> each(fn(e) if e.type = :fnCall & e.function.type = :identifier & e.function.val = '__oak_modularize' -> moduleCount.value <- moduleCount.value + 1)
+			if moduleCount.value > 1 -> mirNodes <- []
 			mirOut12 := mir.analyze(mirNodes)
 			// global proofs scope to the ENTRY module body only — foreign module
 			// globals/fn-names must not poison the candidate scans (cross-module
@@ -4662,7 +4650,7 @@ fn renderGoBundle(bundleNode) {
 				}
 				_ -> []
 			}
-			mgET12 <- entryTop(0)
+			mgET12 <- if moduleCount.value > 1 { true -> [], _ -> entryTop(0) }
 			mgMM12 <- g12Proof(mgET12)
 			mgCM12 <- g12Consts(mgET12)
 			mgGV12 <- g12Scalars(mgET12, mgMM12)
@@ -4736,167 +4724,11 @@ fn renderGoBundle(bundleNode) {
 			}
 			output <- output + gdecl(0, mgGV12 |> keys(), '')
 
-			// scanIdents collects identifier names reachable in an expression tree
-			// (flat arms only — deep-arm walkers silently drop in the host VM)
-			fn scanIdents(n2, acc) if true {
-				n2 == ? -> ?
-				n2.type == :identifier -> acc << n2.val
-				n2.type == :binary -> {
-					scanIdents(n2.left, acc)
-					scanIdents(n2.right, acc)
-				}
-				n2.type == :unary -> scanIdents(n2.right, acc)
-				n2.type == :propertyAccess -> if n2.right.type = :block {
-					true -> {
-						scanIdents(n2.left, acc)
-						scanIdents(n2.right, acc)
-					}
-					_ -> scanIdents(n2.left, acc)
-				}
-				n2.type == :block -> n2.exprs |> each(fn(e) scanIdents(e, acc))
-				n2.type == :list -> n2.elems |> each(fn(e) scanIdents(e, acc))
-				n2.type == :object -> n2.entries |> each(fn(en) scanIdents(en.val, acc))
-				n2.type == :ifExpr -> {
-					scanIdents(n2.cond, acc)
-					n2.branches |> each(fn(br) {
-						scanIdents(br.target, acc)
-						scanIdents(br.body, acc)
-					})
-				}
-				n2.type == :assignment -> {
-					scanIdents(n2.left, acc)
-					scanIdents(n2.right, acc)
-				}
-				n2.type == :g19Read, n2.type == :g19Empty, n2.type == :g19Reset, n2.type == :g19Len, n2.type == :g19Get, n2.type == :g19Set, n2.type == :g19Push, n2.type == :g19DynamicPush -> {
-					acc << n2.g19name
-					g19Kids(n2) |> each(fn(k) scanIdents(k, acc))
-				}
-				n2.type == :g18Fold -> {
-					acc << n2.g18build
-					acc << n2.g18fold
-					scanIdents(n2.g18arg, acc)
-				}
-				n2.type == :fnCall -> {
-					scanIdents(n2.function, acc)
-					n2.args |> each(fn(a) scanIdents(a, acc))
-				}
-				n2.type == :function -> if n2.body.type = :block {
-					true -> n2.body.exprs |> each(fn(e) scanIdents(e, acc))
-					_ -> scanIdents(n2.body, acc)
-				}
-			}
-			// A static import can occur inside a call, closure or other expression
-			// (including macro-generated code). It has no top-level binding whose
-			// liveness can be tested, so conservatively retain that module.
-			fn nestedImports(n, imp) if type(n) {
-				:list -> n |> each(fn(child) nestedImports(child, imp))
-				:object -> {
-					if n.type = :fnCall & n.function.type = :identifier & n.function.val = 'import' & len(n.args) = 1 & n.args.(0).type = :string -> imp << { var: '', name: n.args.(0).val, idx: -1 }
-					n |> keys() |> each(fn(k) if k != 'tok' -> nestedImports(n.(k), imp))
-				}
-			}
-			// moduleImports: the `x := import('name')` statements of one module body
-			fn moduleImports(bodyExprs) {
-				imp := []
-				bodyExprs |> each(fn(stmt, si) if stmt.type = :assignment & stmt.right.type = :fnCall & stmt.right.function.type = :identifier & stmt.right.function.val = 'import' & len(stmt.right.args) = 1 & stmt.right.args.0.type = :string {
-					true -> imp << { var: if stmt.left.type = :identifier { true -> stmt.left.val, _ -> '' }, name: stmt.right.args.0.val, idx: si }
-					_ -> nestedImports(stmt, imp)
-				})
-				imp
-			}
-			// moduleLiveImports: imports whose bound var is actually read elsewhere
-			// in the body (a dead `x := import(...)` must not keep its module —
-			// the build-time lowering leaves jit imports dead by design)
-			fn isImpIdx(si, imp, i) if i < len(imp) {
-				true -> if imp.(i).idx = si {
-					true -> true
-					_ -> isImpIdx(si, imp, i + 1)
-				}
-				_ -> false
-			}
-			fn moduleLiveImports(bodyExprs, imp) {
-				used := []
-				lastIdx := len(bodyExprs) - 1
-				bodyExprs |> each(fn(stmt, si) if true {
-					isImpIdx(si, imp, 0) -> ?
-					// the bundler's implicit trailing exports object references
-					// every module var — not a real use (mirror of the C
-					// backend's refScanModExprs skip)
-					si = lastIdx & stmt.type = :object -> ?
-					_ -> scanIdents(stmt, used)
-				})
-				live := []
-				imp |> each(fn(rec) if true {
-					rec.var == '' -> live << rec.name
-					(used |> indexOf(rec.var)) == -1 -> ?
-					_ -> live << rec.name
-				})
-				live
-			}
-			// pre-pass over every module body: lower specialize sites, then prune
-			// modules unreachable from the entry (the modularize whose name is a
-			// file path). Unknown imports resolve to nil at runtime, so dropping a
-			// dead-imported module is safe.
-			mods := {}
-			order := []
-			bundleNode.exprs |> each(fn(e) if e.type = :fnCall & e.function.type = :identifier & e.function.val = '__oak_modularize' {
-				true -> if len(e.args) > 0 & e.args.0.type = :string {
-					true -> {
-						mods.(e.args.0.val) <- e
-						order << e.args.0.val
-					}
-				}
-			})
-			// entry = first modularize whose name is a file path; the
-			// scan returns the value (captured-var writes from nested
-			// closures are silently lost in the host VM)
-			fn firstPath(i) if i < len(order) {
-				true -> if strContains?(order.(i), '/') {
-					true -> order.(i)
-					_ -> firstPath(i + 1)
-				}
-				_ -> ''
-			}
-			entry := firstPath(0)
-			if entry != '' {
-				true -> {
-					reach := {}
-					reach.(entry) <- true
-					// transitive closure over live imports; len(order)
-					// fixed passes suffice (each adds a module or saturates)
-					fn pass(i) if i < len(order) {
-						true -> {
-							order |> each(fn(nm) if reach.(nm) {
-								true -> {
-									mn := mods.(nm)
-									if len(mn.args) > 1 & mn.args.1.type = :function & mn.args.1.body.type = :block & mn.args.1.body.exprs != ? {
-										true -> {
-											live := moduleLiveImports(mn.args.1.body.exprs, moduleImports(mn.args.1.body.exprs))
-											live |> each(fn(t) if mods.(t) != ? {
-												true -> if reach.(t) != true {
-													true -> reach.(t) <- true
-												}
-											})
-										}
-									}
-								}
-							})
-							pass(i + 1)
-						}
-					}
-					pass(0)
-					kept := []
-					bundleNode.exprs |> each(fn(e) if e.type = :fnCall & e.function.type = :identifier & e.function.val = '__oak_modularize' {
-						true -> if reach.(e.args.0.val) {
-							true -> kept << e
-						}
-						// non-modularize tail nodes (the entry invocation)
-						// are harness wiring — always kept
-						_ -> kept << e
-					})
-					bundleNode.exprs <- kept
-				}
-			}
+			// Do not prune registered modules based on binding liveness. Import
+			// evaluation can have side effects, and includes or computed imports
+			// can reference modules without a visible static binding. The old
+			// first-path heuristic could also select a dependency as the entry.
+
 		}
 	}
 
@@ -5106,11 +4938,9 @@ fn renderGoBundle(bundleNode) {
 	}
 
 	// ---- wave C15: fused std HOF chains ----
-	// std.map/filter/reduce calls with literal single-expression int-pure
-	// callbacks fuse into ONE unboxed Go loop over the source (int-mirror
-	// globals or literal std.range), mirroring codegen-c's fused chains;
-	// every other shape keeps the boxed std-module call. Rejection is
-	// silent (?): the dynamic path stays semantically identical.
+	// Historical fusion analysis helpers are retained, but emission is
+	// disabled at g15Fuse below until callee/helper identity and phase
+	// semantics can be guarded. Calls currently use the dynamic path.
 	mgStdAls15 <- []
 	fn g15Als(i) if i < len(mgET12) {
 		true -> {
@@ -5258,23 +5088,11 @@ fn renderGoBundle(bundleNode) {
 			_ -> 'func() OakValue {\n' + pre + srchead + body + '\tg15out = append(g15out, OakValue(int(g15x)))\n}\n\treturn OakValue(__mgLW(g15out))\n}()'
 		}
 	}
-	fn g15Fuse(node, tnames) if g15HofOp(node) {
-		'' -> ?
-		_ -> {
-			ops := []
-			src := g15Collect(node, ops, [], tnames)
-			if true {
-				src == ? -> ?
-				len(ops) > 0 -> {
-					sh := g15Src(src)
-					if sh {
-						? -> ?
-						_ -> g15Emit(ops, sh)
-					}
-				}
-			}
-		}
-	}
+	// The previous fusion trusted a std-looking alias without validating the
+	// actual callee or a rebound range helper. Use ordinary dynamic calls
+	// until a guarded path also preserves live iteration and phase ordering.
+	fn g15Fuse(node, tnames) ?
+
 	fn renderObjKey(k) if k.type {
 		:identifier -> goStr(k.val)
 		_ -> renderNode(k)

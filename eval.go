@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"github.com/spcfork/magnolia/internal/websocket"
@@ -954,6 +955,8 @@ type engine struct {
 	// bytecode() builtin: cache compiled chunks keyed by *fnNode pointer
 	bytecodeCache     map[*fnNode]*bytecodeChunk
 	bytecodeCacheLock sync.RWMutex
+	// Optional, enabled only for an explicitly requested detailed profile.
+	detailProfile atomic.Pointer[detailProfiler]
 	// self-snapshot libs (see selfsnapshot.go): nil for a plain build
 	snapshotFiles map[string][]byte
 	// --- embedding surface (host hooks + instruction budget) ---
@@ -964,6 +967,8 @@ type engine struct {
 	// inputHook, when set, produces input() lines (return "", false for EOF)
 	// instead of the shared stdin reader.
 	inputHook func() (string, bool)
+	// Optional argv for a profiled program; immutable once execution starts.
+	argsOverride []string
 	// stepBudget, when > 0, bounds the number of top-level node evaluations
 	// counted in evalExprWithOpt (every statement, call, and literal the
 	// evaluator dispatches on). Exceeding it raises a runtime error, so
@@ -1176,6 +1181,9 @@ func (c *Context) evalGo(programReader io.Reader) (Value, error) {
 	}
 
 	nodes = optimizeAST(nodes)
+	if profiler := c.eng.detailProfile.Load(); profiler != nil {
+		profiler.indexNodes(nodes)
+	}
 
 	val, runtimeErr := c.evalNodes(nodes)
 	if runtimeErr == nil {
@@ -1662,6 +1670,9 @@ func shallowEqual(left, right Value) bool {
 }
 
 func (c *Context) evalExprWithOpt(node astNode, sc scope, thunkable bool) (Value, *runtimeError) {
+	if profiler := c.eng.detailProfile.Load(); profiler != nil {
+		defer profiler.record(node, time.Now())
+	}
 	// instruction budget: one counted evaluation per dispatched node. Cheap
 	// (two atomic ops) and coarse enough not to dominate dispatch cost.
 	if b := c.eng.stepBudget.Load(); b > 0 {

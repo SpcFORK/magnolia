@@ -148,83 +148,76 @@ func sendRecv(t *testing.T, ws *Conn) {
 	}
 }
 
-func TestProxyDial(t *testing.T) {
+// newConnectProxy performs a real HTTP CONNECT tunnel. Returning from a
+// normal HTTP handler does not keep the connection open as a proxy tunnel and
+// was intermittently aborting the subsequent WebSocket handshake on Windows.
+func newConnectProxy(t *testing.T, expectedAuth string) (*httptest.Server, <-chan bool) {
+	t.Helper()
+	seen := make(chan bool, 1)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect || r.Header.Get("Proxy-Authorization") != expectedAuth {
+			http.Error(w, "invalid CONNECT", http.StatusBadRequest)
+			return
+		}
+		target, err := net.DialTimeout("tcp", r.Host, time.Second)
+		if err != nil {
+			http.Error(w, "target unavailable", http.StatusBadGateway)
+			return
+		}
+		conn, buffered, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			target.Close()
+			return
+		}
+		defer conn.Close()
+		defer target.Close()
+		if _, err = buffered.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+			return
+		}
+		if err = buffered.Flush(); err != nil {
+			return
+		}
+		seen <- true
+		go func() { _, _ = io.Copy(target, buffered); _ = target.Close() }()
+		_, _ = io.Copy(conn, target)
+	}))
+	return proxy, seen
+}
 
+func testProxyDial(t *testing.T, credentials bool) {
 	s := newServer(t)
 	defer s.Close()
-
-	surl, _ := url.Parse(s.Server.URL)
-
-	cstDialer := cstDialer // make local copy for modification on next line.
-	cstDialer.Proxy = http.ProxyURL(surl)
-
-	connect := false
-	origHandler := s.Server.Config.Handler
-
-	// Capture the request Host header.
-	s.Server.Config.Handler = http.HandlerFunc(
-		func(w http.ResponseWriter, r *http.Request) {
-			if r.Method == http.MethodConnect {
-				connect = true
-				w.WriteHeader(http.StatusOK)
-				return
-			}
-
-			if !connect {
-				t.Log("connect not received")
-				http.Error(w, "connect not received", http.StatusMethodNotAllowed)
-				return
-			}
-			origHandler.ServeHTTP(w, r)
-		})
-
-	ws, _, err := cstDialer.Dial(s.URL, nil)
+	expected := ""
+	if credentials {
+		expected = "Basic " + base64.StdEncoding.EncodeToString([]byte("username:password"))
+	}
+	proxy, seen := newConnectProxy(t, expected)
+	defer proxy.Close()
+	proxyURL, err := url.Parse(proxy.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if credentials {
+		proxyURL.User = url.UserPassword("username", "password")
+	}
+	dialer := cstDialer
+	dialer.Proxy = http.ProxyURL(proxyURL)
+	ws, _, err := dialer.Dial(s.URL, nil)
 	if err != nil {
 		t.Fatalf("Dial: %v", err)
 	}
 	defer ws.Close()
-	sendRecv(t, ws)
-}
-
-func TestProxyAuthorizationDial(t *testing.T) {
-	s := newServer(t)
-	defer s.Close()
-
-	surl, _ := url.Parse(s.Server.URL)
-	surl.User = url.UserPassword("username", "password")
-
-	cstDialer := cstDialer // make local copy for modification on next line.
-	cstDialer.Proxy = http.ProxyURL(surl)
-
-	connect := false
-	origHandler := s.Server.Config.Handler
-
-	// Capture the request Host header.
-	s.Server.Config.Handler = http.HandlerFunc(
-		func(w http.ResponseWriter, r *http.Request) {
-			proxyAuth := r.Header.Get("Proxy-Authorization")
-			expectedProxyAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte("username:password"))
-			if r.Method == http.MethodConnect && proxyAuth == expectedProxyAuth {
-				connect = true
-				w.WriteHeader(http.StatusOK)
-				return
-			}
-
-			if !connect {
-				t.Log("connect with proxy authorization not received")
-				http.Error(w, "connect with proxy authorization not received", http.StatusMethodNotAllowed)
-				return
-			}
-			origHandler.ServeHTTP(w, r)
-		})
-
-	ws, _, err := cstDialer.Dial(s.URL, nil)
-	if err != nil {
-		t.Fatalf("Dial: %v", err)
+	select {
+	case <-seen:
+	default:
+		t.Fatal("CONNECT not received by proxy")
 	}
-	defer ws.Close()
 	sendRecv(t, ws)
 }
+
+func TestProxyDial(t *testing.T) { testProxyDial(t, false) }
+
+func TestProxyAuthorizationDial(t *testing.T) { testProxyDial(t, true) }
 
 func TestDial(t *testing.T) {
 	s := newServer(t)

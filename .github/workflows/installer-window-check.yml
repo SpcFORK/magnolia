@@ -1,0 +1,119 @@
+name: Installer Windows verification
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  direct-runtime:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Network bootstrapper tests and Windows build
+        shell: pwsh
+        run: |
+          go test -v -timeout 5m -count=1 ./installer/bootstrap | Tee-Object -Variable bootstrapLog
+          if ($LASTEXITCODE -ne 0) {
+            foreach ($line in @($bootstrapLog | Select-Object -Last 20)) {
+              Write-Output ("::error::" + "$line".Replace('%','%25').Replace("`r",'%0D').Replace("`n",'%0A'))
+            }
+            exit 1
+          }
+          go build -ldflags='-H=windowsgui' -o "$env:RUNNER_TEMP/bootstrap.exe" ./installer/bootstrap
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Full native single-image integration
+        shell: pwsh
+        run: |
+          go test -v -timeout 5m -count=1 -run '^TestOakInstallerPackedIntegration$' . | Tee-Object -Variable integrationLog
+          if ($LASTEXITCODE -ne 0) {
+            foreach ($line in @($integrationLog | Select-Object -Last 20)) {
+              Write-Output ("::error::" + "$line".Replace('%','%25').Replace("`r",'%0D').Replace("`n",'%0A'))
+            }
+            exit 1
+          }
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Focused Oak installer tests
+        shell: pwsh
+        run: |
+          go test -json -short -timeout 8m -count=1 -run 'TestInstaller(Scene|Labels|Motion|Ambient|Folder|Path|Background|User|Self|Input|Interaction)|TestOakInstaller' . ./internal/userpath | Tee-Object -FilePath "$env:RUNNER_TEMP/test-log.jsonl"
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            $rows = Get-Content "$env:RUNNER_TEMP/test-log.jsonl" | ForEach-Object { try { $_ | ConvertFrom-Json } catch {} }
+            $failures = @($rows | Where-Object { $_.Action -eq 'fail' -and $_.Test } | ForEach-Object { $_.Test })
+            foreach ($test in $failures) {
+              $lines = @($rows | Where-Object { $_.Test -eq $test -and $_.Action -eq 'output' } | ForEach-Object { $_.Output.Trim() })
+              Write-Output ("::error::" + $test + ': ' + (($lines | Select-Object -Last 6) -join ' | ').Replace('%','%25').Replace("`r",'%0D').Replace("`n",'%0A'))
+            }
+            if ($failures.Count -eq 0) {
+              $active = @{}
+              foreach ($row in $rows) {
+                if (-not $row.Test) { continue }
+                $key = "$($row.Package)/$($row.Test)"
+                if ($row.Action -eq 'run') { $active[$key] = $true }
+                elseif ($row.Action -in @('pass', 'fail', 'skip')) { $active.Remove($key) }
+              }
+              if ($active.Count -gt 0) { Write-Output ("::error::Tests still active: " + (($active.Keys -join ', ').Replace('%','%25'))) }
+              # Keep more of a timeout stack in annotations as well as the
+              # artifact: some restricted environments cannot download logs.
+              $tail = @($rows | Where-Object { $_.Action -eq 'output' } | ForEach-Object { $_.Output.Trim() } | Select-Object -Last 100)
+              for ($i = 0; $i -lt $tail.Count; $i += 20) {
+                $last = [Math]::Min($i + 19, $tail.Count - 1)
+                $chunk = ($tail[$i..$last] -join ' | ').Replace('%','%25').Replace("`r",'%0D').Replace("`n",'%0A')
+                Write-Output ("::error::Test output lines $($i + 1)-$($last + 1): $chunk")
+              }
+            }
+            Write-Output '::error::Focused installer tests failed'
+            exit 1
+          }
+      - name: Preserve installer test diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: installer-test-json-windows
+          path: ${{ runner.temp }}/test-log.jsonl
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Build single-runtime offline installer
+        shell: pwsh
+        run: |
+          $env:CGO_ENABLED='0'
+          go build -o "$env:RUNNER_TEMP/magnolia.exe" .
+          if ($LASTEXITCODE -ne 0) { Write-Output '::error::Console runtime build failed'; exit 1 }
+          python tools/package-oak-installer.py --target windows-amd64 --interp "$env:RUNNER_TEMP/magnolia.exe" --output "$env:RUNNER_TEMP/setup.exe"
+          if ($LASTEXITCODE -ne 0) { Write-Output '::error::Packaging failed'; exit 1 }
+      - name: GUI launcher installs to nested Unicode path
+        shell: pwsh
+        run: |
+          $dest = Join-Path $env:RUNNER_TEMP 'space and 東京/missing/bin'
+          $proc = Start-Process -FilePath "$env:RUNNER_TEMP/setup.exe" -ArgumentList @('--install-to', ('"' + $dest + '"')) -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { Write-Output "::error::GUI launcher install failed: $($proc.ExitCode)"; exit 1 }
+          $binary = Join-Path $dest 'magnolia.exe'
+          if (-not (Test-Path -LiteralPath $binary)) { Write-Output '::error::Installed runtime missing'; exit 1 }
+          if ((Get-FileHash "$env:RUNNER_TEMP/magnolia.exe").Hash -ne (Get-FileHash -LiteralPath $binary).Hash) { Write-Output '::error::Installed runtime mismatch'; exit 1 }
+          $retry = Start-Process -FilePath "$env:RUNNER_TEMP/setup.exe" -ArgumentList @('--install-to', ('"' + $dest + '"')) -Wait -PassThru
+          if ($retry.ExitCode -eq 0) { Write-Output '::error::Existing runtime was overwritten'; exit 1 }
+          $replacement = Start-Process -FilePath "$env:RUNNER_TEMP/setup.exe" -ArgumentList @('--install-to', ('"' + $dest + '"'), '--replace') -Wait -PassThru
+          if ($replacement.ExitCode -ne 0) { Write-Output '::error::Consented replacement failed'; exit 1 }
+          $backups = @(Get-ChildItem -LiteralPath $dest -Force -Directory -Filter '.magnolia-pack-*')
+          if ($backups.Count -ne 1) { Write-Output '::error::Replacement backup directory missing'; exit 1 }
+          $old = Join-Path $backups[0].FullName 'old-binary'
+          if (-not (Test-Path -LiteralPath $old)) { Write-Output '::error::Old binary backup missing'; exit 1 }
+          if ((Get-FileHash "$env:RUNNER_TEMP/magnolia.exe").Hash -ne (Get-FileHash -LiteralPath $old).Hash) { Write-Output '::error::Old binary backup mismatch'; exit 1 }
+      - name: Create window and measure client area
+        shell: pwsh
+        run: |
+          $proc = Start-Process -FilePath "$env:RUNNER_TEMP/setup.exe" -ArgumentList '--check-window' -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { Write-Output "::error::Native window and client-area check failed: $($proc.ExitCode)"; exit 1 }

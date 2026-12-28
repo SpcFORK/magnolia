@@ -2,6 +2,7 @@
 // Supports up to 4 controllers via XInput 1.4 (Windows 8+) with
 // fallback to XInput 9.1.0 (Vista+).
 
+std := import('std')
 sys := import('sys')
 windows := import('windows')
 guiThread := import('gui-thread')
@@ -16,24 +17,23 @@ bytes := import('bytes')
 _xinputProcCache := {}
 _xinputDll := ?
 
-fn _resolveXInputDll {
-	if _xinputDll != ? -> _xinputDll
-	// Try xinput1_4 first
-	res := sys.resolve('xinput1_4.dll', 'XInputGetState')
-	if res.type = :ok {
-		true -> {
-			_xinputDll <- 'xinput1_4.dll'
-			_xinputDll
-		}
-		_ -> {
-			// Fall back to xinput9_1_0
-			res2 := sys.resolve('xinput9_1_0.dll', 'XInputGetState')
-			if res2.type = :ok -> {
-				_xinputDll <- 'xinput9_1_0.dll'
-				_xinputDll
+fn _selectXInputDll(cached, resolve) if cached != ? {
+	true -> cached
+	_ -> {
+		primary := resolve('xinput1_4.dll', 'XInputGetState')
+		if primary.type = :ok {
+			true -> 'xinput1_4.dll'
+			_ -> {
+				fallback := resolve('xinput9_1_0.dll', 'XInputGetState')
+				if fallback.type = :ok { true -> 'xinput9_1_0.dll', _ -> ? }
 			}
 		}
 	}
+}
+
+fn _resolveXInputDll {
+	_xinputDll <- _selectXInputDll(_xinputDll, sys.resolve)
+	_xinputDll
 }
 
 fn xinput(symbol, args...) {
@@ -117,9 +117,17 @@ fn _readI16(base, off) {
 // getGamepadState(playerIndex) — polls the state of a gamepad (0-3).
 // Returns { type: :ok, connected: true/false, packetNumber, buttons, leftTrigger, rightTrigger,
 //   thumbLX, thumbLY, thumbRX, thumbRY } or { type: :error } if XInput unavailable.
-fn getGamepadState(playerIndex) {
+fn _playerIndex?(idx) type(idx) = :int & idx >= 0 & idx < XUSER_MAX_COUNT
+fn _motor?(value) type(value) = :int & value >= 0 & value <= XINPUT_VIBRATION_MAX
+
+fn getGamepadState(playerIndex) if !_playerIndex?(playerIndex) {
+	true -> std.error('gamepad index must be an integer from zero to three')
+	_ -> _getGamepadState(playerIndex, xinput)
+}
+
+fn _getGamepadState(playerIndex, call) {
 	buf := bits(windows._zeros(_XINPUT_STATE_SIZE, ''))
-	res := xinput('XInputGetState', playerIndex, addr(buf))
+	res := call('XInputGetState', playerIndex, addr(buf))
 	if res.type = :ok {
 		true -> if res.r1 = ERROR_SUCCESS {
 			true -> {
@@ -150,9 +158,9 @@ fn getGamepadState(playerIndex) {
 					thumbRY: thumbRY
 				}
 			}
-			_ -> {
-				type: :ok
-				connected: false
+			_ -> if res.r1 = ERROR_DEVICE_NOT_CONNECTED {
+				true -> { type: :ok, connected: false }
+				_ -> { type: :error, error: 'XInputGetState failed', code: res.r1 }
 			}
 		}
 		_ -> { type: :error, error: 'XInput call failed' }
@@ -180,7 +188,7 @@ fn gamepadRightThumb?(state) gamepadButtonDown?(state, XINPUT_GAMEPAD_RIGHT_THUM
 
 // ─── Deadzone application ────────────────────────────────────────────────────
 
-// applyDeadzone(value, deadzone) — returns 0 if within deadzone, else normalized value
+// applyDeadzone(value, deadzone) — returns 0 inside the deadzone, else the raw value
 fn applyDeadzone(value, deadzone) {
 	absVal := if value < 0 { true -> 0 - value, _ -> value }
 	if absVal < deadzone {
@@ -208,7 +216,12 @@ cs applyThumbDeadzone(state) {
 // ─── Vibration ───────────────────────────────────────────────────────────────
 
 // setGamepadVibration(playerIndex, leftMotor, rightMotor) — set rumble (0-65535).
-fn setGamepadVibration(playerIndex, leftMotor, rightMotor) {
+fn setGamepadVibration(playerIndex, leftMotor, rightMotor) if !_playerIndex?(playerIndex) | !_motor?(leftMotor) | !_motor?(rightMotor) {
+	true -> std.error('invalid gamepad index or vibration motor speed')
+	_ -> _setGamepadVibration(playerIndex, leftMotor, rightMotor)
+}
+
+fn _setGamepadVibration(playerIndex, leftMotor, rightMotor) {
 	buf := bits(windows._zeros(_XINPUT_VIBRATION_SIZE, ''))
 	base := addr(buf)
 	// wLeftMotorSpeed (2 bytes LE) + wRightMotorSpeed (2 bytes LE)
@@ -224,11 +237,12 @@ fn stopGamepadVibration(playerIndex) setGamepadVibration(playerIndex, 0, 0)
 
 // gamepadPollState() — create a poll state tracker for detecting changes.
 // Returns { prev: [4 states], current: [4 states] }
+fn _emptyState() { connected: false, buttons: 0, leftTrigger: 0, rightTrigger: 0, thumbLX: 0, thumbLY: 0, thumbRX: 0, thumbRY: 0 }
+
 fn gamepadPollState {
-	empty := { connected: false, buttons: 0, leftTrigger: 0, rightTrigger: 0, thumbLX: 0, thumbLY: 0, thumbRX: 0, thumbRY: 0 }
 	{
-		prev: [empty, empty, empty, empty]
-		current: [empty, empty, empty, empty]
+		prev: [_emptyState(), _emptyState(), _emptyState(), _emptyState()]
+		current: [_emptyState(), _emptyState(), _emptyState(), _emptyState()]
 	}
 }
 

@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -16,11 +17,11 @@ func TestGoCodegenRecordStorage(t *testing.T) {
 	if err != nil {
 		t.Skip("Go compiler not on PATH")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
 	dir := t.TempDir()
 	run := func(t *testing.T, env []string, cmd string, args ...string) string {
 		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
 		c := exec.CommandContext(ctx, cmd, args...)
 		c.Env = append(os.Environ(), env...)
 		var stdout, stderr bytes.Buffer
@@ -35,6 +36,9 @@ func TestGoCodegenRecordStorage(t *testing.T) {
 		return stdout.String()
 	}
 	bin := filepath.Join(dir, "magnolia")
+	if runtime.GOOS == "windows" {
+		bin += ".exe"
+	}
 	run(t, nil, goCmd, "build", "-o", bin, ".")
 	const base = "rows := []\nrows << { a: 1, b: 2 }\n"
 	tests := []struct {

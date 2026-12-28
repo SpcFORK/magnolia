@@ -11,7 +11,7 @@ evens := comprehend(:array, n, numbers, n % 2 = 0, n * n)
 Its arguments are preserved as syntax during expansion, rather than evaluated
 at compile time. Generated array and object comprehensions call the
 `comprehensions` runtime module. Run the complete example with
-`magnolia samples/comprehensions.oak`.
+`magnolia samples/comprehensions.oak`. Pair it with the [built-in control and data macros](builtin-macros.md) for validation, branching and structured result handling.
 
 ## Array
 
@@ -33,6 +33,113 @@ selected item. The result is a new list. Comprehensions can be nested:
 pairs := comprehend(:array, x, [1, 2], true,
     comprehend(:array, y, [3, 4], true, { x: x, y: y }))
 ```
+
+## Indexed arrays, zip and flat-map
+
+```oak
+positions := comprehend(:array_indexed, i, x, [10, 20, 30], x >= 20, [i, x])
+// [[1, 20], [2, 30]]
+sums := comprehend(:zip, x, y, [1, 2], [10, 20], true, x + y)
+// [11, 22]
+expanded := comprehend(:flat_map, x, [1, 2], true, [x, x * 10])
+// [1, 10, 2, 20]
+```
+
+* `:array_indexed` has the same shallow-snapshot and true-only filtering
+  semantics as `:array`. Its index binder refers to the **original** source
+  position, including items that are filtered out. The index and value
+  binders must be distinct identifiers.
+* `:zip` evaluates its left and right source expressions once, in that order.
+  Both must be lists of **equal length**; otherwise it returns a
+  `:comprehension` error before running filters or projections. After both
+  expressions have run, it shallow-snapshots both lists, then visits pairs in
+  order. This means side effects of the right source expression can affect
+  the left list before snapshotting. Its two binders must be distinct.
+* `:flat_map` snapshots its source and concatenates **one level** of each
+  selected projection list, in order. Each projection must return a list;
+  on the first non-list, it returns a `:comprehension` error and runs no later
+  filters or projections. Earlier callback side effects are not rolled back.
+  Elements are copied shallowly, so nested objects remain shared.
+
+All three evaluate the filter before the projection for each item, and only
+boolean `true` selects it. They eagerly allocate snapshots and results;
+`array_indexed` and `zip` also construct an index list. They are not streaming
+or allocation-free. Callback exceptions retain normal runtime behavior and
+are not converted into these error values. As with `:array`, an error value
+returned by a filter is not true, and an error value returned as an indexed or
+zip projection is just an output element; `:flat_map` requires a list instead.
+
+## Short-circuit queries
+
+```oak
+hasLarge := comprehend(:some, x, [1, 2, 3], x > 2) // true
+allPositive := comprehend(:every, x, [1, 2, 3], x > 0) // true
+position := comprehend(:find_index, i, x, [10, 20, 30], i > 0 & x >= 20) // 1
+
+bytes := comprehend(:buffer_new, 2)
+comprehend(:buffer_set, bytes, 0, 7)
+comprehend(:buffer_set, bytes, 1, 9)
+hasNine := comprehend(:buffer_some, byte, bytes, byte = 9) // true
+allNonzero := comprehend(:buffer_every, byte, bytes, byte != 0) // true
+bytePosition := comprehend(:buffer_find_index, i, byte, bytes, i = 1 & byte = 9) // 1
+```
+
+`:some` and `:every` take an item binder, source, and predicate. `:find_index`
+takes distinct index and item binders, source, and predicate; the index is the
+original zero-based position. The corresponding `:buffer_*` forms use the same
+signatures but require a managed buffer and provide integer bytes. Each binder
+must be an identifier other than `_`; indexed binders must differ. Source
+expressions evaluate once. A source of the wrong type returns an error value
+with `kind: :comprehension` without running the predicate.
+
+Before any predicate runs, list inputs are shallow-snapshotted and buffer bytes
+are copied. Predicates run left-to-right on that snapshot, only `true` matches,
+and no further predicate runs once the answer is known. `:some` stops at the
+first match; `:every` stops at the first non-match; `:find_index` stops at the
+first match and returns its index. A miss returns `-1`. Empty sources return
+`false`, `true`, and `-1`, respectively, without calling the predicate.
+Mutations of the source during a predicate do not change the visited sequence;
+objects in a list remain shared because the snapshot is shallow. Error objects
+returned by predicates are not `true` and do not cause implicit error
+propagation. Runtime exceptions propagate normally.
+
+Short-circuiting applies to predicates, not snapshot creation: each query
+reads and allocates a snapshot of the whole source first. Buffer snapshotting
+also builds an index list. These are eager, not streaming or zero-copy; no
+stack-safety or performance advantage over library functions is implied.
+Concurrent mutation during snapshot creation is not atomic. Standalone
+Virtual-Bytecode requires callers to supply managed-buffer builtins through
+`opts.globals`, as for the other buffer forms.
+
+## Reduce and scan
+
+```oak
+total := comprehend(:reduce, acc, item, [1, 2, 3], 10, acc + item)
+// 16
+prefixes := comprehend(:scan, acc, item, [1, 2, 3], 10, acc + item)
+// [11, 13, 16]
+```
+
+Both forms accept distinct accumulator and item binders, a list source, an
+initial accumulator expression, and a step expression. They evaluate the
+source and initial expression once, in that order, then take a shallow snapshot
+of the source. Therefore a mutation of the source by the initial expression is
+included in the snapshot; mutations during steps do not change which items are
+visited. A non-list source returns a `:comprehension` error **after** both
+expressions run, without evaluating a step.
+
+Steps run left to right, each receiving the previous accumulator and the next
+item. `:reduce` returns the final accumulator (the initial value on empty
+input). `:scan` returns the accumulator after each step, **excluding** the
+initial value; its result is empty for empty input. Values such as `?` and `_`
+are retained. Scan stores values shallowly: if a step mutates and returns the
+same object each time, entries refer to that same object, not historical
+copies. Copy it in the step if independent snapshots are needed.
+
+These are eager operations with an input snapshot, not streaming folds.
+Returned error objects are ordinary accumulator values, not an implicit abort;
+steps can handle them explicitly. Runtime exceptions propagate normally. There
+is no implicit early exit, and callback side effects are not rolled back.
 
 ## Object and records
 
@@ -79,6 +186,7 @@ Oak call semantics. It works with classes and other callable constructors.
 These forms expand directly to ordinary Magnolia expressions. They do not add
 an abstraction layer or create temporary variables; their operands are inserted
 once. Operators and calls retain the semantics of the selected backend.
+Collection, buffer, and repeat forms instead use runtime helpers.
 
 ```oak
 mask := comprehend(:binary, :and, flags, 255) // flags & 255
@@ -113,6 +221,84 @@ result := comprehend(:call, handler, [value]) // handler(value)
   Arity, types, backend availability and host permissions remain those of the
   underlying callable; the macro does not implement or sandbox these operations.
 
+### Managed buffers
+
+```oak
+b := comprehend(:buffer_new, 4)           // buf(4): zeroed managed bytes
+comprehend(:buffer_set, b, 0, 65)       // bufset(b, 0, 65), returns b
+first := comprehend(:buffer_get, b, 0)  // bufget(b, 0)
+size := comprehend(:buffer_len, b)      // buflen(b)
+
+// Select bytes and produce a new, independently allocated buffer.
+nonzero := comprehend(:buffer, byte, b, byte != 0, byte)
+// The index is the original zero-based input position, even after filtering.
+adjusted := comprehend(:buffer_indexed, i, byte, b, i < 3, byte + i)
+```
+
+The four fixed-arity operations expand directly to the corresponding `buf`,
+`bufget`, `bufset`, or `buflen` call: argument expressions run once in normal
+call order, and ordinary shadowing and backend errors apply. They do not add
+bounds checks. In particular, generated C's buffer operations do not provide
+the native interpreter's bounds/type checking, so validate inputs yourself.
+
+`:buffer` accepts a byte binder, a managed buffer, a filter, and a projection;
+`:buffer_indexed` accepts distinct index and byte binders followed by the same
+three expressions. The source is evaluated once and all input bytes are
+snapshotted **before** callbacks run. For each original index in order, the
+filter runs once and only `true` selects it; a selected projection runs once
+immediately afterward. Source mutations from callbacks do not change the
+snapshot. Selected projections must be integers; otherwise an error value of
+`kind: :comprehension` is returned and later callbacks do not run. A non-buffer
+source returns the same kind of error. The output is a new `:buf`, with bytes
+written using normal `bufset` conversion (integers wrap modulo 256). The input
+is not mutated by the helper itself. Empty input and no matches yield a new
+zero-length buffer. As with arrays, callbacks may have their own side effects.
+
+The snapshot and selected values are held in temporary lists, so this is not a
+zero-copy or streaming operation and may use substantially more memory than
+the source buffer. Concurrent mutation of a shared buffer while snapshotting is
+not atomic; use appropriate synchronization. Virtual `createStandardVM()`
+exposes the four managed-buffer builtins. Standalone `Virtual-Bytecode.run`
+requires callers to supply such non-core builtins through `opts.globals`.
+The JS backend uses numbers and inherits its safe-integer limitations; behavior
+on untested generated targets is not guaranteed.
+
+### Multi-branch and block expressions
+
+```oak
+label := comprehend(:case, status, [
+    ['ready', 'Ready']
+    [nextStatus(), 'Queued']
+], 'Other')
+value := comprehend(:block, [comprehend(:local, n, 4), n + 3])
+```
+
+`:case` requires a literal list of up to 128 `[pattern, expression]` pairs
+and an explicit fallback. It emits an ordinary Oak `if`: the subject runs
+once, patterns are evaluated in order under Oak's branch matching semantics,
+and only the first matching body or fallback runs. Patterns can be expressions,
+not only literals; the wildcard `_` is reserved for the final fallback.
+An empty case list is permitted. `:block` accepts a literal list of expressions
+and emits an ordinary Oak block, preserving its evaluation and scope rules.
+Neither form introduces a temporary name; both validate their syntax at macro
+expansion time.
+
+`:repeat` provides a counted iteration expression for work such as filling a
+buffer:
+
+```oak
+b := comprehend(:buffer_new, 4)
+comprehend(:repeat, i, 4, comprehend(:buffer_set, b, i, i * 16))
+```
+
+The count runs once and must be a non-negative integer, otherwise the result
+is a `:comprehension` error. The body runs once for each index from zero up to
+but excluding the count; the expression returns the last body's result, or
+`?` for zero iterations. The binder is local to the generated callback. There
+is no implicit break or exception handling. It uses `std.range`/`std.each`, so
+the index list is allocated and large counts can consume significant time and
+memory; callers should bound counts, particularly on UI/event threads.
+
 **Unsafe operations:** raw pointers, memory access and foreign calls can crash
 the process or corrupt memory. They are platform-dependent, and some generated
 or browser backends have unavailable stubs. The macro merely emits the existing
@@ -140,8 +326,8 @@ is implied.
 
 ## Limitations
 
-- Invalid modes, arity, binders and instance argument syntax produce expansion
-  errors. Macro-call spread arguments are unsupported. The builtin checks arity
+- Invalid modes, arity, binders, case/block lists and instance argument syntax
+  produce expansion errors. Macro-call spread arguments are unsupported. The builtin checks arity
   before evaluating any arguments.
 - Expansion matches bare calls named `comprehend` syntactically; it is not
   scope-aware. Such calls are reserved for the builtin even if a local function

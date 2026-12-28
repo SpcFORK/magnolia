@@ -1,0 +1,68 @@
+package main
+
+import (
+	"bytes"
+	"strings"
+	"testing"
+)
+
+func TestFailureAnnotationIncludesEscapedTestOutput(t *testing.T) {
+	var out bytes.Buffer
+	r := newReporter(&out)
+	r.handle(event{Action: "output", Package: "example/pkg", Test: "TestFail", Output: "::warning::untrusted%\nexpected 1, got 2\n"})
+	r.handle(event{Action: "fail", Package: "example/pkg", Test: "TestFail"})
+	text := out.String()
+	for _, want := range []string{"> ::warning::untrusted%", "::error title=Go test failure::example/pkg / TestFail", "%25", "%0Aexpected 1, got 2"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("missing %q in %q", want, text)
+		}
+	}
+	if strings.Contains(text, "\n::warning::untrusted") {
+		t.Fatal("untrusted output became an Actions command")
+	}
+}
+
+func TestPassClearsOutputAndFailuresAreBounded(t *testing.T) {
+	var out bytes.Buffer
+	r := newReporter(&out)
+	r.handle(event{Action: "output", Package: "p", Test: "ok", Output: "secret old output\n"})
+	r.handle(event{Action: "pass", Package: "p", Test: "ok"})
+	if len(r.tails) != 0 {
+		t.Fatalf("retained passed test: %v", r.tails)
+	}
+	for i := 0; i < 35; i++ {
+		r.handle(event{Action: "fail", Package: "p", Test: "bad"})
+	}
+	if got := strings.Count(out.String(), "::error title="); got != 30 {
+		t.Fatalf("got %d annotations", got)
+	}
+}
+
+func TestStderrTailIsBoundedAndSanitized(t *testing.T) {
+	var out bytes.Buffer
+	writer := &stderrTail{out: &out}
+	text := strings.Repeat("x", 9000) + "\n::error::unsafe\r\n"
+	if _, err := writer.Write([]byte(text)); err != nil {
+		t.Fatal(err)
+	}
+	if len(writer.last) > 8192 {
+		t.Fatalf("retained %d bytes", len(writer.last))
+	}
+	if strings.Contains(out.String(), "\n::error::") || strings.Contains(out.String(), "\r") {
+		t.Fatalf("unsafe output: %q", out.String())
+	}
+}
+
+func TestModes(t *testing.T) {
+	short, err := testArgs("short")
+	if err != nil || !strings.Contains(strings.Join(short, " "), "-short") {
+		t.Fatalf("short mode: %v %v", short, err)
+	}
+	full, err := testArgs("full")
+	if err != nil || strings.Contains(strings.Join(full, " "), "-short") || !strings.Contains(strings.Join(full, " "), "-timeout 35m") {
+		t.Fatalf("full mode: %v %v", full, err)
+	}
+	if _, err := testArgs("anything else"); err == nil {
+		t.Fatal("invalid mode accepted")
+	}
+}

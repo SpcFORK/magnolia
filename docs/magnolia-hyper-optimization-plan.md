@@ -1,5 +1,20 @@
 # Magnolia-Hyper: Architectural Optimization Plan to Surpass Goose, C++, and Rust
 
+> Update: the previously completed bytecode in-frame, generated-C and
+> generated-Go HOF optimizations have been disabled for correctness. Its historical TODO-12 measurements and completion
+> notes below no longer describe the current bytecode runtime; see
+> [HOF correctness and performance](library-optimization.md#hof-correctness-and-the-cost-of-disabling-an-unsafe-fast-path).
+>
+> **Backend correctness update:** historical descriptions below of generated-C
+> and generated-Go `specialize` lowering and dead-module elimination are no
+> longer current. Name-based rewriting and import pruning changed program
+> behavior; both are disabled. Generated-Go name-based typed companions and
+> associated global proofs are also disabled for multi-module bundles. This
+> can increase bundle size and reduce performance. In particular, the Go
+> bundle's dynamic JIT bridge is unavailable, so removing the lowering does
+> not establish JIT support in generated programs. See
+> [pre-merge review notes](pre-merge-review.md#generated-code-correctness).
+
 > **Status:** Living Architecture & Implementation Blueprint (v2 — ablation-verified)
 > **Scope:** Go Host Runtime (`eval.go`, `bytecode.go`, `optimize.go`, `env.go`), Unified Middle-End IR (`lib/mir.oak`), Native & Systems Backends (`lib/codegen-c.oak`, `lib/codegen-go.oak`, `lib/codegen-native.oak`, `lib/assembler.oak`, `lib/linker.oak`), Polyglot Transpilers (`lib/build.oak`, `lib/runtime-codegen.oak`, `lib/wasm-vm.oak`), and Heterogeneous SIMD/GPU Offload (`lib/gpu.oak`, `lib/gui-shader-codegen.oak`).
 >

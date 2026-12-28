@@ -34,6 +34,103 @@ fn arrayAllGenerated(xs, value) if type(xs) != :list {
 	_ -> std.slice(xs, 0, len(xs)) |> std.map(value)
 }
 
+// Indexes refer to the original snapshot, including filtered-out entries.
+fn arrayIndexed(xs, keep, value) if type(xs) != :list {
+	true -> _failure('comprehend :array_indexed expects a list')
+	_ -> {
+		snapshot := std.slice(xs, 0, len(xs))
+		out := []
+		std.range(len(snapshot)) |> std.each(fn(i) if keep(i, snapshot.(i)) = true -> out << value(i, snapshot.(i)))
+		out
+	}
+}
+
+// Strict lengths avoid silently losing data. Both sources are evaluated by
+// the caller before this helper snapshots them and invokes any callbacks.
+fn zip(xs, ys, keep, value) if type(xs) != :list | type(ys) != :list {
+	true -> _failure('comprehend :zip expects two lists')
+	_ -> if len(xs) != len(ys) {
+		true -> _failure('comprehend :zip requires lists of equal length')
+		_ -> {
+			left := std.slice(xs, 0, len(xs))
+			right := std.slice(ys, 0, len(ys))
+			out := []
+			std.range(len(left)) |> std.each(fn(i) if keep(left.(i), right.(i)) = true -> out << value(left.(i), right.(i)))
+			out
+		}
+	}
+}
+
+// Flatten exactly one list level. Stop at the first non-list projection;
+// callback side effects already performed are not rolled back.
+fn flatMap(xs, keep, value) if type(xs) != :list {
+	true -> _failure('comprehend :flat_map expects a list')
+	_ -> {
+		snapshot := std.slice(xs, 0, len(xs))
+		out := []
+		state := { error: ? }
+		snapshot |> std.each(fn(item) if state.error = ? & keep(item) = true -> {
+			part := value(item)
+			if type(part) != :list {
+				true -> state.error <- _failure('comprehend :flat_map projection must be a list')
+				_ -> std.slice(part, 0, len(part)) |> std.each(fn(element) out << element)
+			}
+		})
+		if state.error = ? { true -> out, _ -> state.error }
+	}
+}
+
+// Both forms traverse a shallow list snapshot left to right. A list slot
+// preserves `_` as an accumulator rather than deleting an object property.
+fn _fold(xs, initial, step, collect) if type(xs) != :list {
+	true -> _failure(if collect { true -> 'comprehend :scan expects a list', _ -> 'comprehend :reduce expects a list' })
+	_ -> {
+		snapshot := std.slice(xs, 0, len(xs))
+		acc := [initial]
+		out := []
+		snapshot |> std.each(fn(item) {
+			acc.0 <- step(acc.0, item)
+			if collect -> out << acc.0
+		})
+		if collect { true -> out, _ -> acc.0 }
+	}
+}
+fn reduce(xs, initial, step) _fold(xs, initial, step, false)
+fn scan(xs, initial, step) _fold(xs, initial, step, true)
+
+// Query predicates short-circuit after a complete shallow source snapshot.
+// A find-index predicate receives the original index and item; other query
+// predicates receive only the item. Internal mode is a literal from expansion.
+fn query(source, predicate, mode) {
+	isBuffer := mode = 'buffer_some' | mode = 'buffer_every' | mode = 'buffer_find_index'
+	indexed := mode = 'find_index' | mode = 'buffer_find_index'
+	isEvery := mode = 'every' | mode = 'buffer_every'
+	if type(source) != if isBuffer { true -> :buf, _ -> :list } {
+		true -> _failure('comprehend :' + mode + if isBuffer { true -> ' expects a buffer', _ -> ' expects a list' })
+		_ -> {
+			snapshot := if isBuffer {
+				true -> {
+					bytes := []
+					std.range(buflen(source)) |> std.each(fn(i) bytes << bufget(source, i))
+					bytes
+				}
+				_ -> std.slice(source, 0, len(source))
+			}
+			fn visit(i) if i = len(snapshot) {
+				true -> if indexed { true -> -1, _ -> isEvery }
+				_ -> {
+					matched := if indexed { true -> predicate(i, snapshot.(i)) = true, _ -> predicate(snapshot.(i)) = true }
+					if isEvery {
+						true -> if matched { true -> visit(i + 1), _ -> false }
+						_ -> if matched { true -> if indexed { true -> i, _ -> true }, _ -> visit(i + 1) }
+					}
+				}
+			}
+			visit(0)
+		}
+	}
+}
+
 // Keys must be strings except __proto__ (unsafe on some JS object hosts).
 // Duplicate keys keep the last selected value.
 fn object(xs, keep, key, value) if type(xs) != :list {
@@ -54,6 +151,50 @@ fn object(xs, keep, key, value) if type(xs) != :list {
 		if state.error = ? { true -> out, _ -> state.error }
 	}
 }
+
+// Snapshot input bytes before invoking any guest callback. Selected values
+// are validated as integers before allocating the result buffer.
+fn _buffer(source, keep, value, indexed) if type(source) != :buf {
+	true -> _failure('comprehend :buffer expects a buffer')
+	_ -> {
+		snapshot := []
+		std.range(buflen(source)) |> std.each(fn(i) snapshot << bufget(source, i))
+		out := []
+		state := { error: ? }
+		std.range(len(snapshot)) |> std.each(fn(i) if state.error = ? -> {
+			byte := snapshot.(i)
+			selected := if indexed { true -> keep(i, byte), _ -> keep(byte) }
+			if selected = true -> {
+				v := if indexed { true -> value(i, byte), _ -> value(byte) }
+				if type(v) != :int {
+					true -> state.error <- _failure('comprehend :buffer projection must be an integer')
+					_ -> out << v
+				}
+			}
+		})
+		if state.error != ? {
+			true -> state.error
+			_ -> {
+				result := buf(len(out))
+				std.range(len(out)) |> std.each(fn(i) bufset(result, i, out.(i)))
+				result
+			}
+		}
+	}
+}
+// Bounded by the supplied count, not by a sentinel or implicit break value.
+fn repeat(count, body) if type(count) != :int | count < 0 {
+	true -> _failure('comprehend :repeat expects a non-negative integer count')
+	_ -> {
+		// A list slot preserves the empty value `_`; assigning `_` to an
+		// object property would delete it and silently change the result.
+		result := [?]
+		std.range(count) |> std.each(fn(i) result.0 <- body(i))
+		result.0
+	}
+}
+fn buffer(source, keep, value) _buffer(source, keep, value, false)
+fn bufferIndexed(source, keep, value) _buffer(source, keep, value, true)
 
 _id := vt.IdentifierNode
 fn _fn(name, body) vt.FunctionNode([name], body, '', '')
@@ -95,6 +236,48 @@ fn _builtin(args) if len(args) != 3 {
 	}
 }
 
+// Fixed-arity buffer primitives emit the ordinary builtin call directly.
+fn _bufferPrimitive(args, mode) {
+	name := if mode {
+		'buffer_new' -> 'buf', 'buffer_len' -> 'buflen'
+		'buffer_get' -> 'bufget', 'buffer_set' -> 'bufset'
+	}
+	count := if mode { 'buffer_new', 'buffer_len' -> 2, 'buffer_get' -> 3, _ -> 4 }
+	if len(args) != count {
+		true -> _failure('comprehend :' + mode + ' has wrong arity')
+		_ -> _call(_id(name), std.slice(args, 1))
+	}
+}
+
+// Cases are ordinary Oak if branches with a single final fallback. They are
+// syntax, not values computed at expansion time.
+fn _case(args) if len(args) != 4 | args.(2).type != :list {
+	true -> _failure('comprehend :case expects a value, literal case list and fallback')
+	_ -> {
+		cases := args.(2).elems
+		if len(cases) > 128 {
+			true -> _failure('comprehend :case allows at most 128 cases')
+			_ -> {
+				branches := []
+				state := { error: ? }
+				cases |> std.each(fn(pair) if state.error = ? {
+					true -> if pair.type != :list | len(pair.elems) != 2 {
+						true -> state.error <- _failure('comprehend :case entries must be [pattern, expression]')
+						_ -> if pair.elems.0.type = :empty {
+							true -> state.error <- _failure('comprehend :case uses its final argument as fallback')
+							_ -> branches << vt.IfBranchNode(pair.elems.0, pair.elems.1)
+						}
+					}
+				})
+				if state.error != ? { true -> state.error, _ -> {
+					branches << vt.IfBranchNode(vt.EmptyNode(), args.(3))
+					vt.IfExprNode(args.(1), branches)
+				} }
+			}
+		}
+	}
+}
+
 // args are borrowed syntax nodes: no caller expression is duplicated.
 fn expand(args) if len(args) = 0 {
 	true -> _failure('comprehend expects a mode atom and arguments')
@@ -121,6 +304,94 @@ fn expand(args) if len(args) = 0 {
 							}
 						}
 					}
+				}
+				'array_indexed', 'zip' -> {
+					zipped := mode.val = 'zip'
+					expected := if zipped { true -> 7, _ -> 6 }
+					if len(args) != expected {
+						true -> _failure('comprehend :' + mode.val + ' expects two binders, source(s), filter and projection')
+						_ -> {
+							first := args.(1)
+							second := args.(2)
+							if first.type != :identifier | second.type != :identifier | first.val = '_' | second.val = '_' | first.val = second.val {
+								true -> _failure('comprehend :' + mode.val + ' requires distinct identifier binders')
+								_ -> {
+									names := [first.val, second.val]
+									if zipped {
+										true -> _runtime('zip', [args.(3), args.(4), vt.FunctionNode(names, args.(5), '', ''), vt.FunctionNode(names, args.(6), '', '')])
+										_ -> _runtime('arrayIndexed', [args.(3), vt.FunctionNode(names, args.(4), '', ''), vt.FunctionNode(names, args.(5), '', '')])
+									}
+								}
+							}
+						}
+					}
+				}
+				'some', 'every', 'find_index', 'buffer_some', 'buffer_every', 'buffer_find_index' -> {
+					indexed := mode.val = 'find_index' | mode.val = 'buffer_find_index'
+					expected := if indexed { true -> 5, _ -> 4 }
+					if len(args) != expected {
+						true -> _failure('comprehend :' + mode.val + ' expects binder(s), source and predicate')
+						_ -> {
+							first := args.(1)
+							second := if indexed { true -> args.(2), _ -> first }
+							if first.type != :identifier | first.val = '_' | second.type != :identifier | second.val = '_' | (indexed & first.val = second.val) {
+								true -> _failure('comprehend :' + mode.val + ' requires distinct identifier binders')
+								_ -> if indexed {
+									true -> _runtime('query', [args.(3), vt.FunctionNode([first.val, second.val], args.(4), '', ''), vt.StringNode(mode.val, mode.tok)])
+									_ -> _runtime('query', [args.(2), _fn(first.val, args.(3)), vt.StringNode(mode.val, mode.tok)])
+								}
+							}
+						}
+					}
+				}
+				'reduce', 'scan' -> if len(args) != 6 {
+					true -> _failure('comprehend :' + mode.val + ' expects accumulator, item, list, initial value and step')
+					_ -> {
+						acc := args.(1)
+						item := args.(2)
+						if acc.type != :identifier | item.type != :identifier | acc.val = '_' | item.val = '_' | acc.val = item.val {
+							true -> _failure('comprehend :' + mode.val + ' requires distinct identifier binders')
+							_ -> _runtime(mode.val, [args.(3), args.(4), vt.FunctionNode([acc.val, item.val], args.(5), '', '')])
+						}
+					}
+				}
+				'flat_map' -> if len(args) != 5 {
+					true -> _failure('comprehend :flat_map expects binder, list, filter and projection')
+					_ -> if args.(1).type != :identifier | args.(1).val = '_' {
+						true -> _failure('comprehend :flat_map requires an identifier binder')
+						_ -> _runtime('flatMap', [args.(2), _fn(args.(1).val, args.(3)), _fn(args.(1).val, args.(4))])
+					}
+				}
+				'buffer', 'buffer_indexed' -> {
+					indexed := mode.val = 'buffer_indexed'
+					expected := if indexed { true -> 6, _ -> 5 }
+					if len(args) != expected {
+						true -> _failure('comprehend :' + mode.val + ' expects binder(s), buffer, filter and projection')
+						_ -> {
+							first := args.(1)
+							second := if indexed { true -> args.(2), _ -> first }
+							if first.type != :identifier | first.val = '_' | second.type != :identifier | second.val = '_' | (indexed & first.val = second.val) {
+								true -> _failure('comprehend :' + mode.val + ' requires distinct identifier binders')
+								_ -> if indexed {
+									true -> _runtime('bufferIndexed', [args.(3), vt.FunctionNode([first.val, second.val], args.(4), '', ''), vt.FunctionNode([first.val, second.val], args.(5), '', '')])
+									_ -> _runtime('buffer', [args.(2), _fn(first.val, args.(3)), _fn(first.val, args.(4))])
+								}
+							}
+						}
+					}
+				}
+				'buffer_new', 'buffer_len', 'buffer_get', 'buffer_set' -> _bufferPrimitive(args, mode.val)
+				'case' -> _case(args)
+				'repeat' -> if len(args) != 4 {
+					true -> _failure('comprehend :repeat expects binder, count and body')
+					_ -> if args.(1).type != :identifier | args.(1).val = '_' {
+						true -> _failure('comprehend :repeat binder must be an identifier')
+						_ -> _runtime('repeat', [args.(2), _fn(args.(1).val, args.(3))])
+					}
+				}
+				'block' -> if len(args) != 2 | args.(1).type != :list {
+					true -> _failure('comprehend :block expects a literal list of expressions')
+					_ -> vt.BlockNode(args.(1).elems)
 				}
 				'binary' -> _operator(args, false)
 				'unary' -> _operator(args, true)

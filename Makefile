@@ -15,7 +15,7 @@ f: fmt
 
 # run Go tests
 tests:
-	go test -race .
+	go test -race . ./internal/userpath ./internal/nativecall
 t: tests
 
 # run Oak tests
@@ -58,7 +58,8 @@ test-wasm-wabt:
 
 # build for a specific GOOS target
 build-%:
-	GOOS=$* go build ${LDFLAGS} -o magnolia-$* .
+	@mkdir -p build
+	GOOS=$* go build ${LDFLAGS} -o build/magnolia-$*$(if $(filter windows,$*),.exe,) .
 
 # build for all OS targets
 build: build-linux build-darwin build-windows build-openbsd
