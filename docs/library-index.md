@@ -1,6 +1,8 @@
 # Oak library inventory
 
-This index lists the **315 top-level `.oak` modules** present when generated. It links existing same-name documentation where available; a link does not certify that the documentation is complete or current. Source modules may be internal, experimental, platform-specific or unsafe. This is a filename/documentation inventory, not a semantic audit of every library. Nested libraries are not included.
+This index lists the **316 top-level `.oak` modules** present when generated. It links existing same-name documentation where available; a link does not certify that the documentation is complete or current. Source modules may be internal, experimental, platform-specific or unsafe. This is a filename/documentation inventory, not a semantic audit of every library. Nested libraries are not included.
+
+See the [in-progress macro review](library-macro-review.md) and [configuration loader](config-files.md).
 
 Start with [GUI and retained UI guide](gui-ui-guide.md), [built-in macros](builtin-macros.md), or the [main README](../README.md).
 
@@ -85,6 +87,7 @@ Start with [GUI and retained UI guide](gui-ui-guide.md), [built-in macros](built
 | [`codegen-native.oak`](../lib/codegen-native.oak) | Not indexed by matching name |
 | [`collections.oak`](../lib/collections.oak) | Not indexed by matching name |
 | [`comprehensions.oak`](../lib/comprehensions.oak) | [comprehensions.md](comprehensions.md) |
+| [`config-files.oak`](../lib/config-files.oak) | [config-files.md](config-files.md) |
 | [`compression-ans.oak`](../lib/compression-ans.oak) | [compression-ans.md](compression-ans.md) |
 | [`compression-huffman.oak`](../lib/compression-huffman.oak) | [compression-huffman.md](compression-huffman.md) |
 | [`compression-lzw.oak`](../lib/compression-lzw.oak) | [compression-lzw.md](compression-lzw.md) |
