@@ -41,7 +41,7 @@ existing loops or maps.
 | `audio-wav.wav`, `audio-aiff._aiffDataChunk`, `audio-au._auDataChunk`, `audio-raw.rawEncode` | These functions encode existing sample arrays into format-specific binary strings; `foreign` is a reader, and its limits and return shape do not preserve these APIs. |
 | `audio-dsp.applyWindow`/`pconvolve`, `audio-fft._fftButterflyApply`, `audio-ulaw.pcm16le` | Indexed sample pairing, in-place butterfly updates, bounded parallel scheduling and byte-string validation are different from snapshot list projection. Keep ordering and numerical/byte output unchanged absent benchmarks and parity tests. |
 | `ai-text.tokenizeSimple`/`nGrams`, `ai-data.trainTestSplit`, `ai-linalg.matScale`/`outerProduct` | Some loops look like comprehensions, but token slicing, indexed data/label pairing, supported iterable shapes and allocation costs need differential tests. No public behavior changed. |
-| `ai-ml.knn`, `ai-decode.topPFilter`, `ai-optim.sgdStep` | These depend on indices, ordering, or aligned vectors; list-only comprehension binders do not supply the callback index. Do not rewrite without preserving those details and measuring numerical workloads. |
+| `ai-ml.knn`, `ai-decode.topPFilter`, `ai-optim.sgdStep` | These depend on indices, ordering, or aligned vectors. Indexed list comprehensions now supply an index, but use snapshots and accept only lists. Do not rewrite without preserving the full input contract and measuring numerical workloads. |
 | `async-event-bus.EventBus` | Synchronous listeners use a live bucket while removal replaces it; asynchronous dispatch explicitly snapshots and schedules callbacks serially. A blanket comprehension would change dispatch/mutation timing. |
 | `gui-graph.graphRange`/`drawGraphAxes`, `gui-form.formHitRectKey`, `gui-events.emitThreadSafe` | These perform indexed reductions, short-circuit hit testing, batched ordered draw calls or thread-queued dispatch. Macro conversion is not an equivalent performance optimization. |
 | `gui-accessibility.accRegister`/`accUnregister`, `gui-menus.createAcceleratorTable`, `gui-dialogs._fileDialog` | Registration mutates a live tree; native menu/dialog paths rely on handles, architecture-dependent pointer layouts and lifetimes. The fixed unsigned `binary_layout` macro does not model the Win32 ABI. |
@@ -54,6 +54,66 @@ existing loops or maps.
 | `avm1-preloader._scan`, `avm1-root-timeline._apply`, `swf-tag-scan.scan`, `swf-as3-abc-pool.scan` | These maintain ordered byte offsets, bounded budgets, and fail-closed state while parsing variable-format records. Snapshot projections and fixed unsigned layouts would not preserve the parser contracts. |
 | `syntax-macros.hasMacroCall`/`expandMacros`, `macro-runtime.expandState`, `build-imports.builtinMacros` | These implement macro preflight and expansion themselves. Self-expansion risks bootstrap cycles and may change declaration precedence, hygiene, or expansion budgets. |
 | `gui-thread.CommandQueue` | Drain/flush execute callbacks on the render thread from a channel. A comprehension would not preserve queue scheduling or main-thread ownership. |
+
+## Reassessment after indexed, fold and query forms
+
+These are **candidates**, not applied replacements or performance claims. The
+existing APIs and tests remain authoritative. In particular, `comprehend`
+requires a list or managed buffer, eagerly snapshots it, and can change whether
+later callbacks run. A matching-looking `std` call may accept other iterables,
+observe live mutation or have different empty/error behavior.
+
+| Rank | Specific site and candidate | Compatibility and validation gate |
+| --- | --- | --- |
+| 1 | [`csv-files._checkHeaders`](../lib/csv-files.oak): use `:some` to find the first bad header while tracking `seen`, then return the existing outer error or `:ok`. | The 1–256 item check already ensures a bounded list. Preserve type/empty/`__proto__`/duplicate rules, the error message and returned original headers. The current callback stops doing work after the first error but `std.each` continues traversing; `:some` stops predicates and snapshots first. Test all malformed/duplicate positions, boundary 256/257, mutation and native/JS/MGB parity; measure allocations. This opt-in module already uses built-ins, so it is a relatively contained first experiment. |
+| 2 | [`style-bake.compileClassString`](../lib/style-bake.oak): replace only `split(raw, ' ') |> filter(...)` with `comprehend(:array, p, split(raw, ' '), trim(p) != '', p)`. | `split` produces a fresh list and the predicate is a token test; retain the original untrimmed selected tokens. Keep unknown-token first failure, duplicates, tabs and whitespace behavior. `style-bake` is imported by UI SDK/core and the transpiler, so measure macro/import startup and headless frame performance before changing it. |
+| 3 | [`audio-dsp.lowPassFIR`](../lib/audio-dsp.oak): consider `comprehend(:reduce, acc, x, raw, 0, acc + x)` for the sum of the locally produced `raw` list. | Keep the same seed and left-to-right arithmetic; do not alter the sinc or later windowing order. Cover empty/edge sizes, floating-point tolerances and numeric target differences. The snapshot and helper can cost more than the existing reduction, so benchmark audio workloads first. |
+| 4 | [`ai-data.quantize`](../lib/ai-data.oak): the map over `scaled.data` could use `:array` with the existing rounding and clamp expression. | Inspect `ai-vec.minMaxScale` output and preserve empty, constant-range, invalid-input and `numLevels` behavior, plus backend numeric behavior. `scaled.data` is produced before this map; still verify no alias or mutation dependence and benchmark the allocation/startup cost. This is primarily syntax, not a new capability. |
+| 5 | [`ai-ml.knn`](../lib/ai-ml.oak): `:array_indexed` can express its distance pairs while retaining each original position. | Public `data` currently flows through `std.map`; the new form is list-only and shallow-snapshots. Preserve accepted input types, distance evaluation order, tie ordering and labels. Consider an opt-in list path with the old fallback only after tests; indexed syntax by itself does not justify changing the contract. |
+| 6 | [`wat.flatBrTable` and `collectElemForm`](../lib/wat.oak): after the existing **complete** mapping, use `:find_index` to locate the first error rather than filtering all errors. | Keep all `labelDepth`/`resolveIndex` calls in their present phase and return the same first error object. Do not combine map and search: that would stop resolving later entries. `isErr` is a simple local predicate, but assembler/bootstrap dependency cycles, malformed input, order and generated target tests must be checked before adoption. |
+
+For the CSV candidate, the intended predicate is equivalent in shape to:
+
+```oak
+seen := []
+bad := comprehend(:some, name, headers,
+    if type(name) != :string | name = '' | name = '__proto__' | std.contains?(seen, name) {
+        true -> true
+        _ -> { seen << name, false }
+    })
+```
+
+This is only the inner search after the existing header type/length check; the
+existing error and success wrappers must remain. A small local prototype
+compared this search plus its wrappers against the current `_checkHeaders` for
+nine header cases, and compared the style-token filter for four strings. The
+comparisons passed in the native interpreter, direct bytecode, MGB, Node and a
+browser-like Node VM. This is not a proof for concurrent mutation, full API
+behavior, a real browser, other platforms or performance; the candidate was
+**not** installed in either library.
+
+### Explicit non-replacements
+
+* `audio-dsp.applyWindow` indexes `window` according to the length of `samples`;
+  strict `:zip` rejects unequal lengths instead. Do not silently change it.
+* `gui-form.formHitRectKey` returns the matching key (or its existing miss
+  value), whereas `:find_index` returns an index. Its current loop reads the
+  live list. Converting it would also add a snapshot in an interaction path.
+* `ui-sim` and `ui-core` run ordered timer or layout phases over live state;
+  fusing their separate filters can change callback timing and mutation. Keep
+  their existing behavior until explicitly tested and benchmarked.
+* `installer-win-background` uses a binary string and native Win32 pointers,
+  not a managed buffer. Replacing `bits(...)` with `:buffer_new` would change
+  the representation, address/lifetime assumptions and ABI; do not do so.
+* `std`, `comprehensions`, parser/macro bootstrap and other self-hosting paths
+  must not casually import their own expansions. Generated comprehensions
+  invoke `comprehensions` helpers and can introduce dependency cycles.
+
+Before any migration, add a differential fixture for the **actual call site**,
+not just a synthetic equivalent; cover returned identity and error/side-effect
+order, supported non-list inputs, empty/invalid cases, mutation and target
+backends. Benchmark both fresh-process startup and representative hot paths.
+No library was rewritten as part of this reassessment.
 
 The PNG bridge is tested with interpreter and bytecode, with a headless web
 command and with a self-contained VFS/presenter in selected JS, Go and C
