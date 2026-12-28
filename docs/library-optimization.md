@@ -308,3 +308,31 @@ and C++ medians were 20.34, 1.95, and 2.51 ms, respectively. All reported
 cross-language comparisons. The callback microbenchmark is a localized win,
 not a demonstrated end-to-end speedup; generated-Go's fusion regression
 remains open. Results will vary with host load and compiler versions.
+
+### Plan for recovering generated-Go HOF performance
+
+The disabled fusion cannot be made safe merely by checking the property name
+or even the final callee: module properties and helpers are mutable, source
+expressions must execute once, and each map/filter/reduce phase has observable
+ordering. A conservative implementation should proceed in stages:
+
+1. Record baseline profiles and differential traces for representative chains,
+   including mutable aliases, reassigned helper functions and range, live list
+   growth, non-list inputs, error ordering, overflow, callback side effects,
+   and callback/seed/source expressions with side effects.
+2. Design exact runtime identity guards for every function/helper the fast path
+   bypasses. Evaluate the original callee and arguments in their original order
+   exactly once; a guard failure must dispatch those captured values normally.
+   Do not read stale mirror globals or synthesize a range in place of a call.
+3. Initially optimize only demonstrably pure, total callbacks and compatible
+   numeric types, preserving phase order and iteration semantics. Guards must
+   cover input representation, dynamic helper identity and mutations; do not
+   fuse a chain whose intermediate allocations, exceptions, or callbacks are
+   observable. Extend eligibility only with targeted differential tests.
+4. Compare alternating baseline/candidate whole-process benchmarks, including
+   short, large, and mutation-heavy cases, and check checksums on every run.
+   Keep changes only when they improve relevant workloads without regressions.
+
+No such guarded fusion is enabled by this plan. The generated-Go `pipe`
+regression remains open; the callback-frame optimization above addresses a
+different bytecode path and does not recover that benchmark.

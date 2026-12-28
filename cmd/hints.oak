@@ -12,6 +12,7 @@
 	split: split
 	contains?: sContains
 	endsWith?: endsWith?
+	replace: strReplace
 } := import('str')
 {
 	writeFile: writeFile
@@ -39,25 +40,15 @@ fs := import('fs')
 	parse: parse
 } := import('syntax-parse')
 
-// CDGUARD — compressor writes are confined to the current working
-// directory (the project being operated on). A target resolving outside
-// the CD — an absolute path elsewhere, or .. escaping upward — is
-// REFUSED, never written. Rationale: pieces are abstracted from whatever
-// source is being fixed; if a write landed in shared lib text (engine
-// lib/*.oak are go:embed'ed into every future engine build), user code
-// would ship into every implementation built on this machine. CD comes
-// from ___runtime_sys_info().cwd (os.Getwd at the engine layer) so the
-// check cannot be fooled by how the path was spelled on the command line
-// or by a stale PWD env var. Safe-by-default: when the CD is unknown,
-// every write is refused.
-CD := default(___runtime_sys_info().cwd, '')
+// CDGUARD checks resolved paths against the resolved working directory.
+// Failed resolution refuses writes; concurrent path replacement is not atomic.
+HostOS := default(___runtime_sys_info().os, '')
 
-// cdNorm — lexically resolve '.'/'..' segments and collapse '//' so the
-// containment check sees the real target. State threads through
-// recursion args (no captured-variable reassignment). Lexical only:
-// symlinks are out of scope for the accident model this guards against.
+// Normalize separators on Windows only: a backslash is a valid filename byte
+// on Unix and must not be treated as a directory boundary there.
 fn cdNorm(abs) {
-	segs := split(abs, '/')
+	p := if HostOS = 'windows' | HostOS = 'win32' { true -> strReplace(abs, char(92), '/'), _ -> abs }
+	segs := split(p, '/')
 	fn walk(i, acc) if true {
 		i >= len(segs) -> acc
 		segs.(i) = '' | segs.(i) = '.' -> walk(i + 1, acc)
@@ -70,45 +61,29 @@ fn cdNorm(abs) {
 	'/' + join(walk(0, []), '/')
 }
 
-CDn := cdNorm(CD)
+// Only a successfully resolved working directory can anchor a write.
+// Normalize both paths, including Windows separators, before comparing.
+CDrRaw := default(___runtime_realpath('.'), '')
+CDr := if CDrRaw = '' { true -> '', _ -> cdNorm(CDrRaw) }
 
-fn insideAbs?(abs) {
-	np := cdNorm(abs)
-	if np = CDn {
-		true -> true
-		_ -> slice(np, 0, len(CDn) + 1) = CDn + '/'
+fn insideBase?(np) if CDr = '' {
+	true -> false
+	_ -> if CDr = '/' {
+		true -> slice(np, 0, 1) = '/'
+		_ -> if np = CDr {
+			true -> true
+			_ -> slice(np, 0, len(CDr) + 1) = CDr + '/'
+		}
 	}
 }
 
-// CDr — the REAL (symlink-resolved) working directory; lexical CDn is the
-// fallback when the host cannot resolve it.
-CDr := default(___runtime_realpath('.'), CDn)
-
-fn insideBase?(np) {
-	base := if CDr = '' {
-		true -> CDn
-		_ -> CDr
-	}
-	if np = base {
-		true -> true
-		_ -> slice(np, 0, len(base) + 1) = base + '/'
-	}
-}
-
-// insideCd? — TRUE when p resolves (symlinks resolved at the engine layer)
-// inside the real working directory. Lexical normalization is the fallback
-// only when realpath is unavailable.
-fn insideCd?(p) if CDr = '' & CDn = '' {
+// Failed resolution is a refusal, never a lexical-only fallback. This is
+// still a best-effort check, not protection against concurrent replacement.
+fn insideCd?(p) if CDr = '' {
 	true -> false
 	_ -> {
 		rp := default(___runtime_realpath(p), '')
-		if rp = '' {
-			true -> if slice(p, 0, 1) = '/' {
-				true -> insideBase?(cdNorm(p))
-				_ -> insideBase?(cdNorm(CDn + '/' + p))
-			}
-			_ -> insideBase?(cdNorm(rp))
-		}
+		if rp = '' { true -> false, _ -> insideBase?(cdNorm(rp)) }
 	}
 }
 // oak hints — smart syntax & sugar helper for the CLI.

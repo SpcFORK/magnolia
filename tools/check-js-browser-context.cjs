@@ -1,5 +1,7 @@
 // Exercise generated browser-target JavaScript without Node's process/require.
 // This is a VM-hosted approximation, not a browser, canvas or GPU test.
+// It executes the supplied bundle; node:vm is NOT a security sandbox. Run it
+// only on trusted bundles in an isolated environment, never on untrusted code.
 const fs = require('node:fs');
 const vm = require('node:vm');
 const { TextEncoder, TextDecoder } = require('node:util');
