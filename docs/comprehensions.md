@@ -69,6 +69,36 @@ are not converted into these error values. As with `:array`, an error value
 returned by a filter is not true, and an error value returned as an indexed or
 zip projection is just an output element; `:flat_map` requires a list instead.
 
+## Reduce and scan
+
+```oak
+total := comprehend(:reduce, acc, item, [1, 2, 3], 10, acc + item)
+// 16
+prefixes := comprehend(:scan, acc, item, [1, 2, 3], 10, acc + item)
+// [11, 13, 16]
+```
+
+Both forms accept distinct accumulator and item binders, a list source, an
+initial accumulator expression, and a step expression. They evaluate the
+source and initial expression once, in that order, then take a shallow snapshot
+of the source. Therefore a mutation of the source by the initial expression is
+included in the snapshot; mutations during steps do not change which items are
+visited. A non-list source returns a `:comprehension` error **after** both
+expressions run, without evaluating a step.
+
+Steps run left to right, each receiving the previous accumulator and the next
+item. `:reduce` returns the final accumulator (the initial value on empty
+input). `:scan` returns the accumulator after each step, **excluding** the
+initial value; its result is empty for empty input. Values such as `?` and `_`
+are retained. Scan stores values shallowly: if a step mutates and returns the
+same object each time, entries refer to that same object, not historical
+copies. Copy it in the step if independent snapshots are needed.
+
+These are eager operations with an input snapshot, not streaming folds.
+Returned error objects are ordinary accumulator values, not an implicit abort;
+steps can handle them explicitly. Runtime exceptions propagate normally. There
+is no implicit early exit, and callback side effects are not rolled back.
+
 ## Object and records
 
 ```oak
