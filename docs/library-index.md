@@ -2,7 +2,7 @@
 
 This index lists the **318 top-level `.oak` modules** present when generated. It links existing same-name documentation where available; a link does not certify that the documentation is complete or current. Source modules may be internal, experimental, platform-specific or unsafe. This is a filename/documentation inventory, not a semantic audit of every library. Nested libraries are not included.
 
-See the [in-progress macro review](library-macro-review.md) and [configuration loader](config-files.md), and [CSV file adapter](csv-files.md).
+See the [in-progress macro review](library-macro-review.md), [scoped macro candidates](macro-territory.md), [configuration loader](config-files.md), and [CSV file adapter](csv-files.md).
 
 Start with [GUI and retained UI guide](gui-ui-guide.md), [built-in macros](builtin-macros.md), or the [main README](../README.md).
 
