@@ -79,6 +79,8 @@ Oak call semantics. It works with classes and other callable constructors.
 These forms expand directly to ordinary Magnolia expressions. They do not add
 an abstraction layer or create temporary variables; their operands are inserted
 once. Operators and calls retain the semantics of the selected backend.
+`:buffer`, `:buffer_indexed`, and `:repeat`, described below, instead use
+runtime helpers.
 
 ```oak
 mask := comprehend(:binary, :and, flags, 255) // flags & 255
@@ -113,6 +115,84 @@ result := comprehend(:call, handler, [value]) // handler(value)
   Arity, types, backend availability and host permissions remain those of the
   underlying callable; the macro does not implement or sandbox these operations.
 
+### Managed buffers
+
+```oak
+b := comprehend(:buffer_new, 4)           // buf(4): zeroed managed bytes
+comprehend(:buffer_set, b, 0, 65)       // bufset(b, 0, 65), returns b
+first := comprehend(:buffer_get, b, 0)  // bufget(b, 0)
+size := comprehend(:buffer_len, b)      // buflen(b)
+
+// Select bytes and produce a new, independently allocated buffer.
+nonzero := comprehend(:buffer, byte, b, byte != 0, byte)
+// The index is the original zero-based input position, even after filtering.
+adjusted := comprehend(:buffer_indexed, i, byte, b, i < 3, byte + i)
+```
+
+The four fixed-arity operations expand directly to the corresponding `buf`,
+`bufget`, `bufset`, or `buflen` call: argument expressions run once in normal
+call order, and ordinary shadowing and backend errors apply. They do not add
+bounds checks. In particular, generated C's buffer operations do not provide
+the native interpreter's bounds/type checking, so validate inputs yourself.
+
+`:buffer` accepts a byte binder, a managed buffer, a filter, and a projection;
+`:buffer_indexed` accepts distinct index and byte binders followed by the same
+three expressions. The source is evaluated once and all input bytes are
+snapshotted **before** callbacks run. For each original index in order, the
+filter runs once and only `true` selects it; a selected projection runs once
+immediately afterward. Source mutations from callbacks do not change the
+snapshot. Selected projections must be integers; otherwise an error value of
+`kind: :comprehension` is returned and later callbacks do not run. A non-buffer
+source returns the same kind of error. The output is a new `:buf`, with bytes
+written using normal `bufset` conversion (integers wrap modulo 256). The input
+is not mutated by the helper itself. Empty input and no matches yield a new
+zero-length buffer. As with arrays, callbacks may have their own side effects.
+
+The snapshot and selected values are held in temporary lists, so this is not a
+zero-copy or streaming operation and may use substantially more memory than
+the source buffer. Concurrent mutation of a shared buffer while snapshotting is
+not atomic; use appropriate synchronization. Virtual `createStandardVM()`
+exposes the four managed-buffer builtins. Standalone `Virtual-Bytecode.run`
+requires callers to supply such non-core builtins through `opts.globals`.
+The JS backend uses numbers and inherits its safe-integer limitations; behavior
+on untested generated targets is not guaranteed.
+
+### Multi-branch and block expressions
+
+```oak
+label := comprehend(:case, status, [
+    ['ready', 'Ready']
+    [nextStatus(), 'Queued']
+], 'Other')
+value := comprehend(:block, [comprehend(:local, n, 4), n + 3])
+```
+
+`:case` requires a literal list of up to 128 `[pattern, expression]` pairs
+and an explicit fallback. It emits an ordinary Oak `if`: the subject runs
+once, patterns are evaluated in order under Oak's branch matching semantics,
+and only the first matching body or fallback runs. Patterns can be expressions,
+not only literals; the wildcard `_` is reserved for the final fallback.
+An empty case list is permitted. `:block` accepts a literal list of expressions
+and emits an ordinary Oak block, preserving its evaluation and scope rules.
+Neither form introduces a temporary name; both validate their syntax at macro
+expansion time.
+
+`:repeat` provides a counted iteration expression for work such as filling a
+buffer:
+
+```oak
+b := comprehend(:buffer_new, 4)
+comprehend(:repeat, i, 4, comprehend(:buffer_set, b, i, i * 16))
+```
+
+The count runs once and must be a non-negative integer, otherwise the result
+is a `:comprehension` error. The body runs once for each index from zero up to
+but excluding the count; the expression returns the last body's result, or
+`?` for zero iterations. The binder is local to the generated callback. There
+is no implicit break or exception handling. It uses `std.range`/`std.each`, so
+the index list is allocated and large counts can consume significant time and
+memory; callers should bound counts, particularly on UI/event threads.
+
 **Unsafe operations:** raw pointers, memory access and foreign calls can crash
 the process or corrupt memory. They are platform-dependent, and some generated
 or browser backends have unavailable stubs. The macro merely emits the existing
@@ -140,8 +220,8 @@ is implied.
 
 ## Limitations
 
-- Invalid modes, arity, binders and instance argument syntax produce expansion
-  errors. Macro-call spread arguments are unsupported. The builtin checks arity
+- Invalid modes, arity, binders, case/block lists and instance argument syntax
+  produce expansion errors. Macro-call spread arguments are unsupported. The builtin checks arity
   before evaluating any arguments.
 - Expansion matches bare calls named `comprehend` syntactically; it is not
   scope-aware. Such calls are reserved for the builtin even if a local function

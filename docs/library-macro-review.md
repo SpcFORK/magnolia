@@ -35,6 +35,7 @@ existing loops or maps.
 
 | Area and functions inspected | Finding and decision |
 | --- | --- |
+| `data-csv.parse`/`parseWithHeader` | Added the opt-in `csv-files.loadChecked` composition: bounded foreign read, header checks, per-row object comprehension and validation. Existing parser/serializer APIs, configurable options and permissive syntax remain unchanged. The adapter uses default CSV options, rejects duplicate/unsafe headers and reports row-width errors independently. |
 | `image-png.decode`, `gui-image.draw`, `gui-pixels.check`, `GUI.drawPackedImageData` | The PNG decoder returns ARGB pixels and permits alpha, whereas the GUI presenter accepts only opaque pixels within its viewport. Added the opt-in `gui-assets` bridge, propagating errors and leaving presenter validation intact. It does not change existing GUI imports. |
 | `image-bmp.bmp`, `image-ico.ico`, `image-tga._writePixel`, `image-qoi.qoi` | Encoders accept multiple pixel representations, write headers/padding or update a QOI index and run state in order. A list comprehension or the indexed-only foreign PNG decoder is not a drop-in replacement. |
 | `audio-wav.wav`, `audio-aiff._aiffDataChunk`, `audio-au._auDataChunk`, `audio-raw.rawEncode` | These functions encode existing sample arrays into format-specific binary strings; `foreign` is a reader, and its limits and return shape do not preserve these APIs. |
@@ -56,19 +57,19 @@ existing loops or maps.
 
 The PNG bridge is tested with interpreter and bytecode, with a headless web
 command and with a self-contained VFS/presenter in selected JS, Go and C
-builders. This does not prove physical GPU, browser, native, or generated
-bytecode presentation parity.
+builders and an MGB bundle. This does not prove physical GPU, browser or
+native presentation parity.
 
 The configuration fixture now passes native interpreter/bytecode and selected
 Oak, JavaScript, Go, C and MGB output tests. MGB v2 does not serialize the
 closure-capture flag, so the loader now conservatively creates a heap scope for
 every loaded function; the escaped-closure and VFS mutation regressions pass.
 This has an allocation/time cost measured in [library optimization](library-optimization.md).
-Two independent issues remain: executing the generated Oak configuration bundle
-with `-b` errors, and `--bin` truncates integer literals outside signed 32-bit
-range. The `gui-assets` MGB fixture therefore fails its opaque-pixel literal
-comparison even though decoding itself yields the right pixel. Do not assume
-general backend parity.
+Executing the generated Oak configuration bundle with `-b` still errors.
+MGB integer literals outside the signed 32-bit range now use the Go VM's
+64-bit constant-pool instruction; the independent WASM/Virtual path retains its
+original representation. The `gui-assets` MGB fixture now passes its opaque
+pixel comparison. Do not assume general backend parity.
 
 The configuration loader is additive and the `ui-config` example feeds a
 validated title into the existing retained-UI SDK; no existing caller is

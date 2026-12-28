@@ -5523,8 +5523,12 @@ func (vm *VM) callBuiltin(idx int, args []Value) (Value, *runtimeError) {
 			return AtomValue("object"), nil
 		case *closureVal:
 			return AtomValue("function"), nil
-		case FnValue, BuiltinFnValue:
+		case FnValue, BuiltinFnValue, ClassValue:
 			return AtomValue("function"), nil
+		case BufValue:
+			return AtomValue("buf"), nil
+		case PointerValue:
+			return AtomValue("pointer"), nil
 		default:
 			return AtomValue("null"), nil
 		}

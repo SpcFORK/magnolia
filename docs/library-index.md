@@ -1,8 +1,8 @@
 # Oak library inventory
 
-This index lists the **317 top-level `.oak` modules** present when generated. It links existing same-name documentation where available; a link does not certify that the documentation is complete or current. Source modules may be internal, experimental, platform-specific or unsafe. This is a filename/documentation inventory, not a semantic audit of every library. Nested libraries are not included.
+This index lists the **318 top-level `.oak` modules** present when generated. It links existing same-name documentation where available; a link does not certify that the documentation is complete or current. Source modules may be internal, experimental, platform-specific or unsafe. This is a filename/documentation inventory, not a semantic audit of every library. Nested libraries are not included.
 
-See the [in-progress macro review](library-macro-review.md) and [configuration loader](config-files.md).
+See the [in-progress macro review](library-macro-review.md) and [configuration loader](config-files.md), and [CSV file adapter](csv-files.md).
 
 Start with [GUI and retained UI guide](gui-ui-guide.md), [built-in macros](builtin-macros.md), or the [main README](../README.md).
 
@@ -96,6 +96,7 @@ Start with [GUI and retained UI guide](gui-ui-guide.md), [built-in macros](built
 | [`comptime.oak`](../lib/comptime.oak) | Not indexed by matching name |
 | [`compute.oak`](../lib/compute.oak) | Not indexed by matching name |
 | [`crypto.oak`](../lib/crypto.oak) | [crypto.md](crypto.md) |
+| [`csv-files.oak`](../lib/csv-files.oak) | [csv-files.md](csv-files.md) |
 | [`data-csv.oak`](../lib/data-csv.oak) | [data-csv.md](data-csv.md) |
 | [`data-ini.oak`](../lib/data-ini.oak) | [data-ini.md](data-ini.md) |
 | [`data-toml.oak`](../lib/data-toml.oak) | [data-toml.md](data-toml.md) |

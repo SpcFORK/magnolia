@@ -156,4 +156,6 @@ operation; conservative heap frames measured 859–879 µs and 4,006 allocations
 These two noisy samples illustrate a real allocation/performance tradeoff, not
 an end-to-end guarantee. Future format metadata or safe bytecode analysis may
 recover the optimization; correctness does not depend on it. Generated Oak
-run with `-b` and large integer literals in `--bin` have separate known issues.
+run with `-b` has a separate known issue. The MGB builder now opts into the Go
+VM's signed 64-bit constant pool for large integer literals; the WASM/Virtual
+compiler remains on its previous 32-bit path.

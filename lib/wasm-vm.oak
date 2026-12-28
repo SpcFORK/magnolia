@@ -82,6 +82,8 @@ OP_MATCH_JUMP := 50 // pop value, compare with TOS, jump i32 if no match
 OP_SCOPE_PUSH := 51 // push a new scope level
 OP_SCOPE_POP := 52 // pop scope level
 OP_CALL_SPREAD := 53 // u8 arity — last arg is a list to spread
+// Go/MGB only; the WASM VM has an i32 value representation.
+OP_CONST_INT64 := 63 // u16 constant pool index
 
 NUM_OPCODES := 54
 
@@ -152,7 +154,7 @@ cs createCompiler() {
 	{
 		// Output bytecode (array of integer byte values 0-255)
 		bytecode: []
-		// Constant pool entries: { type: :string|:float|:atom, value: ... }
+		// Constant pool entries: { type: :string|:float|:atom|:int64, value: ... }
 		constants: []
 		// Function templates: { offset, arity, localCount, name, hasRestArg }
 		functions: []
@@ -239,6 +241,18 @@ fn addFloat(c, v) {
 	find(0)
 }
 
+// MGB/Go VM supports signed 64-bit integer constants; WASM does not.
+fn addInt64(c, v) {
+	fn find(i) if i < len(c.constants) {
+		true -> if c.constants.(i).type = :int64 & c.constants.(i).value = v {
+			true -> i
+			_ -> find(i + 1)
+		}
+		_ -> addConstant(c, { type: :int64, value: v })
+	}
+	find(0)
+}
+
 // ---------------------------------------------------------------------------
 // Local variable management
 // ---------------------------------------------------------------------------
@@ -313,9 +327,17 @@ fn compileNode(c, node) if true {
 		true -> emitByte(c, OP_CONST_TRUE)
 		_ -> emitByte(c, OP_CONST_FALSE)
 	}
-	node.type == :int -> {
-		emitByte(c, OP_CONST_INT)
-		emitI32(c, node.val)
+	node.type == :int -> if c.mgbInt64 = true &
+		(node.val < -2147483648 | node.val > 2147483647) {
+		true -> {
+			idx := addInt64(c, node.val)
+			emitByte(c, OP_CONST_INT64)
+			emitU16(c, idx)
+		}
+		_ -> {
+			emitByte(c, OP_CONST_INT)
+			emitI32(c, node.val)
+		}
 	}
 	node.type == :float -> {
 		idx := addFloat(c, node.val)
@@ -801,8 +823,13 @@ fn compileFnCall(c, node) {
 // Top-level compilation entry point
 // ---------------------------------------------------------------------------
 
-fn compileProgram(node) {
+// The default remains the original i32 WASM/Virtual target.
+fn compileProgram(node) _compileProgram(node, false)
+// MGB is executed by the Go VM, which supports constInt64.
+fn compileMGBProgram(node) _compileProgram(node, true)
+fn _compileProgram(node, mgbInt64) {
 	c := createCompiler()
+	c.mgbInt64 <- mgbInt64 = true
 	compileNode(c, node)
 	emitByte(c, OP_HALT)
 	c
@@ -819,7 +846,7 @@ fn serializeBytecodeToString(c) c.bytecode |> map(fn(b) bytes.u8(b)) |> join('')
 // serializeConstantPool produces a binary string of the constant pool.
 // Format: [count:u32] then for each entry:
 //   :string or :atom → [type:u8][len:u32][bytes]
-//   :float           → [type:u8][f64 as string of 8 chars via IEEE 754]
+//   :float, :int64   → [type:u8][len:u32][decimal text]
 fn serializeConstantPool(c) {
 	result := ''
 	count := len(c.constants)
@@ -852,9 +879,15 @@ fn serializeConstantPool(c) {
 				char((slen >> 24) & 0xFF) <<
 				entry.value
 		}
+		:int64 -> {
+			text := string(entry.value)
+			slen := len(text)
+			result <- result << char(3) << bytes.u8(slen) <<
+				char((slen >> 8) & 0xFF) << char((slen >> 16) & 0xFF) <<
+				char((slen >> 24) & 0xFF) << text
+		}
 		:float -> {
-			// Store as a string representation followed by null terminator
-			// The VM will parse it at runtime
+			// Store decimal text with a length; the VM parses it at runtime.
 			result <- result << char(2)
 			fs := string(entry.value)
 			slen := len(fs)
@@ -948,9 +981,9 @@ fn disassemble(c) {
 	fn sub(i) if i < len(bc) {
 		true -> {
 			op := bc.(i)
-			name := if op < len(OpcodeName) {
-				true -> OpcodeName.(op)
-				_ -> '???'
+			name := if op = OP_CONST_INT64 {
+				true -> 'CONST_INT64'
+				_ -> if op < len(OpcodeName) { true -> OpcodeName.(op), _ -> '???' }
 			}
 			line := format('{{0}}: {{1}}', i, name)
 			advance := 1
@@ -960,7 +993,7 @@ fn disassemble(c) {
 					line <- line << ' ' + string(v)
 					advance <- 5
 				}
-				op = OP_CONST_FLOAT | op = OP_CONST_STRING | op = OP_CONST_ATOM -> {
+				op = OP_CONST_FLOAT | op = OP_CONST_STRING | op = OP_CONST_ATOM | op = OP_CONST_INT64 -> {
 					v := bc.(i + 1) | (bc.(i + 2) << 8)
 					line <- line << ' #' + string(v)
 					advance <- 3

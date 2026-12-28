@@ -112,3 +112,8 @@ The optional [`gui-assets`](gui-assets.md) bridge composes bounded
 noninterlaced indexed PNGs are decoded, and the presenter rejects alpha; see
 the guide for size and backend limits. `test/gui-assets.integration.oak`
 checks a recorded web command, not displayed pixels.
+
+The `samples/ui-guide.oak` headless command-frame example is also built to
+JavaScript and exercised under Node and a browser-like VM without Node globals.
+This validates command generation only, not a real browser, canvas, WebGL, GPU,
+or native display. Validate rendering and interaction on the intended host.

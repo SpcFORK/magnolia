@@ -49,6 +49,9 @@ must enforce its own allocation limits. Paths are not confined to a directory,
 and symlinks, permissions, concurrent writes and path normalization follow
 the underlying filesystem/VFS. This feature is not a sandbox.
 
+For an opt-in CSV header/record and per-row validation composition, see
+[`csv-files`](csv-files.md).
+
 The existing parsers define the actual accepted subsets and error behavior;
 this wrapper is **not a strict validation layer**. In particular, JSON can
 accept trailing/malformed input the parser does not reject, and CSV/INI/TOML/

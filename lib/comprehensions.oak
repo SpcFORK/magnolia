@@ -55,6 +55,50 @@ fn object(xs, keep, key, value) if type(xs) != :list {
 	}
 }
 
+// Snapshot input bytes before invoking any guest callback. Selected values
+// are validated as integers before allocating the result buffer.
+fn _buffer(source, keep, value, indexed) if type(source) != :buf {
+	true -> _failure('comprehend :buffer expects a buffer')
+	_ -> {
+		snapshot := []
+		std.range(buflen(source)) |> std.each(fn(i) snapshot << bufget(source, i))
+		out := []
+		state := { error: ? }
+		std.range(len(snapshot)) |> std.each(fn(i) if state.error = ? -> {
+			byte := snapshot.(i)
+			selected := if indexed { true -> keep(i, byte), _ -> keep(byte) }
+			if selected = true -> {
+				v := if indexed { true -> value(i, byte), _ -> value(byte) }
+				if type(v) != :int {
+					true -> state.error <- _failure('comprehend :buffer projection must be an integer')
+					_ -> out << v
+				}
+			}
+		})
+		if state.error != ? {
+			true -> state.error
+			_ -> {
+				result := buf(len(out))
+				std.range(len(out)) |> std.each(fn(i) bufset(result, i, out.(i)))
+				result
+			}
+		}
+	}
+}
+// Bounded by the supplied count, not by a sentinel or implicit break value.
+fn repeat(count, body) if type(count) != :int | count < 0 {
+	true -> _failure('comprehend :repeat expects a non-negative integer count')
+	_ -> {
+		// A list slot preserves the empty value `_`; assigning `_` to an
+		// object property would delete it and silently change the result.
+		result := [?]
+		std.range(count) |> std.each(fn(i) result.0 <- body(i))
+		result.0
+	}
+}
+fn buffer(source, keep, value) _buffer(source, keep, value, false)
+fn bufferIndexed(source, keep, value) _buffer(source, keep, value, true)
+
 _id := vt.IdentifierNode
 fn _fn(name, body) vt.FunctionNode([name], body, '', '')
 _call := vt.FnCallNode
@@ -95,6 +139,48 @@ fn _builtin(args) if len(args) != 3 {
 	}
 }
 
+// Fixed-arity buffer primitives emit the ordinary builtin call directly.
+fn _bufferPrimitive(args, mode) {
+	name := if mode {
+		'buffer_new' -> 'buf', 'buffer_len' -> 'buflen'
+		'buffer_get' -> 'bufget', 'buffer_set' -> 'bufset'
+	}
+	count := if mode { 'buffer_new', 'buffer_len' -> 2, 'buffer_get' -> 3, _ -> 4 }
+	if len(args) != count {
+		true -> _failure('comprehend :' + mode + ' has wrong arity')
+		_ -> _call(_id(name), std.slice(args, 1))
+	}
+}
+
+// Cases are ordinary Oak if branches with a single final fallback. They are
+// syntax, not values computed at expansion time.
+fn _case(args) if len(args) != 4 | args.(2).type != :list {
+	true -> _failure('comprehend :case expects a value, literal case list and fallback')
+	_ -> {
+		cases := args.(2).elems
+		if len(cases) > 128 {
+			true -> _failure('comprehend :case allows at most 128 cases')
+			_ -> {
+				branches := []
+				state := { error: ? }
+				cases |> std.each(fn(pair) if state.error = ? {
+					true -> if pair.type != :list | len(pair.elems) != 2 {
+						true -> state.error <- _failure('comprehend :case entries must be [pattern, expression]')
+						_ -> if pair.elems.0.type = :empty {
+							true -> state.error <- _failure('comprehend :case uses its final argument as fallback')
+							_ -> branches << vt.IfBranchNode(pair.elems.0, pair.elems.1)
+						}
+					}
+				})
+				if state.error != ? { true -> state.error, _ -> {
+					branches << vt.IfBranchNode(vt.EmptyNode(), args.(3))
+					vt.IfExprNode(args.(1), branches)
+				} }
+			}
+		}
+	}
+}
+
 // args are borrowed syntax nodes: no caller expression is duplicated.
 fn expand(args) if len(args) = 0 {
 	true -> _failure('comprehend expects a mode atom and arguments')
@@ -121,6 +207,37 @@ fn expand(args) if len(args) = 0 {
 							}
 						}
 					}
+				}
+				'buffer', 'buffer_indexed' -> {
+					indexed := mode.val = 'buffer_indexed'
+					expected := if indexed { true -> 6, _ -> 5 }
+					if len(args) != expected {
+						true -> _failure('comprehend :' + mode.val + ' expects binder(s), buffer, filter and projection')
+						_ -> {
+							first := args.(1)
+							second := if indexed { true -> args.(2), _ -> first }
+							if first.type != :identifier | first.val = '_' | second.type != :identifier | second.val = '_' | (indexed & first.val = second.val) {
+								true -> _failure('comprehend :' + mode.val + ' requires distinct identifier binders')
+								_ -> if indexed {
+									true -> _runtime('bufferIndexed', [args.(3), vt.FunctionNode([first.val, second.val], args.(4), '', ''), vt.FunctionNode([first.val, second.val], args.(5), '', '')])
+									_ -> _runtime('buffer', [args.(2), _fn(first.val, args.(3)), _fn(first.val, args.(4))])
+								}
+							}
+						}
+					}
+				}
+				'buffer_new', 'buffer_len', 'buffer_get', 'buffer_set' -> _bufferPrimitive(args, mode.val)
+				'case' -> _case(args)
+				'repeat' -> if len(args) != 4 {
+					true -> _failure('comprehend :repeat expects binder, count and body')
+					_ -> if args.(1).type != :identifier | args.(1).val = '_' {
+						true -> _failure('comprehend :repeat binder must be an identifier')
+						_ -> _runtime('repeat', [args.(2), _fn(args.(1).val, args.(3))])
+					}
+				}
+				'block' -> if len(args) != 2 | args.(1).type != :list {
+					true -> _failure('comprehend :block expects a literal list of expressions')
+					_ -> vt.BlockNode(args.(1).elems)
 				}
 				'binary' -> _operator(args, false)
 				'unary' -> _operator(args, true)
