@@ -1,6 +1,6 @@
 # Oak library inventory
 
-This index lists the **316 top-level `.oak` modules** present when generated. It links existing same-name documentation where available; a link does not certify that the documentation is complete or current. Source modules may be internal, experimental, platform-specific or unsafe. This is a filename/documentation inventory, not a semantic audit of every library. Nested libraries are not included.
+This index lists the **317 top-level `.oak` modules** present when generated. It links existing same-name documentation where available; a link does not certify that the documentation is complete or current. Source modules may be internal, experimental, platform-specific or unsafe. This is a filename/documentation inventory, not a semantic audit of every library. Nested libraries are not included.
 
 See the [in-progress macro review](library-macro-review.md) and [configuration loader](config-files.md).
 
@@ -125,6 +125,7 @@ Start with [GUI and retained UI guide](gui-ui-guide.md), [built-in macros](built
 | [`gui-3dmath.oak`](../lib/gui-3dmath.oak) | [gui-3dmath.md](gui-3dmath.md) |
 | [`gui-aa.oak`](../lib/gui-aa.oak) | [gui-aa.md](gui-aa.md) |
 | [`gui-accessibility.oak`](../lib/gui-accessibility.oak) | [gui-accessibility.md](gui-accessibility.md) |
+| [`gui-assets.oak`](../lib/gui-assets.oak) | [gui-assets.md](gui-assets.md) |
 | [`gui-audio.oak`](../lib/gui-audio.oak) | [gui-audio.md](gui-audio.md) |
 | [`gui-bounded-input.oak`](../lib/gui-bounded-input.oak) | Not indexed by matching name |
 | [`gui-canvas.oak`](../lib/gui-canvas.oak) | [gui-canvas.md](gui-canvas.md) |
