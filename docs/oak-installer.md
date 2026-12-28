@@ -225,3 +225,41 @@ A bytecode stack-underflow found during testing has been fixed in the compiler.
 case; interpreter and bytecode executions should both print `[true, true]`.
 Compiler regression tests also check nested assignments, destructuring, and
 statement stack balance.
+
+## Wine diagnostics (not native Windows validation)
+
+On a Linux host with Go and Wine installed, `tools/test-wine-installer.sh smoke`
+cross-compiles Windows amd64 tests and exercises installer scene/layout,
+renderer-selection policies, a GDI memory backbuffer, Windows user-path tests,
+and bootstrapper offscreen paint/layout. `tools/test-wine-installer.sh focused`
+runs the same short main-installer and user-path test selection as the Windows
+installer CI job. Both propagate test failures; focused mode deliberately does
+not skip symlink failures. Override `GO`, `WINE`, `WINEPREFIX`, and `LC_ALL` as
+needed. By default the script uses an isolated temporary Wine prefix and a
+UTF-8 locale; an explicitly supplied prefix is retained. If reusing a prefix,
+restart that prefix's Wine server after changing its locale, so it inherits the
+new settings. An available display is still needed for tests that create real
+windows.
+
+The script probes symbolic-link behavior and warns if the Wine environment
+cannot create and report a real symlink. In one headless Linux run with Wine
+10.0 (Kron4ek amd64 build), the smoke set passed, including the Unicode nested
+installation path and GDI memory readback. The broader focused set failed
+`TestOakInstallerRefusesExistingSymlink`: a separate probe showed this Wine
+build's `CreateSymbolicLinkW` reported success but was a stub and created no
+link. `TestRealPathForWrite` likewise failed its symlink check under that Wine
+build. These failures do not validate or invalidate symlink behavior on native
+Windows. With a non-UTF-8 host locale, the Unicode-path test failed under Wine;
+with `LC_ALL=C.UTF-8` it passed. The scene-drawing test passed ten consecutive
+Wine runs (0.52–1.01 seconds each), but the native Windows CI job separately
+hit its eight-minute timeout while that test was active. Wine did not reproduce
+that timeout; the Windows job records active tests and retains timeout logs for
+further diagnosis.
+
+With no display, bootstrapper tests that create a visible window correctly
+failed to create one. The offscreen paint tests passed. This exposed a test
+cleanup issue: after consuming a startup error the test tried to receive it
+again, adding a misleading five-second timeout per case. The cleanup now avoids
+the second wait; the underlying window-creation failure is still reported.
+This does not resolve the separate native Windows CI timeout or establish
+interactive visuals, DPI, accessibility, GPU output, or macOS behavior.

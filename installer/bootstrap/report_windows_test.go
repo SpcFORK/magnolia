@@ -63,6 +63,9 @@ func TestNativeProgressCallbackMovesBar(t *testing.T) {
 	ready := make(chan struct{})
 	release := make(chan struct{})
 	finished := make(chan error, 1)
+	// An early window-creation failure is received by the readiness select.
+	// The deferred cleanup must not wait for the same result a second time.
+	finishedConsumed := false
 	go func() {
 		finished <- withProgress(func(update func(int64, int64)) error {
 			update(37, 100)
@@ -73,6 +76,9 @@ func TestNativeProgressCallbackMovesBar(t *testing.T) {
 	}()
 	defer func() {
 		close(release)
+		if finishedConsumed {
+			return
+		}
 		select {
 		case err := <-finished:
 			if err != nil {
@@ -85,6 +91,7 @@ func TestNativeProgressCallbackMovesBar(t *testing.T) {
 	select {
 	case <-ready:
 	case err := <-finished:
+		finishedConsumed = true
 		t.Fatalf("progress window failed: %v", err)
 	case <-time.After(5 * time.Second):
 		t.Fatal("progress window did not start")
@@ -161,6 +168,7 @@ func TestNativeProgressAnimationAndRepaint(t *testing.T) {
 	for _, animate := range []bool{true, false} {
 		t.Run(map[bool]string{true: "animated", false: "reduced-motion"}[animate], func(t *testing.T) {
 			ready, release, finished := make(chan struct{}), make(chan struct{}), make(chan error, 1)
+			finishedConsumed := false
 			go func() {
 				finished <- withProgressAnimation(func(update func(int64, int64)) error {
 					update(37, 100)
@@ -171,6 +179,9 @@ func TestNativeProgressAnimationAndRepaint(t *testing.T) {
 			}()
 			defer func() {
 				close(release)
+				if finishedConsumed {
+					return
+				}
 				select {
 				case err := <-finished:
 					if err != nil {
@@ -183,6 +194,7 @@ func TestNativeProgressAnimationAndRepaint(t *testing.T) {
 			select {
 			case <-ready:
 			case err := <-finished:
+				finishedConsumed = true
 				t.Fatalf("window failed: %v", err)
 			case <-time.After(5 * time.Second):
 				t.Fatal("window did not start")
