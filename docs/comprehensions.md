@@ -34,6 +34,41 @@ pairs := comprehend(:array, x, [1, 2], true,
     comprehend(:array, y, [3, 4], true, { x: x, y: y }))
 ```
 
+## Indexed arrays, zip and flat-map
+
+```oak
+positions := comprehend(:array_indexed, i, x, [10, 20, 30], x >= 20, [i, x])
+// [[1, 20], [2, 30]]
+sums := comprehend(:zip, x, y, [1, 2], [10, 20], true, x + y)
+// [11, 22]
+expanded := comprehend(:flat_map, x, [1, 2], true, [x, x * 10])
+// [1, 10, 2, 20]
+```
+
+* `:array_indexed` has the same shallow-snapshot and true-only filtering
+  semantics as `:array`. Its index binder refers to the **original** source
+  position, including items that are filtered out. The index and value
+  binders must be distinct identifiers.
+* `:zip` evaluates its left and right source expressions once, in that order.
+  Both must be lists of **equal length**; otherwise it returns a
+  `:comprehension` error before running filters or projections. After both
+  expressions have run, it shallow-snapshots both lists, then visits pairs in
+  order. This means side effects of the right source expression can affect
+  the left list before snapshotting. Its two binders must be distinct.
+* `:flat_map` snapshots its source and concatenates **one level** of each
+  selected projection list, in order. Each projection must return a list;
+  on the first non-list, it returns a `:comprehension` error and runs no later
+  filters or projections. Earlier callback side effects are not rolled back.
+  Elements are copied shallowly, so nested objects remain shared.
+
+All three evaluate the filter before the projection for each item, and only
+boolean `true` selects it. They eagerly allocate snapshots and results;
+`array_indexed` and `zip` also construct an index list. They are not streaming
+or allocation-free. Callback exceptions retain normal runtime behavior and
+are not converted into these error values. As with `:array`, an error value
+returned by a filter is not true, and an error value returned as an indexed or
+zip projection is just an output element; `:flat_map` requires a list instead.
+
 ## Object and records
 
 ```oak
@@ -79,8 +114,7 @@ Oak call semantics. It works with classes and other callable constructors.
 These forms expand directly to ordinary Magnolia expressions. They do not add
 an abstraction layer or create temporary variables; their operands are inserted
 once. Operators and calls retain the semantics of the selected backend.
-`:buffer`, `:buffer_indexed`, and `:repeat`, described below, instead use
-runtime helpers.
+Collection, buffer, and repeat forms instead use runtime helpers.
 
 ```oak
 mask := comprehend(:binary, :and, flags, 255) // flags & 255
