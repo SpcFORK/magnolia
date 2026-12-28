@@ -40,3 +40,8 @@ result := assets.drawIndexedPNG(gui, window, 0, 0, loaded)
 `test/gui-assets.integration.oak` is a repository-root headless test using the
 checked-in one-pixel fixture and a fake web frame bridge. It verifies command
 contents and rejection paths, **not** browser or native display pixels.
+
+The self-contained VFS/presenter fixture passes selected JS, Go and C bundles.
+The MGB compiler currently truncates integer literals outside the signed
+32-bit range: its `4294901760` comparison in that fixture fails even though
+the decoded pixel itself is correct. Do not assume MGB image-program parity.

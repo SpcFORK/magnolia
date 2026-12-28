@@ -484,12 +484,17 @@ func deserializeFunctionTable(data []byte) ([]funcTemplate, error) {
 			}
 		}
 
+		// MGB v2 does not serialize the compiler's closure-capture metadata.
+		// Conservatively retain a heap scope for every deserialized function:
+		// a nested closure may capture its locals even when its body is not
+		// available here for the usual AST-based needsHeapScope analysis.
 		fns = append(fns, funcTemplate{
-			offset:     offset,
-			arity:      arity,
-			localCount: localCount,
-			hasRestArg: hasRestArg,
-			localNames: localNames,
+			offset:         offset,
+			arity:          arity,
+			localCount:     localCount,
+			hasRestArg:     hasRestArg,
+			localNames:     localNames,
+			needsHeapScope: true,
 		})
 	}
 	return fns, nil

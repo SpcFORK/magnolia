@@ -138,3 +138,22 @@ These are coarse fresh-process wall times on one host, include interpreter
 startup and command generation, and are not native frame timings or a general
 performance claim. This is why existing hot paths are not mechanically
 rewritten to use the new forms without workload-specific measurements.
+
+## Generated-bytecode closure safety (MGB v2)
+
+The MGB v2 function table does not store `needsHeapScope`. The Go VM loader
+now conservatively enables a heap scope for every loaded function, preserving
+captured locals and escaped closures without changing the on-disk format.
+`test/bytecode-closure-bundle.integration.oak` and the configuration VFS
+composition exercise the actual builder and loader. Native source bytecode
+retains its existing selective allocation optimization.
+
+`go test . -run '^TestMGBV2FunctionScopes$' -bench '^BenchmarkMGBV2ScopeFrameCost$' -benchtime=500ms -count=2 -cpu=1`
+compares 2,000 capture-free calls using the same Go-compiled bytecode with
+only the frame-scope flag changed (not a whole-program MGB benchmark). On one
+Linux amd64 Xeon host, slab frames measured 764–771 µs and 6 allocations per
+operation; conservative heap frames measured 859–879 µs and 4,006 allocations.
+These two noisy samples illustrate a real allocation/performance tradeoff, not
+an end-to-end guarantee. Future format metadata or safe bytecode analysis may
+recover the optimization; correctness does not depend on it. Generated Oak
+run with `-b` and large integer literals in `--bin` have separate known issues.
