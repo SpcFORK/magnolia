@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // ---------------------------------------------------------------------------
@@ -3305,11 +3306,34 @@ func (vm *VM) ensureClosureCallable(cv *closureVal) {
 	}
 	chunk := vm.chunk
 	ctx := vm.ctx
-	childVM := newVM(chunk, ctx)
+	// Most bridged callbacks need only a small slab. A full VM reserves a
+	// much larger slab for deep Oak programs; calls that outgrow this one
+	// safely fall back to heap frames using the existing VM machinery.
+	childVM := &VM{
+		chunk: chunk, ctx: ctx,
+		stack: make([]Value, 128), frames: make([]callFrame, 0, 16),
+		localsSlab: make([]Value, 1024),
+	}
+	if traceDispatchEnabled {
+		childVM.dispatch = make([]uint64, len(opcodeNames))
+	}
+	var active atomic.Bool
 	cv.call = func(args []Value) (Value, *runtimeError) {
-		childVM.sp = 0
-		childVM.frames = childVM.frames[:0]
-		return childVM.callClosure(cv, args)
+		if active.CompareAndSwap(false, true) {
+			defer active.Store(false)
+			childVM.sp = 0
+			childVM.frames = childVM.frames[:0]
+			childVM.localSP = 0
+			childVM.hofStack = childVM.hofStack[:0]
+			return childVM.callClosure(cv, args)
+		}
+		// Recursive or concurrent invocation must not reset the active VM.
+		nested := acquireVM(chunk, ctx)
+		defer releaseVM(nested)
+		if traceDispatchEnabled && len(nested.dispatch) != len(opcodeNames) {
+			nested.dispatch = make([]uint64, len(opcodeNames))
+		}
+		return nested.callClosure(cv, args)
 	}
 }
 

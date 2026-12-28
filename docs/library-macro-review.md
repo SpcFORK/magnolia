@@ -57,22 +57,22 @@ existing loops or maps.
 
 ## Reassessment after indexed, fold and query forms
 
-These are **candidates**, not applied replacements or performance claims. The
-existing APIs and tests remain authoritative. In particular, `comprehend`
+The entries below remain **candidates**, not applied replacements or performance
+claims. The existing APIs and tests remain authoritative. In particular, `comprehend`
 requires a list or managed buffer, eagerly snapshots it, and can change whether
 later callbacks run. A matching-looking `std` call may accept other iterables,
 observe live mutation or have different empty/error behavior.
 
 | Rank | Specific site and candidate | Compatibility and validation gate |
 | --- | --- | --- |
-| 1 | [`csv-files._checkHeaders`](../lib/csv-files.oak): use `:some` to find the first bad header while tracking `seen`, then return the existing outer error or `:ok`. | The 1–256 item check already ensures a bounded list. Preserve type/empty/`__proto__`/duplicate rules, the error message and returned original headers. The current callback stops doing work after the first error but `std.each` continues traversing; `:some` stops predicates and snapshots first. Test all malformed/duplicate positions, boundary 256/257, mutation and native/JS/MGB parity; measure allocations. This opt-in module already uses built-ins, so it is a relatively contained first experiment. |
+| 1 | [`csv-files._checkHeaders`](../lib/csv-files.oak): trialed `:some` to find the first bad header. | Both a single seen list and a length-bucketed version were reverted after measured regressions; see [measurements](library-optimization.md). The actual-call-site differential fixture covers malformed, duplicate, 256/257-item, identity and backend cases. |
 | 2 | [`style-bake.compileClassString`](../lib/style-bake.oak): replace only `split(raw, ' ') |> filter(...)` with `comprehend(:array, p, split(raw, ' '), trim(p) != '', p)`. | `split` produces a fresh list and the predicate is a token test; retain the original untrimmed selected tokens. Keep unknown-token first failure, duplicates, tabs and whitespace behavior. `style-bake` is imported by UI SDK/core and the transpiler, so measure macro/import startup and headless frame performance before changing it. |
 | 3 | [`audio-dsp.lowPassFIR`](../lib/audio-dsp.oak): consider `comprehend(:reduce, acc, x, raw, 0, acc + x)` for the sum of the locally produced `raw` list. | Keep the same seed and left-to-right arithmetic; do not alter the sinc or later windowing order. Cover empty/edge sizes, floating-point tolerances and numeric target differences. The snapshot and helper can cost more than the existing reduction, so benchmark audio workloads first. |
 | 4 | [`ai-data.quantize`](../lib/ai-data.oak): the map over `scaled.data` could use `:array` with the existing rounding and clamp expression. | Inspect `ai-vec.minMaxScale` output and preserve empty, constant-range, invalid-input and `numLevels` behavior, plus backend numeric behavior. `scaled.data` is produced before this map; still verify no alias or mutation dependence and benchmark the allocation/startup cost. This is primarily syntax, not a new capability. |
 | 5 | [`ai-ml.knn`](../lib/ai-ml.oak): `:array_indexed` can express its distance pairs while retaining each original position. | Public `data` currently flows through `std.map`; the new form is list-only and shallow-snapshots. Preserve accepted input types, distance evaluation order, tie ordering and labels. Consider an opt-in list path with the old fallback only after tests; indexed syntax by itself does not justify changing the contract. |
-| 6 | [`wat.flatBrTable` and `collectElemForm`](../lib/wat.oak): after the existing **complete** mapping, use `:find_index` to locate the first error rather than filtering all errors. | Keep all `labelDepth`/`resolveIndex` calls in their present phase and return the same first error object. Do not combine map and search: that would stop resolving later entries. `isErr` is a simple local predicate, but assembler/bootstrap dependency cycles, malformed input, order and generated target tests must be checked before adoption. |
+| 6 | [`wat.flatBrTable` and `collectElemForm`](../lib/wat.oak): a trial used `:find_index` after the existing **complete** mapping to find the first error. | Reverted: short in-process samples were inconclusive and fresh-process startup regressed substantially. Mapping and first-error order remain unchanged. A separate fix rejects an empty folded branch table rather than looping indefinitely. |
 
-For the CSV candidate, the intended predicate is equivalent in shape to:
+The initial CSV trial used a single linear `seen` list, with this predicate shape:
 
 ```oak
 seen := []
@@ -85,12 +85,13 @@ bad := comprehend(:some, name, headers,
 
 This is only the inner search after the existing header type/length check; the
 existing error and success wrappers must remain. A small local prototype
-compared this search plus its wrappers against the current `_checkHeaders` for
+compared this search plus its wrappers against the then-current `_checkHeaders` for
 nine header cases, and compared the style-token filter for four strings. The
 comparisons passed in the native interpreter, direct bytecode, MGB, Node and a
 browser-like Node VM. This is not a proof for concurrent mutation, full API
-behavior, a real browser, other platforms or performance; the candidate was
-**not** installed in either library.
+behavior, a real browser, other platforms or performance. The style trial and
+both CSV versions were not retained; the actual-call-site CSV fixture and
+benchmark remain for future work.
 
 ### Explicit non-replacements
 
@@ -113,7 +114,7 @@ Before any migration, add a differential fixture for the **actual call site**,
 not just a synthetic equivalent; cover returned identity and error/side-effect
 order, supported non-list inputs, empty/invalid cases, mutation and target
 backends. Benchmark both fresh-process startup and representative hot paths.
-No library was rewritten as part of this reassessment.
+The WAT, CSV, style, audio and quantization trials were reverted after measurements showed regressions or no compelling gain. A revised CSV header-validation trial using length buckets and `:some` was also reverted; see [library optimization](library-optimization.md) for the tradeoffs.
 
 The PNG bridge is tested with interpreter and bytecode, with a headless web
 command and with a self-contained VFS/presenter in selected JS, Go and C

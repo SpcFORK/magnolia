@@ -159,3 +159,71 @@ recover the optimization; correctness does not depend on it. Generated Oak
 run with `-b` has a separate known issue. The MGB builder now opts into the Go
 VM's signed 64-bit constant pool for large integer literals; the WASM/Virtual
 compiler remains on its previous 32-bit path.
+
+## Macro call sites and bridged callbacks
+
+A trial converted CSV header validation, style-token filtering, the FIR sum and
+AI quantization to the corresponding comprehension forms. The four edits were
+**not retained**: three interleaved baseline/candidate process pairs using
+`tools/bench-macro-migrations.oak` found, for example, the 400 early-invalid
+CSV checks at 47–61 → 58–67 ms in the tree walker and 51–64 → 55–85 ms in
+bytecode; 200 style compilations at 66–70 → 77–99 ms and 63–65 → 72–83 ms.
+The other short samples were noisy or regressed on at least one mode. Both
+binaries in that comparison used the same pooled-callback experiment; only
+the candidate contained the four library edits. Checksums matched. Timings
+exclude import/expansion and are not a whole-application benchmark.
+
+A second CSV trial used `:some` with 16 independent length buckets:
+equal names have equal lengths, and equality stays list-based rather than using
+potentially hazardous host object keys. The buckets add overhead for small or
+early-invalid inputs, and equally sized names can still require quadratic
+comparisons. On the 40-header valid case, three process pairs measured 140–142
+→ 121–130 ms (tree walker) and 140–148 → 120–130 ms (bytecode) for 80
+validations, excluding startup. The early-duplicate case went 47–55 → 61–67
+ms and 46–55 → 56–59 ms for 400 validations. A tiny fresh-process example
+(including startup and imports) had five-sample medians 96.8 → 101.5 ms.
+In three more pairs with 40 equal-length valid names, 80 validations took
+133–139 → 165–189 ms (tree walker) and 135–140 → 148–152 ms (bytecode).
+The paired binaries had the same callback implementation and differed in CSV
+code (apart from an inactive dispatch-tracing fallback). Because the revised
+version regressed startup, early errors and equal-length inputs, it too was
+reverted; the actual call-site differential fixture remains.
+
+The WAT assembler's two `:find_index` trial rewrites were reverted. In-process
+measurements were inconclusive; whole-process runs of
+`tools/bench-wat-macro-candidate.oak` had medians 155 → 1,737 ms on this host
+(five pairs, including startup), with otherwise different callback implementations
+in bytecode-capable binaries. The folded zero-label `br_table` now returns an
+error rather than entering an unbounded unsigned-LEB loop.
+
+A separate bytecode bottleneck was allocating a full VM and 65,536-slot locals
+slab for each callback bridged into an interpreter helper. Bridged callbacks
+now normally reuse a smaller 1,024-slot slab; overflow already falls back to
+heap frames. Recursive or concurrent re-entry of the same callback uses a
+separate pooled VM instead of resetting the active one. This fixes a reproduced
+reentrant-result bug; it is not a claim that shared callback state is generally
+thread-safe. In three alternating bytecode process pairs on this host,
+`tools/bench-macro-candidates.oak` measured:
+
+| Diagnostic workload | Before | After |
+| --- | ---: | ---: |
+| 400 early-invalid header candidate searches | 183–193 ms | 56–69 ms |
+| 200 candidate style filters | 174–186 ms | 45–55 ms |
+| 400 candidate 63-element folds | 266–273 ms | 154–175 ms |
+| 300 candidate 63-element quantization maps | 180–188 ms | 96–104 ms |
+
+These are microbenchmarks of synthetic call-site alternatives, not the actual
+reverted library edits; checksums matched. Direct `std.reduce`/`std.map` can
+still be much faster because their bytecode calls have in-frame specialization,
+whereas comprehension callbacks cross into interpreter helpers. Large workloads
+are dominated by per-element work, so the smaller initial VM does not imply a
+universal speedup. The repeatable cross-language workload in
+[`bench/macro-query`](../bench/macro-query/README.md) produced the same checksum
+in all five samples. Median whole-process times on this host were 995 ms
+(interpreter), 833 → 831 ms (bytecode before → after), 15.7 ms (generated C),
+1.94 ms (Goose) and 2.53 ms (C++). Native process startup is a large fraction
+of those short timings; the three source implementations have different
+allocation/evaluation strategies and Goose used GCC `-O2` while C++/generated C
+used `-O3 -march=native`. These results emphatically do **not** establish a win
+over Goose or C++; further profiling and in-VM collection specialization are
+needed. Goose compiler revision was `55c1b44`.
