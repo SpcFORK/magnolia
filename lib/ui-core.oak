@@ -10,6 +10,7 @@
 std := import('std')
 surface := import('ui-surface')
 styleBake := import('style-bake')
+animation := import('animation')
 default := std.default
 map := std.map
 filter := std.filter
@@ -161,6 +162,7 @@ cs createCore(options) {
 		focus: 0
 		active: 0
 		frame: 0
+		animations: []
 		layoutDirty?: true
 		styles: styles
 		paused?: false
@@ -177,9 +179,11 @@ cs createCore(options) {
 // ID helpers
 // ---------------------------------------------------------------------------
 
-fn _node(core, id) if id <= 0 {
+fn _node(core, id) if type(id) != :int {
 	true -> ?
-	_ -> {
+	_ -> if id <= 0 {
+		true -> ?
+		_ -> {
 		slot := surface.unpackSlot(id)
 		gen := surface.unpackGen(id)
 		if slot < 0 | slot >= len(core.nodes) {
@@ -191,6 +195,7 @@ fn _node(core, id) if id <= 0 {
 					_ -> n
 				}
 			}
+		}
 		}
 	}
 }
@@ -295,6 +300,7 @@ fn destroyNode(core, id) {
 			}
 			if core.focus = id -> core.focus := 0
 			if core.active = id -> core.active := 0
+			core.animations <- core.animations |> filter(fn(a) a.id != id)
 			node.alive? := false
 			node.children := []
 			node.parent := 0
@@ -642,7 +648,7 @@ fn _layoutFlowChildren(core, node, props, kids) {
 								cy := innerY + cursor + s.props.marginT
 								// re-layout at final position with final size
 								if extra > 0 -> s.node.h := s.node.h + extra
-								_layoutNode(core, s.node, cx, cy, s.node.w, s.node.h)
+								_layoutNode(core, s.node, cx - s.props.marginL, cy - s.props.marginT, s.node.w, s.node.h)
 								// force position (layoutNode sets relative)
 								s.node.x := cx + s.props.translateX
 								s.node.y := cy + s.props.translateY
@@ -667,7 +673,7 @@ fn _layoutFlowChildren(core, node, props, kids) {
 								}
 								cx <- innerX + cursor + s.props.marginL
 								if extra > 0 -> s.node.w := s.node.w + extra
-								_layoutNode(core, s.node, cx, cy, s.node.w, s.node.h)
+								_layoutNode(core, s.node, cx - s.props.marginL, cy - s.props.marginT, s.node.w, s.node.h)
 								s.node.x := cx + s.props.translateX
 								s.node.y := cy + s.props.translateY
 								step <- s.node.w + s.props.marginL + s.props.marginR + extra
@@ -808,14 +814,77 @@ fn drawOverlay(core) {
 // Tick / frame
 // ---------------------------------------------------------------------------
 
-fn tick(core, dt) if core.paused? & !core.stepArmed? {
-	true -> core.frame
-	_ -> {
-		core.stepArmed? := false
-		// future: animation tracks advance here
-		if core.layoutDirty? -> layout(core)
-		core.frame := core.frame + 1
-		core.frame
+// Only properties with an implemented visual effect are animatable here.
+// Opacity, scale and rotation require renderer and hit-test support first.
+fn _animProp?(name) name = 'width' | name = 'height' | name = 'translateX' | name = 'translateY' | name = 'radius'
+fn _animName(prop) if type(prop) = :string { true -> prop, _ -> surface.propName(prop) }
+fn _animEase(easing) if easing {
+	?, 0 -> :linear
+	1 -> :in
+	2 -> :out
+	3 -> :inOut
+	_ -> easing
+}
+
+// Replaces an existing track for the same node/property only after validation.
+// Explicit writes to a tracked property do not cancel it; cancelAnim does.
+fn animate(core, id, prop, to, duration, easing) {
+	node := _node(core, id)
+	name := _animName(prop)
+	if node = ? | !_animProp?(name) {
+		true -> std.error('invalid animation node or unsupported property')
+		_ -> {
+			from := _resolveProps(core, node).(name)
+			track := animation.track(from, to, duration, _animEase(easing))
+			if track.type = :error { true -> track, _ -> if (name = 'width' | name = 'height' | name = 'radius') & (from < 0 | to < 0) {
+				true -> std.error('animated dimensions and radius must be non-negative')
+				_ -> {
+					remaining := core.animations |> filter(fn(a) a.id != id | a.name != name)
+					if len(remaining) >= 256 {
+						true -> std.error('animation track limit reached')
+						_ -> {
+							core.animations <- remaining << { id: id, name: name, track: track, elapsed: 0 }
+							{ type: :ok }
+						}
+					}
+				}
+			} }
+		}
+	}
+}
+
+fn cancelAnim(core, id, prop) {
+	name := _animName(prop)
+	if _node(core, id) = ? | !_animProp?(name) {
+		true -> std.error('invalid animation node or unsupported property')
+		_ -> {
+			core.animations <- core.animations |> filter(fn(a) a.id != id | a.name != name)
+			{ type: :ok }
+		}
+	}
+}
+
+fn tick(core, dt) if !animation.finite?(dt) | dt < 0 {
+	true -> std.error('tick duration must be finite and non-negative')
+	_ -> if core.paused? & !core.stepArmed? {
+		true -> core.frame
+		_ -> {
+			core.stepArmed? := false
+			remaining := []
+			core.animations |> each(fn(a) if _node(core, a.id) != ? -> {
+				next := a.elapsed + dt
+				if next > a.track.duration -> next <- a.track.duration
+				sample := animation.sample(a.track, next)
+				if sample.type = :ok -> {
+					setProp(core, a.id, a.name, sample.value)
+					if !sample.done? -> remaining << { id: a.id, name: a.name, track: a.track, elapsed: next }
+				}
+			})
+			core.animations <- remaining
+			if core.layoutDirty? -> layout(core)
+			core.frame := core.frame + 1
+			core.frame
+		}
 	}
 }
 
@@ -863,6 +932,8 @@ fn applyOp(core, code, args) {
 		code = surface.OP.setText | code = surface.OP.replaceText -> setText(core, a.0, a.1)
 		code = surface.OP.setFocus -> setFocus(core, a.0)
 		code = surface.OP.setActive -> setActive(core, a.0)
+		code = surface.OP.animate -> animate(core, a.0, a.1, a.2, a.3, a.4)
+		code = surface.OP.cancelAnim -> cancelAnim(core, a.0, a.1)
 		code = surface.OP.tick -> tick(core, default(a.0, surface.FIXED_DT))
 		code = surface.OP.draw -> draw(core)
 		code = surface.OP.hitTest -> hitTest(core, a.0, a.1)

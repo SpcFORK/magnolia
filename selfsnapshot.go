@@ -96,19 +96,8 @@ func loadSelfSnapshotFrom(exePath string) {
 // snapshotHasLib reports whether the running binary's snapshot carries the
 // lib (compat aliases resolved, same shapes as snapshotLibSource).
 func snapshotHasLib(name string) bool {
-	if target, ok := stdlibAliases[name]; ok {
-		name = target
-	}
-	loadSelfSnapshot()
-	if snapshotFiles == nil {
-		return false
-	}
-	for _, key := range []string{"lib/" + name + ".oak", name + ".oak"} {
-		if data, ok := snapshotFiles[key]; ok && len(data) > 0 {
-			return true
-		}
-	}
-	return false
+	_, ok := snapshotLibSource(name)
+	return ok
 }
 
 // snapshotCmdSource returns updated CLI command source for name, if the
@@ -119,7 +108,7 @@ func snapshotCmdSource(name string) ([]byte, bool) {
 	if snapshotFiles == nil {
 		return nil, false
 	}
-	if data, ok := snapshotFiles["cmd/" + name + ".oak"]; ok && len(data) > 0 {
+	if data, ok := snapshotFiles["cmd/"+name+".oak"]; ok && len(data) > 0 {
 		return data, true
 	}
 	return nil, false
@@ -128,22 +117,20 @@ func snapshotCmdSource(name string) ([]byte, bool) {
 // snapshotLibSource returns updated stdlib source for name, if the snapshot
 // carries it. Keys are tried in the shapes a lib import can take:
 // 'lib/<name>.oak' (canonical) and '<name>.oak'.
-func snapshotLibSource(name string) ([]byte, bool) {
-	// resolve compat aliases exactly like stdlibSource does — otherwise an
-	// alias import (e.g. 'gui') would serve the go:embed copy while the
-	// canonical name ('GUI') served the updated snapshot, and the two would
-	// silently diverge in a selfupdated binary.
+func snapshotLibSourceFrom(files map[string][]byte, name string) ([]byte, bool) {
+	// Match the embedded registry's aliases and prefer canonical lib/ paths.
 	if target, ok := stdlibAliases[name]; ok {
 		name = target
 	}
-	loadSelfSnapshot()
-	if snapshotFiles == nil {
-		return nil, false
-	}
 	for _, key := range []string{"lib/" + name + ".oak", name + ".oak"} {
-		if data, ok := snapshotFiles[key]; ok && len(data) > 0 {
+		if data, ok := files[key]; ok && len(data) > 0 {
 			return data, true
 		}
 	}
 	return nil, false
+}
+
+func snapshotLibSource(name string) ([]byte, bool) {
+	loadSelfSnapshot()
+	return snapshotLibSourceFrom(snapshotFiles, name)
 }

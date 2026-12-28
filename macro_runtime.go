@@ -2,6 +2,39 @@ package main
 
 import "fmt"
 
+// persistedMacroMayBeUsed is deliberately conservative: any identifier matching
+// a prior macro can denote a call after parser sugar such as a pipeline. If
+// declaration metadata is unfamiliar, keep the full expansion path.
+func persistedMacroMayBeUsed(declarations Value, tokens []token) bool {
+	if declarations == nil {
+		return false
+	}
+	list, ok := declarations.(*ListValue)
+	if !ok || list == nil {
+		return true
+	}
+	names := make(map[string]struct{}, len(*list))
+	for _, declaration := range *list {
+		node, ok := declaration.(ObjectValue)
+		if !ok || node["type"] != AtomValue("macroDef") {
+			return true
+		}
+		name, ok := node["name"].(*StringValue)
+		if !ok || name == nil || name.stringContent() == "" {
+			return true
+		}
+		names[name.stringContent()] = struct{}{}
+	}
+	for _, tok := range tokens {
+		if tok.kind == identifier {
+			if _, found := names[tok.payload]; found {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // preprocessMacros uses the same Oak expansion pass as the builder. It runs
 // only for macro declarations, persisted declarations, or a bare builtin
 // macro call, so unrelated programs keep their original positions. Bare built-in
@@ -16,7 +49,7 @@ func (c *Context) preprocessMacros(program string, tokens []token, fileName stri
 			break
 		}
 	}
-	if !found && c.macroDeclarations == nil {
+	if !found && !persistedMacroMayBeUsed(c.macroDeclarations, tokens) {
 		return program, nil, nil
 	}
 	lib, err := c.LoadLib("macro-runtime")

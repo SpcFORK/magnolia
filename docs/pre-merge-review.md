@@ -27,3 +27,34 @@ following boundaries; successful builds alone do not establish portability.
 - The CI matrix is intended to exercise Windows and macOS, not merely compile
   for them. Until the hosted jobs pass, platform runtime coverage remains
   unverified; native GUI/audio and installer acceptance still need real hosts.
+
+## Generated-code correctness
+
+Differential examples exposed missing output when generated Go chose a
+lexically earlier dependency as the entry, dropped import initialization
+side effects in both generated Go and C, cross-module collisions between
+Go typed function companions, and rewriting of unrelated `specialize`
+methods in both backends. `TestCodegenModuleSemantics` checks explicit outputs
+against both Oak engines and generated Go; it also checks generated C when a
+supported C compiler is available.
+
+Both backends now retain registered modules and leave `specialize` dispatch
+dynamic. Generated Go additionally disables name-keyed typed companions and
+related global proofs for bundles containing multiple modules. These are
+conservative fixes, not a general optimizer correctness proof. Retained
+modules can increase generated code size and compilation costs. Restoring
+these optimizations requires binding/receiver identity, correct entry
+selection and side-effect-aware reachability proofs, with differential tests.
+The generated-Go JIT bridge remains unavailable: dynamic `jit.specialize`
+there is not a replacement for the removed build-time lowering. Other
+backends' JIT capabilities also need separate verification.
+
+The Windows generated-Go empty-output CI failures and the Windows installer
+timeout have not been reproduced on a native Windows host in this review.
+A Windows binary run under Wine is not a substitute for those CI results.
+The portable GUI renderer parity/state tests and both complete Oak test runs
+passed on Linux during this review (3,719 assertions and six skipped tests
+per engine); two optional suites also lacked prerequisites. These results do not explain
+or replace the failing hosted Windows and macOS jobs. The full Go suite also
+has not been established as passing: an earlier run timed out, and an
+installer race run hit a `checkptr` failure in `env.go`.

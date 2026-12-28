@@ -5,7 +5,7 @@ str := import('str')
 sort := import('sort')
 fs := import('fs')
 fmt := import('fmt')
-path := import('path')
+path := import('build-path')
 json := import('json')
 syntax := import('syntax')
 bundleUtils := import('bundle-utils')
@@ -206,6 +206,7 @@ fn cachedParse(path, text) if cached := ModuleNodes.(path) {
 // cachedParse does not tokenize/parse the same text a second time. The
 // entry is consumed once and only used when the text is identical.
 PreParsed := {}
+ImportFailure := ?
 fn parserFor(path) if pre := PreParsed.(path) {
 	? -> syntax
 	_ -> {
@@ -230,7 +231,11 @@ fn addImportsFromFile(path) {
 	// addImportsFromSource (covers disk modules AND runtime-embedded lib
 	// text). Fixing here too re-planned already-compressed text and
 	// cascaded pieces onto piece calls.
-	buildImports.addImportsFromFile(path, fn(p) readFile(p), printf, addImportsFromSource)
+	buildImports.addImportsFromFile(path, fn(p) readFile(p), fn(message, missing) {
+		detail := format(message, missing)
+		if ImportFailure = ? -> ImportFailure <- detail
+		Abort(detail)
+	}, addImportsFromSource)
 }
 // addImportsFromSource takes an Oak source file and recursively imports
 // modules included from that entrypoint. It is dual to addImportsFromFile, but
@@ -1574,6 +1579,7 @@ fn runOak(config) {
 	// clear state for repeated invocations from non-CLI callers
 	ModuleNodes <- {}
 	PreParsed <- {}
+	ImportFailure <- ?
 	transpile.clearTranspilers()
 
 	// Start from entrypoint and explicit includes, collect all static imports
@@ -1590,6 +1596,9 @@ fn runOak(config) {
 	}
 	Log('[magnolia build] Import resolution complete.')
 
+	if ImportFailure != ? {
+		true -> { type: :error, message: ImportFailure }
+		_ -> {
 	Log(format('[magnolia build] Compiling {{0}} modules...', len(ModuleNodes |> keys())))
 
 	// compile the import map into a bundle with an entrypoint and render to
@@ -1625,20 +1634,26 @@ fn runOak(config) {
 		_ -> {
 			Log(format('[magnolia build] Bundle written to {{0}}', Output))
 			if CC? {
-				// --cc: compile the emitted C with the system compiler
+				// Return failure if gcc cannot start or exits unsuccessfully.
+				// The emitted C is retained for diagnosis.
 				true -> {
 					ccOut := if str.endsWith?(Output, '.c') {
 						true -> str.slice(Output, 0, len(Output) - 2)
 						_ -> Output + '.out'
 					}
 					ccRes := exec('gcc', ['-O3', '-march=native', '-o', ccOut, Output, '-lm'], '')
-					if ccRes.status = 0 {
-						true -> Log(format('[magnolia build] Native binary written to {{0}}', ccOut))
-						_ -> std.println('[magnolia build] gcc failed:\n' + ccRes.stderr)
+					if ccRes.type = :end & ccRes.status = 0 {
+						true -> {
+							Log(format('[magnolia build] Native binary written to {{0}}', ccOut))
+							{ type: :ok, value: BundleFile, target: Target }
+						}
+						_ -> { type: :error, message: 'gcc failed: ' + default(ccRes.stderr, default(ccRes.error, 'unknown error')) }
 					}
 				}
+				_ -> { type: :ok, value: BundleFile, target: Target }
 			}
-			{ type: :ok, value: BundleFile, target: Target }
+		}
+	}
 		}
 	}
 }

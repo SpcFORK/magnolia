@@ -1,0 +1,146 @@
+// Deterministic bounded scalar animation. Time and duration are in seconds.
+// This is deliberately independent of a renderer or wall clock.
+std := import('std')
+
+fn finite?(x) if type(x) = :int | type(x) = :float {
+ true -> x = x & x >= -1000000 & x <= 1000000
+ _ -> false
+}
+fn _unit?(x) finite?(x) & x >= 0 & x <= 1
+
+fn easing?(e) if type(e) = :object {
+ true -> e.type = :bezier & _unit?(e.x1) & _unit?(e.y1) & _unit?(e.x2) & _unit?(e.y2)
+ _ -> e = :linear | e = :in | e = :out | e = :inOut
+}
+
+fn bezier(x1, y1, x2, y2) if !_unit?(x1) | !_unit?(y1) | !_unit?(x2) | !_unit?(y2) {
+ true -> std.error('bezier control coordinates must be finite and between zero and one')
+ _ -> { type: :bezier, x1: x1, y1: y1, x2: x2, y2: y2 }
+}
+
+fn _copyEasing(e) if type(e) = :object {
+ true -> { type: :bezier, x1: e.x1, y1: e.y1, x2: e.x2, y2: e.y2 }
+ _ -> e
+}
+
+// Fixed iterations bound the work even for flat derivatives at the endpoints.
+fn _cubic(t, a, b) {
+ inverse := 1.0 - t
+ 3.0 * inverse * inverse * t * a + 3.0 * inverse * t * t * b + t * t * t
+}
+fn _bezierFind(e, u, low, high, n) if n = 0 {
+ true -> (low + high) * 0.5
+ _ -> {
+  mid := (low + high) * 0.5
+  if _cubic(mid, e.x1, e.x2) < u {
+   true -> _bezierFind(e, u, mid, high, n - 1)
+   _ -> _bezierFind(e, u, low, mid, n - 1)
+  }
+ }
+}
+fn _bezierAt(e, u) if u <= 0 {
+ true -> 0
+ _ -> if u >= 1 {
+  true -> 1
+  _ -> _cubic(_bezierFind(e, u, 0.0, 1.0, 32), e.y1, e.y2)
+ }
+}
+
+// No callbacks or mutable target references are stored in the track.
+fn track(from, to, duration, easing) {
+ e := std.default(easing, :linear)
+ if !finite?(from) | !finite?(to) | !finite?(duration) {
+  true -> std.error('animation values and duration must be finite and bounded')
+  _ -> if duration <= 0 | !easing?(e) {
+   true -> std.error('animation requires positive duration and a supported easing')
+   _ -> { type: :ok, from: from, to: to, duration: duration, easing: _copyEasing(e) }
+  }
+ }
+}
+
+// Samples before the start clamp to the initial value; samples at or after
+// duration clamp to the final value. Sampling never modifies the track.
+fn sample(t, elapsed) if type(t) != :object | t.type != :ok | !finite?(elapsed) {
+ true -> std.error('animation requires a track and finite bounded time')
+ _ -> {
+  valid := track(t.from, t.to, t.duration, t.easing)
+  if valid.type = :error { true -> valid, _ -> {
+   u := elapsed / t.duration
+   if u < 0 -> u <- 0
+   if u > 1 -> u <- 1
+   v := if type(valid.easing) = :object {
+    true -> _bezierAt(valid.easing, u)
+    _ -> if valid.easing {
+    :in -> u * u
+    :out -> 1 - (1 - u) * (1 - u)
+    :inOut -> if u < 0.5 { true -> 2 * u * u, _ -> 1 - 2 * (1 - u) * (1 - u) }
+    _ -> u
+    }
+   }
+   { type: :ok, value: t.from + (t.to - t.from) * v, done?: elapsed >= t.duration }
+  } }
+ }
+}
+
+// A sequence is a bounded list of {time, value, easing?}. Times are strictly
+// increasing and non-negative; easing belongs to the outgoing segment. The
+// input and its entries are copied so later edits cannot change the sequence.
+fn sequence(frames) if type(frames) != :list {
+ true -> std.error('animation keyframes must be a list')
+ _ -> if len(frames) < 1 | len(frames) > 128 {
+  true -> std.error('animation requires between 1 and 128 keyframes')
+  _ -> {
+   state := { previous: -1, error: ?, frames: [] }
+   frames |> std.each(fn(f) if state.error = ? {
+    true -> if type(f) != :object {
+     true -> state.error <- 'animation keyframe must be an object'
+     _ -> {
+      e := std.default(f.easing, :linear)
+      if !finite?(f.time) | !finite?(f.value) {
+       true -> state.error <- 'animation keyframe values must be finite and bounded'
+       _ -> if f.time < 0 | f.time <= state.previous | (!easing?(e) & e != :hold) {
+        true -> state.error <- 'animation keyframes require increasing times and supported easing'
+        _ -> {
+         state.previous <- f.time
+         state.frames << { time: f.time, value: f.value, easing: _copyEasing(e) }
+        }
+       }
+      }
+     }
+    }
+   })
+   if state.error != ? { true -> std.error(state.error), _ -> { type: :ok, frames: state.frames } }
+  }
+ }
+}
+
+fn _sequenceAt(frames, elapsed, i) if i >= len(frames) - 1 {
+ true -> { type: :ok, value: frames.(len(frames) - 1).value, done?: true }
+ _ -> {
+  left := frames.(i)
+  right := frames.(i + 1)
+  if elapsed < right.time {
+   true -> if left.easing = :hold {
+    true -> { type: :ok, value: left.value, done?: false }
+    _ -> {
+     v := sample(track(left.value, right.value, right.time - left.time, left.easing), elapsed - left.time)
+     { type: :ok, value: v.value, done?: false }
+    }
+   }
+   _ -> _sequenceAt(frames, elapsed, i + 1)
+  }
+ }
+}
+
+// Seek in either direction; segments are half-open, and the final key is
+// inclusive. Revalidate because callers can mutate Oak objects after creation.
+fn sampleSequence(seq, elapsed) if type(seq) != :object | seq.type != :ok | !finite?(elapsed) {
+ true -> std.error('animation requires a keyframe sequence and finite bounded time')
+ _ -> {
+  checked := sequence(seq.frames)
+  if checked.type = :error { true -> checked, _ -> if elapsed < checked.frames.0.time {
+   true -> { type: :ok, value: checked.frames.0.value, done?: false }
+   _ -> _sequenceAt(checked.frames, elapsed, 0)
+  } }
+ }
+}

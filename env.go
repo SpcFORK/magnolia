@@ -548,6 +548,25 @@ func (c *Context) oakStdlibs(args []Value) (Value, *runtimeError) {
 	for name, source := range allStdlibSources() {
 		obj[name] = MakeString(source)
 	}
+	// Virtual consumes this inventory to resolve standard-library source.
+	// Use the same snapshot precedence and aliases as normal imports.
+	for path := range c.eng.snapshotFiles {
+		if !strings.HasSuffix(path, ".oak") {
+			continue
+		}
+		name := strings.TrimSuffix(strings.TrimPrefix(path, "lib/"), ".oak")
+		if name == "" {
+			continue
+		}
+		if source, ok := snapshotLibSourceFrom(c.eng.snapshotFiles, name); ok {
+			obj[name] = MakeString(string(source))
+		}
+	}
+	for alias := range stdlibAliases {
+		if source, ok := snapshotLibSourceFrom(c.eng.snapshotFiles, alias); ok {
+			obj[alias] = MakeString(string(source))
+		}
+	}
 	return ObjectValue(obj), nil
 }
 
@@ -4034,6 +4053,9 @@ func (c *Context) rtLib(args []Value) (Value, *runtimeError) {
 	switch arg := args[0].(type) {
 	case *StringValue:
 		libName := arg.stringContent()
+		if source, ok := snapshotLibSourceFrom(c.eng.snapshotFiles, libName); ok {
+			return MakeString(string(source)), nil
+		}
 		if libSource, ok := stdlibSource(libName); ok {
 			return MakeString(libSource), nil
 		}
@@ -4054,7 +4076,8 @@ func (c *Context) rtIsLib(args []Value) (Value, *runtimeError) {
 	switch arg := args[0].(type) {
 	case *StringValue:
 		libName := arg.stringContent()
-		return BoolValue(stdlibExists(libName)), nil
+		_, snapshot := snapshotLibSourceFrom(c.eng.snapshotFiles, libName)
+		return BoolValue(snapshot || stdlibExists(libName)), nil
 	default:
 		return nil, &runtimeError{
 			reason: fmt.Sprintf("Mismatched types in call ___runtime_lib?(%s)", args[0]),
