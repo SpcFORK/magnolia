@@ -1,0 +1,14 @@
+import assert from 'node:assert/strict';
+import { pathToFileURL } from 'node:url';
+const filename = process.argv[2];
+if (!filename) throw new Error('usage: node test/esm-exports.test.mjs generated.mjs');
+const url = pathToFileURL(filename).href;
+const first = (await import(url + '?first')).default;
+const second = (await import(url + '?second')).default;
+assert.equal(first.value, 41);
+assert.equal(first.add(1), 42);
+assert.equal(second.add(2), 43);
+assert.notEqual(first, second);
+assert.equal(Object.hasOwn(globalThis, 'value'), false);
+assert.equal(Object.hasOwn(globalThis, 'MagnoliaBrowser'), false);
+console.log('esm-exports-ok');
