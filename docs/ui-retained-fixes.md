@@ -14,7 +14,9 @@ are reclaimed. Stale node and subtree semantics continue to use the existing
 core implementation.
 
 Both fixtures passed native, bytecode, JavaScript and generated Go. The
-standalone cleanup fixture also passed generated C; the row fixture currently
-fails there with `? is not a function and cannot be called`. That C case is
-recorded as a known divergence, not a pass. The existing 60 `ui-surface` tests
+standalone cleanup fixture also passed generated C. A later C builtin-value fix
+removed the row fixture's original null-call error, but its C output still has
+missing coordinates (`[:list, ?, ?, ?, ?, 1, 0]` instead of
+`[:list, 4, 6, 52, 6, 1, 0]`). That case remains a known divergence, not a
+pass. The existing 60 `ui-surface` tests
 passed in both native and bytecode; broader backend correctness is not implied.
