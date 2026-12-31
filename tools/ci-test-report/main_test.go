@@ -22,6 +22,24 @@ func TestFailureAnnotationIncludesEscapedTestOutput(t *testing.T) {
 	}
 }
 
+func TestGeneratedSourceDoesNotHideException(t *testing.T) {
+	var out bytes.Buffer
+	r := newReporter(&out)
+	output := "    macro_test.go:77: generated JavaScript failed\n" + strings.Repeat("x", 100000) + "\n" + strings.Repeat(" ", 10000) + "^\nReferenceError: missingHelper is not defined\n    at generated.js:1:10000\n"
+	r.handle(event{Action: "output", Package: "p", Test: "TestMacro", Output: output})
+	r.handle(event{Action: "fail", Package: "p", Test: "TestMacro"})
+	text := out.String()
+	annotation := text[strings.Index(text, "::error title="):]
+	for _, want := range []string{"generated JavaScript failed", "[...long line truncated...]", "ReferenceError: missingHelper is not defined", "generated.js:1:10000"} {
+		if !strings.Contains(annotation, want) {
+			t.Fatalf("annotation missing %q: %s", want, annotation)
+		}
+	}
+	if len(annotation) > 6500 {
+		t.Fatalf("annotation unbounded: %d bytes", len(annotation))
+	}
+}
+
 func TestPassClearsOutputAndFailuresAreBounded(t *testing.T) {
 	var out bytes.Buffer
 	r := newReporter(&out)

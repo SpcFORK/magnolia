@@ -32,6 +32,27 @@ func newReporter(out io.Writer) *reporter {
 
 func key(e event) string { return e.Package + "\x00" + e.Test }
 
+// Keep logical lines, not whole test2json events: one event can contain both
+// a huge generated-source line and the useful exception that follows it.
+// Shortening each line before maintaining the tail preserves nearby errors
+// and bounds memory even when Node prints a single multi-megabyte line.
+func appendDiagnosticLines(tail []string, text string) []string {
+	for _, line := range strings.SplitAfter(text, "\n") {
+		if line == "" {
+			continue
+		}
+		chars := []rune(line)
+		if len(chars) > 320 {
+			line = string(chars[:150]) + " [...long line truncated...] " + string(chars[len(chars)-150:])
+		}
+		tail = append(tail, line)
+		if len(tail) > 16 {
+			tail = tail[len(tail)-16:]
+		}
+	}
+	return tail
+}
+
 func (r *reporter) handle(e event) {
 	k := key(e)
 	switch e.Action {
@@ -42,11 +63,7 @@ func (r *reporter) handle(e event) {
 				fmt.Fprint(r.out, "> ", line)
 			}
 		}
-		lines := append(r.tails[k], e.Output)
-		if len(lines) > 8 {
-			lines = lines[len(lines)-8:]
-		}
-		r.tails[k] = lines
+		r.tails[k] = appendDiagnosticLines(r.tails[k], e.Output)
 	case "pass", "skip":
 		delete(r.tails, k)
 	case "fail":
@@ -56,8 +73,8 @@ func (r *reporter) handle(e event) {
 				detail += " / " + e.Test
 			}
 			tail := []rune(strings.Join(r.tails[k], ""))
-			if len(tail) > 2000 {
-				tail = tail[len(tail)-2000:]
+			if len(tail) > 6000 {
+				tail = tail[len(tail)-6000:]
 			}
 			detail += "\n" + string(tail)
 			detail = strings.ReplaceAll(detail, "%", "%25")
