@@ -35,3 +35,30 @@ go test -count=1 -run '^TestBytecode(ClosureEqualityUsesInstanceIdentity|Bridged
 tools/conformance.sh -m MAGNOLIA c_function_identity closure_instance_identity function_factory_identity event_bus_handler_removal event_bus_handler_identity event_name_snapshot event_name_types event_name_churn
 python3 tools/test_function_factory_divergence.py --magnolia MAGNOLIA
 ```
+
+## Focused event-name measurement
+
+Five alternating fresh-process pairs queried 50,000 distinct absent event
+names; each run checked that all lookups missed. The before binary was built
+from `4d2e183`; the after binary used the remote-based identity/event change.
+The workload makes no subscriptions or removals, so it exercises cache
+removal rather than empty-bucket deletion. Compilation is excluded; wall time
+includes process startup. Median wall time and process peak RSS (not retained
+heap) were:
+
+| Backend | Before ms / KiB | After ms / KiB |
+|---|---:|---:|
+| Tree | 429.17 / 31,612 | 326.37 / 18,128 |
+| Bytecode | 317.89 / 31,452 | 171.28 / 20,332 |
+| JS / Node | 153.93 / 71,520 | 90.69 / 59,208 |
+
+These are synthetic results on one shared host, not a general speed claim;
+timing ranges overlap in tree mode. Raw samples, binary hashes and 10,000-name
+results are in [the JSON](../bench/language-snapshot/event-cache-isolated-2026-11-26.json).
+The C baseline could not compile this fixture because it generated duplicate
+parameter names for two unused callback parameters. The change replaces those
+placeholders with distinct names; no before/after C timing is reported.
+
+```sh
+python3 tools/bench-library-deletion.py BEFORE AFTER --samples 5 --modes tree bytecode js --cases event-miss --miss-iterations 10000 50000 --output event-cache.json
+```
