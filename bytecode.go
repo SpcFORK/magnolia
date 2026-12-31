@@ -5941,7 +5941,9 @@ func (c *closureVal) Eq(other Value) bool {
 	}
 
 	if oc, ok := other.(*closureVal); ok {
-		return c.fnIdx == oc.fnIdx
+		// Closures from one template can have different captured scopes.
+		// Aliases share the same closure instance.
+		return c == oc
 	}
 	return false
 }
