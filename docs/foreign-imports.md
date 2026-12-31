@@ -75,8 +75,12 @@ g := foreign(:class, vfs, 'Math.class', 'twice', '(I)I')
 `javac` or a JVM. `:class` reads one `.class` file. Both use Magnolia's existing
 bounded class reader, reachable-code linker and JVM-subset interpreter, not
 arbitrary Java translation or a full JVM. Supported exported method descriptors
-are only `()I`, `(I)I` and `()V`; the selected method must be static. The int
-argument is checked as signed 32-bit. A successful import returns an object
+are restricted to zero through sixteen `int` parameters and either `int` or
+`void` return, for example `()I`, `(II)I` or `(II)V`; the selected method
+must be static. Every argument is checked as a signed 32-bit integer. The
+Oak-only source subset can declare these signatures and call same-class
+`int`-returning methods with zero to sixteen integer arguments. It is not a
+general Java compiler. A successful import returns an object
 with `call(args...)`; calls return the existing VM result, including `.value`
 and possible output/errors. Each call creates a fresh VM state with the
 existing 100,000-step, 64-depth and 65,536-array-cell defaults. The existing VM
@@ -84,7 +88,17 @@ may run initialization/constructors; do not regard those limits as isolation
 from all resource or host effects. Only one class is supplied; missing helper
 classes or unsupported reachable code are errors. JARs, multi-file Java and
 arbitrary Java APIs are not supported by these macro forms. See
-[the applet/JVM documentation](applet.md) for the broader Builder workflow.
+[the applet/JVM documentation](applet.md) for the broader Builder workflow. For
+explicit in-memory sources, `import('foreign-java').loadSource('Math.java',
+source, 'twice', '(I)I')` uses the same checked single-class adapter and call
+budgets without filesystem access.
+
+`foreign_java_int_args` exercises forward calls, `(II)I`, `(III)I`, `(II)V`,
+16 arguments, class bytes, overflow and invalid inputs on native, bytecode,
+JS and generated Go. `python3 tools/test_java_int_args.py --magnolia BINARY
+--backends native bytecode js go` checks 40 deterministic signed-int triples
+against an independent Python wraparound oracle. This is not a reference-JDK
+comparison or proof of general Java semantics; no JDK was available locally.
 
 ## Native machine-word procedure
 
