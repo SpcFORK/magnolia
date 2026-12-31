@@ -56,6 +56,27 @@ func TestPassClearsOutputAndFailuresAreBounded(t *testing.T) {
 	}
 }
 
+func TestPackageFailureReportsUnfinishedTests(t *testing.T) {
+	var out bytes.Buffer
+	r := newReporter(&out)
+	r.handle(event{Action: "run", Package: "p", Test: "TestStalled/sub%"})
+	r.handle(event{Action: "run", Package: "p", Test: "TestPassed"})
+	r.handle(event{Action: "pass", Package: "p", Test: "TestPassed"})
+	r.handle(event{Action: "run", Package: "other", Test: "TestOther"})
+	r.handle(event{Action: "output", Package: "p", Output: "panic: test timed out\n"})
+	r.handle(event{Action: "fail", Package: "p"})
+	text := out.String()
+	if !strings.Contains(text, "Tests still active (1): TestStalled/sub%25") || strings.Contains(text, "TestPassed") || strings.Contains(text, "TestOther") {
+		t.Fatalf("wrong active tests: %q", text)
+	}
+	if _, ok := r.active["p"]; ok {
+		t.Fatal("failed package retained active tests")
+	}
+	if !r.active["other"]["TestOther"] {
+		t.Fatal("other package's active tests were discarded")
+	}
+}
+
 func TestStderrTailIsBoundedAndSanitized(t *testing.T) {
 	var out bytes.Buffer
 	writer := &stderrTail{out: &out}

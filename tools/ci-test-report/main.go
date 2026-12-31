@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"sort"
 	"strings"
 )
 
@@ -23,11 +24,12 @@ type event struct {
 type reporter struct {
 	out         io.Writer
 	tails       map[string][]string
+	active      map[string]map[string]bool
 	annotations int
 }
 
 func newReporter(out io.Writer) *reporter {
-	return &reporter{out: out, tails: make(map[string][]string)}
+	return &reporter{out: out, tails: make(map[string][]string), active: make(map[string]map[string]bool)}
 }
 
 func key(e event) string { return e.Package + "\x00" + e.Test }
@@ -56,6 +58,13 @@ func appendDiagnosticLines(tail []string, text string) []string {
 func (r *reporter) handle(e event) {
 	k := key(e)
 	switch e.Action {
+	case "run":
+		if e.Test != "" {
+			if r.active[e.Package] == nil {
+				r.active[e.Package] = make(map[string]bool)
+			}
+			r.active[e.Package][e.Test] = true
+		}
 	case "output":
 		// Prefix every line so test output cannot issue workflow commands.
 		for _, line := range strings.SplitAfter(strings.ReplaceAll(e.Output, "\r", `\r`), "\n") {
@@ -66,11 +75,34 @@ func (r *reporter) handle(e event) {
 		r.tails[k] = appendDiagnosticLines(r.tails[k], e.Output)
 	case "pass", "skip":
 		delete(r.tails, k)
+		if e.Test != "" {
+			delete(r.active[e.Package], e.Test)
+		} else {
+			delete(r.active, e.Package)
+		}
 	case "fail":
 		if r.annotations < 30 {
 			detail := e.Package
 			if e.Test != "" {
 				detail += " / " + e.Test
+			} else if len(r.active[e.Package]) > 0 {
+				// A package timeout may not emit individual test failures.
+				names := make([]string, 0, len(r.active[e.Package]))
+				for name := range r.active[e.Package] {
+					names = append(names, name)
+				}
+				sort.Strings(names)
+				total := len(names)
+				if total > 10 {
+					names = names[:10]
+				}
+				for i, name := range names {
+					runes := []rune(name)
+					if len(runes) > 120 {
+						names[i] = string(runes[:120]) + "..."
+					}
+				}
+				detail += fmt.Sprintf("\nTests still active (%d): %s", total, strings.Join(names, ", "))
 			}
 			tail := []rune(strings.Join(r.tails[k], ""))
 			if len(tail) > 6000 {
@@ -84,6 +116,11 @@ func (r *reporter) handle(e event) {
 			r.annotations++
 		}
 		delete(r.tails, k)
+		if e.Test != "" {
+			delete(r.active[e.Package], e.Test)
+		} else {
+			delete(r.active, e.Package)
+		}
 	}
 }
 
