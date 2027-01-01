@@ -78,8 +78,10 @@ The runtime provides `toNumber`, `toBuffer`, `reverse`, `cutStart`, `cutEnd`,
 `padStart`, `padEnd`, `byteAt`, `substring`, `repeat`, `startsWith`,
 `endsWith`, and `split` for ordinary string values. Byte and buffer results
 are represented as Oak numbers and lists and are diagnosed by the lowering.
-String indexing and these operations currently use byte-based behavior; they
-are not a complete implementation of Voxel's documented Unicode semantics.
+For well-formed UTF-8, string `length`, character indexing and `substring`
+use Unicode code points; `size` and `byteAt` use bytes. Reverse, cut and pad
+remain byte-oriented, following the current reference runtime. Malformed UTF-8
+is treated as individual bytes by Magnolia and is not a claim of Voxel parity.
 An empty split delimiter returns null rather than attempting an endless split.
 
 ## Implemented object methods
@@ -136,6 +138,14 @@ are rejected by `voxelToOak`.
 
 The test suite can be run with `magnolia test/main.oak voxel` after rebuilding
 the binary, since Magnolia embeds `lib/` at build time.
+
+The multibyte `Tést © £10` size, length and character vectors are grounded in
+[Voxel's string fixture](https://github.com/Voxellius/Voxel/blob/4c6a4d074f3839f8a2cb066cf87dbc166ea0a67f/test/strings/expected.log).
+`voxel_unicode` exercises these and supplementary-plane and malformed-byte
+cases across selected Magnolia backends. Malformed-byte handling is Magnolia's
+defined fallback, not a Voxel compatibility claim. Length and single-index
+lookups scan without allocating a full boundary list; substring currently
+builds one. The indexing helper does not normalize or segment graphemes.
 
 For a native end-to-end smoke test (transpile, execute the generated Oak in a
 fresh Magnolia process, and compare output), run from the repository root:

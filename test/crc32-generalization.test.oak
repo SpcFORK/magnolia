@@ -1,0 +1,64 @@
+// Shared CRC-32/ISO-HDLC streaming, plus PNG and ZIP/JAR integration.
+// CRC is an error-detection checksum, not authentication.
+std := import('std')
+debug := import('debug')
+Virtual := import('Virtual')
+crc := import('checksum-crc32')
+bytes := import('bytes')
+zip := import('zip-store')
+reader := import('applet-zip')
+png := import('image-png')
+
+fn run(t) {
+ all := bits(std.range(256))
+ block := 'x'
+ std.range(13) |> std.each(fn(_) block <- block + block)
+ long := std.slice(block, 0, 6000)
+ // Independently calculated ISO-HDLC vectors, including NUL, high bytes,
+ // unsigned results and data spanning the internal 4096-byte chunk boundary.
+ samples := ['', '123456789', 'hello world', all, long, bits([0,255,128,1])]
+ expected := [0,3421780262,222957957,688229491,4288565695,3545776940]
+ samples |> std.each(fn(s, i) {
+  actual := crc.crc32(s)
+  if actual != expected.(i) -> debug.println({case:i, actual:actual, expected:expected.(i)})
+  ('CRC32 independent vector ' + string(i)) |> t.eq(actual, expected.(i))
+ })
+ [0,1,4095,4096,4097,5999,6000] |> std.each(fn(split) {
+  result := crc.update(crc.update(0, std.slice(long,0,split)), std.slice(long,split))
+  ('CRC32 split at ' + string(split)) |> t.eq(result, 4288565695)
+ })
+ 'empty updates preserve finalized state' |> t.eq([
+  crc.update(0,''),crc.update(3421780262,''),
+  crc.update(crc.update(0,bits([0,255])),bits([128,1]))], [0,3421780262,3545776940])
+ 'arbitrary finalized CRC state uses ISO-HDLC continuation' |> t.eq([
+  crc.update(42,'123456789'),crc.update(4294967295,''),crc.update(4294967295,'hello')],
+  [3693818139,4294967295,265137764])
+ 'CRC32 rejects invalid incremental arguments' |> t.eq([
+  crc.update(-1,'').message, crc.update(4294967296,'').message,
+  crc.update('bad','').message, crc.update(0,[]).message,
+  crc.crc32(0).message], ['invalid CRC32 state','invalid CRC32 state',
+  'invalid CRC32 state','CRC32 expects a byte string','CRC32 expects a byte string'])
+
+ // Frozen using the original writer and JAR reader before chunking.
+ archive := zip.write([{name:'asset',bytes:long}]).value
+ corrupted := std.slice(archive,0,35) + 'y' + std.slice(archive,36)
+ good := reader.selectResource(archive,'asset',7000)
+ bad := reader.selectResource(corrupted,'asset',7000)
+ 'STORED resource preserves CRC and rejects payload corruption' |> t.eq([
+  len(archive), bytes.u32(archive,14), good.type, good.value = long, bad.type, bad.message],
+  [6108,4288565695,:ok,true,:error,'ZIP member CRC32 mismatch: asset'])
+
+ // Independently fixed PNG bytes avoid relying on our writer as an oracle.
+ image := bits([137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82,
+  0,0,0,1,0,0,0,1,8,6,0,0,0,31,21,196,137,0,0,0,13,73,68,65,84,
+  120,156,99,248,207,192,240,31,0,5,0,1,255,137,153,61,29,
+  0,0,0,0,73,69,78,68,174,66,96,130])
+ damaged := std.slice(image,0,16) + char(1) + std.slice(image,17)
+ a := png.decode(image), b := png.decode(damaged)
+ 'PNG retains pixels and chunk CRC diagnostic' |> t.eq([
+  a.type,a.pixels.0,b.type,b.message], [:ok,4294901760,:error,'PNG: PNG chunk CRC differs: IHDR'])
+ vm := Virtual.createStandardVM()
+ vm.globalScope.codec <- crc
+ 'Virtual tree streams CRC32' |> t.eq(vm.run('codec.update(codec.update(0, \'hello \'), \'world\')'), 222957957)
+ 'Virtual bytecode streams CRC32' |> t.eq(vm.runBytecode('codec.update(codec.update(0, \'hello \'), \'world\')',{sync:true}), 222957957)
+}

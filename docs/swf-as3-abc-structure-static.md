@@ -2,6 +2,10 @@
 
 A new **opt-in**, deliberately narrow Oak [`ABC structure reader`](../lib/swf-as3-abc-structure.oak) follows the independently checked [ASCII constant pool](swf-as3-abc-pool-static.md) and [zero-flag method signature headers](swf-as3-abc-signatures-static.md). On the **same two SHA-pinned, unchanged original CWS SWFs**, it validates bounded metadata/class/instance/script/trait and method-body *table shape*, signed-off offsets and index ranges. It accounts for all ABC bytes **only by skipping each declared method's opaque code span**. Neither the Oak reader nor the separate Python reader decodes even one opcode; neither verifies stack/scope transitions, exceptions, trait semantics or the Flash API, and **neither executes AVM2 or a game**.
 
+The separate `scanUtf8` API composes the [UTF-8 pool](swf-as3-abc-pool-static.md)
+with the same structural limits. The default `scan` and the original reports
+remain ASCII-only; the UTF-8 variant still treats code as opaque.
+
 | External original | Structural class / script tables | Trait headers (slot, method, class, const) | Bounded method-body envelopes; **opaque unverified opcode bytes** | ABC end |
 | --- | ---: | ---: | ---: | ---: |
 | `SnakeTutorial.swf` | 3 / 3 | **20** (10, 6, 3, 1) | **15; 1,202** | 2,628 / 2,628 |

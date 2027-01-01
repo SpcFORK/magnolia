@@ -6,7 +6,6 @@ _Auto-generated from Magnolia source._
 
 ## Module: `async/event-bus`
 
-- `_eventKeyCache` · `{}`
 ### `_eventKey(name)`
 
 ### `cs EventBus()`

@@ -11,7 +11,7 @@ evens := comprehend(:array, n, numbers, n % 2 = 0, n * n)
 Its arguments are preserved as syntax during expansion, rather than evaluated
 at compile time. Generated array and object comprehensions call the
 `comprehensions` runtime module. Run the complete example with
-`magnolia samples/comprehensions.oak`. Pair it with the [built-in control and data macros](builtin-macros.md) for validation, branching and structured result handling.
+`magnolia samples/comprehensions.oak`. Pair it with the [built-in control and data macros](builtin-macros.md) for validation, branching and structured result handling. For a walkthrough that includes using built-in forms inside `mc` bodies, see the [standard macros guide](std-macros-guide.md).
 
 ## Array
 
@@ -111,6 +111,29 @@ Concurrent mutation during snapshot creation is not atomic. Standalone
 Virtual-Bytecode requires callers to supply managed-buffer builtins through
 `opts.globals`, as for the other buffer forms.
 
+## Group by key
+
+```oak
+groups := comprehend(:group_by, token, tokens, string(token.type))
+// groups contains a list for each string key, with input order preserved
+```
+
+The source expression is evaluated once and must be a list. A shallow snapshot
+is visited in order; the key expression runs once per item. The runtime uses a
+small-bucket scan and, after 16 new buckets, a private validated index for
+ordinary keys. Keys affected by JavaScript identifier mangling keep the prior
+output-key scan. This is an implementation detail, not a guarantee of speed
+or immunity to the existing JS key-mangling collisions. Keys must be
+strings other than `__proto__`; an invalid key returns a `:comprehension`
+error and suppresses later key calls. Each bucket is a new list containing the
+original element references. Empty input returns an empty object. The result is
+eager and allocates a snapshot and buckets; object key iteration order is not a
+portable contract. Callback side effects before an error are not rolled back.
+
+`:try_reduce` avoids enumerating result keys for ordinary non-null values;
+it still checks field presence for null and empty values so missing fields
+remain errors. This is an implementation detail, not a general speed guarantee.
+
 ## Reduce and scan
 
 ```oak
@@ -140,6 +163,27 @@ These are eager operations with an input snapshot, not streaming folds.
 Returned error objects are ordinary accumulator values, not an implicit abort;
 steps can handle them explicitly. Runtime exceptions propagate normally. There
 is no implicit early exit, and callback side effects are not rolled back.
+
+## Fail-fast result fold
+
+```oak
+sum := comprehend(:try_reduce, acc, item, [1, 2, 3], 0,
+    if item < 0 { true -> {type: :error, kind: :negative},
+                  _ -> {type: :ok, value: acc + item} })
+// {type: :ok, value: 6}
+```
+
+`:try_reduce` has the same binders, source/initial evaluation order and
+shallow snapshot as `:reduce`, but each step must return an object tagged
+`:ok` with a `value` field or an object tagged `:error`. An `:ok` value
+(including `?`) becomes the next accumulator. The first error object is
+returned unchanged and no later step runs; a malformed result returns a
+`:comprehension` error and also stops. An empty input wraps the initial value
+in `{type: :ok, value: initial}`. An invalid source is rejected after source
+and initial are evaluated, before any step. Step exceptions propagate and prior
+side effects are not rolled back. The snapshot is eager, not streaming; the
+current implementation visits recursively, so very large lists may hit a
+backend's call-stack limits. Use an appropriate explicit loop for such inputs.
 
 ## Object and records
 

@@ -19,7 +19,11 @@
 	cut: cut
 	join: join
 } := import('str')
-syntax := import('syntax')
+// Highlighting needs lexical streams only, not the parser or macro expander.
+syntax := import('syntax-tokenize')
+webSyntax := import('web-syntax')
+std := import('std')
+str := import('str')
 
 fn _ansiWrap(s, color) {
 	colorCode := if color {
@@ -38,7 +42,7 @@ fn _ansiWrap(s, color) {
 
 // ansiColor colors one token chunk for a 16-color terminal.
 fn ansiColor(s, type, prev, next) if type {
-	:newline -> s
+	:newline, :plain -> s
 	:comment -> _ansiWrap(s, :gray)
 
 	:comma, :dot -> s
@@ -82,7 +86,9 @@ fn escapeHTML(s) s |> map(fn(c) if c {
 })
 
 // htmlColor wraps one token chunk in a span carrying its token class.
-fn htmlColor(s, type, prev, next) if s {
+fn htmlColor(s, type, prev, next) if type = :plain {
+ true -> escapeHTML(s) |> join()
+ _ -> if s {
 	'', '\n' -> s
 	_ -> {
 		cls := if type {
@@ -96,34 +102,182 @@ fn htmlColor(s, type, prev, next) if s {
 		'<span class="oak-' + string(cls) + '">' + escapeHTML(s) + '</span>'
 	}
 }
-
-// highlight tokenizes file and renders every chunk (token plus trailing
-// whitespace) through color(chunk, type, prevType, nextType).
-fn highlight(file, color) {
-	tokens := []
-	// shebang is ignored by the tokenizer, so we treat it specially
-	if syntax.shebang?(file) -> tokens << {
-		type: :comment
-		pos: [0, 0, 0]
-		val: file |> cut('\n') |> first()
-	}
-	tokens |> append(file |> syntax.tokenize())
-	n := len(tokens)
-	chunks := tokens |> with map() fn(tok, i) {
-		start := tok.pos.0
-		end := if i + 1 < n {
-			true -> tokens.(i + 1).pos.0
-			_ -> len(file)
-		}
-		prevType := if i > 0 -> tokens.(i - 1).type
-		nextType := if i + 1 < n -> tokens.(i + 1).type
-		file |> slice(start, end) |> color(tok.type, prevType, nextType)
-	}
-	chunks |> join()
 }
 
-// html renders file as HTML spans (classes `oak-<tokenType>`).
-fn html(file) highlight(file, htmlColor)
+// Existing callback API delegates to the same lossless provider and renderer.
+fn highlight(file, color) defaultHighlighter.renderWith(file, :oak, color)
 
-// ansi renders file with ANSI terminal color escapes.
-fn ansi(file) highlight(file, ansiColor)
+fn _webAnsi(s, kind) if kind {
+ :comment -> _ansiWrap(s, :gray)
+ :tag, :atRule -> _ansiWrap(s, :blue)
+ :attribute, :name -> _ansiWrap(s, :green)
+ :string, :cdata -> _ansiWrap(s, :yellow)
+ :entity, :hash -> _ansiWrap(s, :magenta)
+ :number -> _ansiWrap(s, :cyan)
+ :declaration -> _ansiWrap(s, :red)
+ _ -> s
+}
+
+// Oak's tokenizer gives token start positions but omits whitespace before the
+// first token. Normalize its stream into lossless text chunks like web-syntax.
+fn oakTokens(file) if type(file) != :string {
+ true -> {type: :error, kind: :highlight, error: 'source must be a string'}
+ _ -> {
+  raw := []
+  if syntax.shebang?(file) -> raw << {type: :comment, pos: [0, 1, 1], val: file |> cut('\n') |> first()}
+  raw |> append(syntax.tokenize(file))
+  out := []
+  if len(raw) = 0 {
+   true -> if len(file) > 0 -> out << {type: :plain, text: file}
+   _ -> {
+    if raw.0.pos.0 > 0 -> out << {type: :plain, text: slice(file, 0, raw.0.pos.0)}
+    raw |> map(fn(tok, i) {
+     start := tok.pos.0
+     end := if i + 1 < len(raw) {true -> raw.(i + 1).pos.0, _ -> len(file)}
+     out << {type: tok.type, text: slice(file, start, end), pos: tok.pos, end: end}
+    })
+   }
+  }
+  {type: :ok, tokens: out}
+ }
+}
+fn _web(language, file) webSyntax.tokenize(language, file)
+fn _highlightError(message) {type: :error, kind: :highlight, error: message}
+fn _className?(value) if type(value) != :atom {true -> false, _ -> {
+ name := string(value)
+ len(name) > 0 & name |> std.every(fn(c) str.letter?(c) | str.digit?(c) | c = '_' | c = '-')
+} }
+
+// Isolated registry. Providers are functions source -> {type: :ok, tokens},
+// each token containing an atom `type` and a string `text`. Token text must
+// exactly cover the source, in order. Callbacks execute normally, not sandboxed.
+fn create() {
+ std := import('std')
+ str := import('str')
+ languages := {}
+ extensions := {}
+ fn register(language, provider, suffixes) if type(language) != :atom | !_className?(language) | type(provider) != :function | type(suffixes) != :list {
+  true -> _highlightError('register expects a language atom, tokenizer and extension list')
+  _ -> if languages.('lang:' + string(language)) != ? {
+   true -> _highlightError('language is already registered')
+   _ -> {
+    normalized := []
+    state := {error: ?}
+    suffixes |> std.each(fn(suffix) if state.error = ? -> if type(suffix) != :string | len(suffix) < 2 {
+     true -> state.error <- _highlightError('extension must be a nonempty dotted string')
+     _ -> {
+      suffix := str.lower(suffix)
+      if suffix.0 != '.' | std.contains?(normalized, suffix) | extensions.('ext:' + suffix) != ? {
+       true -> state.error <- _highlightError('invalid or duplicate extension')
+       _ -> normalized << suffix
+      }
+     }
+    })
+    if state.error != ? { true -> state.error
+     _ -> {
+      languages.('lang:' + string(language)) <- {provider: provider, suffixes: normalized}
+      normalized |> std.each(fn(suffix) extensions.('ext:' + suffix) <- language)
+      {type: :ok}
+     }
+    }
+   }
+  }
+ }
+ // Keys are genuinely removed, not retained with a null tombstone. Returned
+ // language/extension lists are copies and do not expose registry storage.
+ fn unregister(language) if type(language) != :atom { true -> _highlightError('language must be an atom')
+  _ -> {
+   key := 'lang:' + string(language)
+   entry := languages.(key)
+   if entry = ? {true -> {type: :ok, value: false}, _ -> {
+    entry.suffixes |> std.each(fn(suffix) extensions.('ext:' + suffix) <- _)
+    languages.(key) <- _
+    {type: :ok, value: true}
+   }}
+  }
+ }
+ fn detect(path) if type(path) != :string {true -> _highlightError('path must be a string'), _ -> {
+  lower := str.lower(path)
+  found := {language: :oak, length: 0}
+  keys(extensions) |> std.each(fn(key) {
+   suffix := slice(key, 4)
+   if len(suffix) > found.length & str.endsWith?(lower, suffix) -> {
+    found.length <- len(suffix)
+    found.language <- extensions.(key)
+   }
+  })
+  found.language
+ }}
+ fn tokenize(file, language) if type(file) != :string | type(language) != :atom {
+  true -> _highlightError('tokenize expects source text and a language atom')
+  _ -> {
+   entry := languages.('lang:' + string(language))
+   if entry = ? {true -> _highlightError('unknown highlighting language')
+    _ -> {
+     result := entry.provider(file)
+     if type(result) != :object {true -> _highlightError('tokenizer must return a result')
+      _ -> if result.type = :error {true -> result
+       _ -> if result.type != :ok | type(result.tokens) != :list {true -> _highlightError('tokenizer must return an ok token list')
+        _ -> {
+         snapshot := result.tokens |> map(fn(t) if type(t) = :object {true -> std.clone(t), _ -> t})
+         state := {offset: 0, valid: true}
+         snapshot |> std.each(fn(t) if state.valid -> if type(t) != :object {true -> state.valid <- false
+          _ -> if !_className?(t.type) | type(t.text) != :string {true -> state.valid <- false
+           _ -> {
+            end := state.offset + len(t.text)
+            if end > len(file) | slice(file, state.offset, end) != t.text -> state.valid <- false
+            state.offset <- end
+           }
+          }
+         })
+         if !state.valid | state.offset != len(file) {true -> _highlightError('tokens must have safe types and cover source exactly')
+          _ -> {type: :ok, tokens: snapshot}}
+        }
+       }
+      }
+     }
+    }
+   }
+  }
+ }
+ // Renderer receives text, token type, previous type and next type. It must
+ // return a string. It sees the validated snapshot in source order.
+ fn renderWith(file, language, renderer) if type(renderer) != :function {true -> _highlightError('renderer must be a function')
+  _ -> {
+   result := tokenize(file, language)
+   if result.type = :error {true -> result, _ -> {
+    chunks := []
+    state := {error: ?}
+    result.tokens |> std.each(fn(t, i) if state.error = ? -> {
+     prev := if i > 0 -> result.tokens.(i - 1).type
+     next := if i + 1 < len(result.tokens) -> result.tokens.(i + 1).type
+     chunk := renderer(t.text, t.type, prev, next)
+     if type(chunk) != :string {true -> state.error <- _highlightError('renderer must return a string'), _ -> chunks << chunk}
+    })
+    if state.error = ? {true -> join(chunks, ''), _ -> state.error}
+   }}
+  }
+ }
+ fn render(file, language, format) if format = :html {
+  true -> renderWith(file, language, htmlColor)
+  _ -> if format = :ansi {
+   true -> if language = :oak {true -> renderWith(file, language, ansiColor), _ -> renderWith(file, language, fn(s, kind, prev, next) _webAnsi(s, kind))}
+   _ -> _highlightError('format must be :html or :ansi')
+  }
+ }
+ register(:oak, oakTokens, ['.oak', '.mg', '.mag', '.ok'])
+ register(:html, fn(file) _web(:html, file), ['.html', '.htm'])
+ register(:xml, fn(file) _web(:xml, file), ['.xml', '.xhtml', '.svg'])
+ register(:css, fn(file) _web(:css, file), ['.css'])
+ {register: register, unregister: unregister, tokenize: tokenize, render: render,
+  renderWith: renderWith, detect: detect, languages: fn() keys(languages) |> map(fn(k) slice(k, 5))}
+}
+
+// Built-in clients share this registry; applications requiring isolation should
+// create their own. The old top-level functions remain supported.
+defaultHighlighter := create()
+fn html(file) defaultHighlighter.render(file, :oak, :html)
+fn ansi(file) defaultHighlighter.render(file, :oak, :ansi)
+fn htmlLanguage(file, language) defaultHighlighter.render(file, language, :html)
+fn ansiLanguage(file, language) defaultHighlighter.render(file, language, :ansi)
+fn languageForPath(path) defaultHighlighter.detect(path)

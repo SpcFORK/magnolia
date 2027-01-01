@@ -33,7 +33,7 @@ Converts a shader pixel buffer back into a 3-channel video.oak frame.
 
 ### `renderFrame(drawCtx, window, frame, ox?, oy?)` / `gui.videoRenderFrame(window, frame, ox?, oy?)`
 
-Draws a video frame into the GUI window at offset `(ox, oy)` using 1×1 `fillRect` calls.
+Draws a video frame at `(ox, oy)` by batching adjacent opaque pixels of the same color into horizontal `fillRect` runs. The frame must be valid, fully opaque and at most 81,920 pixels; unsupported inputs return an error. This is CPU-driven drawing, not proof of GPU video acceleration.
 
 ### `renderFrameScaled(drawCtx, window, frame, ox?, oy?, scale?)` / `gui.videoRenderFrameScaled(window, frame, ox?, oy?, scale?)`
 

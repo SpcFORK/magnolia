@@ -55,6 +55,32 @@ without also calling `ui.frame` that frame.
 5. Close the window when finished; close separately owned audio players and
    other resources as well. Keep native GUI calls on the correct GUI thread.
 
+A frame callback for that pattern can look like this (the surrounding program
+creates and shows `window`, constructs `app`, and runs the loop):
+
+```oak
+fn onFrame(window, dt) {
+    started := gui.beginFrame(window)
+    if started.type = :ok {
+        true -> {
+            painted := drawlist.presentGUI(gui, window, ui.frame(app))
+            ended := gui.endFrame(window) // also run after a presenter error
+            if painted.type = :error -> print('UI draw failed: ' + string(painted))
+            if ended.type = :error -> print('Frame end failed: ' + string(ended))
+        }
+        _ -> print('Frame start failed: ' + string(started))
+    }
+}
+gui.run(window, fn(window, event) ?, onFrame)
+```
+
+The `dt` callback parameter is elapsed seconds; `ui.frame` deliberately uses
+its fixed timestep instead. `gui.run` drives the native loop; the web backend
+returns after an idle turn and needs the host to schedule subsequent turns.
+Handle native creation and loop errors, events and shutdown in the surrounding
+application; see [the immediate-mode sample](../samples/gui-sample.oak).
+The snippet has not been validated on every native platform.
+
 On Windows, `gui.rendererInfo(window)` distinguishes a candidate backend from
 one that reported a successful frame. `layer2D: 'gdi'` opts out of GPU probing;
 other candidates can fall back. Linux currently uses X11; native macOS window
@@ -87,6 +113,54 @@ is not proof that the user saw correct pixels.
   the same clipping as Windows; web clipping depends on host support. Test on
   real target devices and provide reduced-motion alternatives yourself.
 
+## Updating, hit-testing and animating a tree
+
+Keep the IDs returned by `View` and `Text`; they are not objects. For example,
+this continues the headless tree above after at least one frame has performed
+layout:
+
+```oak
+hit := ui.hitTest(app, 24, 24) // 0 when nothing is hit
+if hit = count -> ui.setText(app, count, 'Selected')
+ui.setFocus(app, hit)          // app decides which IDs are focusable
+ui.setActive(app, hit)
+started := ui.animate(app, root, 'translateX', 20, 1, :linear)
+if started.type = :error -> print(string(started))
+list := ui.frame(app)         // advances one fixed 1/60 s tick
+```
+
+The app maps host input to logical coordinates and decides what each ID means;
+clicking a text child can return that child's ID instead of its parent. A hit
+is not automatic activation, keyboard handling, or accessibility. Use
+`ui.cancelAnim(app, id, property)` to stop a track; explicit writes do not
+implicitly cancel it. Supported animated numeric properties are `width`,
+`height`, `translateX`, `translateY` and `radius`, with finite positive
+duration. The current property must resolve to a number. The core supports
+`:linear`, `:in`, `:out`, `:inOut` and bounded Bézier easing from
+`animation.bezier`; check the returned result. At most 256 tracks are active.
+Destroying a node removes its subtree and tracks; node IDs can become stale.
+
+A frame is a data description, not a display surface. `ui.frame` performs one
+fixed tick and includes a clear; `ui.frameOverlay` also ticks but omits that
+clear. For a variable timestep use `ui-core.tick(app.core, seconds)` once and
+then `ui-core.draw(app.core)` (or `drawOverlay`) rather than calling `ui.frame`
+as well. Render only after successful `gui.beginFrame`, always end a begun
+frame on ordinary return paths, and check presenter errors. An error may happen
+after earlier drawing commands have already been issued.
+
+## Pick the right layer
+
+| Task | Starting API | Important boundary |
+| --- | --- | --- |
+| Window, loop, immediate shapes | [GUI](gui.md), [gui-draw](gui-draw.md) | Native availability and frame lifecycle depend on backend |
+| Retained tree and text | [ui-sdk](ui-sdk.md), [ui-core](ui-core.md) | Flex and styles are subsets; input routing belongs to the app |
+| Record/present a frame | [ui-surface](ui-surface.md), [gui-drawlist](gui-drawlist.md) | Presenter rejects alpha; clip support differs |
+| Window events and input | [gui-events](gui-events.md), [gui-input](gui-input.md) | Message details and host bridges vary by backend |
+| Images and projected sprites | [projected-image](projected-image.md), [gui-assets](gui-assets.md) | Bounded opaque GUI path; retained DrawList has no image opcode |
+| CPU shaders or shader source | [gui-shader](gui-shader.md) | Generated shader snippets are not proof of GPU execution |
+| Sound and video | [gui-audio](gui-audio.md), [gui-video](gui-video.md) | Close players yourself; video drawing has bounded opaque inputs |
+| Accessibility and file drops | [gui-accessibility](gui-accessibility.md), [gui-filedrop](gui-filedrop.md) | Metadata/callback support is not a native accessibility or OLE provider |
+
 ## Next steps
 
 - [Headless retained UI and simulator example](../samples/ui-surface-demo.oak)
@@ -107,9 +181,9 @@ untrusted inputs or generated bytecode.
 
 ## Indexed PNG assets
 
-The optional [`gui-assets`](gui-assets.md) bridge composes bounded
-`foreign(:png)` loading with the existing packed-image presenter. Only
-noninterlaced indexed PNGs are decoded, and the presenter rejects alpha; see
+The [`GUI` indexed-PNG API](gui-assets.md) composes bounded
+`foreign(:png)` loading with the existing packed-image presenter. The shared decoder supports indexed and common 8-bit PNG color types, while
+the presenter rejects alpha; see
 the guide for size and backend limits. `test/gui-assets.integration.oak`
 checks a recorded web command, not displayed pixels.
 

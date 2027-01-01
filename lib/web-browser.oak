@@ -1,0 +1,437 @@
+// Bounded DOM, styling, script and image preview. Not a standards browser.
+std := import('std')
+str := import('str')
+fetch := import('web-fetch')
+url := import('web-url')
+doc := import('web-document')
+dom := import('web-dom')
+script := import('web-dom-script')
+style := import('web-style')
+toolbar := import('web-toolbar')
+flow := import('web-flow')
+imageDecode := import('image-decode')
+scale := import('image-scale')
+draw := import('gui-drawlist')
+surface := import('ui-surface')
+fn _error(message) {type: :error, kind: :web_browser, error: message}
+// HTTP field names are ASCII case-insensitive. Transports may preserve the
+// host's spelling, so don't assume either lower-case or title-case names.
+fn _contentType(headers) {
+ found := [?]
+ keys(headers) |> std.each(fn(name) if found.0 = ? & str.lower(name) = 'content-type' ->
+  if type(headers.(name)) = :string -> found.0 <- str.lower(headers.(name)))
+ std.default(found.0, 'text/html')
+}
+fn _textPreview(body) {
+ lines := str.split(body, '\n')
+ if len(lines) > 256 {true -> _error('text preview line limit exceeded'), _ -> {type: :ok, title: '', lines: lines, links: []}}
+}
+// The text preview uses an opaque background and places images below text.
+// Flatten straight ARGB on that known background for native GUI backends
+// that cannot alpha-blend. Decoded resources and drawList retain original alpha.
+fn _onBackground(pixel, background) {
+ alpha := (pixel >> 24) & 255
+ fn channel(shift) int(((((pixel >> shift) & 255) * alpha) + (((background >> shift) & 255) * (255 - alpha)) + 127) / 255)
+ (255 << 24) | (channel(16) << 16) | (channel(8) << 8) | channel(0)
+}
+// Convert ARGB <-> ABGR; the operation is symmetric. The ui-surface
+// contract and Windows GDI use BGR, while web and typical X11 use RGB.
+fn _swapRedBlue(c) 4278190080 + ((c & 255) * 65536) + (c & 65280) + ((c >> 16) & 255)
+// Accept bounded non-negative integral pixel dimensions. Invalid values are
+// ignored rather than interpreted through Oak's permissive int conversion.
+fn _dimension(value) if type(value) != :string {true -> ?, _ -> {
+ v := str.trim(value)
+ if len(v) = 0 | len(v) > 10 {true -> ?, _ -> {
+  state := {number: 0, valid: true}
+  std.range(len(v)) |> std.each(fn(i) {
+   c := v.(i)
+   if !str.digit?(c) {true -> state.valid <- false, _ -> {
+    state.number <- state.number * 10 + codepoint(c) - 48
+    if state.number > 4096 -> state.valid <- false
+   }}
+  })
+  if state.valid {true -> state.number, _ -> ?}
+ }}
+}}
+fn _imageHints(node) {
+ hints := {width: _dimension(dom.attribute(node, 'width')), height: _dimension(dom.attribute(node, 'height'))}
+ parsed := dom.inlineStyle(node)
+ if parsed.type = :ok -> parsed.value |> std.each(fn(decl) {
+  name := str.lower(decl.name)
+  if name = 'width' | name = 'height' -> {
+   value := str.lower(str.trim(decl.value))
+   px := if str.endsWith?(value, 'px') {true -> _dimension(std.slice(value, 0, len(value) - 2)), _ -> if value = '0' {true -> 0, _ -> ?}}
+   if value = 'auto' | px != ? -> hints.(name) <- px
+  }
+ })
+ hints
+}
+fn _size(image) {
+ w := image.requestedWidth, h := image.requestedHeight
+ if w = ? & h = ? {true -> {width: image.width, height: image.height}, _ -> {
+  if w = ? -> w <- if h = 0 {true -> 0, _ -> if image.width * h * 2 < image.height {true -> 1, _ -> int((image.width * h + int(image.height / 2)) / image.height)}}
+  if h = ? -> h <- if w = 0 {true -> 0, _ -> if image.height * w * 2 < image.width {true -> 1, _ -> int((image.height * w + int(image.width / 2)) / image.width)}}
+  if w > 4096 -> w <- 4096
+  if h > 4096 -> h <- 4096
+  {width: w, height: h}
+ }}
+}
+// An injected transport uses the same request -> Thenable contract as
+// web-fetch; absent an override, use real web-fetch on supported hosts.
+fn create(options) {
+ opts := std.default(options, {})
+ scripts := script.create()
+ transport := if opts.transport = ? {true -> fetch.fetch, _ -> opts.transport}
+ s := {url: ?, status: :idle, error: ?, document: ?, tree: ?, treeError: ?, styleRules: [], layout1: ?, layout2: ?, scriptInfo: {applied: 0, skipped: 0}, source: ?, mediaType: ?, images: [], resourceError: ?, colors: {text: 4278190080, background: 4294967295}, generation: 0, scroll: 0, chrome: ?, chromeWidth: 0, history: [], index: -1, sequence: 0, closed: false}
+ // A resource listener lets hosts redraw after asynchronous image completion.
+ // It receives only terminal resource updates for the current document.
+ listener := ?
+ fn onChange(callback) if callback != ? & type(callback) != :function {
+  true -> _error('change listener must be a function or null')
+  _ -> {listener <- callback, {type: :ok}}
+ }
+ fn resourceChanged(image) if !s.closed & type(listener) = :function ->
+  listener({type: :resource, src: image.src, url: image.url, status: image.status})
+ fn reject(message) fetch.resolved(_error(message))
+ // Resource requests share the navigation transport and are tied to the
+ // committed document, not to a later pending navigation.
+ fn queueImage(source, generation, hints) {
+  resolved := url.resolve(s.url, source)
+  image := {src: source, url: if resolved.type = :ok {true -> resolved.value, _ -> ?}, status: :loading, error: ?, width: 0, height: 0, requestedWidth: hints.width, requestedHeight: hints.height, pixels: []}
+  s.images << image
+  if resolved.type = :error {
+   true -> {image.status <- :error, image.error <- resolved, resourceChanged(image)}
+   _ -> {
+    pending := transport({method: 'GET', url: resolved.value, headers: {}})
+    if type(pending) != :object | type(pending.then) != :function {
+     true -> {image.status <- :error, image.error <- _error('image transport must return a Thenable'), resourceChanged(image)}
+     _ -> pending.then(fn(raw) if !s.closed & generation = s.generation -> {
+      problem := if type(raw) != :object {true -> _error('invalid image response envelope'), _ -> if raw.type = :error {
+       true -> raw
+       _ -> if raw.type != :resp | type(raw.resp) != :object | type(raw.resp.body) != :string | type(raw.resp.status) != :int {
+        true -> _error('invalid image response envelope')
+        _ -> if raw.resp.status < 200 | raw.resp.status >= 300 {
+         true -> {type: :error, kind: :web_browser, error: 'image request returned HTTP ' + string(raw.resp.status), status: raw.resp.status}
+         _ -> ?
+        }
+       }
+      }}
+      if problem != ? {true -> {image.status <- :error, image.error <- problem}, _ -> {
+       decoded := imageDecode.decode(raw.resp.body)
+       if decoded.type = :error {true -> {image.status <- :error, image.error <- {type: :error, kind: :web_browser, error: decoded.message}}, _ -> {
+        image.status <- :ready, image.width <- decoded.width, image.height <- decoded.height, image.pixels <- decoded.pixels
+       }}
+      }}
+      resourceChanged(image)
+      ?
+     })
+    }
+   }
+  }
+ }
+ fn queueImages() {
+  s.generation <- s.generation + 1
+  generation := s.generation
+  s.images <- []
+  s.resourceError <- ?
+  s.colors <- {text: 4278190080, background: 4294967295}
+  s.styleRules <- []
+  s.layout1 <- ?
+  s.layout2 <- ?
+  if s.mediaType = 'text/html' -> {
+   tree := if s.tree = ? {true -> s.treeError, _ -> {type: :ok, value: s.tree}}
+   if tree.type = :error {true -> s.resourceError <- tree, _ -> {
+    s.colors <- style.bodyColors(tree.value)
+    s.styleRules <- style.rules(tree.value)
+    anchors := dom.selectAll(tree.value, 'a')
+    if anchors.type = :ok -> {
+     index := 0
+     anchors.value |> std.each(fn(node) {
+      href := dom.attribute(node, 'href')
+      if type(href) = :string & href != '' -> {node._browserLinkIndex <- index, index <- index + 1}
+     })
+    }
+    selected := dom.selectAll(tree.value, 'img')
+    if selected.type = :error {true -> s.resourceError <- selected, _ -> {
+     if len(selected.value) > 16 -> s.resourceError <- _error('image resource limit exceeded')
+     std.slice(selected.value, 0, 16) |> std.each(fn(node) {
+      source := dom.attribute(node, 'src')
+      if type(source) = :string & source != '' -> {
+       node._browserImageIndex <- len(s.images)
+       // A synchronous transport may call onChange and draw reentrantly while
+       // subsequent images are still being annotated in the same document.
+       s.layout1 <- ?
+       s.layout2 <- ?
+       queueImage(source, generation, _imageHints(node))
+      }
+     })
+    }}
+   }}
+  }
+ }
+ fn start(target, action, index) if s.closed {true -> reject('browser is closed'), _ -> {
+  s.sequence <- s.sequence + 1
+  requestId := s.sequence
+  s.status <- :loading
+  s.error <- ?
+  pending := if type(transport) = :function {true -> transport({method: 'GET', url: target, headers: {}}), _ -> ?}
+  if type(pending) != :object | type(pending.then) != :function {
+   true -> {s.status <- :error, s.error <- _error('transport must return a Thenable'), fetch.resolved(s.error)}
+   _ -> pending.then(fn(raw) if s.closed | requestId != s.sequence {
+    true -> _error('navigation was superseded or closed')
+    _ -> {
+     problem := if type(raw) != :object {true -> _error('invalid response envelope'), _ -> if raw.type != :resp {
+      true -> if raw.type = :error {true -> raw, _ -> _error('invalid response envelope')}
+      _ -> if type(raw.resp) != :object | type(raw.resp.body) != :string {
+       true -> _error('response body must be text')
+       _ -> if len(raw.resp.body) > 4096 {true -> _error('response exceeds 4096 bytes'), _ -> ?}
+      }
+     }}
+     if problem != ? {true -> {s.status <- :error, s.error <- problem, problem}, _ -> {
+      headers := if type(raw.resp.headers) = :object {true -> raw.resp.headers, _ -> {}}
+      mime := _contentType(headers)
+      mediaType := str.trim(str.cut(mime, ';').0)
+      parsed := if mediaType = 'text/html' {true -> doc.preview(raw.resp.body), _ -> if str.startsWith?(mediaType, 'text/') | mediaType = 'application/json' {
+       true -> _textPreview(raw.resp.body)
+       _ -> _error('unsupported response content type')
+      }}
+      if parsed.type = :error {true -> {s.status <- :error, s.error <- parsed, parsed}, _ -> {
+       treeResult := if mediaType = 'text/html' {true -> dom.parse(raw.resp.body), _ -> ?}
+       scriptInfo := if treeResult != ? & treeResult.type = :ok {true -> scripts.apply(treeResult.value), _ -> {applied: 0, skipped: 0}}
+       updated := if scriptInfo.applied > 0 {true -> doc.previewDOM(treeResult.value), _ -> parsed}
+       if s.closed | requestId != s.sequence {true -> _error('navigation was superseded or closed'), _ -> if updated.type = :error {true -> {s.status <- :error, s.error <- updated, updated}, _ -> {
+       if action = :new {
+        true -> {
+         s.history <- std.slice(s.history, 0, s.index + 1)
+         if len(s.history) >= 128 -> s.history <- std.slice(s.history, 1)
+         s.history << target
+         s.index <- len(s.history) - 1
+        }
+        _ -> s.index <- index
+       }
+       s.url <- target
+       s.document <- updated
+       s.tree <- if treeResult != ? & treeResult.type = :ok {true -> treeResult.value, _ -> ?}
+       // Cached flow rows are private to the committed tree and stylesheet.
+       s.layout1 <- ?
+       s.layout2 <- ?
+       s.treeError <- if treeResult != ? & treeResult.type = :error {true -> treeResult, _ -> ?}
+       s.scriptInfo <- scriptInfo
+       s.source <- raw.resp.body
+       s.mediaType <- mediaType
+       s.status <- :ready
+       s.error <- ?
+       s.scroll <- 0
+       queueImages()
+       {type: :ok, url: target, status: raw.resp.status}
+       }}}
+      }}
+     }}
+    }
+   })
+  }
+ }}
+ fn navigate(reference) if s.closed {true -> reject('browser is closed'), _ -> {
+  resolved := url.resolve(s.url, reference)
+  if resolved.type = :error {true -> fetch.resolved(resolved), _ -> start(resolved.value, :new, -1)}
+ }}
+ fn back() if s.closed {true -> reject('browser is closed'), _ -> if s.index <= 0 {
+  true -> reject('no previous page')
+  _ -> start(s.history.(s.index - 1), :history, s.index - 1)
+ }}
+ fn forward() if s.closed {true -> reject('browser is closed'), _ -> if s.index + 1 >= len(s.history) {
+  true -> reject('no next page')
+  _ -> start(s.history.(s.index + 1), :history, s.index + 1)
+ }}
+ fn openLink(index) if type(index) != :int | s.document = ? {
+  true -> reject('link index requires a loaded page')
+  _ -> if index < 0 | index >= len(s.document.links) {true -> reject('link index out of range'), _ -> navigate(s.document.links.(index).href)}
+ }
+ fn snapshot() {
+  lines := if s.document = ? {true -> [], _ -> comprehend(:array, item, s.document.lines, true, item)}
+  links := if s.document = ? {true -> [], _ -> comprehend(:array, item, s.document.links, true, {href: item.href, label: item.label})}
+  images := comprehend(:array, item, s.images, true, {src: item.src, url: item.url, status: item.status, error: item.error, width: item.width, height: item.height})
+  {type: :ok, url: s.url, status: s.status, scroll: s.scroll, error: s.error, images: images, resourceError: s.resourceError, scripts: {applied: s.scriptInfo.applied, skipped: s.scriptInfo.skipped}, title: if s.document = ? {true -> '', _ -> s.document.title},
+   lines: lines, links: links, history: std.slice(s.history, 0, len(s.history)), index: s.index, closed: s.closed}
+ }
+ // The committed response is available to host renderers without exposing
+ // the mutable preview or replacing it on failed/superseded requests.
+ fn response() if s.source = ? {true -> _error('no committed document'), _ -> {type: :ok, url: s.url, contentType: s.mediaType, body: s.source}}
+ // A fresh bounded source tree avoids exposing or mutating browser state.
+ fn copyNode(node) if node.type = :text {true -> {type: :text, content: node.content}, _ -> if node.type = :document {
+  true -> {type: :document, children: node.children |> std.map(copyNode)}
+  _ -> {type: :element, tag: node.tag, attributes: node.attributes |> std.map(fn(a) {name: a.name, value: a.value}), children: node.children |> std.map(copyNode)}
+ }}
+ fn domTree() if s.source = ? | s.mediaType != 'text/html' {
+  true -> _error('no committed HTML document')
+  _ -> if s.tree = ? {true -> s.treeError, _ -> {type: :ok, value: copyNode(s.tree)}}
+ }
+ // Independent decoded rasters for host presenters. Loading/error metadata is
+ // available from snapshot; no mutable internal pixel list is exposed.
+ fn resources() comprehend(:array, image, s.images, image.status = :ready, {
+  src: image.src, url: image.url, width: image.width, height: image.height,
+  pixels: std.slice(image.pixels, 0, len(image.pixels))
+ })
+ fn scrollTo(offset) if s.closed {true -> _error('browser is closed'), _ -> if type(offset) != :int | offset < 0 | offset > 1048576 {
+  true -> _error('scroll offset must be an integer from 0 to 1048576')
+  _ -> {s.scroll <- offset, {type: :ok, offset: offset}}
+ }}
+ // A scrollbar can require two widths for the same document. Keep only the
+ // two most recently inserted layouts; no DOM or mutable row escapes here.
+ // Image dimensions/extent are calculated afresh below as resources complete.
+ fn layoutAt(width) if s.layout1 != ? & s.layout1.width = width {
+  true -> s.layout1.value
+  _ -> if s.layout2 != ? & s.layout2.width = width {
+   true -> s.layout2.value
+   _ -> {
+    value := flow.layout(s.tree, s.styleRules, s.colors.text, width)
+    s.layout2 <- s.layout1
+    s.layout1 <- {width: width, value: value}
+    value
+   }
+  }
+ }
+ fn drawList(width, height) if s.closed {true -> _error('browser is closed'), _ -> if type(width) != :int | type(height) != :int | width < 1 | height < 1 | width > 4096 | height > 4096 {
+  true -> _error('viewport must have integer dimensions from 1 to 4096')
+  _ -> {
+   view := snapshot()
+   header := if view.url = ? {true -> 'No page', _ -> view.url}
+   content := if view.status = :error {true -> ['Load error: ' + string(view.error.error)], _ -> view.lines}
+   // HTML is laid out from the committed Magnolia DOM. Plain text and
+   // navigation errors retain the simple line path. Images stay in tree order.
+   layout := if s.tree != ? & view.status != :error {
+    true -> layoutAt(width - 16)
+    _ -> {rows: comprehend(:array, line, content, true, {kind: :text, text: line, color: s.colors.text}), links: std.range(len(view.links))}
+   }
+   rows := layout.rows
+   renderLinks := layout.links |> std.filter(fn(index) index >= 0 & index < len(view.links))
+   extent := {height: len(renderLinks) * 18}
+   rows |> std.each(fn(row) if row.kind = :text {true -> extent.height <- extent.height + 18, _ -> {
+    image := s.images.(row.index)
+    if image != ? & image.status = :ready -> extent.height <- extent.height + _size(image).height + 8
+   }})
+   viewportHeight := if height > 48 {true -> height - 48, _ -> 0}
+   maxScroll := if extent.height > viewportHeight {true -> extent.height - viewportHeight, _ -> 0}
+   barWidth := if maxScroll > 0 & width >= 24 & viewportHeight > 0 {true -> 12, _ -> 0}
+   // Reflow HTML at the narrower width when a scrollbar is present.
+   if barWidth > 0 & s.tree != ? & view.status != :error -> {
+    layout <- layoutAt(width - 16 - barWidth)
+    rows <- layout.rows
+    renderLinks <- layout.links |> std.filter(fn(index) index >= 0 & index < len(view.links))
+    extent.height <- len(renderLinks) * 18
+    rows |> std.each(fn(row) if row.kind = :text {true -> extent.height <- extent.height + 18, _ -> {
+     image := s.images.(row.index)
+     if image != ? & image.status = :ready -> extent.height <- extent.height + _size(image).height + 8
+    }})
+    maxScroll <- if extent.height > viewportHeight {true -> extent.height - viewportHeight, _ -> 0}
+   }
+   if s.scroll > maxScroll -> s.scroll <- maxScroll
+   offset := s.scroll
+   ops := [{op: surface.DRAW_OP.clear, x: 0, y: 0, w: width, h: height, color: _swapRedBlue(s.colors.background)},
+    {op: surface.DRAW_OP.glyphRun, x: 8, y: 16, text: header, color: _swapRedBlue(s.colors.text)}]
+   images := []
+   flowLinks := []
+   position := {y: 48 - offset, budget: 65536}
+   rows |> std.each(fn(row) if row.kind = :text {
+    true -> {
+     if position.y >= 48 & position.y + 14 <= height -> {
+      ops << {op: surface.DRAW_OP.glyphRun, x: 8, y: position.y, text: row.text, color: _swapRedBlue(row.color)}
+      if row.link != ? & row.link < len(view.links) & width - barWidth > 16 -> {
+       linkWidth := len(row.text) * 8
+       if linkWidth > width - barWidth - 8 -> linkWidth <- width - barWidth - 8
+       if linkWidth > 0 -> flowLinks << {index: row.link, x: 8, y: position.y, width: linkWidth, height: 18}
+      }
+     }
+     position.y <- position.y + 18
+    }
+    _ -> {
+     image := s.images.(row.index)
+     if image != ? & image.status = :ready -> {
+      size := _size(image)
+      cropTop := if position.y < 48 {true -> 48 - position.y, _ -> 0}
+      paintedY := if position.y < 48 {true -> 48, _ -> position.y}
+      availableW := width - barWidth - 8
+      availableH := height - paintedY
+      if size.width > 0 & size.height > cropTop & availableW > 0 & availableH > 0 & position.budget > 0 -> {
+       visibleW := if size.width < availableW {true -> size.width, _ -> availableW}
+       remainingH := size.height - cropTop
+       visibleH := if remainingH < availableH {true -> remainingH, _ -> availableH}
+       maxRows := int(position.budget / visibleW)
+       if visibleH > maxRows -> visibleH <- maxRows
+       if visibleH > 0 -> {
+        raster := scale.projectAt(image, size.width, size.height, 0, cropTop, visibleW, visibleH)
+        if raster.type = :ok -> {
+         images << {x: 8, y: paintedY, width: visibleW, height: visibleH,
+          layoutWidth: size.width, layoutHeight: size.height, pixels: raster.pixels}
+         position.budget <- position.budget - visibleW * visibleH
+        }
+       }
+      }
+      position.y <- position.y + size.height + 8
+     }
+    }
+   })
+   // Numbered link rows remain as accessible canvas navigation targets.
+   links := []
+   renderLinks |> std.each(fn(index, i) {
+    link := view.links.(index)
+    y := position.y + i * 18
+    if width - barWidth > 16 & y >= 48 & y + 18 <= height -> {
+     label := if link.label = '' {true -> link.href, _ -> link.label}
+     ops << {op: surface.DRAW_OP.glyphRun, x: 8, y: y,
+      text: '[' + string(index + 1) + '] ' + label, color: _swapRedBlue(4280110808)}
+     links << {index: index, x: 8, y: y, width: width - barWidth - 16, height: 18}
+    }
+   })
+   links <- std.join(links, flowLinks |> std.filter(fn(hit) !(links |> std.some(fn(link) link.index = hit.index))))
+   toolbarWidth := if height >= 40 {true -> width, _ -> 0}
+   if s.chrome = ? | s.chromeWidth != toolbarWidth -> {
+    if s.chrome != ? -> s.chrome.close()
+    s.chrome <- toolbar.create(toolbarWidth)
+    s.chromeWidth <- toolbarWidth
+   }
+   chrome := s.chrome.frame(header)
+   std.append(ops, chrome.ops)
+   scrollbar := ?
+   if barWidth > 0 -> {
+    thumbH := int(viewportHeight * viewportHeight / extent.height)
+    if thumbH < 12 -> thumbH <- 12
+    if thumbH > viewportHeight -> thumbH <- viewportHeight
+    travel := viewportHeight - thumbH
+    thumbY := 48 + int(travel * offset / maxScroll)
+    scrollbar <- {x: width - barWidth, y: 48, width: barWidth, height: viewportHeight,
+     thumbY: thumbY, thumbHeight: thumbH}
+    ops << {op: surface.DRAW_OP.rect, x: scrollbar.x, y: 48, w: barWidth, h: viewportHeight, color: surface.rgb(225, 231, 236)}
+    ops << {op: surface.DRAW_OP.rect, x: scrollbar.x + 2, y: thumbY, w: barWidth - 4, h: thumbH, color: surface.rgb(105, 119, 132)}
+   }
+   {type: :ok, value: ops, images: images, links: links, controls: chrome.controls, scroll: {offset: offset, max: maxScroll, extent: extent.height, viewport: viewportHeight, scrollbar: scrollbar}}
+  }
+ }}
+ fn present(gui, window) if type(gui) != :object | type(window) != :object | type(gui.beginFrame) != :function | type(gui.endFrame) != :function | type(gui.fillRect) != :function | type(gui.drawText) != :function {
+  true -> _error('presentation requires a GUI and window')
+  _ -> {
+   commands := drawList(window.width, window.height)
+   if commands.type = :error {true -> commands, _ -> {
+    begun := gui.beginFrame(window)
+    if begun.type = :error {true -> begun, _ -> {
+     if window.backend = :web | window.backend = :linux -> commands.value |> std.each(fn(op) if op.color != ? -> op.color <- _swapRedBlue(op.color))
+     result := draw.presentGUI(gui, window, commands.value)
+     picture := {error: ?}
+     if result.type != :error & len(commands.images) > 0 -> if type(gui.drawPackedImageData) != :function {
+      true -> picture.error <- _error('GUI cannot present image data')
+      _ -> commands.images |> std.each(fn(image) if picture.error = ? -> {
+       opaque := comprehend(:array, pixel, image.pixels, true, _onBackground(pixel, s.colors.background))
+       painted := gui.drawPackedImageData(window, image.x, image.y, image.width, image.height, opaque)
+       if painted.type = :error -> picture.error <- painted
+      })
+     }
+     ended := gui.endFrame(window)
+     if result.type = :error {true -> result, _ -> if picture.error != ? {true -> picture.error, _ -> if ended.type = :error {true -> ended, _ -> {type: :ok}}}}
+    }}
+   }}
+  }
+ }
+ fn close() {s.sequence <- s.sequence + 1, s.generation <- s.generation + 1, s.closed <- true, s.status <- :closed, listener <- ?, s.layout1 <- ?, s.layout2 <- ?, if s.chrome != ? -> {s.chrome.close(), s.chrome <- ?}, s.images |> std.each(fn(image) if image.status = :loading -> image.status <- :cancelled), {type: :ok}}
+ fn registerScript(mime, compiler) if s.closed {true -> _error('browser is closed'), _ -> scripts.register(mime, compiler)}
+ {registerScript: registerScript, navigate: navigate, back: back, forward: forward, openLink: openLink, scrollTo: scrollTo, onChange: onChange, snapshot: snapshot, response: response, dom: domTree, resources: resources, drawList: drawList, present: present, close: close}
+}

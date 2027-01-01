@@ -18,6 +18,9 @@
 	range: range
 } := import('std')
 str := import('str')
+int64 := import('int64')
+ieee := import('ieee754')
+longBytes := import('int64-bytes')
 
 {
 	_u8: _u8
@@ -128,10 +131,10 @@ cs Buffer(capacity) {
 
 // ─── ByteBuffer ──────────────────────────────────────────────────────────
 // ByteBuffer extends Buffer with actual byte storage and typed read/write
-// operations. It supports relative (position-advancing) and absolute
-// (position-independent) access for all primitive types, with configurable
-// byte order (little-endian or big-endian).
-// Mirrors java.nio.ByteBuffer.
+// operations. The existing typed methods are little-endian; order(:big) is
+// not implemented. Exact JVM-compatible long operations below also use
+// little-endian order and do not change the older methods' behavior.
+// Inspired by java.nio.ByteBuffer; this is not a complete implementation.
 //
 // Usage:
 //   buf := nio.ByteBuffer(16)
@@ -142,9 +145,9 @@ cs Buffer(capacity) {
 //   buf.getU16()                // read unsigned 16-bit
 //   buf.getU32()                // read unsigned 32-bit
 //
-// With byte order:
-//   buf := nio.ByteBuffer(8).order(:big)
-//   buf.putU16(0x1234)          // big-endian
+// Exact long values use the shared int64 representation:
+//   buf := nio.ByteBuffer(8)
+//   buf.putLong(import('int64').long(2097152, 1)) // little-endian
 //
 // Example:
 //   buf := nio.ByteBuffer(8)
@@ -165,6 +168,98 @@ fn ByteBuffer(capacity) {
 			})
 		}
 		_ -> []
+	}
+
+	// Exact 64-bit access is additive: the existing typed operations retain
+	// their historical little-endian behavior. Validate the whole span before
+	// touching storage or position, including after unchecked Buffer setters.
+	fn exactSpan?(index, width) {
+		lim := buf.limit()
+		cap := buf.capacity()
+		type(index) = :int & type(lim) = :int & type(cap) = :int &
+			index >= 0 & lim >= 0 & cap >= 0 & lim <= cap & index <= lim - width
+	}
+	fn longSpan?(index) exactSpan?(index, 8)
+	// Untouched storage is zero without materializing the whole prefix on
+	// an absolute read near the end of a large, lazily allocated buffer.
+	fn readByte(index) if index < len(data) { true -> data.(index), _ -> 0 }
+	fn readWord(index) readByte(index) + (readByte(index + 1) * 256) +
+		(readByte(index + 2) * 65536) + (readByte(index + 3) * 16777216)
+	fn writeWord(index, word) {
+		data.(index) <- word & 255
+		data.(index + 1) <- (word >> 8) & 255
+		data.(index + 2) <- (word >> 16) & 255
+		data.(index + 3) <- (word >> 24) & 255
+	}
+	fn readLong(index) int64.long(readWord(index + 4), readWord(index))
+	fn writeLong(index, value) {
+		_ensure(index + 8)
+		writeWord(index, value.lo)
+		writeWord(index + 4, value.hi)
+	}
+	// Big-endian access is explicit; it does not alter the historical order
+	// setting or the existing little-endian methods. Missing backing bytes
+	// still read as zero without materializing an unwritten buffer prefix.
+	fn readLongBE(index) {
+		packet := range(8) |> map(fn(j) readByte(index + j))
+		longBytes.read(packet, 0, :big).value
+	}
+	fn writeLongBE(index, value) {
+		packet := longBytes.write(value, :big).value
+		_ensure(index + 8)
+		range(8) |> each(fn(j) data.(index + j) <- packet.(j))
+	}
+	// IEEE values retain the JVM's raw binary representation, including
+	// negative zero and NaN payloads. The buffer never passes them through
+	// an ordinary host float.
+	fn readFloatBits(index, big?) {
+		word := if big? {
+			true -> readByte(index)*16777216 + readByte(index+1)*65536 + readByte(index+2)*256 + readByte(index+3)
+			_ -> readWord(index)
+		}
+		ieee.f32(word)
+	}
+	fn writeFloatBits(index, value, big?) {
+		_ensure(index+4)
+		if big? {
+			true -> {
+				data.(index) <- (value.bits >> 24) & 255
+				data.(index+1) <- (value.bits >> 16) & 255
+				data.(index+2) <- (value.bits >> 8) & 255
+				data.(index+3) <- value.bits & 255
+			}
+			_ -> writeWord(index,value.bits)
+		}
+	}
+	fn readDoubleBits(index, big?) {
+		value := if big? {true -> readLongBE(index), _ -> readLong(index)}
+		ieee.f64(int64.u32(value.hi), value.lo)
+	}
+	fn writeDoubleBits(index, value, big?) {
+		v := int64.long(value.hi,value.lo)
+		if big? {true -> writeLongBE(index,v), _ -> writeLong(index,v)}
+	}
+	fn writeFp(index, value, big?, double?, relative?) {
+		width := if double? {true -> 8, _ -> 4}
+		valid? := if double? {true -> ieee.double?(value), _ -> ieee.float?(value)}
+		if valid? & exactSpan?(index, width) {
+			true -> {
+				if double? {true -> writeDoubleBits(index,value,big?), _ -> writeFloatBits(index,value,big?)}
+				if relative? -> buf.position(index+width)
+				true
+			}
+			_ -> false
+		}
+	}
+	fn readFp(index, big?, double?, relative?) {
+		width := if double? {true -> 8, _ -> 4}
+		if exactSpan?(index,width) {
+			true -> {
+				value := if double? {true -> readDoubleBits(index,big?), _ -> readFloatBits(index,big?)}
+				if relative? -> buf.position(index+width)
+				value
+			}
+		}
 	}
 
 	self := {
@@ -218,11 +313,39 @@ fn ByteBuffer(capacity) {
 		// putI32 writes a signed 32-bit value (little-endian)
 		putI32: fn(v) self.putU32(v & 4294967295)
 
+		// Exact little-endian two's-complement long. Failure returns ? with
+		// no partial write or position change.
+		putLong: fn(value) if int64.long?(value) & longSpan?(buf.position()) {
+			true -> {
+				index := buf.position()
+				writeLong(index, value)
+				buf.position(index + 8)
+				self
+			}
+		}
+
 		// putStr writes a string as raw bytes
 		putStr: fn(s) s |> with each() fn(ch) self.put(codepoint(ch) & 255)
 
 		// putBytes writes a byte list at the current position
 		putBytes: fn(bs) bs |> with each() fn(b) self.put(b)
+
+		// Exact big-endian access is opt-in and leaves order() unchanged.
+		putLongBE: fn(value) if int64.long?(value) & longSpan?(buf.position()) {
+			true -> {
+				index := buf.position()
+				writeLongBE(index, value)
+				buf.position(index + 8)
+				self
+			}
+		}
+
+		// Raw IEEE bit-pattern access uses the shared JVM float/double tags.
+		// These explicit BE variants do not change order() or older methods.
+		putFloatBits: fn(v) if writeFp(buf.position(),v,false,false,true) -> self
+		putFloatBitsBE: fn(v) if writeFp(buf.position(),v,true,false,true) -> self
+		putDoubleBits: fn(v) if writeFp(buf.position(),v,false,true,true) -> self
+		putDoubleBitsBE: fn(v) if writeFp(buf.position(),v,true,true,true) -> self
 
 		// ── Relative get operations (advance position) ──
 		get: fn() if buf.hasRemaining() {
@@ -272,6 +395,29 @@ fn ByteBuffer(capacity) {
 			}
 		}
 
+		getLong: fn() if longSpan?(buf.position()) {
+			true -> {
+				index := buf.position()
+				value := readLong(index)
+				buf.position(index + 8)
+				value
+			}
+		}
+
+		getLongBE: fn() if longSpan?(buf.position()) {
+			true -> {
+				index := buf.position()
+				value := readLongBE(index)
+				buf.position(index + 8)
+				value
+			}
+		}
+
+		getFloatBits: fn() readFp(buf.position(),false,false,true)
+		getFloatBitsBE: fn() readFp(buf.position(),true,false,true)
+		getDoubleBits: fn() readFp(buf.position(),false,true,true)
+		getDoubleBitsBE: fn() readFp(buf.position(),true,true,true)
+
 		getStr: fn(n) {
 			result := ''
 			fn loop(i) if i < n -> {
@@ -301,6 +447,14 @@ fn ByteBuffer(capacity) {
 		// ── Absolute get operations (no position change) ──
 		getAbs: fn(index) data.(index)
 
+		// Absolute operations leave position and mark unchanged.
+		getLongAbs: fn(index) if longSpan?(index) -> readLong(index)
+		getLongBEAbs: fn(index) if longSpan?(index) -> readLongBE(index)
+		getFloatBitsAbs: fn(index) readFp(index,false,false,false)
+		getFloatBitsBEAbs: fn(index) readFp(index,true,false,false)
+		getDoubleBitsAbs: fn(index) readFp(index,false,true,false)
+		getDoubleBitsBEAbs: fn(index) readFp(index,true,true,false)
+
 		getU16Abs: fn(index) data.(index) + (data.(index + 1) * 256)
 
 		getU32Abs: fn(index) {
@@ -313,6 +467,17 @@ fn ByteBuffer(capacity) {
 			_ensure(index + 1)
 			data.(index) <- b & 255
 		}
+
+		putLongAbs: fn(index, value) if int64.long?(value) & longSpan?(index) {
+			true -> { writeLong(index, value), self }
+		}
+		putLongBEAbs: fn(index, value) if int64.long?(value) & longSpan?(index) {
+			true -> { writeLongBE(index, value), self }
+		}
+		putFloatBitsAbs: fn(index, v) if writeFp(index,v,false,false,false) -> self
+		putFloatBitsBEAbs: fn(index, v) if writeFp(index,v,true,false,false) -> self
+		putDoubleBitsAbs: fn(index, v) if writeFp(index,v,false,true,false) -> self
+		putDoubleBitsBEAbs: fn(index, v) if writeFp(index,v,true,true,false) -> self
 
 		putU16Abs: fn(index, v) {
 			self.putAbs(index, v & 255)

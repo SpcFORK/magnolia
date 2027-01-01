@@ -80,3 +80,7 @@ The output conforms to standard AIFF (big-endian, signed integer PCM). The file 
 | 32        | Signed 32-bit BE  |
 
 Samples are clipped to `[-1, 1]` before encoding. Note that unlike WAV, AIFF uses **signed** encoding for 8-bit samples (WAV uses unsigned).
+
+For bounded complete-file parsing and a PCM writer that pads odd-length sound
+chunks, use `audio.parseAiffChecked` and `audio.aiffPcmChecked`; see
+[checked PCM audio](audio-pcm-checked.md). The legacy APIs above are unchanged.

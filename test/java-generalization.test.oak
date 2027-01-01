@@ -1,0 +1,249 @@
+// Tests for the shared mechanisms extracted from the bounded Java pipeline.
+// Golden data is captured from the pre-extraction implementation; no JDK or
+// external reader is needed. This is not a full Java, JVM or ZIP test suite.
+std := import('std')
+str := import('str')
+debug := import('debug')
+Virtual := import('Virtual')
+layout := import('instruction-layout')
+intern := import('intern-pool')
+work := import('index-worklist')
+lines := import('bounded-lines')
+zip := import('zip-store')
+jar := import('jvm-jar-write')
+jarReader := import('applet-zip')
+manifest := import('jvm-jar-manifest')
+compiler := import('jvm-java-subset')
+classfile := import('applet-class')
+applet := import('applet')
+recompile := import('applet-recompile')
+assembler := import('jvm-assembler')
+lower := import('applet-bytecode')
+b64 := import('b64')
+javaGolden := import('./fixtures/java-generalization-golden.oak')
+zipGolden := import('./fixtures/zip-store-golden.oak')
+manifestGolden := import('./fixtures/manifest-generalization-golden.oak')
+assemblerGolden := import('./fixtures/assembler-generalization-golden.oak')
+
+// The normal test reporter also uses debug.inspect. Emit focused context only
+// on mismatch so large binary/class fixtures do not flood successful runs.
+fn sameText(t, label, actual, expected) {
+ if actual != expected -> debug.println({case: label, actual: actual, expected: expected})
+ t.eq(label, actual, expected)
+}
+
+fn run(t) {
+ // Modifier masks must be grouped before comparisons; otherwise a nonzero
+ // access flag can hide unsupported instance methods and invalid main methods.
+ declarations := [
+  {source:'public class Demo { public void helper() {} }', error:'only static methods or Applet init/start are supported'},
+  {source:'public class Demo { public void init() {} }', error:'instance lifecycle methods require extends java.applet.Applet'},
+  {source:'public class Demo extends java.applet.Applet { void init() {} }', error:'Applet lifecycle methods must be public'},
+  {source:'public class Demo extends java.applet.Applet { public void init(int x) {} }', error:'Applet lifecycle methods cannot take arguments'},
+  {source:'public class Demo extends java.applet.Applet { public static void start() {} }', error:'Applet lifecycle methods must be instance methods'},
+  {source:'public class Demo { static void main(String[] args) {} }', error:'main must be public static void main(String[] args)'},
+  {source:'public class Demo { public void main(String[] args) {} }', error:'main must be public static void main(String[] args)'}
+ ]
+ declarations |> std.each(fn(c, i) {
+  result := compiler.compile('Demo.java',c.source)
+  ('Java source modifier gate ' + string(i)) |> t.eq([result.type,str.startsWith?(result.message,c.error)],[:error,true])
+ })
+ validMain := compiler.compile('Demo.java','public class Demo { public static void main(String[] args) {} }')
+ validApplet := compiler.compile('Demo.java','public class Demo extends java.applet.Applet { public void init() {} public void start() {} }')
+ 'valid Java main and applet lifecycle modifiers still compile' |> t.eq([validMain.type,validApplet.type],[:ok,:ok])
+ // Exercise the indexed path using actual Oak-emitted class bytes, including
+ // a complete no-edit reassembly and final bytecode verification.
+ wideMethods := std.range(40) |> std.map(fn(i) 'public static int f'+string(i)+'() { return '+string(i)+'; }') |> str.join(' ')
+ wideCalls := std.range(40) |> std.map(fn(i) 'System.out.println(f'+string(i)+'());') |> str.join(' ')
+ wideRaw := compiler.compile('WideApp.java',
+  'public class WideApp { '+wideMethods+' public static void main(String[] args) { '+wideCalls+' } }')
+ wideImage := applet.compile(wideRaw.classes,{entry:'WideApp',optimize?:false})
+ wideAgain := recompile._assemble({entry:'WideApp',value:wideRaw.classes},wideImage.value,wideImage.value,
+  {entry:'WideApp',optimize?:false})
+ 'indexed class reassembly verifies and preserves unedited bytes' |> t.eq([
+  wideRaw.type,wideImage.type,wideImage.stats.methods,wideAgain.type,wideAgain.changedInstructions,
+  wideAgain.value.0],[:ok,:ok,41,:ok,0,wideRaw.classes.0])
+ table := layout.layout([1, 3, 2, 1], 7)
+ slots := layout.slots([0, 1, 0, 3, 0], 4)
+ 'fixed and zero-width layout offsets' |> t.eq([table.offsets, slots.offsets, slots.size], [[0, 1, 4, 6], [0, 0, 1, 1, 4], 4])
+ 'layout origins and errors' |> t.eq([
+  layout.relative(table, 1, 3, :start, -128, 127).value,
+  layout.relative(slots, 3, 4, :end, -8, 8).value,
+  layout.layout([0], 4).code, layout.slots([-1], 4).code,
+  layout.relative(table, 0, 4, :start, -128, 127).code], [5, 0, :widths, :widths, :target])
+
+ p := intern.open(2, 1)
+ one := p.intern('__proto__', 'first')
+ duplicate := p.intern('__proto__', 'replacement')
+ p.intern('constructor', ?)
+ snapshot := p.snapshot()
+ snapshot.(0) <- 'changed'
+ 'intern pool stable first value and copied list' |> t.eq([one.index, duplicate.index, duplicate.added?, p.get(1).value, p.size(), p.intern('overflow', 3).type], [1, 1, false, 'first', 2, :error])
+ 'intern pool rejects NUL and invalid bounds' |> t.eq([p.intern(char(0), 1).type, intern.open(-1, 0).type], [:error, :error])
+ 'intern lookup preserves capacity and first value' |> t.eq([
+  p.lookup('__proto__').type,p.lookup('__proto__').index,p.lookup('__proto__').value,
+  p.lookup('constructor').type,p.lookup('constructor').value,
+  p.lookup('missing').type,p.size(),p.lookup(char(0)).type],[:ok,1,'first',:ok,?,:missing,2,:error])
+ members := [{name:'a',desc:'bc',value:1},{name:'ab',desc:'c',value:2},
+  {name:'a',desc:'bc',value:3},{name:'__proto__',desc:'()V',value:4}]
+ index := classfile.memberIndex(members)
+ 'member index keeps first pair and disambiguates concatenations' |> t.eq([
+  index.find('a','bc').value,index.find('ab','c').value,
+  index.find('__proto__','()V').value,index.find('a','missing')], [1,2,4,?])
+ unusual := classfile.memberIndex([{name:'nul'+char(0),desc:'V',value:5},{name:'ok',desc:'V',value:6}])
+ 'member index falls back for unsupported binary keys' |> t.eq([
+  unusual.find('nul'+char(0),'V').value,unusual.find('ok','V').value], [5,6])
+ hugeMembers := std.range(2050) |> std.map(fn(i) {name:'item'+string(i),desc:'V',value:i})
+ hugeIndex := classfile.memberIndex(hugeMembers)
+ 'oversized direct member lists retain linear compatibility' |> t.eq([
+  hugeIndex.find('item2049','V').value,hugeIndex.find('absent','V')],[2049,?])
+
+ q := work.once(3)
+ offered := q.offer(0)
+ q.offer(1), q.offer(0)
+ first := q.take()
+ second := q.take()
+ 'once-only queue maintains FIFO and lifetime membership' |> t.eq([offered.added?, first, second, q.offer(0).added?, q.take(), q.offer(3).type], [true, 0, 1, false, ?, :error])
+
+ again := work.repeating(3)
+ again.offer(0), again.offer(2)
+ dedup := again.offer(2).added?
+ values := [0, 0, 3]
+ graph := [[1], [2], [0]]
+ visited := []
+ fn propagate() if again.pending?() & len(visited) < 10 -> {
+  at := again.take()
+  visited << at
+  graph.(at) |> std.each(fn(next) if values.(next) < values.(at) -> {
+   values.(next) <- values.(at)
+   again.offer(next)
+  })
+  propagate()
+ }
+ propagate()
+ 'repeating queue allows revisits and coalesces pending entries' |> t.eq(
+  [dedup, visited, values, again.pending?(), again.take()], [false, [0, 2, 0, 1], [3, 3, 3], false, ?])
+ 'repeating queue validates zero capacity and invalid indices' |> t.eq([
+  work.repeating(0).offer(0).type, work.repeating(-1).type,
+  work.repeating(65537).type, again.offer('bad').type], [:error, :error, :error, :error])
+ ring := work.repeating(2)
+ ring.offer(0), ring.offer(1)
+ ringFirst := ring.take()
+ ring.offer(0)
+ 'repeating queue wraps its ring without losing FIFO order' |> t.eq([ringFirst, ring.take(), ring.take(), ring.take()], [0, 1, 0, ?])
+
+ collected := []
+ read := lines.each('a\r\n\nend\r', 20, 3, true, fn(line, number) collected << [number, line])
+ stopped := lines.each('ok\ntoolong', 10, 2, false, fn(line, number) false)
+ badLine := lines.each('ok\ntoolong', 10, 2, false, fn(line, number) ?)
+ 'bounded lines retain blank lines and strip CR' |> t.eq([read.type, collected], [:ok, [[1, 'a'], [2, ''], [3, 'end']]])
+ 'bounded lines stop before later invalid content' |> t.eq([stopped.completed?, stopped.lines, badLine.code], [false, 1, :line_limit])
+
+ javaGolden.cases() |> std.each(fn(c) {
+  r := compiler.compile('Demo.java', c.source)
+  if c.valid? {
+   true -> {
+    ('Java class generated: ' + c.name) |> t.eq(r.type, :ok)
+    if r.type = :ok -> sameText(t, 'Java class bytes: ' + c.name, r.classes.0, bits(b64.decodeBytes(c.expected)))
+   }
+   _ -> {
+    ('Java rejection: ' + c.name) |> t.eq(r.type, :error)
+    sameText(t, 'Java diagnostic: ' + c.name, r.message, c.expected)
+   }
+  }
+ })
+
+ entries := [{name: 'a.txt', bytes: 'abc'}, {name: 'dir/', bytes: ''}, {name: 'data.bin', bytes: bits([0, 255, 1])}]
+ archive := zip.write(entries)
+ 'stored ZIP produced' |> t.eq(archive.type, :ok)
+ if archive.type = :ok -> {
+  sameText(t, 'stored ZIP matches independently checked golden bytes', archive.value, bits(b64.decodeBytes(zipGolden.encoded())))
+  resource := jarReader.selectResource(archive.value, 'data.bin', 1024)
+  'stored ZIP resource roundtrip' |> t.eq([resource.type, bits(resource.value)], [:ok, [0, 255, 1]])
+ }
+ 'ZIP rejects unsafe and duplicate names' |> t.eq([
+  zip.write([{name: '../bad', bytes: ''}]).code,
+  zip.write([{name: 'x', bytes: ''}, {name: 'x', bytes: ''}]).code], [:name, :duplicate])
+ javaClass := compiler.compile('Demo.java', 'public class Demo { public static int calc() { return 1; } }').classes.0
+ jarEntries := [{name: 'META-INF/MANIFEST.MF', bytes: 'Manifest-Version: 1.0\n\n'},
+  {name: 'Demo.class', bytes: javaClass}, {name: 'asset', bytes: 'hello'}]
+ original := jar._write(jarEntries)
+ repacked := jar.repack(original.value, [javaClass])
+ 'JAR rewriter preserves stored bytes' |> t.eq([original.type, repacked.type, original.value = repacked.value], [:ok, :ok, true])
+ jarEntries << {name: 'META-INF/SIGN.SF', bytes: 'signature'}
+ 'JAR rewriter rejects signatures' |> t.eq(jar.repack(jar._write(jarEntries).value, [javaClass]).type, :error)
+
+ manifestGolden.cases() |> std.each(fn(c, i) {
+  r := manifest.parse(c.source)
+  actual := string([r.type, r.message, r.entry, r.classPath, r.multiRelease?])
+  sameText(t, 'manifest baseline case ' + string(i), actual, c.expected)
+ })
+
+ // Boundary labels and oversized fallback must retain assembler diagnostics.
+ space := char(0)
+ std.range(17) |> std.each(fn(_) space <- space + space)
+ fn forward(n) {
+  a := assembler.builder()
+  assembler.goto(a, 'dest')
+  a.ops << {op: std.slice(space, 0, n)}
+  assembler.label(a, 'dest')
+  assembler.assemble(a, [])
+ }
+ fn backward(n) {
+  a := assembler.builder()
+  assembler.label(a, 'dest')
+  a.ops << {op: std.slice(space, 0, n)}
+  assembler.goto(a, 'dest')
+  assembler.assemble(a, [])
+ }
+ 'assembler signed branch boundaries' |> t.eq([
+  forward(32764).type, forward(32765).message,
+  backward(32768).type, backward(32769).message],
+  [:ok, 'branch out of range to dest', :ok, 'branch out of range to dest'])
+ std.range(4) |> std.each(fn(_) space <- space + space)
+ large := assembler.builder()
+ assembler.goto(large, 'absent')
+ large.ops << {op: space}
+ assembler.label(large, 'twice'), assembler.label(large, 'twice')
+ 'oversized assembler falls back with original combined errors' |> t.eq(
+  assembler.assemble(large, []).message,
+  'duplicate label; undefined label absent; method code exceeds 65535 bytes')
+
+ assemblerGolden.cases() |> std.each(fn(c, i) {
+  a := assembler.builder()
+  c.ops |> std.each(fn(op) if op.0 {
+   :label -> assembler.label(a, op.1)
+   :goto -> assembler.goto(a, op.1)
+   :ifeq -> assembler.ifeq(a, op.1)
+   :iconst -> assembler.iconst(a, op.1)
+   :op -> assembler.op(a, op.1)
+  })
+  r := assembler.assemble(a, ['tail'])
+  actual := if r.type = :ok {
+   true -> string([r.type, bits(r.value), r.end, r.labels.start, r.labels.middle, r.labels.end, r.labels.missing])
+   _ -> string([r.type, r.message])
+  }
+  sameText(t, 'assembler baseline case ' + string(i), actual, c.expected)
+ })
+
+ cls := {name: 'Flow', pool: [?]}
+ fn checked(desc, code, stack) lower.lowerMethod(cls, {name: 'run', desc: desc, code: bits(code), catches: 0, flags: 0, locals: 1, stack: stack}, {}, false)
+ valid := checked('()I', [3, 153, 0, 7, 4, 167, 0, 4, 5, 172], 1)
+ underflow := checked('()I', [96, 172], 1)
+ merge := checked('()V', [3, 153, 0, 7, 4, 167, 0, 3, 177], 1)
+ 'JVM verifier accepts and rejects representative flows' |> t.eq([valid.type, underflow.type, str.contains?(underflow.message, 'underflow'), merge.type, str.contains?(merge.message, 'inconsistent operand stack height')], [:ok, :error, true, :error, true])
+
+ // Inject the actual helpers explicitly: Virtual bytecode's default module
+ // registry is intentionally limited and does not contain every standard lib.
+ vm := Virtual.createStandardVM()
+ vm.globalScope.a <- layout
+ vm.globalScope.b <- intern
+ source := 't := a.slots([0, 2, 0], 2)\np := b.open(2, 1)\np.intern(\'x\', 9)\n[t.offsets, a.relative(t, 1, 2, :end, -8, 8).value, p.get(1).value]'
+ expected := [[0, 0, 2], 0, 9]
+ 'Virtual tree runs shared layout and pool' |> t.eq(vm.run(source), expected)
+ 'Virtual bytecode runs shared layout and pool' |> t.eq(vm.runBytecode(source, {sync: true}), expected)
+ vm.globalScope.sharedWork <- work
+ repeatSource := 'q := sharedWork.repeating(2)\nq.offer(0)\nq.offer(0)\nx := q.take()\nq.offer(0)\n[x, q.take(), q.take()]'
+ 'Virtual tree runs repeating worklist' |> t.eq(vm.run(repeatSource), [0, 0, ?])
+ 'Virtual bytecode runs repeating worklist' |> t.eq(vm.runBytecode(repeatSource, {sync: true}), [0, 0, ?])
+}

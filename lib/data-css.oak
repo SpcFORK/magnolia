@@ -1,0 +1,164 @@
+// CSS declaration-list syntax. This does not parse selectors, @rules, values,
+// apply the cascade, validate property semantics or sanitize CSS.
+std := import('std')
+str := import('str')
+web := import('web-syntax')
+
+fn _error(message, pos) {type: :error, kind: :css, error: message, pos: pos}
+fn _nameChar(c) if type(c) != :string | c = '' { true -> false
+ _ -> str.letter?(c) | str.digit?(c) | c = '_' | c = '-' | codepoint(c) >= 128 }
+fn _nameStart(c) if type(c) != :string | c = '' { true -> false
+ _ -> str.letter?(c) | c = '_' | c = '-' | codepoint(c) >= 128 }
+fn _validName(name) if len(name) = 0 | !_nameStart(name.0) { true -> false
+ _ -> name |> std.every(_nameChar) }
+
+// Preserves order and duplicate names. Strings and nested (), [] and {} keep
+// internal semicolons. Comments become spaces. Result is a list of records.
+fn parseDeclarations(source) if type(source) != :string {
+ true -> _error('CSS declarations require a string', [0, 1, 1])
+ _ -> {
+  toks := web.tokenize(:css, source).tokens
+  out := []
+  s := {name: '', value: '', colon: false, stack: [], pos: ?, error: ?}
+  fn fail(message, pos) if s.error = ? -> s.error <- _error(message, pos)
+  fn appendPiece(piece) if s.colon { true -> s.value <- s.value << piece, _ -> s.name <- s.name << piece }
+  fn finish(pos) {
+   name := str.trim(s.name)
+   value := str.trim(s.value)
+   if name != '' | s.colon {
+    true -> if true {
+     !s.colon -> fail('CSS declaration requires a colon', if s.pos = ? { true -> pos, _ -> s.pos })
+     !_validName(name) -> fail('CSS declaration has an invalid property name', if s.pos = ? { true -> pos, _ -> s.pos })
+     value = '' -> fail('CSS declaration requires a value', if s.pos = ? { true -> pos, _ -> s.pos })
+     _ -> out << {name: name, value: value}
+    }
+   }
+   s.name <- ''
+   s.value <- ''
+   s.colon <- false
+   s.pos <- ?
+  }
+  toks |> std.each(fn(t) if s.error = ? -> {
+   if s.pos = ? & t.type != :whitespace & t.type != :comment -> s.pos <- t.pos
+   if true {
+    t.type = :badString -> fail('unterminated CSS string', t.pos)
+    t.type = :badComment -> fail('unterminated CSS comment', t.pos)
+    t.type = :comment -> appendPiece(' ')
+    t.type = :punctuation & (t.text = '(' | t.text = '[' | t.text = '{') -> {
+     if !s.colon { true -> fail('CSS declaration requires a property name and colon', t.pos)
+      _ -> { s.stack << t.text, appendPiece(t.text) } }
+    }
+    t.type = :punctuation & (t.text = ')' | t.text = ']' | t.text = '}') -> {
+     expected := if t.text { ')' -> '(', ']' -> '[', _ -> '{' }
+     if len(s.stack) = 0 | s.stack.(len(s.stack) - 1) != expected {
+      true -> fail('unbalanced CSS block', t.pos)
+      _ -> { s.stack <- std.slice(s.stack, 0, len(s.stack) - 1), appendPiece(t.text) }
+     }
+    }
+    t.type = :punctuation & t.text = ':' & !s.colon & len(s.stack) = 0 -> s.colon <- true
+    t.type = :punctuation & t.text = ';' & len(s.stack) = 0 -> finish(t.pos)
+    _ -> appendPiece(t.text)
+   }
+  })
+  if s.error = ? & len(s.stack) > 0 -> fail('unclosed CSS block', if s.pos = ? {true -> [len(source), 1, 1], _ -> s.pos})
+  if s.error = ? -> finish(if s.pos = ? {true -> [len(source), 1, 1], _ -> s.pos})
+  if s.error = ? {true -> {type: :ok, value: out}, _ -> s.error}
+ }
+}
+
+// Builders retain order and duplicates; values are CSS source, not sanitized.
+fn declaration(name, value) {name: if type(name) = :atom {true -> string(name), _ -> name}, value: value}
+fn rule(selector, declarations) {selector: selector, declarations: declarations}
+
+// Verify each value as one complete declaration using the same lexer/parser as
+// the reader. Requiring the parsed value to match prevents trailing separators
+// or comment normalization from changing the generated structure.
+fn serializeDeclarations(declarations) if type(declarations) != :list {
+ true -> _error('CSS declarations must be a list', ?)
+ _ -> if len(declarations) > 256 {
+  true -> _error('CSS declaration limit exceeded', ?)
+  _ -> {
+   s := {parts: [], size: 0, error: ?}
+   declarations |> std.each(fn(d) if s.error = ? -> if type(d) != :object {
+    true -> s.error <- _error('CSS declaration must be an object', ?)
+    _ -> if type(d.name) != :string | type(d.value) != :string {
+     true -> s.error <- _error('CSS declaration name and value must be strings', ?)
+     _ -> if len(d.name) > 4096 | len(d.value) > 4096 | s.size + len(d.name) + len(d.value) + 4 > 65536 {
+      true -> s.error <- _error('CSS declaration size limit exceeded', ?)
+      _ -> {
+       source := d.name + ': ' + d.value
+       parsed := parseDeclarations(source)
+       // The lexer retains backslashes outside strings rather than decoding
+       // CSS escapes. A trailing escape could consume our separator, so reject
+       // all such escapes in generated declarations.
+       escaped := web.tokenize(:css, d.value).tokens |> std.some(fn(t) t.type = :punctuation & t.text = '\\')
+       if parsed.type != :ok {true -> s.error <- parsed, _ -> if escaped {
+        true -> s.error <- _error('CSS escapes outside strings are not supported', ?)
+        _ -> if len(parsed.value) != 1 {
+         true -> s.error <- _error('CSS value must contain exactly one declaration', ?)
+         _ -> if parsed.value.0.name != d.name | parsed.value.0.value != d.value {
+          true -> s.error <- _error('CSS name or value changes when parsed', ?)
+          _ -> {s.parts << d.name + ': ' + d.value + ';', s.size <- s.size + len(d.name) + len(d.value) + 4}
+         }
+        }
+       }}
+      }
+     }
+    }
+   })
+   if s.error = ? {true -> {type: :ok, value: str.join(s.parts, ' ')}, _ -> s.error}
+  }
+ }
+}
+
+// A restricted selector fragment, not a selector grammar or validator. Braces,
+// top-level separators and at-rules are excluded to keep rules separate.
+fn _selector(selector) if type(selector) != :string {
+ true -> false
+ _ -> if selector = '' | selector != str.trim(selector) | len(selector) > 4096 {
+  true -> false
+  _ -> {
+   s := {stack: [], ok: true}
+   web.tokenize(:css, selector).tokens |> std.each(fn(t) if s.ok -> if true {
+    t.type = :badString | t.type = :badComment | t.type = :comment | t.type = :atRule -> s.ok <- false
+    t.type = :punctuation & (t.text = '{' | t.text = '}' | t.text = ';' | t.text = '\\') -> s.ok <- false
+    t.type = :punctuation & (t.text = '(' | t.text = '[') -> s.stack << t.text
+    t.type = :punctuation & (t.text = ')' | t.text = ']') -> {
+     expected := if t.text = ')' {true -> '(', _ -> '['}
+     if len(s.stack) = 0 | s.stack.(len(s.stack) - 1) != expected {
+      true -> s.ok <- false
+      _ -> s.stack <- std.slice(s.stack, 0, len(s.stack) - 1)
+     }
+    }
+   })
+   s.ok & len(s.stack) = 0
+  }
+ }
+}
+
+fn serializeStylesheet(rules) if type(rules) != :list {
+ true -> _error('CSS stylesheet must be a list of rules', ?)
+ _ -> if len(rules) > 256 {
+  true -> _error('CSS rule limit exceeded', ?)
+  _ -> {
+   s := {parts: [], size: 0, error: ?}
+   rules |> std.each(fn(r) if s.error = ? -> if type(r) != :object {
+    true -> s.error <- _error('CSS rule must be an object', ?)
+    _ -> if !_selector(r.selector) {
+     true -> s.error <- _error('unsupported CSS selector fragment', ?)
+     _ -> {
+      result := serializeDeclarations(r.declarations)
+      if result.type = :error {true -> s.error <- result, _ -> {
+       part := r.selector + ' {' + if result.value = '' {true -> '', _ -> ' ' + result.value + ' '} + '}'
+       if s.size + len(part) + 1 > 65536 {true -> s.error <- _error('CSS stylesheet size limit exceeded', ?), _ -> {
+        s.parts << part
+        s.size <- s.size + len(part) + 1
+       }}
+      }}
+     }
+    }
+   })
+   if s.error = ? {true -> {type: :ok, value: str.join(s.parts, '\n')}, _ -> s.error}
+  }
+ }
+}

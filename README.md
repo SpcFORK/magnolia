@@ -56,6 +56,10 @@
 
 ## At a Glance
 
+For step-by-step usage, see the [standard macros guide](docs/std-macros-guide.md)
+and the [GUI and retained UI guide](docs/gui-ui-guide.md). For the wider
+library reference, start at the [library inventory](docs/library-index.md).
+
 ```js
 // FizzBuzz with pattern matching
 std := import('std')

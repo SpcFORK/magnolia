@@ -1,0 +1,90 @@
+// Frozen legacy state and byte-varint behavior, plus malformed-input safety.
+// State deliberately accepts overlong encodings; ABC's adapter does not.
+std := import('std')
+debug := import('debug')
+Virtual := import('Virtual')
+bytes := import('bytes')
+state := import('state')
+strict := import('unsigned-varint')
+
+fn run(t) {
+ vectors := [
+  {raw:[0], result:[0,1]}, {raw:[127], result:[127,1]}, {raw:[128,1], result:[128,2]},
+  {raw:[255,255,255,255,15], result:[4294967295,5]}, {raw:[128,0], result:[0,2]},
+  {raw:[129,0], result:[1,2]}, {raw:[128,128,128,128,128,0], result:[0,6]},
+  {raw:[255,255,255,255,255,255,255,127], result:[72057594037927935,8]}
+ ]
+ vectors |> std.each(fn(v, i) {
+  got := bytes.readUvarint(bits(v.raw), 0)
+  if string(got) != string(v.result) -> debug.println({case:i,actual:got,expected:v.result})
+  ('legacy uvarint frozen case ' + string(i)) |> t.eq(got, v.result)
+ })
+ 'offset uvarint returns next position' |> t.eq(bytes.readUvarint(bits([9,128,1,9]), 1), [128,3])
+ values := [?,true,false,0,1,-1,127,-129,4294901760,'hello',[1,'x',false],{a:1,b:'x'}]
+ expected := [[0],[2],[1],[3,0],[3,2],[3,1],[3,254,1],[3,129,2],
+  [3,128,128,248,255,31],[5,5,104,101,108,108,111],[6,3,3,2,5,1,120,1],
+  [7,2,5,1,97,3,2,5,1,98,5,1,120]]
+ values |> std.each(fn(v, i) {
+  encoded := state.encode(v)
+  ('state frozen encoding ' + string(i)) |> t.eq(encoded, expected.(i))
+  ('state roundtrip ' + string(i)) |> t.eq(state.decode(encoded), v)
+ })
+ 'state binary64 subnormal keeps its value through shared IEEE' |> t.eq(
+  bytes.f64Bits(state.decode([4,1,0,0,0,0,0,0,0])),[1,0,0,0,0,0,0,0])
+ 'state keeps permissive overlong varints' |> t.eq([
+  state.decode([5,128,0]), state.decode([6,128,0]),
+  state.decode([7,128,0]), state.decode([3,129,0]),
+  strict.read(bits([128,0]),0,32).code], ['',[],{},-1,:noncanonical])
+ 'truncated continuation returns a structured error rather than trapping' |> t.eq([
+  bytes.readUvarint(bits([128]),0).error,
+  bytes.readUvarint(bits([128,128]),0).error,
+  state.decode([3,128]).error, state.decode([5,128]).error,
+  state.decode([6,128]).error, state.decode([7,128]).error],
+  ['uvarint past end of input','uvarint past end of input','uvarint past end of input',
+   'uvarint past end of input','uvarint past end of input','uvarint past end of input'])
+ // Frozen before sharing traversal: include partial values and consumed
+ // offsets, not only error classes, because AVM adapters rely on both.
+ strictCases := [
+  {raw:[], width:32, code: :truncated, value:0, next:0},
+  {raw:[129,128], width:32, code: :truncated, value:1, next:2},
+  {raw:[255,0], width:32, code: :noncanonical, value:127, next:2},
+  {raw:[128,128,128,128,16], width:32, code: :overflow, value:4294967296, next:5},
+  {raw:[128,128,128,128,128], width:32, code: :overflow, value:0, next:5},
+  {raw:[129,2], width:8, code: :overflow, value:257, next:2},
+  {raw:[128,0], width:7, code: :overflow, value:0, next:1}
+ ]
+ strictCases |> std.each(fn(c, i) {
+  result := strict.read(bits(c.raw),0,c.width)
+  ('bounded frozen error detail ' + string(i)) |> t.eq([result.type,result.code,result.value,result.next],
+   [:error,c.code,c.value,c.next])
+ })
+ 'bounded byte reader retains strict errors and cursor' |> t.eq([
+  bytes.readBoundedUvarint(bits([128]),0,32).code,
+  bytes.readBoundedUvarint(bits([128,0]),0,32).code,
+  bytes.readBoundedUvarint(bits([255,255,255,255,16]),0,32).code,
+  bytes.readBoundedUvarint(bits([9,128,1,9]),1,32).next,
+  bytes.readBoundedUvarint('',0,'bad').code],
+  [:truncated,:noncanonical,:overflow,3,:width])
+ mismatch := []
+ [1,7,32] |> std.each(fn(width) std.range(256) |> std.each(fn(n) {
+  r := bytes.readBoundedUvarint(bits([n]),0,width)
+  code := if true {
+   width = 1 & n > 1 -> :overflow
+   width = 7 & n >= 128 -> :overflow
+   n >= 128 -> :truncated
+   _ -> ?
+  }
+  kind := if code = ? {true -> :ok, _ -> :error}
+  if r.type != kind | r.code != code | r.value != n % 128 | r.next != 1 -> mismatch << [width,n,r]
+ }))
+ 'all single bytes have correct bounded outcomes' |> t.eq(mismatch, [])
+ 'state still reports truncated string payload' |> t.eq(state.decode([5,2,97]).error, 'decode: truncated string')
+ vm := Virtual.createStandardVM()
+ vm.globalScope.codec <- state
+ source := 'codec.decode(codec.encode([1, \'ok\', false]))'
+ 'Virtual tree uses state codec' |> t.eq(vm.run(source), [1,'ok',false])
+ 'Virtual bytecode uses state codec' |> t.eq(vm.runBytecode(source,{sync:true}), [1,'ok',false])
+ badSource := 'codec.decode([3, 128]).error'
+ 'Virtual tree reports truncated continuation' |> t.eq(vm.run(badSource), 'uvarint past end of input')
+ 'Virtual bytecode reports truncated continuation' |> t.eq(vm.runBytecode(badSource,{sync:true}), 'uvarint past end of input')
+}

@@ -1,0 +1,152 @@
+// Bounded, synchronous ownership and revision tracking for opaque CPU images.
+// This is not a GPU resource manager, cache, renderer, or security boundary.
+std := import('std')
+pixels := import('gui-pixels')
+
+MAX_IMAGES := 64
+MAX_TOTAL_PIXELS := 327680
+MAX_ID := 2147483647
+MAX_REVISION := 2147483647
+_nextId := 1
+
+fn _error(message) { type: :error, message: message }
+fn _ok(value) { type: :ok, value: value }
+fn _ref(id, revision) { id: id, revision: revision }
+
+// Inputs use the same opaque ARGB and individual-image limits as GUI blits.
+fn _checkImage(image) if type(image) != :object | image.type != :ok {
+ true -> _error('image must be an ok raster')
+ _ -> pixels.check(0, 0, image.width, image.height, image.pixels, image.width, image.height)
+}
+fn _copyPixels(image) std.slice(image.pixels, 0, len(image.pixels))
+
+// maxImages/maxPixels are optional positive integers bounded by module limits.
+// Private entries and pixels are never returned; the store is single-threaded.
+fn create(options) if options != ? & type(options) != :object {
+ true -> _error('image store options must be an object')
+ _ -> {
+  opts := std.default(options, {})
+  maxImages := std.default(opts.maxImages, MAX_IMAGES)
+  maxPixels := std.default(opts.maxPixels, MAX_TOTAL_PIXELS)
+  if type(maxImages) != :int | type(maxPixels) != :int |
+   maxImages < 1 | maxImages > MAX_IMAGES | maxPixels < 1 | maxPixels > MAX_TOTAL_PIXELS {
+   true -> _error('invalid image store limits')
+   _ -> {
+    entries := []
+    total := 0
+    disposed := false
+    fn find(id, i) if i >= len(entries) {
+     true -> ?
+     _ -> if entries.(i).id = id { true -> entries.(i), _ -> find(id, i + 1) }
+    }
+    fn resolve(ref) if true {
+     disposed -> _error('image store is disposed')
+     type(ref) != :object -> _error('invalid image reference')
+     type(ref.id) != :int | type(ref.revision) != :int -> _error('invalid image reference')
+     _ -> {
+      entry := find(ref.id, 0)
+      if true {
+       entry = ? -> _error('unknown image reference')
+       entry.revision != ref.revision -> _error('stale image revision')
+       _ -> _ok(entry)
+      }
+     }
+    }
+    fn put(image) if disposed {
+     true -> _error('image store is disposed')
+     _ -> {
+      valid := _checkImage(image)
+      if true {
+       valid.type = :error -> valid
+       len(entries) >= maxImages -> _error('image count limit reached')
+       total + image.width * image.height > maxPixels -> _error('image pixel budget exceeded')
+       _nextId > MAX_ID -> _error('image id space exhausted')
+       _ -> {
+        id := _nextId
+        _nextId <- _nextId + 1
+        entries << { id: id, revision: 1, width: image.width, height: image.height,
+         pixels: _copyPixels(image) }
+        total <- total + image.width * image.height
+        _ok(_ref(id, 1))
+       }
+      }
+     }
+    }
+    fn update(ref, image) {
+     current := resolve(ref)
+     if current.type = :error {
+      true -> current
+      _ -> {
+       valid := _checkImage(image)
+       if true {
+        valid.type = :error -> valid
+        current.value.revision >= MAX_REVISION -> _error('image revision space exhausted')
+        total - current.value.width * current.value.height + image.width * image.height > maxPixels ->
+         _error('image pixel budget exceeded')
+        _ -> {
+         entry := current.value
+         copied := _copyPixels(image)
+         total <- total - entry.width * entry.height + image.width * image.height
+         entry.width <- image.width
+         entry.height <- image.height
+         entry.pixels <- copied
+         entry.revision <- entry.revision + 1
+         _ok(_ref(entry.id, entry.revision))
+        }
+       }
+      }
+     }
+    }
+    fn snapshot(ref) {
+     current := resolve(ref)
+     if current.type = :error {
+      true -> current
+      _ -> {
+       e := current.value
+       { type: :ok, id: e.id, revision: e.revision, width: e.width, height: e.height,
+        pixels: _copyPixels(e) }
+      }
+     }
+    }
+    // Present through GUI.drawPackedImageData or a compatible callback. A
+    // separate copy prevents callback mutation from changing the stored image.
+    fn present(draw, window, ref, x, y) if type(draw) != :function {
+     true -> _error('present requires a packed-image callback')
+     _ -> {
+      image := snapshot(ref)
+      if image.type = :error {
+       true -> image
+       _ -> draw(window, x, y, image.width, image.height, image.pixels)
+      }
+     }
+    }
+    fn remove(ref) {
+     current := resolve(ref)
+     if current.type = :error {
+      true -> current
+      _ -> {
+       e := current.value
+       kept := []
+       fn copy(i) if i < len(entries) -> {
+        if entries.(i).id != e.id -> kept << entries.(i)
+        copy(i + 1)
+       }
+       copy(0)
+       entries <- kept
+       total <- total - e.width * e.height
+       _ok(?)
+      }
+     }
+    }
+    fn stats() { type: :ok, state: if disposed { true -> :disposed, _ -> :active },
+     images: len(entries), pixels: total, maxImages: maxImages, maxPixels: maxPixels }
+    fn dispose() if disposed {
+     true -> _ok(?)
+     _ -> { disposed <- true, entries <- [], total <- 0, _ok(?) }
+    }
+    { type: :ok, put: put, update: update, snapshot: snapshot, present: present,
+     remove: remove, stats: stats, dispose: dispose }
+   }
+  }
+ }
+}

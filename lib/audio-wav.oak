@@ -148,3 +148,114 @@ fn parseWav(data) if len(data) < 44 {
 		}
 	}
 }
+
+// Opt-in, bounded WAVE_FORMAT_IEEE_FLOAT interchange. Unlike parseWav/wav,
+// this path never converts samples through host floats. Only little-endian
+// RIFF, one fmt/data pair and 32- or 64-bit IEEE samples are supported.
+ieee := import('ieee754')
+i64 := import('int64')
+longBytes := import('int64-bytes')
+chunks := import('chunk-spans')
+std := import('std')
+WAV_FLOAT_MAX_BYTES := 8388608
+WAV_FLOAT_MAX_SAMPLES := 65536
+WAV_FLOAT_MAX_CHUNKS := 4096
+
+fn _wavFloatError(code) {type: :error, code: code}
+fn _wavFloatFormat(rate, channels, depth) if true {
+ type(rate) != :int | type(channels) != :int | type(depth) != :int -> false
+ rate < 1 | rate > 384000 | channels < 1 | channels > 32 -> false
+ depth != 32 & depth != 64 -> false
+ _ -> true
+}
+
+// Encode tagged ieee754.f32/f64 samples into a valid float WAV, including
+// a fact chunk with the frame count. A frame is one sample per channel.
+fn wavFloatBits(samples, sampleRate, channels, bitDepth) if true {
+ type(samples) != :list -> _wavFloatError(:samples)
+ !_wavFloatFormat(sampleRate, channels, bitDepth) -> _wavFloatError(:format)
+ len(samples) > WAV_FLOAT_MAX_SAMPLES -> _wavFloatError(:limit)
+ len(samples) % channels != 0 -> _wavFloatError(:frames)
+ _ -> {
+  valid := samples |> std.every(fn(v) if bitDepth = 32 {true -> ieee.float?(v), _ -> ieee.double?(v)})
+  if !valid {true -> _wavFloatError(:sample), _ -> {
+   payload := samples |> map(fn(v) if bitDepth = 32 {
+    true -> _byteStr(_u32LE(v.bits))
+    _ -> _byteStr(longBytes.write(i64.long(v.hi,v.lo), :little).value)
+   }) |> join('')
+   block := channels * int(bitDepth / 8)
+   fmt := 'fmt ' + _byteStr(_u32LE(18)) + _byteStr(_u16LE(3)) +
+    _byteStr(_u16LE(channels)) + _byteStr(_u32LE(sampleRate)) +
+    _byteStr(_u32LE(sampleRate * block)) + _byteStr(_u16LE(block)) +
+    _byteStr(_u16LE(bitDepth)) + _byteStr(_u16LE(0))
+   fact := 'fact' + _byteStr(_u32LE(4)) + _byteStr(_u32LE(int(len(samples) / channels)))
+   body := 'WAVE' + fmt + fact + 'data' + _byteStr(_u32LE(len(payload))) + payload
+   {type: :ok, value: 'RIFF' + _byteStr(_u32LE(len(body))) + body}
+  }}
+ }
+}
+
+// Validate all chunk spans and padding before interpreting either format or
+// samples. Unknown chunks are skipped; duplicate fmt/data chunks fail closed.
+fn parseWavFloatBits(data) if true {
+ type(data) != :string -> _wavFloatError(:input)
+ len(data) > WAV_FLOAT_MAX_BYTES -> _wavFloatError(:limit)
+ len(data) < 12 -> _wavFloatError(:header)
+ std.slice(data,0,4) != 'RIFF' | std.slice(data,8,12) != 'WAVE' -> _wavFloatError(:header)
+ _readU32LE(data,4) != len(data)-8 -> _wavFloatError(:size)
+ _ -> {
+  st := {pos:12, count:0, fmt:?, sampleData:?, error:?}
+  fn scan() if st.error != ? | st.pos = len(data) {
+   true -> ?
+   _ -> if st.count >= WAV_FLOAT_MAX_CHUNKS {
+    true -> st.error <- :limit
+    _ -> {
+     chunk := chunks.header(data,st.pos,len(data),:little)
+     if chunk.type != :ok {true -> st.error <- :chunk, _ -> {
+      if chunk.tag = 'fmt ' {
+       true -> if st.fmt != ? {true -> st.error <- :duplicate, _ -> st.fmt <- {off:chunk.start,size:chunk.size}}
+       _ -> if chunk.tag = 'data' -> if st.sampleData != ? {true -> st.error <- :duplicate, _ -> st.sampleData <- {off:chunk.start,size:chunk.size}}
+      }
+      st.pos <- chunk.next
+      st.count <- st.count + 1
+      scan()
+     }}
+    }
+   }
+  }
+  scan()
+  if true {
+   st.error != ? -> _wavFloatError(st.error)
+   st.fmt = ? | st.sampleData = ? -> _wavFloatError(:missing)
+   st.fmt.size < 16 | st.fmt.size = 17 -> _wavFloatError(:format)
+   st.fmt.size >= 18 & _readU16LE(data,st.fmt.off+16) > st.fmt.size-18 -> _wavFloatError(:format)
+   _ -> {
+    p := st.fmt.off
+    tag := _readU16LE(data,p)
+    channels := _readU16LE(data,p+2)
+    rate := _readU32LE(data,p+4)
+    byteRate := _readU32LE(data,p+8)
+    block := _readU16LE(data,p+12)
+    depth := _readU16LE(data,p+14)
+    if true {
+     tag != 3 | !_wavFloatFormat(rate,channels,depth) -> _wavFloatError(:format)
+     block != channels * int(depth/8) | byteRate != rate * block -> _wavFloatError(:format)
+     st.sampleData.size % block != 0 -> _wavFloatError(:frames)
+     int(st.sampleData.size / int(depth/8)) > WAV_FLOAT_MAX_SAMPLES -> _wavFloatError(:limit)
+     _ -> {
+      count := int(st.sampleData.size / int(depth/8))
+      samples := std.range(count) |> map(fn(k) {
+       off := st.sampleData.off + k * int(depth/8)
+       if depth = 32 {true -> ieee.f32(_readU32LE(data,off)), _ -> {
+        packet := std.range(8) |> map(fn(i) _readU8(data,off+i))
+        value := longBytes.read(packet,0,:little).value
+        ieee.f64(i64.u32(value.hi),value.lo)
+       }}
+      })
+      {type: :ok, sampleRate:rate, channels:channels, bitDepth:depth, samples:samples}
+     }
+    }
+   }
+  }
+ }
+}

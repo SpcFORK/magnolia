@@ -164,3 +164,10 @@ The `disassemble` function in `wasm-vm` produces human-readable bytecode listing
 - [lib/wasm-vm.oak](../lib/wasm-vm.oak) — Bytecode compiler (AST → opcodes)
 - [lib/wasm-vm-runtime.oak](../lib/wasm-vm-runtime.oak) — WAT VM runtime generator
 - [lib/runtime-codegen.oak](../lib/runtime-codegen.oak) — Integration (`renderWasmVMBundle`)
+
+Whole-program compilation uses a temporary intern index for local names in each
+function scope. Nested functions restore their parent's index, and the index is
+discarded before mutable compiler state is returned. Unsupported names or an
+incomplete index fall back to the original linear search. Public incremental
+compilation retains its existing mutable-state behavior; the optimization does
+not change bytecode or add Wasm VM execution support.

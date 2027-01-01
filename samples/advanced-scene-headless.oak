@@ -1,0 +1,146 @@
+// Deterministic, bounded app + GUI + CPU shader scene. No window is opened.
+// Run: magnolia --no-hints samples/advanced-scene-headless.oak
+std := import('std')
+appLib := import('app')
+clock := import('simulation-clock')
+worldLib := import('simulation-world')
+materials := import('gui-shader-materials')
+composite := import('gui-image-composite')
+drawlist := import('gui-drawlist')
+gui2d := import('gui-2d')
+
+// Literal, compile-time-validated transitions; unknown events keep the state.
+mode := state_machine('running', ['running', 'paused', 'done'], [
+ ['running', 'pause', 'paused']
+ ['paused', 'resume', 'running']
+ ['running', 'stop', 'done']
+ ['paused', 'stop', 'done']
+])
+
+// A real host would receive elapsed time and input events rather than these
+// fixed samples. The catch-up cap explicitly drops excess simulation steps.
+rounds := [
+ { event: 'step', elapsed: 20, dx: 1 }
+ { event: 'pause', elapsed: 40, dx: 1 }
+ { event: 'resume', elapsed: 10, dx: 2 }
+ { event: 'step', elapsed: 50, dx: 1 }
+ { event: 'stop', elapsed: 0, dx: 0 }
+]
+
+// DrawList and 2D callbacks record host commands rather than displaying them.
+fn execute(scene, world, config) {
+ owned := scene.own(fn() world.dispose())
+ if owned.type = :error {
+  true -> { world.dispose(), owned }
+  _ -> {
+   spawned := world.spawn(0, 0, 0)
+   view := scene.view(?, '', {})
+   label := if view.type = :ok { true -> scene.text(view.id, 'starting', '', {}), _ -> view }
+   telemetry := { events: 0, last: 0 }
+   subscription := scene.on(:step, fn(tick) {
+    telemetry.events <- telemetry.events + 1
+    telemetry.last <- tick
+   })
+   mounted := scene.mount()
+   active := scene.activate()
+   background := materials.panel(8, 6, { background: 0, top: 0, bottom: 0, radius: 0, grain: 0 })
+   marker := materials.panel(2, 2, { background: 0, top: 255, bottom: 255, radius: 0, grain: 0 })
+   if spawned.type != :ok | view.type != :ok | label.type != :ok | subscription.type != :ok |
+      mounted.type != :ok | active.type != :ok | background.type != :ok | marker.type != :ok {
+    true -> { type: :error, error: 'scene setup failed' }
+    _ -> {
+     state := { mode: mode.initial, clock: clock.create(config.stepUs, config.maxSteps),
+                totalSteps: 0, dropped: 0, error: ?, snapshots: [] }
+     actor := spawned.value
+     paint := { commands: [] }
+     deps := {
+      fillRect: fn(_, x, y, width, height, color) {
+       paint.commands << [:rect, x, y, width, height, color]
+       ?
+      }
+      drawText: fn(_, x, y, text, color) { paint.commands << [:text, text], ? }
+     }
+     rounds |> std.each(fn(round) if state.error = ? -> {
+      state.mode <- mode.step(state.mode, round.event)
+      steps := 0
+      dropped := 0
+      if state.mode = 'running' -> {
+       next := clock.advance(state.clock, round.elapsed)
+       if next.type = :error {
+        true -> state.error <- next
+        _ -> {
+         state.clock <- next
+         steps <- next.steps
+         dropped <- next.droppedSteps
+         state.dropped <- state.dropped + dropped
+         std.range(steps) |> std.each(fn(_) if state.error = ? -> {
+          pos := world.get(actor)
+          if pos.type = :error {
+           true -> state.error <- pos
+           _ -> {
+            moved := world.set(actor, pos.value.x + round.dx, pos.value.y, pos.value.z)
+            if moved.type = :error { true -> state.error <- moved, _ -> {
+             state.totalSteps <- state.totalSteps + 1
+             notified := scene.emit(:step, state.totalSteps)
+             if notified.type = :error -> state.error <- notified
+            } }
+           }
+          }
+         })
+        }
+       }
+      }
+      if state.error = ? -> {
+       position := world.get(actor)
+       if position.type != :ok {
+        true -> state.error <- position
+        _ -> {
+         text := match(state.mode, [['running', 'Running'], ['paused', 'Paused'], ['done', 'Done']], 'Unknown')
+         changed := scene.setText(label.id, text + ' ' + string(position.value.x))
+         frame := scene.frameOverlay()
+         x := position.value.x % 7
+         image := composite.composite(background, marker, x, 1, 255)
+         if changed.type != :ok | frame.type != :ok | image.type != :ok {
+          true -> state.error <- { type: :error, error: 'scene frame failed' }
+          _ -> {
+           paint.commands <- []
+           gui2d.drawRect2D(deps, {}, position.value.x, 0, 1, 1, 7, true, ?)
+           presented := drawlist.present(deps, {}, frame.value)
+           if presented.type != :ok {
+            true -> state.error <- presented
+            _ -> state.snapshots << [state.mode, steps, dropped, position.value.x,
+             image.pixels.(8 + x), paint.commands]
+           }
+          }
+         }
+        }
+       }
+      }
+     })
+     if state.error != ? {
+      true -> state.error
+      _ -> {
+       runningX := comprehend(:array, snapshot, state.snapshots, snapshot.0 = 'running', snapshot.3)
+       { type: :ok, snapshots: state.snapshots, runningX: runningX,
+         steps: state.totalSteps, dropped: state.dropped, events: telemetry.events, lastEvent: telemetry.last }
+      }
+     }
+    }
+   }
+  }
+ }
+}
+
+// Validation, guard, resource cleanup, finite state transitions and match are
+// built-in macros; with_resource cleans up on normal returns, not on panics.
+checked := validate({ stepUs: 10, maxSteps: 3 }, {
+ stepUs: [:int, :required, [:min, 1], [:max, 1000000]]
+ maxSteps: [:int, :required, [:min, 1], [:max, 256]]
+})
+result := guard(checked, config, {
+ scene := appLib.create({ width: 64, height: 32 })
+ world := worldLib.create()
+ run := with_resource({ type: :ok, value: scene }, scoped, execute(scoped, world, config), scoped.dispose())
+ { run: run, appState: scene.state(), worldState: world.state() }
+})
+print(string(result) + '\n')

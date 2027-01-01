@@ -31,6 +31,7 @@
 	join: join
 	split: split
 } := import('str')
+worklist := import('index-worklist')
 
 DeclPrefixes := ['async function ', 'function ', 'class ', 'const ', 'let ', 'var ']
 
@@ -93,54 +94,55 @@ fn splitChunks(runtime) {
 	})
 }
 
+// Compute live chunk indices. The once-only worklist preserves the previous
+// FIFO discovery order. Private callers may disable it to compare the legacy
+// path; oversized graphs also fall back without imposing a new build limit.
+fn _reachable(chunks, program, useWorklist?) {
+ byName := {}
+ chunks |> each(fn(ch, i) if ch.name != ? -> {
+  list := default(byName.(ch.name), [])
+  list << i
+  byName.(ch.name) <- list
+ })
+ live := {}
+ pending := if useWorklist? {true -> worklist.once(len(chunks)), _ -> {type: :error}}
+ shared? := pending.type = :ok
+ queue := []
+ fn mark(i) if shared? {
+  true -> if pending.offer(i).added? -> live.(i) <- true
+  _ -> if live.(i) = ? -> { live.(i) <- true, queue << i }
+ }
+ fn markIdents(text) ___s_idents(text) |> each(fn(id) if idxs := byName.(id) {
+  ? -> ?
+  _ -> idxs |> each(mark)
+ })
+ markIdents(program)
+ chunks |> each(fn(ch, i) if ch.name = ? -> mark(i))
+ fn drain(qi) if if shared? {true -> pending.pending?(), _ -> qi < len(queue)} {
+  true -> {
+   index := if shared? {true -> pending.take(), _ -> queue.(qi)}
+   markIdents(chunks.(index).scan)
+   drain(qi + 1)
+  }
+ }
+ drain(0)
+ live
+}
+
 // shake returns runtime with every top-level declaration that the program
 // cannot reach removed. Declaration order is preserved.
 fn shake(runtime, program) if default(___s_idents, ?) {
-	? -> runtime
-	_ -> {
-		chunks := splitChunks(runtime)
-		byName := {}
-		chunks |> each(fn(ch, i) if ch.name != ? -> {
-			list := default(byName.(ch.name), [])
-			list << i
-			byName.(ch.name) <- list
-		})
-
-		live := {}
-		queue := []
-		fn markIdents(text) ___s_idents(text) |> each(fn(id) if idxs := byName.(id) {
-			? -> ?
-			_ -> idxs |> each(fn(i) if live.(i) {
-				? -> {
-					live.(i) <- true
-					queue << i
-				}
-			})
-		})
-
-		markIdents(program)
-		chunks |> each(fn(ch, i) if ch.name = ? -> {
-			live.(i) <- true
-			queue << i
-		})
-
-		fn drain(qi) if qi < len(queue) {
-			true -> {
-				markIdents(chunks.(queue.(qi)).scan)
-				drain(qi + 1)
-			}
-		}
-		drain(0)
-
-		kept := []
-		chunks |> each(fn(ch, i) if live.(i) {
-			true -> kept << ch.text
-		})
-		// trailing newline is load-bearing: the program is appended right
-		// after the runtime, and a kept chunk may end in a // comment that
-		// would otherwise swallow the whole program
-		(kept |> join('\n')) + '\n'
-	}
+ ? -> runtime
+ _ -> {
+  chunks := splitChunks(runtime)
+  live := _reachable(chunks, program, true)
+  kept := []
+  chunks |> each(fn(ch, i) if live.(i) {
+   true -> kept << ch.text
+  })
+  // The trailing newline prevents a final // comment swallowing the program.
+  (kept |> join('\n')) + '\n'
+ }
 }
 
 // stats reports how much of the runtime a program keeps, for tooling.

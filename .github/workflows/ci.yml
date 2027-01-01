@@ -22,33 +22,37 @@ jobs:
           cache: false
       - name: Go tests
         run: go run ./tools/ci-test-report
+      - name: Raw memory range checks (32-bit Linux)
+        if: matrix.os == 'ubuntu-latest'
+        run: CGO_ENABLED=0 GOARCH=386 go test . -run '^TestRawMemoryRangeValidation$' -count=1
       - name: Build Magnolia
         run: go build -o magnolia .
       - name: Oak tests (tree walker)
-        if: runner.os != 'macOS'
-        run: go run . --no-hints test/main.oak
-      - name: Oak tests (tree walker, macOS)
-        if: runner.os == 'macOS'
-        shell: bash
-        run: |
-          set +e
-          MAGNOLIA_TEST_TRACE=1 go run . --no-hints test/main.oak 2>&1 | tee "$RUNNER_TEMP/oak-tree.log"
-          statuses=("${PIPESTATUS[@]}")
-          set -e
-          if (( statuses[0] != 0 || statuses[1] != 0 )); then
-            echo "::error::Oak tree-walker tests failed (command ${statuses[0]}, tee ${statuses[1]})"
-            while IFS= read -r line; do
-              line=${line:0:3000}
-              line=${line//%/%25}
-              line=${line//$'\r'/%0D}
-              printf '::error::%s\n' "$line"
-            done < <(tail -30 "$RUNNER_TEMP/oak-tree.log")
-            exit 1
-          fi
+        run: go run . test/main.oak
       - name: Oak tests (bytecode)
-        run: go run . --no-hints -b test/main.oak
+        run: go run . -b test/main.oak
       - name: Vet (unsafe pointer findings tracked separately)
         run: go vet -unsafeptr=false ./...
+  editor-syntax:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Install editor test dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefix tools/oak-vscode
+      - name: Test TextMate grammar
+        run: npm test --prefix tools/oak-vscode
+      - name: Test Vim highlighting
+        run: |
+          command -v vim
+          python3 -m unittest discover -s tools -p 'test_editor_vim.py' -v
+      - name: Verify extension ZIP
+        run: |
+          python3 tools/oak-vscode/package.py --check
+          python3 -m unittest discover -s tools -p 'test_editor_package.py' -v
   integration:
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -58,31 +62,196 @@ jobs:
         with:
           go-version-file: go.mod
           cache: false
-      - name: Java integer differential oracle
+      - name: Conformance tooling regression tests
+        run: python3 -m unittest discover -s tools -p 'test_conformance*.py' -v
+      - name: Browser demo build regression tests
+        run: python3 -m unittest discover -s tools -p 'test_browser_demo.py' -v
+      - name: Benchmark tooling regression tests
         run: |
-          go build -o "$RUNNER_TEMP/magnolia-java" .
-          python3 tools/test_java_int_args.py --magnolia "$RUNNER_TEMP/magnolia-java" --backends native bytecode js go
-          tools/conformance.sh -m "$RUNNER_TEMP/magnolia-java" -b 'native bytecode js go' foreign_java_int_args
-      - name: Function identity and event bus regressions
+          python3 -m unittest discover -s bench/todo04 -p 'test*.py' -v
+          python3 -m unittest discover -s tools -p 'test_measure_memory.py' -v
+          python3 -m unittest discover -s tools -p 'test_inventory_app_libraries.py' -v
+          python3 -m unittest discover -s tools -p 'test_audit_hints.py' -v
+          python3 -m unittest discover -s tools -p 'test_ablate_advanced_scene.py' -v
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Numeric and app-core backend smoke
         run: |
-          go test -count=1 -run '^TestBytecode(ClosureEqualityUsesInstanceIdentity|BridgedClosureIdentity)$' .
-          tools/conformance.sh -m "$RUNNER_TEMP/magnolia-java" c_function_identity closure_instance_identity function_factory_identity event_bus_handler_removal event_bus_handler_identity event_name_snapshot event_name_types event_name_churn
-          python3 tools/test_function_factory_divergence.py --magnolia "$RUNNER_TEMP/magnolia-java"
-      - name: ES-module bundle exports
-        run: |
-          "$RUNNER_TEMP/magnolia-java" --no-hints build --web --esm --entry test/esm-exports-entry.oak --output "$RUNNER_TEMP/esm-exports.mjs"
+          command -v gcc
+          command -v node
+          go build -o "$RUNNER_TEMP/magnolia-conformance" .
+          python3 tools/ablate-advanced-scene.py --magnolia "$RUNNER_TEMP/magnolia-conformance"
+          node test/web-sim-wasm-node.js > "$RUNNER_TEMP/web-sim-wasm-node.txt"
+          for mode in -n -b; do
+            "$RUNNER_TEMP/magnolia-conformance" --no-hints "$mode" test/main.oak web-sim web-data web-syntax
+            "$RUNNER_TEMP/magnolia-conformance" --no-hints "$mode" test/web-pipeline.integration.oak
+            "$RUNNER_TEMP/magnolia-conformance" --no-hints "$mode" test/web-sim-wasm.integration.oak > "$RUNNER_TEMP/web-sim-wasm.txt"
+            grep '^web-sim-wasm-result=' "$RUNNER_TEMP/web-sim-wasm.txt" > "$RUNNER_TEMP/web-sim-wasm-result.txt"
+            diff -u "$RUNNER_TEMP/web-sim-wasm-node.txt" "$RUNNER_TEMP/web-sim-wasm-result.txt"
+          done
+          go test -count=1 -run '^(TestFrontendCompatibilitySamples|TestFrontendRejectsIncompleteAssignment|TestShaderCompositePixelBound|TestCompositeDifferential|TestSimulationClockInvariants|TestSimulationWorldFixtures|TestGUIMesh3DHeadless|TestGUIWebGLContextInvalidation|TestComputeReductionOrder|TestComputeAISoftmaxAndTopP|TestJITRegistryWaitsForActiveCalls|TestJITRegistryKeepsFailedUnmap|TestGoCodegenGlobalWriteScan|TestGoCodegenListMirrorSafety|TestAdvancedSceneSamples)$' ./test/go
+          go test -race -count=1 -run '^TestJITRegistry' ./test/go
+          for mode in -n -b; do
+            "$RUNNER_TEMP/magnolia-conformance" --no-hints "$mode" test/main.oak app gui-shader gui-image-store builtin-bindings virtual
+            "$RUNNER_TEMP/magnolia-conformance" --no-hints "$mode" test/gui-image-store-gui.integration.oak
+            "$RUNNER_TEMP/magnolia-conformance" "$mode" test/main.oak hints
+          done
+          tools/conformance.sh -m "$RUNNER_TEMP/magnolia-conformance" signed_zero integer_zero app_core app_core_events app_core_limit static_property_global class_value_semantics animation_hints builtin_bindings
+          tools/conformance.sh -m "$RUNNER_TEMP/magnolia-conformance" app_core_ui
+          tools/conformance.sh -m "$RUNNER_TEMP/magnolia-conformance" app_core_gui
+          tools/conformance.sh -m "$RUNNER_TEMP/magnolia-conformance" app_facade
+          tools/conformance.sh -m "$RUNNER_TEMP/magnolia-conformance" computed_object_keys web_builders ast_quote macro_optimization macro_capture macro_comparison library_ast_templates property_name_shadow builtin_lexical_shadow destructure_closure destructure_write c_tail_closure c_boolean_composition c_object_literal_entries c_object_nul_key go_object_key_delete c_function_identity c_closure_live_bindings closure_instance_identity function_factory_identity library_deletion_index library_deletion_lifecycle event_bus_handler_removal event_bus_handler_identity event_name_snapshot event_name_types event_name_churn c_spread_lifetime c_dynamic_call_safety c_imported_default c_specialization_paths c_specialization_globals c_specialization_capture app_text_overlay shader_composite hints_decl_dependency if_target_order if_multi_target build_ident_reserved simulation_clock simulation_loop simulation_world simulation_world_loop simulation_world_draw
+          tools/conformance.sh -m "$RUNNER_TEMP/magnolia-conformance" -b 'native bytecode js go' shader_panel gui_mesh_3d compute_ai compute_kernel_names foreign_java_int_args
+          tools/conformance.sh -m "$RUNNER_TEMP/magnolia-conformance" instruction_layout intern_pool index_worklist index_worklist_repeating zip_store zip_directory bounded_lines bounded_ranges jvm_assembler_slots unsigned_varint byte_spans avm1_action avm1_timeline abc_ascii_pool abc_layered_pool cws_metadata adler_chunks zlib_shared canonical_huffman leb128_unification leb128_reference bytecode_pool state_varints crc32_stream fifo_worklist instruction_boundaries c_atom_pool swf_tag_header
+          tools/conformance.sh -m "$RUNNER_TEMP/magnolia-conformance" -b 'native bytecode js go' java_stack_worklist jar_store_integration jar_manifest_lines jvm_assembler jvm_frame_fifo jvm_frame_reachability jvm_subtype_reachability msgpack_shared_ieee msgpack_shared_int64 msgpack_float_bits jvm_msgpack_int64 jvm_nio_int64 int64_bytes_nio nio_ieee_bits jvm_nio_ieee_bits ogg_exact_granule jvm_parse_long json_shared_int64 json_unicode_shared state_shared_int64 nio_shared_int64 ieee_folded_formats avm_jvm_boundaries avm1_root_synthetic abc_utf8_pool cws_utf8_abc c_renderer_pool go_renderer_bytes native_ir_pool jsshake_pipeline wat_shared_uleb wat_i64_exact wat_ieee_special bytecode_local_index_smoke audio_checked wav_float_bits c_module_isolation c_global_mangling
+          tools/conformance.sh -m "$RUNNER_TEMP/magnolia-conformance" -b 'c' nio_shared_int64 int64_bytes_nio nio_ieee_bits msgpack_float_bits nio_int64_c_smoke int64_bytes_c_smoke ogg_exact_c_smoke json_int64_c_smoke json_unicode_c_smoke state_int64_c_smoke abc_utf8_c_smoke cws_utf8_abc wat_i64_exact wat_ieee_special audio_pcm_checked_c bytecode_local_index_smoke c_module_isolation c_global_mangling
+          tools/conformance.sh -m "$RUNNER_TEMP/magnolia-conformance" -b 'native bytecode' bytecode_local_index
+          tools/conformance.sh -m "$RUNNER_TEMP/magnolia-conformance" -b 'native bytecode c' c_named_tail_deep
+          tools/conformance.sh -m "$RUNNER_TEMP/magnolia-conformance" -b 'native c' c_named_rebind
+          tools/conformance.sh -m "$RUNNER_TEMP/magnolia-conformance" -b 'native bytecode go' go_binary_literals
+          tools/conformance.sh -m "$RUNNER_TEMP/magnolia-conformance" -b 'native bytecode js' wat_execute wat_i64_execute wat_ieee_special_execute jvm_wat_i64
+          "$RUNNER_TEMP/magnolia-conformance" --no-hints build --entry test/fixtures/bytecode-pool-program.oak --output "$RUNNER_TEMP/bytecode-pool.mgb" --bin
+          "$RUNNER_TEMP/magnolia-conformance" --no-hints -x "$RUNNER_TEMP/bytecode-pool.mgb" > "$RUNNER_TEMP/bytecode-pool.out"
+          cmp test/fixtures/bytecode-pool-program.expected "$RUNNER_TEMP/bytecode-pool.out"
+          "$RUNNER_TEMP/magnolia-conformance" --no-hints -n test/applet-standalone-generalization.oak "$RUNNER_TEMP/standalone-applet.oak"
+          "$RUNNER_TEMP/magnolia-conformance" --no-hints -b test/applet-standalone-generalization.oak
+          "$RUNNER_TEMP/magnolia-conformance" --no-hints -n test/applet-standalone-long.oak "$RUNNER_TEMP/standalone-long.oak"
+          printf 'applet:init\napplet:start\n' > "$RUNNER_TEMP/standalone-applet.expected"
+          printf '9007199254740993\n' > "$RUNNER_TEMP/standalone-long.expected"
+          for mode in -n -b; do
+            "$RUNNER_TEMP/magnolia-conformance" --no-hints "$mode" "$RUNNER_TEMP/standalone-applet.oak" > "$RUNNER_TEMP/standalone-applet.out"
+            cmp "$RUNNER_TEMP/standalone-applet.expected" "$RUNNER_TEMP/standalone-applet.out"
+            "$RUNNER_TEMP/magnolia-conformance" --no-hints "$mode" "$RUNNER_TEMP/standalone-long.oak" > "$RUNNER_TEMP/standalone-long.out"
+            cmp "$RUNNER_TEMP/standalone-long.expected" "$RUNNER_TEMP/standalone-long.out"
+          done
+          for mode in -n -b; do
+            "$RUNNER_TEMP/magnolia-conformance" --no-hints "$mode" test/main.oak msgpack java-generalization avm-generalization avm1-timeline cws-generalization zlib-generalization huffman-generalization native-pool-generalization c-atom-pool-generalization bytecode-pool-generalization jsshake-generalization wat-generalization state-varint-generalization crc32-generalization fifo-verifier-generalization instruction-boundaries byte-spans bounded-ranges bounded-reachability zip-directory midp-generalization applet
+          done
+          for mode in -n -b; do
+            "$RUNNER_TEMP/magnolia-conformance" --no-hints "$mode" test/gui-image-store-scene.integration.oak > "$RUNNER_TEMP/image-store-scene.out"
+            cmp test/fixtures/gui-image-store-scene.expected "$RUNNER_TEMP/image-store-scene.out"
+          done
+          "$RUNNER_TEMP/magnolia-conformance" --no-hints build --entry test/gui-image-store-scene.integration.oak --output "$RUNNER_TEMP/image-store-scene.js" --web
+          node "$RUNNER_TEMP/image-store-scene.js" > "$RUNNER_TEMP/image-store-scene.out"
+          cmp test/fixtures/gui-image-store-scene.expected "$RUNNER_TEMP/image-store-scene.out"
+          "$RUNNER_TEMP/magnolia-conformance" --no-hints build --entry test/gui-image-store-scene.integration.oak --output "$RUNNER_TEMP/image-store-scene.go" --go
+          go run "$RUNNER_TEMP/image-store-scene.go" > "$RUNNER_TEMP/image-store-scene.out"
+          cmp test/fixtures/gui-image-store-scene.expected "$RUNNER_TEMP/image-store-scene.out"
+          for fixture in foreign-comprehensions scoped-value-trials config-fail-fast general-data web-languages web-highlight highlight-registry macro-validation virtual-closure; do
+            for mode in -n -b; do
+              "$RUNNER_TEMP/magnolia-conformance" --no-hints "$mode" "test/$fixture.integration.oak" > "$RUNNER_TEMP/$fixture.out"
+              cmp "test/fixtures/$fixture.expected" "$RUNNER_TEMP/$fixture.out"
+            done
+            "$RUNNER_TEMP/magnolia-conformance" --no-hints build --entry "test/$fixture.integration.oak" --output "$RUNNER_TEMP/$fixture.js" --web
+            node "$RUNNER_TEMP/$fixture.js" > "$RUNNER_TEMP/$fixture.out"
+            cmp "test/fixtures/$fixture.expected" "$RUNNER_TEMP/$fixture.out"
+            "$RUNNER_TEMP/magnolia-conformance" --no-hints build --entry "test/$fixture.integration.oak" --output "$RUNNER_TEMP/$fixture.go" --go
+            go run "$RUNNER_TEMP/$fixture.go" > "$RUNNER_TEMP/$fixture.out"
+            cmp "test/fixtures/$fixture.expected" "$RUNNER_TEMP/$fixture.out"
+          done
+          "$RUNNER_TEMP/magnolia-conformance" --no-hints build --entry test/macro-validation.integration.oak --output "$RUNNER_TEMP/macro-validation.c" --c
+          gcc -O0 "$RUNNER_TEMP/macro-validation.c" -lm -o "$RUNNER_TEMP/macro-validation"
+          "$RUNNER_TEMP/macro-validation" > "$RUNNER_TEMP/macro-validation.out"
+          cmp test/fixtures/macro-validation.expected "$RUNNER_TEMP/macro-validation.out"
+          "$RUNNER_TEMP/magnolia-conformance" --no-hints build --entry test/foreign-comprehensions.integration.oak --output "$RUNNER_TEMP/foreign-comprehensions.c" --c
+          gcc -O0 "$RUNNER_TEMP/foreign-comprehensions.c" -lm -o "$RUNNER_TEMP/foreign-comprehensions"
+          "$RUNNER_TEMP/foreign-comprehensions" > "$RUNNER_TEMP/foreign-comprehensions.out"
+          cmp test/fixtures/foreign-comprehensions.expected "$RUNNER_TEMP/foreign-comprehensions.out"
+          "$RUNNER_TEMP/magnolia-conformance" --no-hints build --entry test/general-csv.integration.oak --output "$RUNNER_TEMP/general-csv.c" --c
+          gcc -O0 "$RUNNER_TEMP/general-csv.c" -lm -o "$RUNNER_TEMP/general-csv"
+          "$RUNNER_TEMP/general-csv" > "$RUNNER_TEMP/general-csv.out"
+          cmp test/fixtures/general-csv.expected "$RUNNER_TEMP/general-csv.out"
+          for mode in -n -b; do
+            "$RUNNER_TEMP/magnolia-conformance" --no-hints "$mode" test/web-virtual.integration.oak > "$RUNNER_TEMP/web-virtual.out"
+            cmp test/fixtures/web-virtual.expected "$RUNNER_TEMP/web-virtual.out"
+          done
+          "$RUNNER_TEMP/magnolia-conformance" --no-hints build --entry test/highlight-registry.integration.oak --output "$RUNNER_TEMP/highlight-registry.c" --c
+          gcc -O0 "$RUNNER_TEMP/highlight-registry.c" -lm -o "$RUNNER_TEMP/highlight-registry"
+          "$RUNNER_TEMP/highlight-registry" > "$RUNNER_TEMP/highlight-registry.out"
+          cmp test/fixtures/highlight-registry.expected "$RUNNER_TEMP/highlight-registry.out"
+          "$RUNNER_TEMP/magnolia-conformance" --no-hints build --entry test/web-languages.integration.oak --output "$RUNNER_TEMP/web-languages.c" --c
+          gcc -O0 "$RUNNER_TEMP/web-languages.c" -lm -o "$RUNNER_TEMP/web-languages"
+          "$RUNNER_TEMP/web-languages" > "$RUNNER_TEMP/web-languages.out"
+          cmp test/fixtures/web-languages.expected "$RUNNER_TEMP/web-languages.out"
+          go test -count=1 -run '^TestWebSyntaxCatCLI$' ./test/go
+          tools/conformance.sh -m "$RUNNER_TEMP/magnolia-conformance" -b 'native bytecode' gamepad_resolver
+          tools/conformance.sh -m "$RUNNER_TEMP/magnolia-conformance" -b 'native bytecode go' compute_ai_workers
+          tools/conformance.sh -m "$RUNNER_TEMP/magnolia-conformance" -b 'native bytecode js' webgl_context_invalidation
+          tools/conformance.sh -m "$RUNNER_TEMP/magnolia-conformance" -b 'native bytecode js go' web_sim_bridge
+          tools/conformance.sh -m "$RUNNER_TEMP/magnolia-conformance" -b 'native bytecode js go' browser_session browser_images browser_rgba browser_canvas browser_style browser_image_scaling browser_scroll browser_dom_pipeline browser_languages browser_script_lifecycle web_script_compile browser_voxel browser_jpeg aiff_stream jvm_assembler jvm_image_resource shared_deflate
+          tools/conformance.sh -m "$RUNNER_TEMP/magnolia-conformance" -b 'native bytecode js go' applet_web_pipeline fold_browser_headers
+          tools/conformance.sh -m "$RUNNER_TEMP/magnolia-conformance" -b 'native bytecode js go c' group_by_index try_reduce_values png_color match_dispatch c_computed_call c_null_binding voxel_unicode voxel_unicode_long
+          python3 tools/test_java_int_args.py --magnolia "$RUNNER_TEMP/magnolia-conformance" --backends native bytecode js go
+          python3 tools/test_unicode_utf8_index.py --magnolia "$RUNNER_TEMP/magnolia-conformance"
+          python3 tools/test_c_object_literals.py --magnolia "$RUNNER_TEMP/magnolia-conformance"
+          python3 tools/test_go_object_keys.py --magnolia "$RUNNER_TEMP/magnolia-conformance"
+          python3 bench/language-snapshot/run.py --magnolia "$RUNNER_TEMP/magnolia-conformance" --samples 1 --iterations 100
+          python3 tools/bench-c-spread-memory.py "$RUNNER_TEMP/magnolia-conformance" "$RUNNER_TEMP/magnolia-conformance" --samples 1 --iterations 100
+          python3 tools/bench-c-object-memory.py "$RUNNER_TEMP/magnolia-conformance" "$RUNNER_TEMP/magnolia-conformance" --samples 1 --iterations 100
+          python3 tools/bench-library-deletion.py "$RUNNER_TEMP/magnolia-conformance" "$RUNNER_TEMP/magnolia-conformance" --samples 1 --modes tree bytecode --cases scope event event-miss batch hot-atom hot-string --scope-iterations 10 --event-iterations 10 --miss-iterations 10 --batch-iterations 1 --hot-iterations 10
+          python3 test/browser-network-local.py "$RUNNER_TEMP/magnolia-conformance"
+          python3 test/req-network-local.py "$RUNNER_TEMP/magnolia-conformance"
+          "$RUNNER_TEMP/magnolia-conformance" --no-hints build --web --esm --entry samples/browser-web-lib.oak --output "$RUNNER_TEMP/browser-web-lib.mjs"
+          node --experimental-vm-modules test/browser-web.test.cjs "$RUNNER_TEMP/browser-web-lib.mjs"
+          "$RUNNER_TEMP/magnolia-conformance" --no-hints build --web --esm --entry samples/browser-voxel-web-lib.oak --output "$RUNNER_TEMP/browser-voxel-web-lib.mjs"
+          node --experimental-vm-modules test/browser-voxel.test.cjs "$RUNNER_TEMP/browser-voxel-web-lib.mjs"
+          "$RUNNER_TEMP/magnolia-conformance" --no-hints build --web --esm --entry test/esm-exports-entry.oak --output "$RUNNER_TEMP/esm-exports.mjs"
           node test/esm-exports.test.mjs "$RUNNER_TEMP/esm-exports.mjs"
-          if "$RUNNER_TEMP/magnolia-java" --no-hints build --esm --entry test/esm-exports-entry.oak --output "$RUNNER_TEMP/esm-invalid.mjs"; then exit 1; fi
-          if "$RUNNER_TEMP/magnolia-java" --no-hints build --web --esm --includeVFS test/fixtures --entry test/esm-exports-entry.oak --output "$RUNNER_TEMP/esm-invalid.mjs"; then exit 1; fi
-      - name: JavaScript renderer regressions
-        run: |
-          tools/conformance.sh -m "$RUNNER_TEMP/magnolia-java" js_reserved_method_names
-          for mode in -n -b; do "$RUNNER_TEMP/magnolia-java" --no-hints "$mode" test/main.oak build; done
-      - name: C builtin values and key types
-        run: tools/conformance.sh -m "$RUNNER_TEMP/magnolia-java" c_builtin_values c_keys_noncomposite c_keys_string
-      - name: Retained UI regression checks
-        run: |
-          tools/conformance.sh -m "$RUNNER_TEMP/magnolia-java" -b 'native bytecode js go' ui_row_mirror_cleanup ui_mirror_cleanup
-          for mode in -n -b; do "$RUNNER_TEMP/magnolia-java" --no-hints "$mode" test/main.oak ui-surface; done
+          if "$RUNNER_TEMP/magnolia-conformance" --no-hints build --esm --entry test/esm-exports-entry.oak --output "$RUNNER_TEMP/esm-invalid.mjs"; then exit 1; fi
+          if "$RUNNER_TEMP/magnolia-conformance" --no-hints build --web --esm --includeVFS test/fixtures --entry test/esm-exports-entry.oak --output "$RUNNER_TEMP/esm-invalid.mjs"; then exit 1; fi
+          tools/conformance.sh -m "$RUNNER_TEMP/magnolia-conformance" -b 'native bytecode js go' request_errors
+          "$RUNNER_TEMP/magnolia-conformance" --no-hints build --web --entry test/req-browser-entry.oak --output "$RUNNER_TEMP/req-browser.js"
+          node test/req-browser.test.cjs "$RUNNER_TEMP/req-browser.js"
+          printf '42\n' > "$RUNNER_TEMP/ignored-params.expected"
+          for mode in -n -b; do
+            "$RUNNER_TEMP/magnolia-conformance" --no-hints "$mode" test/repeated-ignored-params.integration.oak > "$RUNNER_TEMP/ignored-params.out"
+            cmp "$RUNNER_TEMP/ignored-params.expected" "$RUNNER_TEMP/ignored-params.out"
+          done
+          "$RUNNER_TEMP/magnolia-conformance" --no-hints build --entry test/repeated-ignored-params.integration.oak --output "$RUNNER_TEMP/ignored-params.js" --web
+          node "$RUNNER_TEMP/ignored-params.js" > "$RUNNER_TEMP/ignored-params.out"
+          cmp "$RUNNER_TEMP/ignored-params.expected" "$RUNNER_TEMP/ignored-params.out"
+          "$RUNNER_TEMP/magnolia-conformance" --no-hints build --entry test/repeated-ignored-params.integration.oak --output "$RUNNER_TEMP/ignored-params.go" --go
+          go run "$RUNNER_TEMP/ignored-params.go" > "$RUNNER_TEMP/ignored-params.out"
+          cmp "$RUNNER_TEMP/ignored-params.expected" "$RUNNER_TEMP/ignored-params.out"
+          tools/conformance.sh -m "$RUNNER_TEMP/magnolia-conformance" -b c c_polymorphic_key
+          "$RUNNER_TEMP/magnolia-conformance" build --web --entry test/app-core-worker.integration.oak --output "$RUNNER_TEMP/app-core-worker.js"
+          test "$(node "$RUNNER_TEMP/app-core-worker.js")" = "[:ok, :ok, 1, ['running'], [], :error, 0]"
       - name: Go and backend integration tests
         run: go run ./tools/ci-test-report full
+
+  browser-host:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build browser sample
+        run: |
+          go build -o "$RUNNER_TEMP/magnolia-browser" .
+          python3 tools/browser-demo.py --magnolia "$RUNNER_TEMP/magnolia-browser" --site "$RUNNER_TEMP/browser-site" --prepare-only
+      - name: Install pinned browser test tools
+        run: npm install --prefix "$RUNNER_TEMP/browser-tools" --ignore-scripts --no-audit --no-fund playwright-core@1.57.0 @sparticuz/chromium@143.0.0
+      - name: Exercise canvas rendering and navigation in Chromium
+        run: |
+          export NODE_PATH="$RUNNER_TEMP/browser-tools/node_modules"
+          export CHROMIUM_PATH="$(node -e "require('@sparticuz/chromium').executablePath().then(console.log)")"
+          mkdir -p "$RUNNER_TEMP/browser-libs"
+          node -e "require('fs').createReadStream(process.env.NODE_PATH + '/@sparticuz/chromium/bin/al2023.tar.br').pipe(require('zlib').createBrotliDecompress()).pipe(require('fs').createWriteStream(process.env.RUNNER_TEMP + '/browser-libs.tar'))"
+          tar xf "$RUNNER_TEMP/browser-libs.tar" -C "$RUNNER_TEMP/browser-libs"
+          export LD_LIBRARY_PATH="$RUNNER_TEMP/browser-libs/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          python3 tools/browser-demo.py --magnolia "$RUNNER_TEMP/magnolia-browser" --site "$RUNNER_TEMP/browser-site" --host 127.0.0.1 --port 4173 &
+          server=$!
+          trap 'kill "$server"' EXIT
+          for n in $(seq 1 120); do curl -fsS http://127.0.0.1:4173/ >/dev/null && break; sleep 1; done
+          node test/browser-real-host.cjs http://127.0.0.1:4173/
+          "$RUNNER_TEMP/magnolia-browser" --no-hints build --web --esm --entry samples/browser-voxel-web-lib.oak --output "$RUNNER_TEMP/browser-site/browser-voxel-web-lib.mjs"
+          cp "$RUNNER_TEMP/browser-site/browser-voxel-web-lib.mjs" "$RUNNER_TEMP/browser-site/browser-web-lib.mjs"
+          VOXEL_DEMO_ENABLED=1 node test/browser-voxel-real-host.cjs http://127.0.0.1:4173/
+          node test/png-chromium-oracle.cjs

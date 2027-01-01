@@ -1,0 +1,88 @@
+// Owned, synthetic SWF5 timeline fixtures; not the original movie, a player,
+// a renderer, or a general AVM1 conformance test.
+std := import('std')
+debug := import('debug')
+Virtual := import('Virtual')
+timeline := import('avm1-swf-timeline-prefix')
+scan := import('swf-tag-scan')
+actions := import('avm1-preloader')
+fixture := import('./fixtures/avm1-timeline-synthetic.oak')
+tagHeader := import('swf-tag-header')
+root := import('avm1-root-timeline')
+
+fn run(t) {
+ // Compare the new shared tag header adapter with the former direct reader,
+ // including short and long headers, truncated payloads and all short sizes.
+ mismatches := []
+ std.range(64) |> std.each(fn(size) {
+  data := bits([size, 3, 1, 0, 0, 0, 77])
+  std.range(len(data) + 1) |> std.each(fn(stop) {
+   actual := timeline._tag(data, 0, stop)
+   previous := timeline._tagLegacy(data, 0, stop)
+   a := [actual.type,actual.message,actual.code,actual.offset,actual.payload,actual.size,actual.next]
+   b := [previous.type,previous.message,previous.code,previous.offset,previous.payload,previous.size,previous.next]
+   if string(a) != string(b) -> mismatches << [size,stop,a,b]
+  })
+ })
+ 'shared SWF header preserves timeline tag results and diagnostics' |> t.eq(mismatches,[])
+ malformedHeader := tagHeader.read(bits([127,0,1,0,0]),0,5)
+ 'shared SWF reader reports truncated extended headers' |> t.eq([malformedHeader.type,malformedHeader.code],[:error,:long])
+ // Exercise the real bounded sprite parser before selecting its records.
+ spriteRaw := bits([11, 0, 1, 0, 137, 6, 38, 3, 0, 6, 0, 98, 97, 114, 0,
+  3, 3, 1, 2, 3, 64, 0, 0, 0])
+ sprite := timeline._sprite(spriteRaw, {payload: 0, size: len(spriteRaw), next: len(spriteRaw)}, 1)
+ records := if sprite.type = :ok {true -> sprite.frames.0, _ -> []}
+ selected := timeline._frame0(spriteRaw, records)
+ if sprite.type != :ok | selected.problem != ? -> debug.println([sprite, selected])
+ 'parsed sprite frame retains the matching placement and action' |> t.eq([
+  sprite.type, len(records), selected.problem, selected.barPlace.depth,
+  selected.barPlace.characterId, selected.originalAction.code, selected.originalAction.size],
+  [:ok, 2, ?, 3, 6, 12, 3])
+ duplicate := timeline._frame0(spriteRaw, [records.1, records.1])
+ oversized := timeline._frame0(spriteRaw, [{code: 12, size: 513}])
+ malformed := timeline._frame0(spriteRaw, [{code: 26, size: 4}])
+ 'frame selector retains action and placement restrictions' |> t.eq([
+  duplicate.problem, oversized.problem, malformed.problem],
+  ['expected one bounded first-frame DoAction', 'expected one bounded first-frame DoAction',
+   'SWF5 timeline prefix: expected complete PlaceObject2 character reference'])
+ other := timeline._frame0(spriteRaw, [{code: 26, size: 9, payload: 6, offset: 4, next: 15}])
+ altered := std.slice(spriteRaw, 0, 11) + 'z' + std.slice(spriteRaw, 12)
+ nonmatching := timeline._frame0(altered, records)
+ 'only the named bar placement matches the profile' |> t.eq([
+  other.barPlace.depth, nonmatching.problem, nonmatching.barPlace], [3, ?, ?])
+
+ raw := fixture.movie()
+ envelope := scan.scan(raw)
+ direct := actions.run(fixture.action(), 1, 1)
+ 'synthetic fixture meets the existing container and action gates' |> t.eq([
+  len(fixture.action()), envelope.type, envelope.frameCount, envelope.topTags, envelope.nestedTags,
+  envelope.totalTags, direct.type, len(direct.events)], [201, :ok, 2140, 7369, 25, 7394, :ok, 2])
+ rootResult := root.start(fixture.rootEnvelope())
+ 'root timeline keeps its own placement validation after envelope admission' |> t.eq(
+  [rootResult.type, rootResult.message], [:error,'placement references undefined character'])
+ result := timeline.firstFrame(raw, 1, 1)
+ if result.type != :ok -> debug.println(result)
+ 'full synthetic preloader frame reads each actual record' |> t.eq([
+  result.type, result.rootStopped?, result.pendingGotoLoaded?, result.loadedLabelFrame,
+  result.action.bytes, result.placements.2.name, result.rendered?, result.sound.decodedOrPlayed?],
+  [:ok, true, true, 2, 201, 'bar', false, false])
+ if result.type = :ok -> {
+  at := result.placements.2.offset + 7
+  wrongName := std.slice(raw, 0, at) + 'z' + std.slice(raw, at + 1)
+  rejected := timeline.firstFrame(wrongName, 1, 1)
+  'modified bar name remains rejected' |> t.eq([rejected.type, rejected.message],
+   [:error, 'SWF5 timeline prefix: nested preloader placement/action/label differs'])
+  atAction := result.action.offset
+  badAction := std.slice(raw, 0, atAction) + char(255) + std.slice(raw, atAction + 1)
+  invalid := timeline.firstFrame(badAction, 1, 1)
+  'unsupported first-frame action remains rejected' |> t.eq([invalid.type, invalid.message],
+   [:error, 'SWF5 timeline prefix: AVM1 preloader: unsupported long ActionRecord'])
+ }
+ vm := Virtual.createStandardVM()
+ vm.globalScope.timeline <- timeline
+ vm.globalScope.sample <- spriteRaw
+ vm.globalScope.records <- records
+ source := 'r := timeline._frame0(sample, records)\n[r.problem, r.barPlace.depth, r.originalAction.size]'
+ 'Virtual tree reads selected sprite records' |> t.eq(vm.run(source), [?, 3, 3])
+ 'Virtual bytecode reads selected sprite records' |> t.eq(vm.runBytecode(source, {sync: true}), [?, 3, 3])
+}

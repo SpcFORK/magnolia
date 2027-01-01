@@ -1,0 +1,116 @@
+// Exact 64-bit LEB128 and zigzag for the shared JVM-compatible limb value.
+// Unsigned values are bit patterns: a negative hi limb is not a negative
+// unsigned value. No operation converts the full 64 bits to a host number.
+std := import('std')
+i64 := import('int64')
+
+fn _error(code, next) { type: :error, code: code, next: next }
+
+// Canonical unsigned LEB128, at most ten bytes.
+fn write(value) if !i64.long?(value) {
+ true -> _error(:value, 0)
+ _ -> {
+  hi := i64.u32(value.hi)
+  lo := value.lo
+  fn go(high, low, out) if high = 0 & low < 128 {
+   true -> out << low
+   _ -> go(int(high / 128), int(low / 128) + (high % 128) * 33554432,
+    out << (128 + (low % 128)))
+  }
+  { type: :ok, value: go(hi, lo, []) }
+ }
+}
+
+// Read one bounded u64 from a byte string. Canonical mode rejects overlong
+// zero groups; permissive mode accepts them within the ten-byte 64-bit bound.
+// The next cursor includes the offending byte on overflow/noncanonical input.
+fn read(raw, offset, canonical?) if true {
+ type(raw) != :string -> _error(:input, offset)
+ type(offset) != :int -> _error(:offset, offset)
+ offset < 0 | offset > len(raw) -> _error(:offset, offset)
+ _ -> {
+  lowScale := [1,128,16384,2097152,268435456]
+  highScale := [8,1024,131072,16777216,2147483648]
+  fn go(pos, group, hi, lo) if pos >= len(raw) {
+   true -> _error(:truncated, pos)
+   _ -> {
+    byte := codepoint(raw.(pos))
+    part := byte % 128
+    more? := byte >= 128
+    if true {
+     byte < 0 | byte > 255 -> _error(:byte, pos + 1)
+     group = 9 & (part > 1 | more?) -> _error(:overflow, pos + 1)
+     canonical? = true & group > 0 & !more? & part = 0 -> _error(:noncanonical, pos + 1)
+     _ -> {
+      if group < 5 {
+       true -> {
+        piece := part * lowScale.(group)
+        sum := lo + piece
+        hi <- hi + int(sum / 4294967296)
+        lo <- sum % 4294967296
+       }
+       _ -> hi <- hi + part * highScale.(group - 5)
+      }
+      if more? {
+       true -> go(pos + 1, group + 1, hi, lo)
+       _ -> { type: :ok, value: i64.long(hi, lo), next: pos + 1 }
+      }
+     }
+    }
+   }
+  }
+  go(offset, 0, 0, 0)
+ }
+}
+
+// Signed zigzag maps -1 to 1, 1 to 2, and MIN_VALUE to all one bits.
+fn zigzag(value) if !i64.long?(value) {
+ true -> _error(:value, 0)
+ _ -> {
+  hi := (i64.u32(value.hi) * 2 + int(value.lo / 2147483648)) % 4294967296
+  lo := (value.lo % 2147483648) * 2
+  if value.hi < 0 -> { hi <- 4294967295 - hi, lo <- 4294967295 - lo }
+  { type: :ok, value: i64.long(hi, lo) }
+ }
+}
+fn unzigzag(value) if !i64.long?(value) {
+ true -> _error(:value, 0)
+ _ -> {
+  hi := i64.u32(value.hi)
+  lo := int(value.lo / 2) + (hi % 2) * 2147483648
+  hi <- int(hi / 2)
+  if value.lo % 2 = 1 -> { hi <- 4294967295 - hi, lo <- 4294967295 - lo }
+  { type: :ok, value: i64.long(hi, lo) }
+ }
+}
+fn writeSigned(value) {
+ z := zigzag(value)
+ if z.type = :error { true -> z, _ -> write(z.value) }
+}
+fn readSigned(raw, offset, canonical?) {
+ r := read(raw, offset, canonical?)
+ if r.type = :error { true -> r, _ -> {
+  result := unzigzag(r.value)
+  { type: :ok, value: result.value, next: r.next }
+ } }
+}
+
+// WebAssembly permits this particular ten-byte padded signed representation.
+// It intentionally differs from canonical unsigned/zigzag LEB128 above.
+fn signedPadded(value) if !i64.long?(value) {
+ true -> _error(:value, 0)
+ _ -> {
+  hi := value.hi
+  lo := value.lo
+  out := []
+  std.range(9) |> std.each(fn(_) {
+   out << ((lo & 127) | 128)
+   lo <- int(lo / 128) + ((hi & 127) * 33554432)
+   hi <- hi >> 7
+  })
+  out << (lo & 127)
+  { type: :ok, value: out }
+ }
+}
+{write:write,read:read,zigzag:zigzag,unzigzag:unzigzag,
+ writeSigned:writeSigned,readSigned:readSigned,signedPadded:signedPadded}

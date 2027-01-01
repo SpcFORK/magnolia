@@ -16,6 +16,7 @@
 std := import('std')
 str := import('str')
 fmt := import('fmt')
+ieee := import('ieee754')
 
 // _byteStr joins mapped chars with str.join — std.join is LIST concatenation
 // (clone+append), so this used to return the char LIST unchanged, making
@@ -277,17 +278,74 @@ fn uvarint(n) if n < 0 {
 	}
 }
 
-fn readUvarint(s, off) {
-	fn go(i, acc, shift) {
-		b := codepoint(s.(i))
-		if b < 128 {
-			true -> [acc + (b << shift), i + 1]
-			_ -> go(i + 1, acc + ((b % 128) << shift), shift + 7)
+// Structured bounded unsigned LEB128 results retain partial value and cursor
+// on errors. The unbounded legacy reader below uses the same traversal, but
+// keeps its original width and permissive overlong-encoding policy.
+fn _varintResult(code, value, next) if code = ? {
+	true -> {type: :ok, value: value, next: next}
+	_ -> {type: :error, code: code, value: value, next: next}
+}
+fn _readUvarintParts(raw, offset, width, bounded?) {
+	maxBytes := if bounded? {true -> int((width + 6) / 7), _ -> 0}
+	lastMax := if bounded? {true -> (1 << (width - (maxBytes - 1) * 7)) - 1, _ -> 0}
+	fn go(pos, value, group) if pos >= len(raw) {
+		true -> _varintResult(:truncated, value, pos)
+		_ -> {
+			b := if bounded? {true -> at(raw, pos), _ -> codepoint(raw.(pos))}
+			part := b & 127
+			shift := group * 7
+			updated := if bounded? {
+				true -> value + part * (1 << shift)
+				_ -> value + (if b < 128 {true -> b, _ -> b % 128} << shift)
+			}
+			finished? := if bounded? {true -> (b & 128) = 0, _ -> b < 128}
+			problem := ?
+			if bounded? & group = maxBytes - 1 & (part > lastMax | !finished?) -> problem <- :overflow
+			if finished? & bounded? & group > 0 & updated < (1 << shift) -> problem <- :noncanonical
+			if problem != ? | finished? {
+				true -> _varintResult(problem, updated, pos + 1)
+				_ -> go(pos + 1, updated, group + 1)
+			}
 		}
 	}
-	if off >= len(s) {
-		true -> primErr('uvarint past end of input')
-		_ -> go(off, 0, 0)
+	go(offset, 0, 0)
+}
+
+// Canonical unsigned LEB128 with explicit 1..32-bit width. It rejects
+// overlong/overflowing inputs and reports the consumed cursor on failure.
+fn readBoundedUvarint(raw, offset, width) if true {
+	type(raw) != :string -> _varintResult(:input, 0, offset)
+	type(offset) != :int -> _varintResult(:offset, 0, offset)
+	offset < 0 | offset > len(raw) -> _varintResult(:offset, 0, offset)
+	type(width) != :int | width < 1 | width > 32 -> _varintResult(:width, 0, offset)
+	_ -> _readUvarintParts(raw, offset, width, true)
+}
+
+fn readUvarint(s, off) if off >= len(s) {
+	true -> primErr('uvarint past end of input')
+	_ -> {
+		// Keep common one- and two-byte values inexpensive; longer values use
+		// the shared traversal with the legacy permissive policy.
+		first := codepoint(s.(off))
+		if first < 128 {
+			true -> [first, off + 1]
+			_ -> if off + 1 >= len(s) {
+				true -> primErr('uvarint past end of input')
+				_ -> {
+					second := codepoint(s.(off + 1))
+					if second < 128 {
+						true -> [(first % 128) + (second << 7), off + 2]
+						_ -> {
+							r := _readUvarintParts(s, off, 0, false)
+							if r.type = :error {
+								true -> primErr('uvarint past end of input')
+								_ -> [r.value, r.next]
+							}
+						}
+					}
+				}
+			}
+		}
 	}
 }
 
@@ -311,104 +369,23 @@ fn readIvarint(s, off) {
 	}
 }
 
-// f32Bits — IEEE-754 single to 4 little-endian bytes.
-fn f32Bits(f) {
-	f := float(f)
-	sign := if f < 0 { true -> 1, _ -> 0 }
-	absF := if f < 0 { true -> -f, _ -> f }
-	if absF = 0 {
-		true -> [if sign { true -> 0x80, _ -> 0 }, 0, 0, 0]
-		_ -> {
-			st := { exp: 0, m: absF }
-			fn goUp if st.m < 1 -> {
-				st.m <- st.m * 2
-				st.exp <- st.exp - 1
-				goUp()
-			}
-			fn goDown if st.m >= 2 -> {
-				st.m <- st.m / 2
-				st.exp <- st.exp + 1
-				goDown()
-			}
-			goUp()
-			goDown()
-			biasedExp := st.exp + 127
-			fr := { frac: st.m - 1 }
-			fn fracc(acc, i) if i >= 23 {
-				true -> acc
-				_ -> {
-					fr.frac <- fr.frac * 2
-					bit := if fr.frac >= 1 {
-						true -> {
-							fr.frac <- fr.frac - 1
-							1
-						}
-						_ -> 0
-					}
-					fracc((acc << 1) + bit, i + 1)
-				}
-			}
-			ibits := fracc(0, 0)
-			word := (sign << 31) + ((biasedExp & 0xff) << 23) + ibits
-			[word & 0xff, (word >> 8) & 0xff, (word >> 16) & 0xff, (word >> 24) & 0xff]
-		}
-	}
-}
+// f32Bits — IEEE-754 binary32 to 4 little-endian bytes. The shared
+// JVM-derived converter supplies round-to-nearest-even and special values.
+fn f32Bits(f) _u32LE(ieee.fromNumber(float(f), false, false).bits)
 
 // runtime-computed IEEE-754 sentinels (literals like 1e309 do not parse)
 Infinity := 1e308 * 10.0
 NegInfinity := 0.0 - (1e308 * 10.0)
 NaN := Infinity - Infinity
 
-// f64Bits — IEEE-754 double to 8 little-endian bytes (exact fraction bits).
+// f64Bits — IEEE-754 binary64 to 8 little-endian bytes.
 fn f64Bits(f) {
-	f := float(f)
-	sign := if f < 0 { true -> 1, _ -> 0 }
-	absF := if f < 0 { true -> -f, _ -> f }
-	if absF = 0 {
-		true -> [if sign { true -> 0x80, _ -> 0 }, 0, 0, 0, 0, 0, 0, 0]
-		_ -> {
-			st := { exp: 0, m: absF }
-			fn goUp if st.m < 1 -> {
-				st.m <- st.m * 2
-				st.exp <- st.exp - 1
-				goUp()
-			}
-			fn goDown if st.m >= 2 -> {
-				st.m <- st.m / 2
-				st.exp <- st.exp + 1
-				goDown()
-			}
-			goUp()
-			goDown()
-			biasedExp := st.exp + 1023
-			fr := { frac: st.m - 1 }
-			fn fracc(acc, i) if i >= 52 {
-				true -> acc
-				_ -> {
-					fr.frac <- fr.frac * 2
-					bit := if fr.frac >= 1 {
-						true -> {
-							fr.frac <- fr.frac - 1
-							1
-						}
-						_ -> 0
-					}
-					fracc((acc << 1) + bit, i + 1)
-				}
-			}
-			ibits := fracc(0, 0)
-			b0 := (sign << 7) + ((biasedExp >> 4) & 0x7f)
-			b1 := ((biasedExp & 0xf) << 4) + ((ibits >> 48) & 0xf)
-			// little-endian: low fraction bytes first, then exp low bits, then sign
-			[ibits & 0xff, (ibits >> 8) & 0xff, (ibits >> 16) & 0xff, (ibits >> 24) & 0xff, (ibits >> 32) &
-				0xff, (ibits >> 40) & 0xff, b1, b0]
-		}
-	}
+ value := ieee.fromNumber(float(f), true, false)
+ std.append(_u32LE(value.lo), _u32LE(value.hi))
 }
 
-// f64FromBits — 8 little-endian bytes back to a float.
-fn f64FromBits(bytesIn) {
+// Keep the historical path for callers outside the eight-byte contract.
+fn _f64FromBitsLegacy(bytesIn) {
 	b := bytesIn
 	sign := if b.(7) >= 128 { true -> 0 - 1, _ -> 1 }
 	biasedExp := ((b.(7) % 128) << 4) + (b.(6) >> 4)
@@ -429,5 +406,47 @@ fn f64FromBits(bytesIn) {
 		// subnormal: mant * 2^-1074
 		biasedExp = 0 -> sign * scale(float(mant), -1074)
 		_ -> sign * scale(1.0 + float(mant) / 4503599627370496.0, biasedExp - 1023)
+	}
+}
+
+// f64FromBits — 8 little-endian bytes back to a host float. This retains the
+// old decoder's infinity treatment for any all-ones exponent; state has its
+// own NaN/Infinity tags. Unsupported direct inputs retain the former path.
+fn f64FromBits(bytesIn) if type(bytesIn) != :list {
+	true -> _f64FromBitsLegacy(bytesIn)
+	_ -> if len(bytesIn) < 8 {
+		true -> _f64FromBitsLegacy(bytesIn)
+		_ -> {
+			// Ordinary exponents take the small legacy path; only extreme
+			// exponents need the shared converter to avoid long scaling loops.
+			hiByte := bytesIn.(7)
+			nextByte := bytesIn.(6)
+			fn useLegacy?() if type(hiByte) != :int | type(nextByte) != :int {
+				true -> true
+				_ -> if hiByte < 0 | hiByte > 255 | nextByte < 0 | nextByte > 255 {
+					true -> true
+					_ -> {
+						e := ((hiByte % 128) << 4) + (nextByte >> 4)
+						(e >= 895 & e <= 1151) | e = 2047
+					}
+				}
+			}
+			fn valid(i) if i = 8 {true -> true, _ ->
+				if type(bytesIn.(i)) != :int {true -> false, _ ->
+					bytesIn.(i) >= 0 & bytesIn.(i) <= 255 & valid(i + 1)}}
+			if useLegacy?() {true -> _f64FromBitsLegacy(bytesIn), _ -> if !valid(0) {true -> _f64FromBitsLegacy(bytesIn), _ -> {
+				lo := bytesIn.(0) + bytesIn.(1) * 256 + bytesIn.(2) * 65536 + bytesIn.(3) * 16777216
+				hi := bytesIn.(4) + bytesIn.(5) * 256 + bytesIn.(6) * 65536 + bytesIn.(7) * 16777216
+				value := ieee.f64(hi, lo)
+				kind := ieee.kind(value)
+				if kind = :infinity | kind = :nan {
+					true -> if ieee.sign(value) = 1 {true -> NegInfinity, _ -> Infinity}
+					_ -> if kind = :zero {
+						true -> if ieee.sign(value) = 1 {true -> 0.0 * -1.0, _ -> 0.0}
+						_ -> ieee.numeric(value)
+					}
+				}
+			}}}
+		}
 	}
 }

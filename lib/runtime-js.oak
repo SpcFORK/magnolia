@@ -407,7 +407,11 @@ function float(x) {
 	x = __as_oak_string(x);
 	if (typeof x === \'number\') return x;
 	if (__is_oak_string(x)) {
-		const f = parseFloat(x.valueOf());
+		const source = x.valueOf();
+		// Go ParseFloat accepts NaN case-insensitively as a valid float;
+		// other strings that parse to NaN remain invalid.
+		if (/^nan$/i.test(source)) return NaN;
+		const f = parseFloat(source);
 		if (isNaN(f)) return null;
 		return f;
 	}
@@ -1541,6 +1545,41 @@ function listen(host, handler, cb) {
 	__Oak_Virtual_Servers.push(serverEntry);
 	return (...args) => { serverEntry.closed = true; return null; };
 }
+// Consistent, redacted request diagnostics. Browser fetch intentionally does
+// not reveal whether a failure was CORS, DNS, TLS or another network error.
+function __oak_req_error(phase, method, rawUrl, cause, hint) {
+ let display = \'<invalid or unsupported URL>\';
+ try {
+  const u = new URL(rawUrl);
+  if (u.protocol === \'http:\' || u.protocol === \'https:\') {
+   const hasQuery = u.search !== \'\' || rawUrl.includes(\'?\');
+   u.username = \'\'; u.password = \'\'; u.search = \'\'; u.hash = \'\';
+   display = u.href + (hasQuery ? \'?[redacted]\' : \'\');
+  }
+ } catch (_) {}
+ const verb = /^[!#$%&\'*+.^_`|~0-9A-Za-z-]{1,64}$/.test(method) ? method : \'<invalid method>\';
+ const text = `req() ${verb} ${display}: ${cause} (${phase}). ${hint}`;
+ return {type: Symbol.for(\'error\'), kind: Symbol.for(\'network\'), operation: __as_oak_string(\'req\'),
+  phase: Symbol.for(phase), method: __as_oak_string(verb), url: __as_oak_string(display),
+  cause: __as_oak_string(cause), hint: __as_oak_string(hint), error: __as_oak_string(text)};
+}
+function __oak_req_network_error(method, url, error, browser) {
+ const code = error && (error.code || (error.cause && error.cause.code));
+ const known = {
+  ECONNREFUSED: [\'connection refused\', \'Check that the server is listening and reachable.\'],
+  ENOTFOUND: [\'DNS lookup failed\', \'Check the hostname and DNS configuration.\'],
+  EAI_AGAIN: [\'DNS lookup failed\', \'Check the hostname and DNS configuration.\'],
+  ETIMEDOUT: [\'request timed out\', \'Check the server and network timeout.\'],
+  ECONNRESET: [\'connection reset\', \'Check whether the server closed the connection.\']
+ };
+ const pair = !browser && Object.prototype.hasOwnProperty.call(known, code)
+  ? known[code]
+  : browser
+   ? [\'browser could not complete the request\', \'The browser does not reveal the cause. Check CORS, DNS, TLS, mixed-content rules, method/headers and connectivity.\']
+   : [\'network request failed\', \'Check the network, server and TLS configuration.\'];
+ return __oak_req_error(\'send\', method, url, pair[0], pair[1]);
+}
+
 function req(data, cb) {
 	const method = __oak_to_string_value((data && data.method) || \'GET\');
 	const url = __oak_to_host_text((data && data.url) || \'\');
@@ -1562,6 +1601,11 @@ function req(data, cb) {
 		};
 	}
 
+	if (!/^[!#$%&\'*+.^_`|~0-9A-Za-z-]+$/.test(method)) {
+		const error = __oak_req_error(\'validate\', method, url, \'invalid HTTP method\', \'Use a valid HTTP method token.\');
+		if (typeof cb === \'function\') { Promise.resolve().then(() => cb(error)); return null; }
+		return error;
+	}
 	const fetchHeaders = {};
 	for (const k of Object.getOwnPropertyNames(headers)) {
 		fetchHeaders[k] = __oak_to_string_value(headers[k]);
@@ -1577,12 +1621,24 @@ function req(data, cb) {
 			throw new Error(\'only HTTP(S) URLs are supported\');
 		}
 	} catch (e) {
-		const error = __oak_io_error(\'req() invalid or unsupported URL: \' + e);
+		const error = __oak_req_error(\'validate\', method, url, \'invalid or unsupported URL\', \'Use an absolute HTTP(S) URL.\');
 		if (typeof cb === \'function\') {
 			Promise.resolve().then(() => cb(error));
 			return null;
 		}
 		return error;
+	}
+
+	// Fetch in a browser rejects embedded URL credentials. Report this before
+	// sending instead of folding it into an opaque CORS/network failure.
+	if (!__Is_Oak_Node) {
+		const schemeEnd = url.indexOf(\'://\');
+		const authority = schemeEnd < 0 ? \'\' : url.slice(schemeEnd + 3).split(/[/?#]/, 1)[0];
+		if (authority.includes(\'@\')) {
+			const error = __oak_req_error(\'validate\', method, url, \'browser fetch does not accept URL credentials\', \'Use an appropriate Authorization header instead.\');
+			if (typeof cb === \'function\') { Promise.resolve().then(() => cb(error)); return null; }
+			return error;
+		}
 	}
 
 	if (__Is_Oak_Node) {
@@ -1602,7 +1658,7 @@ function req(data, cb) {
 					const password = decodeURIComponent(parsedUrl.password);
 					fetchHeaders.Authorization = \'Basic \' + Buffer.from(user + \':\' + password, \'utf8\').toString(\'base64\');
 				} catch (_) {
-					const error = __oak_io_error(\'req() URL userinfo must decode as UTF-8\');
+					const error = __oak_req_error(\'validate\', method, url, \'URL userinfo must decode as UTF-8\', \'Percent-encode valid UTF-8 userinfo.\');
 					if (typeof cb === \'function\') {
 						Promise.resolve().then(() => cb(error));
 						return null;
@@ -1624,14 +1680,14 @@ function req(data, cb) {
 				redirect: \'manual\',
 			};
 			if (body != null) opts.body = Uint8Array.from(body, c => c.charCodeAt(0) & 0xff);
-			const p = fetch(requestUrl, opts)
+			const p = Promise.resolve().then(() => fetch(requestUrl, opts))
 				.then(r => r.arrayBuffer().then(hostBuf => {
 					const bodyText = Array.from(new Uint8Array(hostBuf)).map(b => String.fromCharCode(b)).join(\'\');
 					const hdrsOut = {};
 					r.headers.forEach((v, k) => { hdrsOut[k] = v; });
 					return __oak_make_resp(r.status, hdrsOut, bodyText);
-				}))
-				.catch(e => __oak_io_error(\'req() failed: \' + e));
+				}).catch(() => __oak_req_error(\'read\', method, url, \'could not read response body\', \'Check whether the server closed the response prematurely.\')))
+				.catch(e => __oak_req_network_error(method, url, e, false));
 			if (typeof cb === \'function\') {
 				p.then(cb);
 				return null;
@@ -1652,19 +1708,22 @@ function req(data, cb) {
 			};
 			if (bodyBuf != null) reqOpts.headers[\'Content-Length\'] = bodyBuf.length;
 			if (typeof cb === \'function\') {
+				let delivered = false;
+				const finish = value => { if (!delivered) { delivered = true; cb(value); } };
+				const readError = () => finish(__oak_req_error(\'read\', method, url, \'could not read response body\', \'Check whether the server closed the response prematurely.\'));
 				const nodeReq = mod.request(reqOpts, nodeRes => {
 					const chunks = [];
 					nodeRes.on(\'data\', c => chunks.push(c));
+					nodeRes.on(\'aborted\', readError);
+					nodeRes.on(\'error\', readError);
 					nodeRes.on(\'end\', () => {
 						const respBody = Buffer.concat(chunks).toString(\'latin1\');
 						const hdrsOut = {};
-						for (const k of Object.keys(nodeRes.headers)) {
-							hdrsOut[k] = nodeRes.headers[k];
-						}
-						cb(__oak_make_resp(nodeRes.statusCode, hdrsOut, respBody));
+						for (const k of Object.keys(nodeRes.headers)) hdrsOut[k] = nodeRes.headers[k];
+						finish(__oak_make_resp(nodeRes.statusCode, hdrsOut, respBody));
 					});
 				});
-				nodeReq.on(\'error\', e => cb(__oak_io_error(\'req() failed: \' + e)));
+				nodeReq.on(\'error\', e => finish(__oak_req_network_error(method, url, e, false)));
 				if (bodyBuf != null) nodeReq.write(bodyBuf);
 				nodeReq.end();
 				return null;
@@ -1674,23 +1733,24 @@ function req(data, cb) {
 				\'-e\',
 				`const http=require(\'${parsedUrl.protocol === \'https:\' ? \'https\' : \'http\'}\');`
 				+ `const o=${JSON.stringify(reqOpts)};`
-				+ `const r=[];`
-				+ `const q=http.request(o,res=>{res.on(\'data\',c=>r.push(c));res.on(\'end\',()=>{`
+				+ `const r=[];let done=false;const finish=x=>{if(!done){done=true;process.stdout.write(JSON.stringify(x))}};`
+				+ `const q=http.request(o,res=>{res.on(\'data\',c=>r.push(c));res.on(\'aborted\',()=>finish({read:true}));res.on(\'error\',()=>finish({read:true}));res.on(\'end\',()=>{`
 				+ `const b=Array.from(Buffer.concat(r));`
 				+ `const h={};for(const k of Object.keys(res.headers))h[k]=res.headers[k];`
-				+ `process.stdout.write(JSON.stringify({s:res.statusCode,h,b}));})});`
-				+ `q.on(\'error\',e=>{process.stdout.write(JSON.stringify({err:e.message}))});`
+				+ `finish({s:res.statusCode,h,b});})});`
+				+ `q.on(\'error\',e=>finish({err:e.code||\'UNKNOWN\'}));`
 				+ (bodyBuf != null ? `q.write(Buffer.from(${JSON.stringify(Array.from(bodyBuf))}));` : \'\')
 				+ `q.end();`,
 			], { encoding: \'latin1\', timeout: 30000 });
 			if (result.error || result.status !== 0) {
-				return __oak_io_error(\'req() sync fallback failed\');
+				return __oak_req_error(\'send\', method, url, \'network request failed\', \'The Node synchronous request helper failed.\');
 			}
 			const parsed = JSON.parse(result.stdout);
-			if (parsed.err) return __oak_io_error(\'req() failed: \' + parsed.err);
+			if (parsed.read) return __oak_req_error(\'read\', method, url, \'could not read response body\', \'Check whether the server closed the response prematurely.\');
+			if (parsed.err) return __oak_req_network_error(method, url, {code: parsed.err}, false);
 			return __oak_make_resp(parsed.s, parsed.h, Buffer.from(parsed.b).toString(\'latin1\'));
 		} catch (e) {
-			return __oak_io_error(\'req() failed: \' + e);
+			return __oak_req_network_error(method, url, e, false);
 		}
 	}
 	// Browser fetch is asynchronous. Refuse a synchronous call before fetch
@@ -1730,32 +1790,37 @@ function req(data, cb) {
 					});
 					return null;
 				} catch (e) {
-					cb(__oak_io_error(\'req() virtual handler error: \' + e));
+					cb(__oak_req_error(\'send\', method, url, \'virtual server handler failed\', \'Check the virtual handler.\'));
 					return null;
 				}
 			}
-			return __oak_io_error(\'req() in browser requires a callback for virtual servers\');
+			return __oak_req_error(\'availability\', method, url, \'browser request requires a callback\', \'Use web-fetch or pass a callback.\');
 		}
 		}
 	}
 	if (typeof fetch === \'function\') {
-		if (typeof cb !== \'function\') return __oak_io_error(\'req() in browser requires a callback\');
+		if (typeof cb !== \'function\') return __oak_req_error(\'availability\', method, url, \'browser request requires a callback\', \'Use web-fetch or pass a callback.\');
 		const opts = { method, headers: fetchHeaders, redirect: \'manual\' };
 		if (body != null) opts.body = Uint8Array.from(body, c => c.charCodeAt(0) & 0xff);
-		const p = fetch(url, opts)
+		const p = Promise.resolve().then(() => fetch(url, opts))
 			.then(r => r.type === \'opaqueredirect\'
-				? __oak_io_error(\'req() redirect response is opaque in browser\')
+				? __oak_req_error(\'redirect\', method, url, \'redirect response is opaque in browser\', \'Use a URL that does not redirect; browser redirect details are unavailable.\')
 				: r.arrayBuffer().then(hostBuf => {
 				const bodyText = Array.from(new Uint8Array(hostBuf)).map(b => String.fromCharCode(b)).join(\'\');
 				const hdrsOut = {};
 				r.headers.forEach((v, k) => { hdrsOut[k] = v; });
 				return __oak_make_resp(r.status, hdrsOut, bodyText);
-			}))
-			.catch(e => __oak_io_error(\'req() failed: \' + e));
+			}).catch(() => __oak_req_error(\'read\', method, url, \'could not read response body\', \'Check whether the server closed the response prematurely.\')))
+			.catch(e => __oak_req_network_error(method, url, e, true));
 		p.then(cb);
 		return null;
 	}
-	return __oak_io_error(\'req() unavailable in this runtime\');
+	const unavailable = __oak_req_error(\'availability\', method, url, \'fetch is unavailable in this runtime\', \'Provide a host fetch implementation or use an injected transport.\');
+	if (typeof cb === \'function\') {
+		Promise.resolve().then(() => cb(unavailable));
+		return null;
+	}
+	return unavailable;
 }
 
 // Raw sockets
@@ -4266,4 +4331,182 @@ var __oak_builtin_tan = tan;
 var __oak_builtin_time = time;
 var __oak_builtin_type = type;
 var __oak_builtin_wait = wait;
+
+// gui-web browser host: returned as a value for module exports.
+function __oak_gui_web_createBrowser(engine) {
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+  function oakText(value) {
+    if (typeof value !== \'string\') throw new TypeError(\'Expected a string\');
+    return Array.from(encoder.encode(value), b => String.fromCharCode(b)).join(\'\');
+  }
+  function plain(value, depth = 0) {
+    if (depth > 24) throw new Error(\'Result nesting limit exceeded\');
+    if (typeof value === \'symbol\') return Symbol.keyFor(value);
+    if (value && value.__mark_oak_string) {
+      return decoder.decode(Uint8Array.from(value.valueOf(), c => c.charCodeAt(0)));
+    }
+    if (Array.isArray(value)) return value.map(x => plain(x, depth + 1));
+    if (value && typeof value === \'object\') {
+      const out = Object.create(null);
+      for (const key of Object.keys(value)) out[key] = plain(value[key], depth + 1);
+      return out;
+    }
+    return value;
+  }
+  function wrap(browser, host, present) {
+    let frame = null, messageHandler = null, frameLoad = null, onLink = null, eventWindow = null;
+    function escapeHTML(s) { return s.replace(/&/g, \'&amp;\').replace(/</g, \'&lt;\').replace(/>/g, \'&gt;\').replace(/"/g, \'&quot;\'); }
+    function rasterCanvas(owner, image) {
+      if (!owner || typeof owner.createElement !== \'function\') throw new Error(\'Canvas image rendering requires an owner document\');
+      const scratch = owner.createElement(\'canvas\');
+      scratch.width = image.width; scratch.height = image.height;
+      const context = scratch.getContext(\'2d\');
+      if (!context) throw new Error(\'Canvas image rendering unavailable\');
+      const data = context.createImageData(image.width, image.height);
+      for (let i = 0; i < image.pixels.length; i++) {
+        const p = image.pixels[i] >>> 0;
+        data.data[4*i] = (p >>> 16) & 255;
+        data.data[4*i+1] = (p >>> 8) & 255;
+        data.data[4*i+2] = p & 255;
+        data.data[4*i+3] = p >>> 24;
+      }
+      context.putImageData(data, 0, 0);
+      return scratch;
+    }
+    function postImages() {
+      if (!host || !frame || !frame.contentWindow) return;
+      const images = plain(browser.resources()).map(image => ({
+        src: image.src, data: rasterCanvas(frame.ownerDocument, image).toDataURL(\'image/png\')
+      }));
+      frame.contentWindow.postMessage({type: \'magnolia-fixture-images\', images}, \'*\');
+    }
+    function paintDocument() {
+      if (!frame) return;
+      const doc = plain(browser.response());
+      if (doc.type !== \'ok\') return;
+      // srcdoc runs in an opaque-origin sandbox: never grant allow-same-origin.
+      // Simulated pages get no network subresources; network pages may request
+      // web subresources. Neither mode is an execution-time or resource sandbox.
+      const policy = host
+        ? "default-src \'none\'; script-src \'unsafe-inline\'; style-src \'unsafe-inline\'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src \'none\'; base-uri \'none\'; object-src \'none\'; form-action \'none\'"
+        : "default-src \'none\'; script-src \'unsafe-inline\' https: http:; style-src \'unsafe-inline\' https: http:; img-src data: blob: https: http:; font-src data: https: http:; media-src data: blob: https: http:; connect-src https: http:; base-uri https: http:; object-src \'none\'; form-action \'none\'";
+      let base = \'\';
+      if (!host) {
+        try { const u = new URL(doc.url); if (u.protocol === \'http:\' || u.protocol === \'https:\') base = `<base href="${escapeHTML(u.href)}">`; } catch (_) {}
+      }
+      // Capture ordinary user link clicks before page handlers and hand the
+      // original reference to Magnolia\'s resolver and navigation pipeline.
+      const bridge = `<script>(function(){var assets=Object.create(null);function apply(){document.querySelectorAll(\'img[src]\').forEach(function(img){var data=assets[img.getAttribute(\'src\')];if(data)img.src=data})}window.addEventListener(\'message\',function(e){if(e.source!==parent||!e.data||e.data.type!==\'magnolia-fixture-images\'||!Array.isArray(e.data.images))return;e.data.images.forEach(function(i){if(typeof i.src===\'string\'&&typeof i.data===\'string\'&&i.data.indexOf(\'data:image/png;base64,\')===0)assets[i.src]=i.data});apply()});document.addEventListener(\'DOMContentLoaded\',apply);document.addEventListener(\'click\',function(e){if(e.defaultPrevented||e.button!==0||e.metaKey||e.ctrlKey||e.shiftKey||e.altKey)return;var a=e.target.closest&&e.target.closest(\'a[href]\');if(a){e.preventDefault();parent.postMessage({type:\'magnolia-browser-link\',href:a.getAttribute(\'href\')},\'*\')}},true)})()<\\/script>`;
+      const content = doc.contentType === \'text/html\' ? doc.body : `<pre>${escapeHTML(doc.body)}</pre>`;
+      frame.srcdoc = `<!doctype html><meta http-equiv="Content-Security-Policy" content="${policy}">${base}${bridge}${content}`;
+    }
+    function settle(thenable) { return new Promise(resolve => thenable.then(v => { const result = plain(v); if (result.type === \'ok\') paintDocument(); resolve(result); return null; })); }
+    function detach() {
+      if (messageHandler && eventWindow) eventWindow.removeEventListener(\'message\', messageHandler);
+      if (frame && frameLoad) frame.removeEventListener(\'load\', frameLoad);
+      if (frame) frame.srcdoc = \'\';
+      messageHandler = null; frameLoad = null; frame = null; onLink = null; eventWindow = null;
+    }
+    function attach(target, linkHandler) {
+      if (!target || String(target.tagName).toLowerCase() !== \'iframe\' || typeof target.setAttribute !== \'function\') throw new TypeError(\'Expected an iframe\');
+      const ownerWindow = target.ownerDocument && target.ownerDocument.defaultView;
+      if (!ownerWindow || typeof ownerWindow.addEventListener !== \'function\') throw new Error(\'Document rendering requires an iframe owner window\');
+      detach(); frame = target; onLink = linkHandler; eventWindow = ownerWindow;
+      frame.setAttribute(\'sandbox\', \'allow-scripts\');
+      frame.setAttribute(\'referrerpolicy\', \'no-referrer\');
+      frameLoad = () => postImages();
+      frame.addEventListener(\'load\', frameLoad);
+      messageHandler = event => {
+        if (!frame || event.source !== frame.contentWindow || !event.data || event.data.type !== \'magnolia-browser-link\' || typeof event.data.href !== \'string\') return;
+        if (typeof onLink === \'function\') onLink(event.data.href);
+        else { const p = api.navigate(event.data.href); if (host) { for (let i = 0; i < 20; i++) { const result = api.pump(); if (result.type !== \'ok\' || result.delivered === 0) break; } } p.catch(() => {}); }
+      };
+      eventWindow.addEventListener(\'message\', messageHandler);
+      paintDocument();
+      return {type: \'ok\'};
+    }
+    function render(canvas) {
+      if (!canvas || typeof canvas.getContext !== \'function\') throw new TypeError(\'Expected a canvas\');
+      const ctx = canvas.getContext(\'2d\');
+      if (!ctx) throw new Error(\'Canvas 2D context unavailable\');
+      let commands = null;
+      const result = plain(present(canvas.width, canvas.height, frame => { commands = plain(frame); return null; }));
+      if (result.type !== \'ok\') return result;
+      if (!commands) throw new Error(\'gui-web did not deliver a frame\');
+      ctx.font = \'14px sans-serif\';
+      ctx.textBaseline = \'top\';
+      for (const op of commands) {
+        if (op.type === \'rect\' || op.type === \'text\') {
+          const c = op.color >>> 0;
+          ctx.fillStyle = `rgb(${(c >>> 16) & 255},${(c >>> 8) & 255},${c & 255})`;
+          if (op.type === \'rect\') ctx.fillRect(op.x, op.y, op.width, op.height);
+          else ctx.fillText(op.text, op.x, op.y);
+        } else if (op.type === \'image_data\' && op.format === \'argb32\') {
+          if (typeof ctx.drawImage !== \'function\') throw new Error(\'Canvas image rendering unavailable\');
+          const scratch = rasterCanvas(canvas.ownerDocument, {width: op.width, height: op.height, pixels: op.data});
+          ctx.drawImage(scratch, op.x, op.y);
+        }
+      }
+      return {type: \'ok\'};
+    }
+    const api = {
+      attach,
+      detach,
+      response() { return plain(browser.response()); },
+      dom() { return plain(browser.dom()); },
+      resources() { return plain(browser.resources()); },
+      route(url, body, mime = \'text/html\') {
+        if (!host) throw new Error(\'Routes require a simulated browser\');
+        return plain(host.routeText(oakText(url), oakText(body), oakText(mime)));
+      },
+      routeBytes(url, bytes, mime = \'application/octet-stream\') {
+        if (!host) throw new Error(\'Routes require a simulated browser\');
+        if (!ArrayBuffer.isView(bytes) || Object.prototype.toString.call(bytes) !== \'[object Uint8Array]\') throw new TypeError(\'Expected Uint8Array\');
+        const body = Array.from(bytes, b => String.fromCharCode(b)).join(\'\');
+        return plain(host.routeText(oakText(url), body, oakText(mime)));
+      },
+      navigate(url) { return settle(browser.navigate(oakText(url))); },
+      back() { return settle(browser.back()); },
+      forward() { return settle(browser.forward()); },
+      openLink(index) { return settle(browser.openLink(index)); },
+      scrollTo(offset) { return plain(browser.scrollTo(offset)); },
+      // Trusted host adapters return a synchronous list of DOM text actions.
+      registerScript(mime, compiler) {
+        if (typeof compiler !== \'function\') throw new TypeError(\'Expected a function\');
+        return plain(browser.registerScript(oakText(mime), (source, attrs) => {
+          try {
+            const plan = compiler(plain(source), plain(attrs));
+            if (!plan || !Array.isArray(plan.actions) || plan.actions.length > 32) return {type: Symbol.for(\'error\')};
+            const actions = [];
+            for (const action of plan.actions) {
+              if (!action || typeof action.selector !== \'string\' || typeof action.text !== \'string\') return {type: Symbol.for(\'error\')};
+              actions.push({selector: oakText(action.selector), text: oakText(action.text)});
+            }
+            return {type: Symbol.for(\'ok\'), actions};
+          } catch (_) { return {type: Symbol.for(\'error\')}; }
+        }));
+      },
+      onChange(callback) {
+        if (callback != null && typeof callback !== \'function\') throw new TypeError(\'Expected a function or null\');
+        return plain(browser.onChange(callback == null ? null : event => callback(plain(event))));
+      },
+      pump() { if (!host) throw new Error(\'Only simulated browsers have a pump\'); const result = plain(host.pump()); postImages(); return result; },
+      snapshot() { return plain(browser.snapshot()); },
+      drawList(width, height) { return plain(browser.drawList(width, height)); },
+      render,
+      close() { detach(); const result = plain(browser.close()); if (host) host.close(); return result; }
+    };
+    return api;
+  }
+  return Object.freeze({
+    createSimulation() { const value = engine.createSimulation(); return wrap(value.browser, value.host, value.present); },
+    createNetwork() { const value = engine.create(); return wrap(value.browser, null, value.present); }
+  });
+}
+// Existing classic-script clients may explicitly install the same API.
+function __oak_gui_web_installBrowser(engine) {
+  globalThis.MagnoliaBrowser = __oak_gui_web_createBrowser(engine);
+}
+
 '

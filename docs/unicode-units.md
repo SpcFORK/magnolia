@@ -28,10 +28,20 @@ UTF-8) into UTF-16 code units.
 - malformed input returns `{type: :error, message: ...}` instead of producing
   replacement guesses; success returns `{type: :ok, value: [unit, ...]}`.
 
-`utf8Bytes(cp)` — encodes one Unicode codepoint as standard UTF-8 bytes.
-Non-BMP planes use the four-byte form. If the range is invalid, the result is
-undefined — validate inputs with the predicates in `lib/str.oak` or check the
-returned length.
+`utf8Bytes(cp)` — historical permissive encoder used by the JavaScript
+lexer. It can encode lone UTF-16 surrogate units as three-byte sequences to
+preserve that lexer's existing behavior; it does not validate its input and
+those surrogate encodings are **not** standard UTF-8.
+
+`utf8ScalarBytes(cp)` — encodes a Unicode scalar value as standard UTF-8
+bytes. It returns `:error` for non-integers, negative values, values above
+`0x10ffff`, and surrogate code points. JSON Unicode mode and XML character
+references use this strict entry point after their respective format checks.
+`unicode-utf8-index.valid?(text)` validates an entire standard UTF-8 byte
+string, rejecting overlong sequences, surrogate encodings, truncations and
+out-of-range code points. The indexing module's existing `count`, `span` and
+`offsets` instead preserve malformed bytes as individual units; validation
+does not change that behavior.
 
 ## Scope
 

@@ -58,3 +58,40 @@ from each revision on the same idle machine, using repeated interleaved runs.
 Correctness tests compare commands, run geometry, and WebGL command state in
 both Oak execution modes. Real desktop/DPI and browser visual checks remain
 necessary.
+
+## Bounded compositor fast paths (2026-11-26)
+
+`gui-image-composite.composite` now copies without per-pixel clipping for
+fully offscreen or zero-opacity input, and copies a canonicalized foreground
+pixel instead of doing three channel blends at full opacity. Input validation
+and separate output ownership remain in place. The independent differential
+fixture exercises 336 combinations of offsets (including large values),
+opacities and signed/wide opaque inputs in both tree and bytecode modes. It
+also checks ownership and invalid foreground rejection even when offscreen.
+The existing cross-backend fixture checks representative output; this work does
+not add pixel alpha or change the documented size cap.
+
+On Linux x86-64, Intel Xeon 2.60 GHz, Go 1.26.0, `GOMAXPROCS=1`, five
+alternating fresh-process samples per mode of `bench/gui-composite.oak` (three
+128×128 full-opacity overlays; includes startup, imports, validation and output
+checks), measured wall time was:
+
+| Mode | Before median (range), ms | After median (range), ms | Median ratio |
+| --- | ---: | ---: | ---: |
+| Tree | 2509.8 (2308.6–3586.2) | 1557.1 (1506.9–1886.6) | 1.61× |
+| Bytecode | 2242.4 (2232.2–2391.0) | 1498.7 (1388.2–1599.4) | 1.50× |
+
+The range is noisy, particularly in tree mode. This measures one opaque CPU
+workload, not other opacity levels, real presentation, GPU work, 3D rendering,
+or competitor performance. Raw samples are in ignored
+`tmp/gui-composite-benchmark.json`; the before and after binaries were built
+from an uncommitted worktree and are also ignored, so exact reproduction later
+is not guaranteed. Their SHA-256 hashes were
+`cfe87f327d62b79438629e8370a6872e57ae8aac54806938a7d27400bb019724` and
+`78e90a0b446ca16eba250017364190bb2a00d283f5aa446a6b24bfcd2d47e895`.
+For a new comparison build two versions and run
+`python3 tools/bench-gui-composite.py --before PATH --after PATH --runs 5`
+on an otherwise idle host.
+
+The broader staged design and qualification gates are in
+`gui-2d-3d-pipeline-plan.md`.

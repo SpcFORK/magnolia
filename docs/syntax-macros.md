@@ -2,7 +2,7 @@
 
 ## Overview
 
-`syntax-macros` provides an AST macro expansion pass for Oak with optional, limited name-collision handling. A macro is a function that receives raw AST nodes as arguments and returns a transformed AST node. Macros are expanded recursively before evaluation or code generation.
+`syntax-macros` provides an AST macro expansion pass for Oak without automatic name-collision handling. A macro is a function that receives raw AST nodes as arguments and returns a transformed AST node. Macros are expanded recursively before evaluation or code generation.
 
 ## Import
 
@@ -77,32 +77,40 @@ expanded := expandMacros(ast, macroMap)
 
 A macro must return **one node**, not a list. `expandMacros` and
 `parseWithMacros` return an error object (`type: :error`, with an `error`
-message) on an invalid top-level return, a macro-supplied error, or after 64
-nested expansions or 4,096 expansions in one pass. Callers must check the
-result before rendering or evaluating it. These limits bound recursive
-rewrites, **not** time spent inside an expander, AST size, or ordinary AST
-nesting. The return check verifies only the root node kind, not child structure or fields; macro
-authors must construct well-formed nodes.
+message) on an invalid top-level return, malformed returned tree, a
+macro-supplied error, or after 64 nested expansions or 4,096 expansions in one
+pass. Every returned tree is checked for supported node kinds, required child
+shapes and basic literal/parameter types; errors include a field path. The
+check allows at most 100,000 nodes and 256 levels per returned tree, so cyclic
+results fail the depth bound. It does not validate operators, names, scopes,
+metadata, semantics or ASTs supplied directly to `expandMacros`. The limits
+also do not bound execution time inside an expander or ordinary input AST
+nesting. Callers must check the result before rendering or evaluating it.
 
 Expansion matches bare function identifiers syntactically, not by scope or
 binding resolution. It does not expand property calls or provide full AST
 coverage. Macro execution is compile-time code, not a security sandbox.
 
-## Optional, limited hygiene
+## Expansion error locations
 
-Setting `descriptor.hygienic <- true` requests a best-effort rename of
-introduced local bindings and function parameters when they collide with
-identifiers in call arguments. Original argument nodes reused by identity are
-left untouched, and literal identifier property/object keys are not renamed.
-Cloning an argument before returning it loses that identity protection.
+When an expander returns an error, or returns an invalid node or exceeds the
+expansion budget, the macro walker copies the error and adds `macro` and the
+call-site `pos` (`[index, line, column]`) when those fields are available and
+not already supplied. Expander-provided positions are retained. Synthetic AST
+nodes may lack locations, and this metadata is not a source map or lexical
+hygiene. Compile-time macros still execute trusted code, not a sandbox.
 
-This is **not scope-aware hygiene**: shadowed bindings and free names can be
-renamed incorrectly; generated names can collide with surrounding names that
-are not visible in the call arguments or expansion; named function bindings
-and all language constructs are not covered. Do not rely on this for capture
-avoidance in general. Build-time `mc` declarations do not enable this
-option automatically. Prefer ordinary functions where AST rewriting is not
-needed.
+## Name capture
+
+Macros operate on raw syntax and are **not hygienic**. Introduced bindings can
+capture caller identifiers, and free names in expansions can resolve in the
+caller's scope. There is no automatic scope-aware renaming. The former
+best-effort `hygienic` descriptor and `hygienize` helper have been removed: they
+could rename shadowed and free names incorrectly. An expander descriptor with
+`hygienic: true` now returns an explicit macro error before it executes rather
+than silently providing a false guarantee. Existing macros that relied on that
+experimental option need redesign; preserve intentional anaphoric macros as raw
+AST transformations. Prefer ordinary functions where rewriting is unnecessary.
 
 ## `mc` declarations
 
@@ -124,8 +132,13 @@ The builder and source-evaluating runtimes discover top-level `mc name(args)
 body` declarations in the same module, execute them in Virtual before the
 program runs, replace matching calls, and remove the declarations from the
 runtime program. The Oak Virtual interpreter and its bytecode VM use the same
-pass; registered API macros and `mc` declarations participate in one pass. Macro bodies are not themselves rewritten by
-the expansion pass; compile-time calls inside them execute normally in Virtual. Parameters receive values evaluated at build
+pass; registered API macros and `mc` declarations participate in one pass.
+Built-in forms in `mc` bodies are expanded when the declaration is prepared;
+the resulting expressions run in Virtual when the macro is invoked. User/API
+macro calls are not expanded inside bodies. Names overridden by a declared or
+registered macro remain ordinary Virtual calls inside bodies. Invalid built-in
+forms in a body are reported even for an unused macro. See the
+[standard macros guide](std-macros-guide.md). Parameters receive values evaluated at build
 time, so use literals and supported pure expressions rather than runtime
 variables for named parameters. A positional `_` parameter is different: its
 argument is not evaluated at expansion time and its syntax is available as
@@ -147,7 +160,10 @@ or an error object. Invalid results and recursive expansion errors stop
 execution or abort the build. The macro VM supplies a small set of builtins;
 standard-library imports can be used inside macro bodies. Top-level runtime
 bindings are not available to the macro VM. This remains experimental, not a
-general compile-time Oak environment.
+general compile-time Oak environment. Virtual tree-walk closures retain shared
+lexical bindings, so macro-time helper functions can update captured variables.
+Virtual still has separate supported-language and backend limitations; this is
+not a claim of complete parity with native execution.
 
 Native source evaluation currently renders the expanded AST back to Oak before
 feeding the engine parser. Consequently diagnostic source positions can point
@@ -178,8 +194,10 @@ For a bounded schema generator see `samples/macro-schema.oak`:
 ```
 
 It generates a function validating integer `x` and `y` fields within fixed
-compile-time bounds. This is an example, not a general-purpose schema system;
-a normal function would be simpler for most validation tasks.
+compile-time bounds. The example quotes the function with `ast` and splices
+literal bound nodes with `fromAst`, instead of assembling source text. This is
+an example, not a general-purpose schema system; a normal function would be
+simpler for most validation tasks.
 
 
 ### Record-schema example
@@ -190,7 +208,9 @@ function. It supports one to sixteen required integer fields, inclusive bounds,
 and names of 1–64 lowercase ASCII letters, digits, or underscores. It permits
 extra object fields; repeated specifications for a name all apply. Other
 input shapes, invalid names, and reversed or non-integer bounds abort the
-build. The name restriction prevents field names from injecting source code.
+build. Field names are emitted as string-literal AST nodes, not interpolated
+into generated source. The name restriction remains part of this example's
+bounded input contract.
 
 ```sh
 ./magnolia build --entry samples/macro-record-schema.oak --output /tmp/record.oak
@@ -209,6 +229,68 @@ The builtin `foreign` macro uses a literal filetype, for example
 `foreign(:json, path)` or `foreign(:json, vfs, path)`, and also offers bounded
 `:java`/`:class` and unsafe `:native` adapters. See
 [foreign inputs and their limits](foreign-imports.md).
+
+### Quoting and splicing expressions
+
+`ast(expression)` is a built-in syntactic form: it constructs an ordinary AST
+object representing its single, **unevaluated** argument. Calls inside it are
+not expanded. A fresh tree is constructed each time the form runs; it is data,
+not a closure, and it does not capture runtime variables. Parser token metadata
+is copied into the generated data. This differs from `syntax.quote(source)`,
+which parses a string and returns a list of nodes.
+
+Within an `ast(...)` template, `fromAst(expression)` is a splice: the
+expression is evaluated when the template runs and its value is inserted as a
+node. Nested `ast` templates protect their own splices. Splices are evaluated
+once per occurrence, but their relative evaluation order is not specified, so
+avoid depending on side-effect order. Reusing a spliced node borrows that node;
+do not mutate borrowed call-site trees. The resulting syntax can be returned by
+an `mc` macro, after which the normal macro expansion and structural validation
+pass runs and the target compiler compiles the generated expression:
+
+```oak
+mc increment(_) ast(fromAst(__macroArgAst(0)) + 1)
+mc identity(_) fromAst(__macroArgAst(0))
+x := 4
+print(string([increment(x), identity(x)])) // [5, 4]
+```
+
+Outside an `ast` template, `fromAst(value)` is an identity syntactic form;
+it does not evaluate an AST as code. It is useful as an explicit marker when a
+macro returns an AST value. In particular, `fromAst(ast(1 + 2))` produces an
+AST value, **not** `3`. A dynamic AST held in a runtime variable cannot be
+spliced into already compiled code. The existing `Virtual` APIs can interpret
+an AST with an explicitly supplied scope if dynamic execution is actually
+needed; that is a different operation, not a sandbox, and is subject to
+Virtual's supported-language and backend limits.
+
+Both bare names participate in the same builtin-macro name reservation and
+override rules as other forms. Inside an `ast` template the bare `fromAst`
+marker is reserved for splicing regardless of overrides. Each form takes
+exactly one argument and rejects spread arguments. The quotation walk has a
+100-level and 20,000-value limit; normal macro-result limits also apply.
+Neither quotation nor splicing provides hygiene: identifiers can capture or
+be captured, and inserting a caller expression more than once executes it
+more than once. Invalid spliced syntax returned by a macro fails structural
+validation; arbitrary runtime AST values have no automatic validation.
+
+### Optimization
+
+The bundle builder expands macros before its constant-folding and AST
+optimization passes, so generated syntax is eligible for the same passes as
+handwritten syntax of the same shape. For example, a generated literal expression
+can fold, and a generated named function can receive the same eligible self-tail
+recursion lowering as a handwritten one. That lowering is enabled only on the
+web, TypeScript, Lua and Java targets; other targets have their own execution
+and optimization paths. Ordinary source execution and Virtual are not the
+bundle pipeline.
+
+This is eligibility, not a guarantee of identical code or performance. An
+expanded macro is not a function call: it may duplicate expressions, create
+additional temporaries, change what the optimizer can prove, or increase code
+size. A macro's compile-time execution is separate from optimization of the
+runtime code it produces. Preserve evaluation count, order and scope when
+writing expansions; test the particular backends and inputs that matter.
 
 ### Constructing syntax nodes
 

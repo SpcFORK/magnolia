@@ -1,0 +1,80 @@
+// Frozen WAT-to-Wasm output and errors from before sharing the ULEB encoder.
+// This exercises the bounded integer mechanism through a real compiler and
+// the native Wasm engine; it does not claim complete WAT or Wasm support.
+std := import('std')
+debug := import('debug')
+Virtual := import('Virtual')
+wat := import('wat')
+wasm := import('wasm')
+b64 := import('b64')
+crc := import('checksum-crc32')
+
+fn cases() [
+ {source:'(module)', expected:'AGFzbQEAAAAKAQA'}
+ {source:'(module (func (export "main") (result i32) (i32.const 42)))', expected:'AGFzbQEAAAABBQFgAAF_AwIBAAcIAQRtYWluAAAKCgEIAEGqgICAAAs'}
+ {source:'(module (memory (export "mem") 1) (data (i32.const 0) "hello") (func (export "n") (result i32) (i32.const 128)))', expected:'AGFzbQEAAAABBQFgAAF_AwIBAAUDAQABBwsCAW4AAANtZW0CAAoKAQgAQYCBgIAACwsPAQBBgICAgAALBWhlbGxv'}
+ {source:'(module (func $a) (table 1 funcref) (elem (i32.const 0) func $a))', expected:'AGFzbQEAAAABBAFgAAADAgEABAQBcAABCQsBAEGAgICAAAsBAAoEAQIACw'}
+ {source:'(module (func (block $a (br_table $a $a $a $a))))', expected:'AGFzbQEAAAABBAFgAAADAgEACg0BCwACQA4DAAAAAAsL'}
+ // These preserve existing emission, not a claim that oversized limits are
+ // valid WebAssembly; the WAT adapter does not add validation here.
+ {source:'(module (memory 4294967295))', expected:'AGFzbQEAAAAFBwEA_____w8KAQA'}
+ {source:'(module (memory 4294967296))', expected:'AGFzbQEAAAAFBwEAgICAgBAKAQA'}
+]
+// Independent copy of the former bounded-writer arithmetic, used only as a
+// test oracle so comparing two callers of bytes.uvarint is not tautological.
+fn referenceUnsigned(value) {
+ out := []
+ fn emit(n) if n < 128 {
+  true -> out << n
+  _ -> { out << (128 + n % 128), emit(int(n / 128)) }
+ }
+ emit(value)
+ out
+}
+fn run(t) {
+ bytes := import('bytes')
+ varint := import('unsigned-varint')
+ mismatches := []
+ std.range(1024) |> std.each(fn(i) {
+  value := (i * 104729) % 4294967296
+  actual := bits(varint.write(value, 32).value)
+  common := bytes.uvarint(value)
+  expected := referenceUnsigned(value)
+  if string(actual) != string(expected) | string(common) != string(expected) -> mismatches << [value,actual,common,expected]
+ })
+ 'WAT binary32 constants use Java-derived IEEE rounding' |> t.eq(
+  bits(wat.compile('(module (func (result f32) (f32.const 1.0000000894069672)))')),
+  [0,97,115,109,1,0,0,0,1,5,1,96,0,1,125,3,2,1,0,10,9,1,7,0,67,1,0,128,63,11])
+ 'bounded and common encoders match former arithmetic across corpus' |> t.eq(mismatches, [])
+ 'shared encoder independent boundary vectors' |> t.eq([
+  bytes.uvarint(0), bytes.uvarint(127), bytes.uvarint(128), bytes.uvarint(16383),
+  bytes.uvarint(16384), bytes.uvarint(1073741823), bytes.uvarint(2147483648), bytes.uvarint(4294967295)],
+  [[0], [127], [128,1], [255,127], [128,128,1], [255,255,255,255,3],
+   [128,128,128,128,8], [255,255,255,255,15]])
+ cases() |> std.each(fn(c, i) {
+  actual := wat.compile(c.source)
+  expected := bits(b64.decodeBytes(c.expected))
+  if actual != expected -> debug.println({case:i,actual:actual,expected:expected})
+  ('WAT frozen binary ' + string(i)) |> t.eq(actual, expected)
+ })
+ 'WAT errors retain their first diagnostics' |> t.eq([
+  wat.compile('(module (func (block $a (br_table $missing $later $a))))').error,
+  wat.compile('(module (func (br_table)))').error],
+  ['wat: unknown label $missing','wat: br_table needs labels'])
+ data := ''
+ std.range(130) |> std.each(fn(_) data <- data + 'x')
+ large := wat.compile('(module (memory 1) (data (i32.const 0) "' + data + '"))')
+ 'WAT section and data lengths cross 127' |> t.eq([len(large),crc.crc32(large)], [160,3596338837])
+ raw := wat.compile(cases().1.source)
+ module := wasm.compile(raw)
+ result := wasm.call0(module, 'main')
+ wasm.free(module)
+ 'WAT output executes in Magnolia Wasm engine' |> t.eq([module.type,result], [:wasm,[42]])
+ vm := Virtual.createStandardVM()
+ vm.globalScope.wat <- wat
+ vm.globalScope.source <- cases().1.source
+ vm.globalScope.expected <- bits(b64.decodeBytes(cases().1.expected))
+ code := 'wat.compile(source) = expected'
+ 'Virtual tree uses WAT compiler' |> t.eq(vm.run(code), true)
+ 'Virtual bytecode uses WAT compiler' |> t.eq(vm.runBytecode(code, {sync:true}), true)
+}

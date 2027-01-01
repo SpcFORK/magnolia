@@ -1,33 +1,35 @@
-# Optional GUI indexed-PNG assets
+# GUI indexed-PNG assets
 
-`gui-assets` connects [`foreign(:png)`](foreign-imports.md) with the GUI
-facade's bounded `drawPackedImageData` operation. Import it separately: the
-main GUI facade does not load the decoder or macro dependencies merely to
-create a window.
+The `GUI` facade connects [`foreign(:png)`](foreign-imports.md) with its
+bounded `drawPackedImageData` operation. The `gui-assets` implementation can
+also be imported directly by applications that provide their own presenter.
 
 ```oak
-assets := import('gui-assets')
 gui := import('GUI')
 
 // Relative paths use the process working directory, not the source directory.
-loaded := assets.loadIndexedPNG('images/icon.png')
+loaded := gui.loadIndexedPNG('images/icon.png')
 if loaded.type = :error -> print(string(loaded))
 // Within an already begun frame, and with a valid window:
-result := assets.drawIndexedPNG(gui, window, 0, 0, loaded)
+result := gui.drawIndexedPNG(window, 0, 0, loaded)
 ```
 
 * `loadIndexedPNG(path, vfs?)` returns the original foreign result. The
-  optional VFS has a synchronous `readFile(path)` returning a byte string or
-  `?`; without it the host's filesystem/VFS is used. Reads are not cached or
+  VFS has a synchronous `readFile(path)` returning a byte string or `?`; a
+  reader function may also be passed directly. Without either, the host's
+  filesystem/VFS is used. In Virtual code pass `vfs.readFile` directly, since
+  guest closures inside objects are not bridged to host library calls. Reads are not cached or
   embedded by the builder. Foreign reads enforce a 1 MiB input limit; a VFS is
   responsible for bounding allocations before returning its data.
-* The decoder supports **only** noninterlaced indexed PNGs of depth 1, 2, 4,
-  or 8, with its own 64 KiB input, dimension, and pixel limits. It is not a
-  general PNG decoder. Successful results contain a nested `.value` with
+* The shared decoder supports noninterlaced indexed PNGs of depth 1, 2, 4,
+  or 8 and 8-bit grayscale, RGB, grayscale-alpha and RGBA, with 64 KiB input,
+  dimension, and pixel limits. Color profiles, 16-bit channels and interlacing
+  are not supported. The function name is historical. Successful results contain a nested `.value` with
   `width`, `height`, `pixels`, and `argb`.
-* `drawIndexedPNG(gui, window, x, y, loaded)` returns a load error unchanged
-  without calling `gui`; on success it delegates to
-  `gui.drawPackedImageData`, returning that presenter's result. The existing
+* `GUI.drawIndexedPNG(window, x, y, loaded)` returns a load error unchanged;
+  on success it delegates to `GUI.drawPackedImageData`, returning its result.
+  The injectable function `gui-assets.drawIndexedPNG(gui, window, x, y, loaded)`
+  accepts an injected presenter. The existing
   presenter requires an in-bounds opaque raster; decoded transparent or
   translucent PNGs are **rejected**, not composited. It also has a pixel cap
   and backend-specific requirements. Check the returned `type` for failure.
@@ -44,3 +46,6 @@ contents and rejection paths, **not** browser or native display pixels.
 The self-contained VFS/presenter fixture passes selected JS, Go, C and MGB
 bundles, including the `4294901760` opaque-pixel comparison. These tests use a
 fake presenter and do not establish actual display or general backend parity.
+
+Importing the full GUI facade now also loads the PNG decoder and its
+dependencies. Measure startup and memory in applications where that matters.

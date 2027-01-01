@@ -1,0 +1,214 @@
+// Bounded PCM readers for complete RIFF/WAVE, AIFF and AU byte strings.
+// These opt-in APIs keep legacy parsers unchanged. Chunk framing is shared
+// with the streaming AIFF and IEEE-WAV readers; format policies stay here.
+_pcmCheckedStd := import('std')
+_pcmCheckedBytes := import('bytes')
+_pcmCheckedChunk := import('chunk-spans')
+_pcmCheckedRanges := import('bounded-ranges')
+_pcmCheckedSample := import('sample')
+_pcmCheckedAiff := import('audio-aiff')
+_pcmCheckedWav := import('audio-wav')
+_pcmCheckedAu := import('audio-au')
+_pcmCheckedRaw := import('audio-raw')
+_PCM_CHECKED_MAX_BYTES := 8388608
+_PCM_CHECKED_MAX_SAMPLES := 65536
+_PCM_CHECKED_MAX_CHUNKS := 4096
+fn error(code) {type: :error, code: code}
+fn input(data) if type(data) != :string {true -> :input, _ -> if len(data) > _PCM_CHECKED_MAX_BYTES -> :limit}
+fn le16(s,p) _pcmCheckedBytes._readU16LE(s,p)
+fn le32(s,p) _pcmCheckedBytes._readU32LE(s,p)
+fn be16(s,p) _pcmCheckedBytes._readU16BE(s,p)
+fn be32(s,p) _pcmCheckedBytes._readU32BE(s,p)
+fn metadata(data, magic, family) if len(data) < 12 {
+ true -> :header
+ _ -> if _pcmCheckedStd.slice(data,0,4) != magic | _pcmCheckedStd.slice(data,8,12) != family {
+  true -> :header
+  _ -> if (if magic = 'RIFF' {true -> le32(data,4), _ -> be32(data,4)}) != len(data)-8 -> :size
+ }
+}
+// Collect two required chunk descriptors, rejecting duplicates and malformed
+// extents while skipping unknown chunks and their word-alignment padding.
+fn scan(data, order, firstTag, secondTag) {
+ st := {pos:12, count:0, first:?, second:?, problem:?}
+ fn visit() if st.problem = ? & st.pos < len(data) {
+  true -> if st.count >= _PCM_CHECKED_MAX_CHUNKS {true -> st.problem <- :limit, _ -> {
+   part := _pcmCheckedChunk.header(data,st.pos,len(data),order)
+   if part.type != :ok {true -> st.problem <- :chunk, _ -> {
+    if part.tag = firstTag {true -> if st.first != ? {true -> st.problem <- :duplicate, _ -> st.first <- part}}
+    if part.tag = secondTag {true -> if st.second != ? {true -> st.problem <- :duplicate, _ -> st.second <- part}}
+    st.pos <- part.next
+    st.count <- st.count+1
+    visit()
+   }}
+  }}
+ }
+ visit()
+ if st.problem != ? {true -> error(st.problem), _ -> if st.first = ? | st.second = ? {
+  true -> error(:missing), _ -> {type: :ok, first:st.first, second:st.second}
+ }}
+}
+fn format?(rate,channels,depth) rate >= 1 & rate <= 384000 & channels >= 1 & channels <= 32 &
+ (depth = 8 | depth = 16 | depth = 32)
+fn samples(data,offset,count,depth,order,wav8?) {
+ width := int(depth/8)
+ _pcmCheckedStd.range(count) |> _pcmCheckedStd.map(fn(i) {
+  p := offset+i*width
+  if depth = 8 {true -> if wav8? {true -> _pcmCheckedSample._u8ToF32(_pcmCheckedBytes._readU8(data,p)), _ -> _pcmCheckedSample._i8ToF32(_pcmCheckedBytes._readI8(data,p))},
+   _ -> if depth = 16 {true -> _pcmCheckedSample._i16ToF32(if order = :little {true -> _pcmCheckedBytes._readI16LE(data,p), _ -> _pcmCheckedBytes._readI16BE(data,p)}),
+    _ -> _pcmCheckedSample._i32ToF32(if order = :little {true -> _pcmCheckedBytes._readI32LE(data,p), _ -> _pcmCheckedBytes._readI32BE(data,p)})}}
+ })
+}
+fn parseWav(data) if why := input(data) {
+ :input, :limit -> error(why)
+ _ -> if why := metadata(data,'RIFF','WAVE') {
+  :header, :size -> error(why)
+  _ -> {
+   result := scan(data,:little,'fmt ','data')
+   if result.type = :error {true -> result, _ -> if result.first.size < 16 {
+    true -> error(:format)
+    _ -> {
+     p := result.first.start
+     channels := le16(data,p+2)
+     rate := le32(data,p+4)
+     block := le16(data,p+12)
+     depth := le16(data,p+14)
+     if true {
+      le16(data,p) != 1 | !format?(rate,channels,depth) -> error(:format)
+      block != channels*int(depth/8) | le32(data,p+8) != rate*block -> error(:format)
+      result.second.size % block != 0 -> error(:frames)
+      int(result.second.size / int(depth/8)) > _PCM_CHECKED_MAX_SAMPLES -> error(:limit)
+      _ -> {type: :ok, sampleRate:rate, channels:channels, bitDepth:depth,
+       samples:samples(data,result.second.start,int(result.second.size/int(depth/8)),depth,:little,true)}
+     }
+    }
+   }}
+  }
+ }
+}
+fn parseAiff(data) if why := input(data) {
+ :input, :limit -> error(why)
+ _ -> if why := metadata(data,'FORM','AIFF') {
+  :header, :size -> error(why)
+  _ -> {
+   result := scan(data,:big,'COMM','SSND')
+   if result.type = :error {true -> result, _ -> if result.first.size < 18 | result.second.size < 8 {
+    true -> error(:format)
+    _ -> {
+     p := result.first.start
+     channels := be16(data,p)
+     frames := be32(data,p+2)
+     depth := be16(data,p+6)
+     exp := be16(data,p+8)
+     // Normalized positive extended values in [1, 2^19), with explicit integer bit.
+     if exp < 16383 | exp > 16401 | _pcmCheckedBytes._readU8(data,p+10) < 128 {
+      true -> error(:format)
+      _ -> if be32(data,p+14) != 0 | be32(data,p+10) % int(2147483648 / (1 << (exp-16383))) != 0 {
+       // Validate integrality in the encoded significand, before the host
+       // float could round a tiny fractional rate to an integer.
+       true -> error(:format)
+       _ -> {
+        rate := int(be32(data,p+10) / int(2147483648 / (1 << (exp-16383))))
+        off := be32(data,result.second.start)
+        if true {
+         !format?(rate,channels,depth) -> error(:format)
+         frames > int(_PCM_CHECKED_MAX_SAMPLES/channels) -> error(:limit)
+         off > result.second.size-8 -> error(:chunk)
+         frames*channels*int(depth/8) > result.second.size-8-off -> error(:frames)
+         _ -> {type: :ok, sampleRate:rate, channels:channels, bitDepth:depth,
+          samples:samples(data,result.second.start+8+off,frames*channels,depth,:big,false)}
+        }
+       }
+      }
+     }
+    }
+   }}
+  }
+ }
+}
+fn parseAu(data) if why := input(data) {
+ :input, :limit -> error(why)
+ _ -> if len(data) < 24 {true -> error(:header), _ -> if _pcmCheckedStd.slice(data,0,4) != '.snd' {
+  true -> error(:header)
+  _ -> {
+   off := be32(data,4)
+   declared := be32(data,8)
+   encoding := be32(data,12)
+   rate := be32(data,16)
+   channels := be32(data,20)
+   depth := if encoding {2 -> 8, 3 -> 16, 5 -> 32, _ -> 0}
+   if true {
+    !format?(rate,channels,depth) -> error(:format)
+    off < 24 | off > len(data) -> error(:chunk)
+    _ -> {
+     n := if declared = 4294967295 {true -> len(data)-off, _ -> declared}
+     block := channels*int(depth/8)
+     if true {
+      _pcmCheckedRanges.end(off,n,len(data)) = ? -> error(:chunk)
+      n % block != 0 -> error(:frames)
+      int(n/int(depth/8)) > _PCM_CHECKED_MAX_SAMPLES -> error(:limit)
+      _ -> {type: :ok, sampleRate:rate,channels:channels,bitDepth:depth,
+       samples:samples(data,off,int(n/int(depth/8)),depth,:big,false)}
+     }
+    }
+   }
+  }
+ }}
+}
+// Checked writers use the established sample conversion routines, correcting
+// the container padding required for odd-length PCM8 payloads. The older
+// encoders intentionally remain byte-for-byte unchanged.
+fn encode(kind, values, rate, channels, depth) if true {
+ type(values) != :list -> error(:samples)
+ type(rate) != :int | type(channels) != :int | type(depth) != :int -> error(:format)
+ !format?(rate,channels,depth) -> error(:format)
+ len(values) > _PCM_CHECKED_MAX_SAMPLES -> error(:limit)
+ len(values) % channels != 0 -> error(:frames)
+ !(values |> _pcmCheckedStd.every(fn(v) (type(v) = :int | type(v) = :float) & v = v)) -> error(:sample)
+ kind != :wav & kind != :aiff & kind != :au -> error(:format)
+ _ -> {
+  raw := if kind { :wav -> _pcmCheckedWav.wav(values,rate,channels,depth)
+   :aiff -> _pcmCheckedAiff.aiff(values,rate,channels,depth)
+   _ -> _pcmCheckedAu.au(values,rate,channels,depth) }
+  odd? := (len(values)*int(depth/8)) % 2 = 1
+  fixed := if odd? & kind != :au {
+   true -> {
+    n := len(raw)-8+1
+    size := if kind = :wav {true -> _pcmCheckedBytes._u32LE(n), _ -> _pcmCheckedBytes._u32BE(n)}
+    _pcmCheckedStd.slice(raw,0,4)+_pcmCheckedBytes._byteStr(size)+_pcmCheckedStd.slice(raw,8)+char(0)
+   }
+   _ -> raw
+  }
+  {type: :ok, value:fixed}
+ }
+}
+fn wavPcm(samples,rate,channels,depth) encode(:wav,samples,rate,channels,depth)
+fn aiffPcm(samples,rate,channels,depth) encode(:aiff,samples,rate,channels,depth)
+fn auPcm(samples,rate,channels,depth) encode(:au,samples,rate,channels,depth)
+fn rawFormat?(channels,depth,signed?,order) if true {
+ type(channels) != :int | type(depth) != :int | type(signed?) != :bool -> false
+ order != :le & order != :be -> false
+ depth != 8 & !signed? -> false
+ _ -> format?(1,channels,depth)
+}
+fn rawEncode(values,channels,depth,signed?,order) if true {
+ type(values) != :list -> error(:samples)
+ !rawFormat?(channels,depth,signed?,order) -> error(:format)
+ len(values) > _PCM_CHECKED_MAX_SAMPLES -> error(:limit)
+ len(values)%channels != 0 -> error(:frames)
+ !(values |> _pcmCheckedStd.every(fn(v) (type(v) = :int | type(v) = :float) & v = v)) -> error(:sample)
+ _ -> {type: :ok, value:_pcmCheckedRaw.rawEncode(values,{bitDepth:depth,signed:signed?,endian:order})}
+}
+fn rawDecode(data,channels,depth,signed?,order) if why := input(data) {
+ :input, :limit -> error(why)
+ _ -> if !rawFormat?(channels,depth,signed?,order) {true -> error(:format), _ -> {
+  width := int(depth/8)
+  if true {
+   len(data) % (width*channels) != 0 -> error(:frames)
+   int(len(data)/width) > _PCM_CHECKED_MAX_SAMPLES -> error(:limit)
+   _ -> {type: :ok,channels:channels,bitDepth:depth,
+    samples:samples(data,0,int(len(data)/width),depth,if order = :le {true -> :little, _ -> :big},!signed?)}
+  }
+ }}
+}
+{parseWav:parseWav,parseAiff:parseAiff,parseAu:parseAu,wavPcm:wavPcm,aiffPcm:aiffPcm,auPcm:auPcm,
+ rawEncode:rawEncode,rawDecode:rawDecode}

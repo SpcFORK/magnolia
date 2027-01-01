@@ -1,0 +1,136 @@
+// Lossless lexical highlighting support for HTML, XML and CSS source text.
+// This is not an HTML tree builder, XML validator, CSS parser or sanitizer.
+std := import('std')
+str := import('str')
+HTML_RAW := ['script', 'style', 'textarea', 'title', 'xmp', 'iframe', 'noembed', 'noframes', 'noscript', 'plaintext']
+
+fn _nameChar(c) if type(c) != :string | c = '' { true -> false
+ _ -> str.letter?(c) | str.digit?(c) | c = '_' | c = '-' | c = ':' | c = '.' | codepoint(c) >= 128 }
+fn _cssNameChar(c) if type(c) != :string | c = '' { true -> false
+ _ -> str.letter?(c) | str.digit?(c) | c = '_' | c = '-' | codepoint(c) >= 128 }
+fn _space(c) c = ' ' | c = '\t' | c = '\n' | c = '\r' | c = char(12)
+
+// Each token carries its original bytes and a one-based line/column start;
+// concatenating text in order reproduces the source, including malformed text.
+fn tokenize(language, source) if type(source) != :string {
+ true -> {type: :error, kind: :syntax, error: 'web syntax source must be a string'}
+ _ -> if language != :html & language != :xml & language != :css {
+  true -> {type: :error, kind: :syntax, error: 'web syntax language must be :html, :xml or :css'}
+  _ -> {
+   tokens := []
+   s := {i: 0, line: 1, col: 1, inTag: false, nameNext: false, closing: false, valueNext: false, tag: '', raw: ''}
+   n := len(source)
+   fn peek() source.(s.i)
+   fn ahead(k) source.(s.i + k)
+   fn has(text) std.slice(source, s.i, s.i + len(text)) = text
+   fn advance() if s.i < n -> {
+    c := peek()
+    s.i <- s.i + 1
+    if c = '\n' { true -> { s.line <- s.line + 1, s.col <- 1 }, _ -> s.col <- s.col + 1 }
+   }
+   // Define this helper before consumeUntil: generated backends must capture
+   // the initialized function when building the latter closure.
+   fn consumeN(count) if count > 0 & s.i < n -> { advance(), consumeN(count - 1) }
+   fn consumeUntil(end) if s.i < n {
+    true -> if has(end) {
+     true -> { s.closed <- true, consumeN(len(end)) }
+     _ -> { advance(), consumeUntil(end) }
+    }
+   }
+   fn consumeWhileSpace() if s.i < n & _space(peek()) -> { advance(), consumeWhileSpace() }
+   fn consumeName(css) if s.i < n & if css { true -> _cssNameChar(peek()), _ -> _nameChar(peek()) } -> { advance(), consumeName(css) }
+   fn consumeQuoted(q, css) if s.i < n {
+    true -> if true {
+     peek() = q -> { advance(), s.closed <- true }
+     css & (peek() = '\n' | peek() = '\r' | peek() = char(12)) -> ?
+     css & peek() = '\\' -> { advance(), if s.i < n -> advance(), consumeQuoted(q, css) }
+     _ -> { advance(), consumeQuoted(q, css) }
+    }
+   }
+   fn consumeUnquoted() if s.i < n & !_space(peek()) & peek() != '>' -> { advance(), consumeUnquoted() }
+   fn consumeEntity() if s.i < n & peek() != ';' & peek() != '<' & peek() != '&' & !_space(peek()) -> { advance(), consumeEntity() }
+   fn consumeText() if s.i < n & peek() != '<' & peek() != '&' -> { advance(), consumeText() }
+   fn rawEnd?() if s.raw = 'plaintext' {true -> false, _ -> if !has('</') { true -> false, _ -> {
+    start := s.i + 2
+    candidate := std.slice(source, start, start + len(s.raw)) |> str.lower()
+    after := source.(start + len(s.raw))
+    candidate = s.raw & (after = '>' | after = '/' | _space(after))
+   } }}
+   fn consumeRaw() if s.i < n & !rawEnd?() -> { advance(), consumeRaw() }
+   fn emit(kind, start, pos) tokens << {type: kind, text: std.slice(source, start, s.i), pos: pos, end: s.i}
+   fn oneMarkup() {
+    start := s.i
+    pos := [s.i, s.line, s.col]
+    if true {
+     s.raw != '' & !rawEnd?() -> { consumeRaw(), emit(:rawText, start, pos) }
+     s.raw != '' & rawEnd?() -> s.raw <- ''
+    }
+    if s.i = start -> if !s.inTag {
+     true -> if true {
+      has('<!--') -> { consumeN(4), consumeUntil('-->'), emit(:comment, start, pos) }
+      language = :xml & has('<![CDATA[') -> { consumeN(9), consumeUntil(']]>'), emit(:cdata, start, pos) }
+      has('<?') -> { consumeN(2), consumeUntil('?>'), emit(:declaration, start, pos) }
+      has('<!') -> { consumeN(2), consumeUntil('>'), emit(:declaration, start, pos) }
+      peek() = '<' & (_nameChar(ahead(1)) | (ahead(1) = '/' & _nameChar(ahead(2)))) -> {
+       advance()
+       s.closing <- peek() = '/'
+       if s.closing -> advance()
+       s.inTag <- true
+       s.nameNext <- true
+       s.valueNext <- false
+       s.tag <- ''
+       emit(:punctuation, start, pos)
+      }
+      peek() = '&' -> { advance(), consumeEntity(), if peek() = ';' -> advance(), emit(:entity, start, pos) }
+      _ -> { if peek() = '<' -> advance(), consumeText(), emit(:text, start, pos) }
+     }
+     _ -> if true {
+      _space(peek()) -> { consumeWhileSpace(), emit(:whitespace, start, pos) }
+      peek() = '>' -> {
+       advance(), s.inTag <- false
+       if language = :html & !s.closing & std.contains?(HTML_RAW, s.tag) -> s.raw <- s.tag
+       emit(:punctuation, start, pos)
+      }
+      peek() = '/' & ahead(1) = '>' -> {
+       consumeN(2), s.inTag <- false
+       // HTML's slash does not self-close ordinary raw-text elements.
+       if language = :html & !s.closing & std.contains?(HTML_RAW, s.tag) -> s.raw <- s.tag
+       emit(:punctuation, start, pos)
+      }
+      peek() = '=' -> { advance(), s.valueNext <- true, emit(:punctuation, start, pos) }
+      s.valueNext & (peek() = '"' | peek() = '\'') -> {
+       q := peek(), advance(), consumeQuoted(q, false), s.valueNext <- false, emit(:string, start, pos)
+      }
+      s.valueNext -> { consumeUnquoted(), s.valueNext <- false, emit(:string, start, pos) }
+      _nameChar(peek()) -> {
+       consumeName(false)
+       kind := if s.nameNext { true -> :tag, _ -> :attribute }
+       if s.nameNext -> { s.tag <- std.slice(source, start, s.i) |> str.lower(), s.nameNext <- false }
+       emit(kind, start, pos)
+      }
+      _ -> { advance(), emit(:punctuation, start, pos) }
+     }
+    }
+   }
+   fn oneCSS() {
+    start := s.i
+    pos := [s.i, s.line, s.col]
+    if true {
+     _space(peek()) -> { consumeWhileSpace(), emit(:whitespace, start, pos) }
+     has('/*') -> { s.closed <- false, consumeN(2), consumeUntil('*/'), emit(if s.closed {true -> :comment, _ -> :badComment}, start, pos) }
+     peek() = '"' | peek() = '\'' -> { q := peek(), s.closed <- false, advance(), consumeQuoted(q, true), emit(if s.closed {true -> :string, _ -> :badString}, start, pos) }
+     (peek() = '@' | peek() = '#') & _cssNameChar(ahead(1)) -> {
+      kind := if peek() = '@' { true -> :atRule, _ -> :hash }
+      advance(), consumeName(true), emit(kind, start, pos)
+     }
+     str.digit?(peek()) -> { consumeName(true), emit(:number, start, pos) }
+     _cssNameChar(peek()) -> { consumeName(true), emit(:name, start, pos) }
+     _ -> { advance(), emit(:punctuation, start, pos) }
+    }
+   }
+   fn all() if s.i < n -> { if language = :css { true -> oneCSS(), _ -> oneMarkup() }, all() }
+   all()
+   {type: :ok, tokens: tokens}
+  }
+ }
+}

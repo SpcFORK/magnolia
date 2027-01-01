@@ -39,11 +39,20 @@ fn builtinMacros(syntax, macros) {
 		true -> { type: :error, kind: :macro, error: 'spread arguments are not supported in comprehend calls' }
 		_ -> import('comprehensions').expand(args)
 	})
+	if macros.ast = ? -> macros.ast <- syntax.Macro(fn(args, call) if call.restArg != ? {
+		true -> {type: :error, kind: :macro, error: 'spread arguments are not supported in ast calls'}
+		_ -> import('syntax-quote').expand(args)
+	})
+	if macros.fromAst = ? -> macros.fromAst <- syntax.Macro(fn(args, call) if call.restArg != ? | len(args) != 1 {
+		true -> {type: :error, kind: :macro, error: 'fromAst expects exactly one argument without spread'}
+		_ -> args.(0)
+	})
 	if macros.foreign = ? -> macros.foreign <- syntax.Macro(fn(args, call) if call.restArg != ? {
 		true -> { type: :error, kind: :macro, error: 'spread arguments are not supported in foreign calls' }
 		_ -> import('foreign-macros').expand(args)
 	})
-	['match', 'guard', 'with_resource', 'validate', 'state_machine', 'binary_layout'] |> std.each(fn(name) if macros.(name) = ? -> {
+	['match', 'guard', 'with_resource', 'validate', 'state_machine', 'binary_layout',
+	 'let_value', 'if_present', 'tap_value', 'recover_result'] |> std.each(fn(name) if macros.(name) = ? -> {
 		macros.(name) <- syntax.Macro(fn(args, call) if call.restArg != ? {
 			true -> { type: :error, kind: :macro, error: 'spread arguments are not supported in ' + name + ' calls' }
 			_ -> import('builtin-control-macros').expand(name, args)
@@ -73,19 +82,34 @@ fn expandModuleMacros(path, nodes, log, syntax, format, extraMacros) {
 			vm.registerBuiltin('slice', slice)
 			macroMap := std.clone(default(extraMacros, {}))
 			state := { error: ? }
+			// Built-in forms in macro bodies run when the macro runs. Expand
+			// only built-ins here, not user macros: their parameters do not
+			// yet have values. A declared/API macro keeps its name as an
+			// ordinary Virtual call inside bodies, preserving overrides.
+			bodyMacros := builtinMacros(syntax, {})
+			keys(macroMap) |> with each() fn(name) if macroMap.(name) != ? -> bodyMacros.(name) <- _
+			mdefs |> with each() fn(d) bodyMacros.(d.name) <- _
 			mdefs |> with each() fn(d) {
 				if macroMap.(d.name) != ? -> state.error <- format('[macro] {{0}}: duplicate macro declaration {{1}}', path, d.name)
 				pnames := d.node.args |> map(fn(p) if type(p) = :object {
 					true -> p.val
 					_ -> p
 				})
+				body := d.node.body
+				if syntax.hasMacroCall(body, bodyMacros) -> {
+					expandedBody := syntax.expandMacros(body, bodyMacros)
+					if type(expandedBody) = :object & expandedBody.type = :error {
+						true -> state.error <- format('[macro {{0}}] {{1}}: {{2}}', d.name, path, expandedBody.error)
+						_ -> body <- expandedBody
+					}
+				}
 				// bind the macro fn directly as a Virtual function value over
 				// the VM's global scope (closure = globalScope: bodies see the
 				// registered builtins; module runtime bindings are not captured)
 				vm.globalScope.(d.name) <- {
 					type: :function
 					params: pnames
-					body: d.node.body
+					body: body
 					restArg: default(d.node.restArg, '')
 					closure: vm.globalScope
 				}
@@ -101,24 +125,26 @@ fn expandModuleMacros(path, nodes, log, syntax, format, extraMacros) {
 						// string for every invocation. Ignored parameters must not
 						// evaluate their corresponding caller expressions.
 						callArgs := []
-					range(len(args)) |> with each() fn(i) {
-						param := if i < len(pnames) { true -> pnames.(i), _ -> ? }
-						callArgs << if param = '_' | param = '' {
-							true -> { type: :null }
-							_ -> {
-								type: :fnCall
-								function: { type: :identifier, val: '__macroArg' }
-								args: [{ type: :int, val: i }]
-								restArg: ?
+						range(len(args)) |> with each() fn(i) {
+							param := if i < len(pnames) { true -> pnames.(i), _ -> ? }
+							callArgs << if param = '_' | param = '' {
+								true -> { type: :null }
+								_ -> {
+									type: :fnCall
+									function: { type: :identifier, val: '__macroArg' }
+									args: [{ type: :int, val: i }]
+									restArg: ?
+								}
 							}
 						}
-					}
-					ret := vm.eval({
-						type: :fnCall
-						function: { type: :propertyAccess, left: { type: :list, elems: [{ type: :identifier, val: d.name }] }, right: { type: :int, val: 0 } }
-						args: callArgs
-						restArg: ?
-					})
+						// Use a computed key because `eval` is a reserved JavaScript
+						// identifier; the object exposes the literal property name.
+						ret := vm.('eval')({
+							type: :fnCall
+							function: { type: :propertyAccess, left: { type: :list, elems: [{ type: :identifier, val: d.name }] }, right: { type: :int, val: 0 } }
+							args: callArgs
+							restArg: ?
+						})
 						rt := type(ret)
 						// two return forms: source text (parsed here — no unverified
 						// output ships) or a ready AST node (e.g. built with
@@ -149,13 +175,18 @@ fn expandModuleMacros(path, nodes, log, syntax, format, extraMacros) {
 				path: path
 				count: len(mdefs)
 			})
-			// Macro bodies run only in Virtual. Do not expand their internal
-			// calls as runtime call sites: parameters there have no values yet.
+			// Declarations are compile-time only and never enter the runtime
+			// program; their bodies were prepared separately above.
 			runtimeNodes := nodes |>
 				filter(fn(n) !(type(n) = :object & n.type = :macroDef))
 			if state.error != ? {
 				true -> { type: :error, kind: :macro, error: state.error }
-				_ -> syntax.expandMacros(runtimeNodes, builtinMacros(syntax, macroMap))
+				_ -> {
+					// Reuse the built-in wrappers prepared above; explicit
+					// declarations/API macros retain precedence at call sites.
+					keys(macroMap) |> with each() fn(name) if macroMap.(name) != ? -> bodyMacros.(name) <- macroMap.(name)
+					syntax.expandMacros(runtimeNodes, bodyMacros)
+				}
 			}
 		}
 	}

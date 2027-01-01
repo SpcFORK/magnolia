@@ -565,3 +565,12 @@ samples := audio.psynthesize(44100, 44100, [
     { type: :square, freq: 220, gain: 0.3 }
 ])
 ```
+
+For bounded, bit-exact IEEE-float WAV interchange, `wavFloatBits` and
+`parseWavFloatBits` expose the separate format-tag-3 profile described in
+[audio-wav](audio-wav.md#bit-exact-ieee-float-wav). Existing PCM APIs are
+unchanged.
+
+For bounded, structurally checked integer PCM interchange, see
+[checked PCM audio](audio-pcm-checked.md). It also documents the custom Ogg
+PCM profile and checked writers for correctly padded odd-byte WAV/AIFF data.

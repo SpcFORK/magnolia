@@ -4,73 +4,163 @@ std := import('std')
 syntax := import('syntax')
 hints := import('hints')
 
+fn ifFoldRule?(h) h.rule = 'if-fold'
+
 fn foldsOf(src) {
 	toks := syntax.tokenize(src)
-	hints.checkTokens(toks, src, false, len(toks), true) |> std.filter(fn(h) h.rule = 'if-fold')
+	n := len(toks)
+	hs := hints.checkTokens(toks, src, false, n, true)
+	hs |> std.filter(ifFoldRule?)
 }
 
 fn fixed(src) {
-	toks := syntax.tokenize(src)
-	hs := hints.checkTokens(toks, src, false, len(toks), true) |> std.filter(fn(h) h.rule = 'if-fold')
+	hs := foldsOf(src)
 	hints.fixSource(src, hs).source
 }
 
+fn declIfRule?(h) h.rule = 'decl-into-if'
+
+fn declIfHints(src) {
+	toks := syntax.tokenize(src)
+	n := len(toks)
+	hs := hints.checkTokens(toks, src, false, n, true)
+	hs |> std.filter(declIfRule?)
+}
+
+// Inspect the suggested span without enabling the report-only autofix.
+fn declIfSuggested(src) {
+	h := declIfHints(src).(0)
+	before := std.slice(src, 0, h.start)
+	n := len(src)
+	after := std.slice(src, h.end, n)
+	before + h.replacement + after
+}
+
+fn assertDeclIfCount(t, label, source, want) {
+	hs := declIfHints(source)
+	count := len(hs)
+	label |> t.eq(count, want)
+}
+
+fn testDeclIf(t) {
+	// The condition must not depend on the binding, directly or indirectly.
+	safe := 'fn f(flag) {\n\tx := 7\n\tr := if flag {\n\t\ttrue -> { x }\n\t}\n\tr\n}\n'
+	wanted :=
+		'fn f(flag) {\n\tr := if flag {\n\t\ttrue -> {\n\t\t\tx := 7\n\t\t\t{ x }\n\t\t}\n\t}\n\tr\n}\n'
+	assertDeclIfCount(t, 'decl-into-if: independent condition is suggested', safe, 1)
+	rewritten := declIfSuggested(safe)
+	'decl-into-if: rewrite preserves the if head' |> t.eq(rewritten, wanted)
+	hs := declIfHints(safe)
+	fixResult := hints.fixSource(safe, hs)
+	'decl-into-if: autofix remains disabled' |> t.eq(fixResult.source, safe)
+	direct := 'fn f() {\n\tx := 7\n\tif x {\n\t\ttrue -> { x }\n\t}\n}\n'
+	assertDeclIfCount(t, 'decl-into-if: condition uses value', direct, 0)
+	closure := 'fn f(flag) {\n\tfn uses() x > 0\n\tx := 7\n\tif flag {\n\t\ttrue -> { x }\n\t}\n}\n'
+	assertDeclIfCount(t, 'decl-into-if: earlier closure may capture value', closure, 0)
+	later := 'fn f(flag) {\n\tx := 7\n\tif flag {\n\t\ttrue -> { x }\n\t}\n\ty := x + 1\n\ty\n}\n'
+	assertDeclIfCount(t, 'decl-into-if: later dependency remains in scope', later, 0)
+	self := 'fn f(flag) {\n\tx := x + 1\n\tif flag {\n\t\ttrue -> { x }\n\t}\n}\n'
+	assertDeclIfCount(t, 'decl-into-if: self-referential initializer', self, 0)
+	impure := 'fn f(flag) {\n\tx := updateFlag()\n\tif flag {\n\t\ttrue -> { x }\n\t}\n}\n'
+	assertDeclIfCount(t, 'decl-into-if: initializer may change condition', impure, 0)
+	literal := 'fn f() {\n\tx := effect()\n\tif true {\n\t\ttrue -> { x }\n\t}\n}\n'
+	assertDeclIfCount(t, 'decl-into-if: effectful initializer stays before branch', literal, 0)
+	opaque := 'fn f() {\n\tx := 7\n\tif unknown() {\n\t\ttrue -> { x }\n\t}\n}\n'
+	assertDeclIfCount(t, 'decl-into-if: opaque condition is conservative', opaque, 0)
+	module := 'x := 7\nr := if flag {\n\ttrue -> { x }\n}\n'
+	assertDeclIfCount(t, 'decl-into-if: module binding may be exported', module, 0)
+	pattern := 'fn f(flag) {\n\tx := 7\n\tif flag {\n\t\tx -> { x }\n\t}\n}\n'
+	assertDeclIfCount(t, 'decl-into-if: branch pattern depends on value', pattern, 0)
+	shadow := 'fn other(x) x\nfn f(flag) {\n\tx := 7\n\tif flag {\n\t\ttrue -> { x }\n\t}\n}\n'
+	assertDeclIfCount(t, 'decl-into-if: unrelated shadows are conservative', shadow, 0)
+	target := 'fn f(flag) {\n\tx := 7\n\tif flag {\n\t\tcheck() -> { x }\n\t}\n}\n'
+	assertDeclIfCount(t, 'decl-into-if: opaque branch target is conservative', target, 0)
+	multi := 'fn f(flag) {\n\tx := 7\n\tif flag {\n\t\ttrue -> { x }\n\t\t_ -> { x }\n\t}\n}\n'
+	assertDeclIfCount(t, 'decl-into-if: multi-branch move needs separate proof', multi, 0)
+}
+
+fn sugarIfRule?(h) h.rule = 'sugar-if'
+
+fn testIfFoldSingleChain(t) {
+	src :=
+		'x := if a {\n\ttrue -> 1\n\t_ -> if b {\n\t\ttrue -> 2\n\t\t_ -> if c {\n\t\t\ttrue -> 3\n\t\t}\n\t}\n}\n'
+	toks := syntax.tokenize(src)
+	n := len(toks)
+	hs := hints.checkTokens(toks, src, false, n, true)
+	folds := hs |> std.filter(ifFoldRule?)
+	sugar := hs |> std.filter(sugarIfRule?)
+	foldCount := len(folds)
+	sugarCount := len(sugar)
+	'if-fold: one hint per chain' |> t.eq(foldCount, 1)
+	'if-fold: inner sugar-if suppressed' |> t.eq(sugarCount, 0)
+}
+
+fn testTokenRules(t) {
+	src := 'y := if a { true -> 1 }\n'
+	toks := syntax.tokenize(src)
+	n := len(toks)
+	hs := hints.checkTokens(toks, src, false, n, true)
+	sugar := hs |> std.filter(sugarIfRule?)
+	count := len(sugar)
+	'token rules run: sugar-if' |> t.eq(count, 1)
+}
+
 fn run(t) {
+	testDeclIf(t)
 	// the user-facing example: true arms take the subject, a lone `_` arm
 	// keeps evaluating its subject as `b = _`
+	foldChain := fixed(
+		'fn f(x, c, b) if x {\n\ttrue -> 1\n\t_ -> if c {\n\t\ttrue -> 2\n\t\t_ -> if b {\n\t\t\t_ -> 3\n\t\t}\n\t}\n}\n'
+	)
 	'if-fold: true/_ chain' |> t.eq(
-		fixed('fn f(x, c, b) if x {\n\ttrue -> 1\n\t_ -> if c {\n\t\ttrue -> 2\n\t\t_ -> if b {\n\t\t\t_ -> 3\n\t\t}\n\t}\n}\n')
+		foldChain
 		'fn f(x, c, b) if true {\n\tx -> 1\n\tc -> 2\n\tb = _ -> 3\n}\n'
 	)
 
 	// pattern arms compare structurally (==), a trailing `_` after another
 	// target of the same level is a plain `_`, comments and block bodies stay
+	foldPatterns := fixed(
+		'fn g(t) if t = :a {\n\t// first\n\ttrue -> {\n\t\ty := 1\n\t\ty + 1\n\t}\n\t_ -> if t {\n\t\t:b, :c -> \'bc\'\n\t\t_ -> if len(t) > 2 {\n\t\t\ttrue -> \'long\'\n\t\t\t_ -> \'short\'\n\t\t}\n\t}\n}\n'
+	)
 	'if-fold: patterns, comments, blocks' |> t.eq(
-		fixed('fn g(t) if t = :a {\n\t// first\n\ttrue -> {\n\t\ty := 1\n\t\ty + 1\n\t}\n\t_ -> if t {\n\t\t:b, :c -> \'bc\'\n\t\t_ -> if len(t) > 2 {\n\t\t\ttrue -> \'long\'\n\t\t\t_ -> \'short\'\n\t\t}\n\t}\n}\n')
+		foldPatterns
 		'fn g(t) if true {\n\t// first\n\tt = :a -> {\n\t\ty := 1\n\t\ty + 1\n\t}\n\tt == :b, t == :c -> \'bc\'\n\tlen(t) > 2 -> \'long\'\n\t_ -> \'short\'\n}\n'
 	)
 
 	// an already-condless level splices in as-is
+	foldCondless := fixed(
+		'x := if a {\n\ttrue -> 1\n\t_ -> if {\n\t\tb > 1 -> 2\n\t\t_ -> 3\n\t}\n}\n'
+	)
 	'if-fold: condless inner level' |> t.eq(
-		fixed('x := if a {\n\ttrue -> 1\n\t_ -> if {\n\t\tb > 1 -> 2\n\t\t_ -> 3\n\t}\n}\n')
+		foldCondless
 		'x := if true {\n\ta -> 1\n\tb > 1 -> 2\n\t_ -> 3\n}\n'
 	)
 
 	// a computed subject feeding several targets would be re-evaluated per
 	// arm: the chain stops above that level
+	foldComputed := fixed(
+		'x := if a {\n\ttrue -> 1\n\t_ -> if f(b) {\n\t\t1 -> 2\n\t\t2 -> 3\n\t}\n}\n'
+	)
 	'if-fold: computed multi-use subject stops the chain' |> t.eq(
-		fixed('x := if a {\n\ttrue -> 1\n\t_ -> if f(b) {\n\t\t1 -> 2\n\t\t2 -> 3\n\t}\n}\n')
+		foldComputed
 		'x := if a {\n\ttrue -> 1\n\t_ -> if f(b) {\n\t\t1 -> 2\n\t\t2 -> 3\n\t}\n}\n'
 	)
 
 	// a binding subject (`if p := f(x) {`) stays a subject: arm-target
 	// bindings are not scoped like subject bindings on JS/Go/C
-	'if-fold: binding subject stops the chain' |> t.eq(
-		len(foldsOf('fn u(i) if i {\n\t0 -> 1\n\t_ -> if p := f(i) {\n\t\ttrue -> p\n\t\t_ -> if g(p) {\n\t\t\ttrue -> 2\n\t\t}\n\t}\n}\n'))
-		0
-	)
+	bindingFolds := foldsOf(
+		'fn u(i) if i {\n\t0 -> 1\n\t_ -> if p := f(i) {\n\t\ttrue -> p\n\t\t_ -> if g(p) {\n\t\t\ttrue -> 2\n\t\t}\n\t}\n}\n')
+	bindingCount := len(bindingFolds)
+	'if-fold: binding subject stops the chain' |> t.eq(bindingCount, 0)
 
 	// a single if (no nested `_ -> if`) is left alone
-	'if-fold: no chain, no hint' |> t.eq(len(foldsOf('x := if a {\n\ttrue -> 1\n\t_ -> 2\n}\n')), 0)
+	singleFolds := foldsOf('x := if a {\n\ttrue -> 1\n\t_ -> 2\n}\n')
+	singleCount := len(singleFolds)
+	'if-fold: no chain, no hint' |> t.eq(singleCount, 0)
 
-	// one hint per chain: inner levels and inner sugar-if spans are dropped
-	// so the innermost-wins fixer cannot break the chain first
-	{
-		src :=
-			'x := if a {\n\ttrue -> 1\n\t_ -> if b {\n\t\ttrue -> 2\n\t\t_ -> if c {\n\t\t\ttrue -> 3\n\t\t}\n\t}\n}\n'
-		toks := syntax.tokenize(src)
-		hs := hints.checkTokens(toks, src, false, len(toks), true)
-		'if-fold: one hint per chain' |> t.eq(len(hs |> std.filter(fn(h) h.rule = 'if-fold')), 1)
-		'if-fold: inner sugar-if suppressed' |> t.eq(len(hs |> std.filter(fn(h) h.rule = 'sugar-if')), 0)
-	}
-
-	// the token walk runs at all (it was defined but never invoked)
-	{
-		src := 'y := if a { true -> 1 }\n'
-		toks := syntax.tokenize(src)
-		hs := hints.checkTokens(toks, src, false, len(toks), true)
-		'token rules run: sugar-if' |> t.eq(len(hs |> std.filter(fn(h) h.rule = 'sugar-if')), 1)
-	}
+	// Inner hints do not collide with the chain, and the token walk runs.
+	testIfFoldSingleChain(t)
+	testTokenRules(t)
 
 	// SubrtOpti: pieces must shrink the source. A repeated 3-token compare
 	// is rejected (calls + def would be bigger and add a call per site);
@@ -188,15 +278,20 @@ fn run(t) {
 		'line-len: never splits a property path' |> t.eq(llFix(long3), long3)
 		spaced :=
 			'fn f() {\n    y := fooBarBazQuux(alphaAlphaAlpha, betaBetaBetaBeta, gammaGammaGamma, deltaDeltaDelta, epsilonEp) - 1\n}\n'
-		mixed := 'fn g() {\n\tz := 1\n}\nfn f() {\n    y := fooBarBazQuux(alphaAlphaAlpha, betaBetaBetaBeta, gammaGammaGamma, deltaDeltaDelta, epsilonEp) - 1\n}\n'
+		mixed :=
+			'fn g() {\n\tz := 1\n}\nfn f() {\n    y := fooBarBazQuux(alphaAlphaAlpha, betaBetaBetaBeta, gammaGammaGamma, deltaDeltaDelta, epsilonEp) - 1\n}\n'
 		fn ruleFixNA(src) {
 			toks := syntax.tokenize(src)
-			hints.fixSource(src, hints.checkTokens(toks, src, false, len(toks), true) |> std.filter(fn(h) h.rule = 'null-arm')).source
+			hs := hints.checkTokens(toks, src, false, len(toks), true)
+			selected := hs |> std.filter(fn(h) h.rule = 'null-arm')
+			hints.fixSource(src, selected).source
 		}
 		'null-arm: a trailing comment stays at the arm indent, no stray space' |>
-			t.eq(ruleFixNA('fn f(x) if x {\n\t1 -> 2\n\t_ -> ? // c\n}\n'), 'fn f(x) if x {\n\t1 -> 2\n\t// c\n}\n')
+			t.eq(ruleFixNA('fn f(x) if x {\n\t1 -> 2\n\t_ -> ? // c\n}\n'),
+				'fn f(x) if x {\n\t1 -> 2\n\t// c\n}\n')
 		'line-len: a space-indented line in a mixed file still continues with spaces' |>
-			t.eq(llFix(mixed), 'fn g() {\n\tz := 1\n}\nfn f() {\n    y := fooBarBazQuux(alphaAlphaAlpha, betaBetaBetaBeta, gammaGammaGamma, deltaDeltaDelta,\n        epsilonEp) - 1\n}\n')
+			t.eq(llFix(mixed),
+				'fn g() {\n\tz := 1\n}\nfn f() {\n    y := fooBarBazQuux(alphaAlphaAlpha, betaBetaBetaBeta, gammaGammaGamma, deltaDeltaDelta,\n        epsilonEp) - 1\n}\n')
 		'line-len: a space-indented file continues with its own unit, not a tab' |>
 			t.eq(llFix(spaced)
 			'fn f() {\n    y := fooBarBazQuux(alphaAlphaAlpha, betaBetaBetaBeta, gammaGammaGamma, deltaDeltaDelta,\n        epsilonEp) - 1\n}\n')
@@ -262,7 +357,8 @@ fn run(t) {
 		subr := import('syntax-subrtopti')
 		src := '// head\nstd := import(\'std\')\n'
 		toks := syntax.tokenize(src)
-		pl := subr.plan('{ padStart: padStart } := import(\'str\')\nfn f(a, b, c, d) [\n\ta |> string() |> padStart(2, \'0\')\n\tb |> string() |> padStart(2, \'0\')\n\tc |> string() |> padStart(2, \'0\')\n\td |> string() |> padStart(2, \'0\')\n]\n')
+		pl := subr.plan(
+			'{ padStart: padStart } := import(\'str\')\nfn f(a, b, c, d) [\n\ta |> string() |> padStart(2, \'0\')\n\tb |> string() |> padStart(2, \'0\')\n\tc |> string() |> padStart(2, \'0\')\n\td |> string() |> padStart(2, \'0\')\n]\n')
 		'subrtopti: a slot keeps the whitespace after the original token' |>
 			t.eq(pl.pieces |> std.map(fn(p) p.body), ['v0 |> string() |> padStart(2, \'0\')'])
 		'subrtopti: import header skips the leading comment' |>

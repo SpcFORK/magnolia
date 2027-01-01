@@ -43,16 +43,19 @@ EXPECTED = {
 BUILD_TMP = "/tmp/m5_ledger"
 
 
-def sh(cmd, cwd=None, env=None):
-    return subprocess.run(cmd, shell=True, capture_output=True, text=True,
-                          cwd=cwd, env=env)
+def run_command(args, cwd=None, env=None):
+    # Executable and path options are data, never shell source.
+    try:
+        return subprocess.run(args, capture_output=True, text=True, cwd=cwd, env=env)
+    except OSError as exc:
+        raise RuntimeError(f'cannot execute {args[0]!r}: {exc}') from exc
 
 
 def go_env():
     e = dict(os.environ)
     if GOROOT:
         e["GOROOT"] = GOROOT
-        e["PATH"] = os.path.join(GOROOT, "bin") + ":" + e.get("PATH", "")
+        e["PATH"] = os.path.join(GOROOT, "bin") + os.pathsep + e.get("PATH", "")
     e.setdefault("GOPROXY", "direct")
     e.setdefault("GOSUMDB", "off")
     return e
@@ -60,7 +63,8 @@ def go_env():
 
 def reps_of(w):
     f = os.path.join(HERE, "oak", w + ".oak")
-    m = re.search(r"REPS=(\d+)", open(f).read())
+    with open(f, encoding="utf-8") as source:
+        m = re.search(r"REPS=(\d+)", source.read())
     return int(m.group(1)) if m else 1
 
 
@@ -84,7 +88,7 @@ def run_kind(w, kind):
 
     if kind == "magnolia-b":
         t0 = time.perf_counter()
-        r = subprocess.run([MAGNOLIA, "-b", oak], capture_output=True, text=True)
+        r = run_command([MAGNOLIA, "-b", oak])
         dt = (time.perf_counter() - t0) / reps_of(w)
         if r.returncode != 0:
             raise RuntimeError(f"{kind}/{w} rc={r.returncode}: {r.stderr[:300]}")
@@ -93,14 +97,14 @@ def run_kind(w, kind):
     if kind == "magnolia-c":
         csrc = os.path.join(BUILD_TMP, w + ".c")
         cbin = os.path.join(BUILD_TMP, w + "_c")
-        r = sh(f'"{MAGNOLIA}" build --entry "{oak}" --output "{csrc}" --c')
+        r = run_command([MAGNOLIA, 'build', '--entry', oak, '--output', csrc, '--c'])
         if r.returncode != 0:
             raise RuntimeError(f"--c/{w} transpile failed: {r.stderr[-300:]}")
-        r = sh(f'gcc -O2 -w -o "{cbin}" "{csrc}" -lm')
+        r = run_command(['gcc', '-O2', '-w', '-o', cbin, csrc, '-lm'])
         if r.returncode != 0:
             raise RuntimeError(f"--c/{w} gcc failed: {r.stderr[-300:]}")
         t0 = time.perf_counter()
-        r = subprocess.run([cbin], capture_output=True, text=True)
+        r = run_command([cbin])
         dt = (time.perf_counter() - t0) / reps_of(w)
         if r.returncode != 0:
             raise RuntimeError(f"{kind}/{w} rc={r.returncode}: {r.stderr[:300]}")
@@ -109,16 +113,16 @@ def run_kind(w, kind):
     if kind == "magnolia-go":
         gsrc = os.path.join(BUILD_TMP, w + ".go")
         gbin = os.path.join(BUILD_TMP, w + "_go")
-        r = sh(f'"{MAGNOLIA}" build --entry "{oak}" --output "{gsrc}" --go')
+        r = run_command([MAGNOLIA, 'build', '--entry', oak, '--output', gsrc, '--go'])
         if r.returncode != 0:
             raise RuntimeError(f"--go/{w} transpile failed: {r.stderr[-300:]}")
         gdir = os.path.dirname(gsrc)
         gname = os.path.basename(gsrc)
-        r = sh(f'"{GO_CMD}" build -o "{gbin}" "{gname}"', cwd=gdir, env=go_env())
+        r = run_command([GO_CMD, 'build', '-o', gbin, gname], cwd=gdir, env=go_env())
         if r.returncode != 0:
             raise RuntimeError(f"--go/{w} go build failed: {r.stderr[-300:]}")
         t0 = time.perf_counter()
-        r = subprocess.run([gbin], capture_output=True, text=True)
+        r = run_command([gbin])
         dt = (time.perf_counter() - t0) / reps_of(w)
         if r.returncode != 0:
             raise RuntimeError(f"{kind}/{w} rc={r.returncode}: {r.stderr[:300]}")

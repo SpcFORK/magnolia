@@ -1,0 +1,56 @@
+// Standard macros over a bounded, explicit simulation timeline.
+// The generated collections are eager snapshots, not a scheduler or ECS.
+clock := import('simulation-clock')
+
+machine := state_machine('running', ['running', 'paused', 'done'], [
+ ['running', 'pause', 'paused']
+ ['paused', 'resume', 'running']
+ ['running', 'stop', 'done']
+ ['paused', 'stop', 'done']
+])
+
+fn advance(previous, row) {
+ current := machine.step(previous.mode, row.event)
+ if current = 'running' {
+  true -> {
+   next := clock.advance(previous.clock, row.elapsed)
+   if next.type = :error {
+    true -> next
+    _ -> { mode: current, clock: next, steps: next.steps, dropped: next.droppedSteps,
+           total: previous.total + next.steps }
+   }
+  }
+  _ -> { mode: current, clock: previous.clock, steps: 0, dropped: 0, total: previous.total }
+ }
+}
+
+events := ['step', 'step', 'pause', 'resume', 'step', 'stop']
+elapsed := [7, 8, 40, 25, 80, 0]
+rows := comprehend(:zip, event, dt, events, elapsed, true, { event: event, elapsed: dt })
+invalidZip := comprehend(:zip, left, right, [1, 2], [3], true, left + right)
+config := validate({ stepUs: 10, maxSteps: 3 }, {
+ stepUs: [:int, :required, [:min, 1], [:max, 1000000]]
+ maxSteps: [:int, :required, [:min, 1], [:max, 256]]
+})
+cleanup := []
+summary := guard(config, settings, with_resource({ type: :ok, value: rows }, timeline, {
+ initial := { mode: machine.initial, clock: clock.create(settings.stepUs, settings.maxSteps),
+              steps: 0, dropped: 0, total: 0 }
+ history := comprehend(:scan, previous, row, timeline, initial, advance(previous, row))
+ trace := comprehend(:array_indexed, index, frame, history, true,
+  [index, frame.mode, frame.steps, frame.dropped, frame.total])
+ firstDrop := comprehend(:find_index, index, frame, history, frame.dropped > 0)
+ hasDrop := comprehend(:some, frame, history, frame.dropped > 0)
+ totalDropped := comprehend(:reduce, total, frame, history, 0, total + frame.dropped)
+ final := history.(len(history) - 1)
+ // A fixed unsigned wire layout is not a general serializer or replay format.
+ packet := binary_layout([['steps', :u8], ['dropped', :u8]])
+ encoded := packet.encode({ steps: final.total, dropped: totalDropped })
+ decoded := if encoded.type = :ok { true -> packet.decode(encoded.value), _ -> encoded }
+ packetInfo := if decoded.type = :ok {
+  true -> [decoded.value.steps, decoded.value.dropped, packet.decode('').type]
+  _ -> [decoded.type]
+ }
+ { trace: trace, firstDrop: firstDrop, hasDrop: hasDrop, packet: packetInfo }
+}, cleanup << 'released'))
+print(string([summary, invalidZip.type, cleanup]) + '\n')

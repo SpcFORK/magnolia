@@ -1,0 +1,74 @@
+"""Headless Vim regression tests for the Magnolia syntax file.
+
+Set VIM_BIN to a Vim executable; otherwise vim on PATH is used. Missing Vim is
+reported as a skip. No plugins or user configuration are loaded.
+"""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parent.parent
+VIM = os.environ.get('VIM_BIN') or shutil.which('vim')
+
+
+@unittest.skipUnless(VIM, 'Vim not installed; set VIM_BIN to run')
+class VimSyntaxTests(unittest.TestCase):
+    def test_syntax_groups_in_real_vim(self):
+        cases = [
+            ('mc twice(x) x + x', 'mc', 'oakKeyword'),
+            ('fn valid?(x) true', 'valid?', 'oakFunction'),
+            ('fn λ?(x) x', 'λ?', 'oakFunction'),
+            ('x := :ready', ':ready', 'oakAtom'),
+            ('x := :123', ':123', 'oakAtom'),
+            ('x := ?', '?', 'oakNull'),
+            ('x := 0xFF + 0b101 + 1e-9', '0xFF', 'oakNumber'),
+            ('x := 0xFF + 0b101 + 1e-9', '0b101', 'oakNumber'),
+            ('x := 0xFF + 0b101 + 1e-9', '1e-9', 'oakNumber'),
+            ('rows.0.a |> f()', '|>', 'oakOperator'),
+            ('xs...', '...', 'oakOperator'),
+            ("x := 'not // a comment'", '//', 'oakString'),
+            ("x := 'first", 'first', 'oakString'),
+            ("second' // done", 'second', 'oakString'),
+            ('// mc and 123', 'mc', 'oakComment'),
+            ('mc? := 1', 'mc', 'oakIdentifier'),
+            ('obj := {key:value}', 'value', 'oakIdentifier'),
+            ('/* not a block comment */', 'not', 'oakIdentifier'),
+            ('foo? := 1', '?', 'oakIdentifier'),
+            ('foo! := 1', '!', 'oakIdentifier'),
+            ('!foo', '!', 'oakOperator'),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            temp = Path(directory)
+            source, script, output = (temp / name for name in ('sample.oak', 'check.vim', 'groups.txt'))
+            source.write_text('\n'.join(line for line, _, _ in cases) + '\n', encoding='utf-8')
+
+            def quote(value):
+                return "'" + str(value).replace("'", "''") + "'"
+
+            commands = [
+                'set encoding=utf-8',
+                'syntax clear',
+                f'execute "edit " . fnameescape({quote(source)})',
+                f'execute "source " . fnameescape({quote(ROOT / "tools/oak.vim")})',
+                'let out = []',
+            ]
+            for row, (line, needle, _) in enumerate(cases, 1):
+                col = len(line[:line.index(needle)].encode('utf-8')) + 1
+                commands.append(f"call add(out, synIDattr(synID({row}, {col}, 1), 'name'))")
+            commands += [f'call writefile(out, {quote(output)})', 'qa!']
+            script.write_text('\n'.join(commands) + '\n', encoding='utf-8')
+            result = subprocess.run([VIM, '-Nu', 'NONE', '-n', '-es', '-S', str(script)],
+                                    capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            groups = output.read_text(encoding='utf-8').splitlines()
+            self.assertEqual(len(groups), len(cases))
+            for (line, needle, expected), actual in zip(cases, groups):
+                with self.subTest(line=line, needle=needle):
+                    self.assertEqual(actual, expected)
+
+
+if __name__ == '__main__':
+    unittest.main()

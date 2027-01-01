@@ -86,7 +86,8 @@ func (r *reporter) handle(e event) {
 			if e.Test != "" {
 				detail += " / " + e.Test
 			} else if len(r.active[e.Package]) > 0 {
-				// A package timeout may not emit individual test failures.
+				// A panic or timeout may terminate a package without emitting
+				// a test-level fail event. Keep active names in annotations.
 				names := make([]string, 0, len(r.active[e.Package]))
 				for name := range r.active[e.Package] {
 					names = append(names, name)
@@ -106,9 +107,11 @@ func (r *reporter) handle(e event) {
 			}
 			tail := []rune(strings.Join(r.tails[k], ""))
 			if len(tail) > 6000 {
-				tail = tail[len(tail)-6000:]
+				// Protect the annotation size even for unusual Unicode output.
+				detail += "\n" + string(tail[:3000]) + "\n[...truncated...]\n" + string(tail[len(tail)-3000:])
+			} else {
+				detail += "\n" + string(tail)
 			}
-			detail += "\n" + string(tail)
 			detail = strings.ReplaceAll(detail, "%", "%25")
 			detail = strings.ReplaceAll(detail, "\r", "%0D")
 			detail = strings.ReplaceAll(detail, "\n", "%0A")
@@ -151,6 +154,8 @@ func testArgs(mode string) ([]string, error) {
 		return []string{"test", "-short", "-json", "./..."}, nil
 	case "full":
 		return []string{"test", "-json", "./...", "-timeout", "35m"}, nil
+	case "gui-presenter":
+		return []string{"test", "-json", "-count=1", "-timeout=3m", "-run", "^TestGUIWin32PresenterFrames$", "."}, nil
 	default:
 		return nil, fmt.Errorf("unknown test mode %q", mode)
 	}
@@ -201,7 +206,7 @@ func execute(out io.Writer, stderr io.Writer, mode string) error {
 func main() {
 	mode := "short"
 	if len(os.Args) > 2 {
-		fmt.Fprintln(os.Stderr, "usage: ci-test-report [short|full]")
+		fmt.Fprintln(os.Stderr, "usage: ci-test-report [short|full|gui-presenter]")
 		os.Exit(2)
 	}
 	if len(os.Args) == 2 {

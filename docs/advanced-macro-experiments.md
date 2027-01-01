@@ -34,6 +34,14 @@ module: arbitrary user-defined macros are not currently imported as exports.
 inputs, macro composition, module imports, Virtual tree-walk/bytecode, compiled
 Go/C and JS. It builds JS for Node; browser runs are separate validation.
 
+## Scoped forms for macro authors and runtime code
+
+`let_value`, `if_present`, `tap_value` and `recover_result` can be used in
+ordinary programs and inside `mc` bodies. They provide one-evaluation bindings,
+null-aware branching, explicit side effects and recovery from result values;
+see [built-in macros](builtin-macros.md) and `samples/macro-bindings.oak`.
+They do not infer types, guarantee hygiene or catch runtime exceptions.
+
 ## More challenging candidates
 
 1. **Binary layout compiler.** Generate non-cryptographic packet or file

@@ -14,6 +14,10 @@ Backends:
 
 This library is intentionally small and focuses on a consistent API shape.
 
+`GUI.loadIndexedPNG` and `GUI.drawIndexedPNG` provide bounded PNG loading and opaque presentation
+(the function names predate expanded color support); see [GUI assets](gui-assets.md) for format, opacity
+and VFS limitations.
+
 ## Split modules
 
 GUI internals are split into focused modules that can also be imported directly:

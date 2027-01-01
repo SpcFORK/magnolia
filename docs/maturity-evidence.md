@@ -186,7 +186,7 @@ The fair parts of the assessment:
 make test-js
 # cross-backend conformance (needs node, go, gcc for those columns)
 tools/conformance.sh
-go test -count=1 -run TestConformanceCorpus .
+go test -count=1 -run TestConformanceCorpus ./test/go
 # static audit
 ./magnolia --no-hints tools/unbound.oak lib/*.oak
 # benchmarks (Lua via lupa, optional)

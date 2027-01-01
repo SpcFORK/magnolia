@@ -1,8 +1,8 @@
 // Oak-only Java source -> real JVM class bytes. This is an intentionally
 // small, checked Java 8 *subset*, not a substitute for javac. Its output is
 // linked by jvm-bridge and runs through the same verified Oak JVM image.
-// ASCII source, one class, static int/void methods, optional Applet lifecycle,
-// integer/string locals, arithmetic, print, branches, while and arguments.
+// ASCII source, one class, static int/void methods, optional Applet or bounded
+// MIDlet lifecycle, integer/string locals, arithmetic, print and branches.
 
 std := import('std')
 { error: _error } := import('std')
@@ -10,6 +10,8 @@ str := import('str')
 path := import('path')
 classfile := import('./applet-class.oak')
 bytes := import('bytes')
+layout := import('instruction-layout')
+intern := import('intern-pool')
 // Class-file fields and instructions are big-endian.
 { be2: _u2, be4: _u4 } := import('bytes')
 
@@ -143,16 +145,19 @@ fn _compile(entry, tokens) {
 	if consume('extends') {
 		true -> {
 			superName <- qualified()
-			if superName != 'java/applet/Applet' -> fail('Oak-only subset extends only java.applet.Applet')
+			if superName != 'java/applet/Applet' & superName != 'javax/microedition/midlet/MIDlet' ->
+				fail('Oak-only subset extends only java.applet.Applet or javax.microedition.midlet.MIDlet')
 		}
 	}
 	expect('{')
 
-	pool := []
-	poolIndex := {}
-	fn add(key, bytes) if poolIndex.(key) {
-		? -> { pool << bytes, poolIndex.(key) <- len(pool), len(pool) }
-		_ -> poolIndex.(key)
+	pool := intern.open(65536, 1)
+	fn add(key, bytes) {
+		entry := pool.intern(key, bytes)
+		if entry.type = :error {
+			true -> { fail('Java constant pool exceeds supported bounds'), 0 }
+			_ -> entry.index
+		}
 	}
 	fn utf(raw) {
 		if len(raw) > 65535 -> fail('Java constant-pool UTF8 entry too long')
@@ -470,34 +475,29 @@ fn _compile(entry, tokens) {
 
 	cs writeBody(body) {
 		code := body.code
-		offsets := []
-		at := 0
-		code |> std.each(fn(inst) {
-			offsets << at
-			at <- at + if true {
-				inst.op = 16 | inst.op = 18 | inst.op = 21 | inst.op = 25 |
-					inst.op = 54 | inst.op = 58 -> 2
-				inst.op = 17 | inst.op = 19 | inst.op = 178 | inst.op = 182 |
-					inst.op = 183 | inst.op = 184 | inst.op = 167 |
-					(inst.op >= 153 & inst.op <= 164) -> 3
-				_ -> 1
-			}
+		widths := code |> std.map(fn(inst) if true {
+			inst.op = 16 | inst.op = 18 | inst.op = 21 | inst.op = 25 |
+				inst.op = 54 | inst.op = 58 -> 2
+			inst.op = 17 | inst.op = 19 | inst.op = 178 | inst.op = 182 |
+				inst.op = 183 | inst.op = 184 | inst.op = 167 |
+				(inst.op >= 153 & inst.op <= 164) -> 3
+			_ -> 1
 		})
-		if at > 8192 -> fail('Java subset method bytecode exceeds 8192 bytes')
+		table := layout.layout(widths, 8192)
+		if table.type = :error -> fail('Java subset method bytecode exceeds 8192 bytes')
 		encoded := ''
 		code |> std.each(fn(inst, i) if problem = ? -> {
 			op := inst.op
 			value := inst.arg
 			if op = 167 | (op >= 153 & op <= 164) {
 				true -> {
-					target := inst.target
-					if target = ? | target < 0 | target >= len(offsets) {
-						true -> fail('Java branch target is not an instruction')
-						_ -> {
-							value <- offsets.(target) - offsets.(i)
-							if value < -32768 | value > 32767 ->
-								fail('Java branch displacement outside signed 16-bit range')
+					jump := layout.relative(table, i, inst.target, :start, -32768, 32767)
+					if jump.type = :error {
+						true -> if jump.code = :displacement {
+							true -> fail('Java branch displacement outside signed 16-bit range')
+							_ -> fail('Java branch target is not an instruction')
 						}
+						_ -> value <- jump.value
 					}
 				}
 			}
@@ -516,6 +516,7 @@ fn _compile(entry, tokens) {
 		true -> {
 			flags := 0
 			if consume('public') -> flags <- flags | 1
+			if superName = 'javax/microedition/midlet/MIDlet' -> if consume('protected') -> flags <- flags | 4
 			if consume('static') -> flags <- flags | 8
 			returns := if true {
 				consume('void') -> 'void'
@@ -533,33 +534,55 @@ fn _compile(entry, tokens) {
 					args << { name: identifier(), kind: 'args' }
 					desc <- desc + '[Ljava/lang/String;'
 				}
-				_ -> {
-					fn parameter() if problem = ? {
-						true -> {
-							expect('int')
-							args << { name: identifier(), kind: 'int' }
-							if len(args) > 16 -> fail('Java subset supports at most 16 int arguments')
-							desc <- desc + 'I'
-							if consume(',') -> parameter()
-						}
+				_ -> if superName = 'javax/microedition/midlet/MIDlet' & methodName = 'destroyApp' & peek() = 'boolean' {
+					true -> {
+						expect('boolean')
+						args << { name: identifier(), kind: 'bool' }
+						desc <- desc + 'Z'
 					}
-					parameter()
+					_ -> {
+						fn parameter() if problem = ? {
+							true -> {
+								expect('int')
+								args << { name: identifier(), kind: 'int' }
+								if len(args) > 16 -> fail('Java subset supports at most 16 int arguments')
+								desc <- desc + 'I'
+								if consume(',') -> parameter()
+							}
+						}
+						parameter()
+					}
 				}
 			}
 			expect(')')
 			desc <- desc + ')' + if returns = 'int' { true -> 'I', _ -> 'V' }
-			if methodName = 'main' & (desc != '([Ljava/lang/String;)V' | flags & 9 != 9) ->
+			if methodName = 'main' & (desc != '([Ljava/lang/String;)V' | (flags & 9) != 9) ->
 				fail('main must be public static void main(String[] args)')
 			if methodName != 'main' & desc = '([Ljava/lang/String;)V' ->
 				fail('String[] argument is only supported for main')
-			if flags & 8 = 0 & !(methodName = 'init' | methodName = 'start') ->
-				fail('only static methods or Applet init/start are supported')
-			if flags & 8 = 0 & superName != 'java/applet/Applet' ->
-				fail('instance lifecycle methods require extends java.applet.Applet')
-			if flags & 8 = 0 & (desc != '()V') ->
-				fail('Applet lifecycle methods cannot take arguments')
-			if flags & 8 = 0 & flags & 1 = 0 ->
-				fail('Applet lifecycle methods must be public')
+			if superName != 'javax/microedition/midlet/MIDlet' -> {
+				if superName = 'java/applet/Applet' & (methodName = 'init' | methodName = 'start') &
+					desc = '()V' & (flags & 8) != 0 ->
+					fail('Applet lifecycle methods must be instance methods')
+				if (flags & 8) = 0 & !(methodName = 'init' | methodName = 'start') ->
+					fail('only static methods or Applet init/start are supported')
+				if (flags & 8) = 0 & superName != 'java/applet/Applet' ->
+					fail('instance lifecycle methods require extends java.applet.Applet')
+				if (flags & 8) = 0 & desc != '()V' ->
+					fail('Applet lifecycle methods cannot take arguments')
+				if (flags & 8) = 0 & (flags & 1) = 0 ->
+					fail('Applet lifecycle methods must be public')
+			}
+			if superName = 'javax/microedition/midlet/MIDlet' -> {
+				lifecycle? := methodName = 'startApp' | methodName = 'pauseApp' | methodName = 'destroyApp'
+				instance? := (flags & 8) = 0
+				if lifecycle? & !instance? -> fail('MIDlet lifecycle methods must be instance methods')
+				if instance? & !lifecycle? -> fail('only MIDlet lifecycle instance methods are supported')
+				if lifecycle? & (if methodName = 'destroyApp' { true -> desc != '(Z)V', _ -> desc != '()V' }) ->
+					fail('MIDlet lifecycle descriptor differs')
+				if instance? & ((flags & 5) = 0 | (flags & 5) = 5) ->
+					fail('MIDlet lifecycle methods must be public or protected')
+			}
 			if signatures.(methodName + desc) != ? -> fail('duplicate Java method')
 			signatures.(methodName + desc) <- true
 			body := compileBody(returns, args, (flags & 8) != 0)
@@ -575,7 +598,7 @@ fn _compile(entry, tokens) {
 	referenced |> std.each(fn(ref) if signatures.(ref.name + ref.desc) = ? ->
 		fail('unknown static int method ' + ref.name + ref.desc))
 	if len(methods) = 0 -> fail('Java subset class has no methods')
-	if len(pool) >= 8192 -> fail('Java constant pool exceeds 8192 entries')
+	if pool.size() >= 8192 -> fail('Java constant pool exceeds 8192 entries')
 	if problem != ? {
 		true -> _error(problem)
 		_ -> {
@@ -593,8 +616,9 @@ fn _compile(entry, tokens) {
 			}
 			out := ''
 			methods |> std.each(fn(m) out <- out + member(m))
+			poolEntries := pool.snapshot()
 			binary := _u4(3405691582) + _u2(0) + _u2(49) +
-				_u2(len(pool) + 1) + str.join(pool, '') +
+				_u2(len(poolEntries) + 1) + str.join(poolEntries, '') +
 				_u2(33) + _u2(thisIndex) + _u2(parentIndex) +
 				_u2(0) + _u2(0) + _u2(len(methods)) + out + _u2(0)
 			checked := classfile.parseClass(binary)

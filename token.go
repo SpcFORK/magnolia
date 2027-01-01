@@ -273,8 +273,7 @@ func (t *tokenizer) readUntilRune(c rune) string {
 	return string(t.source[start:t.index])
 }
 
-func (t *tokenizer) readValidIdentifier() string {
-	start := t.index
+func (t *tokenizer) scanValidIdentifier() {
 	for !t.isEOF() {
 		c := t.source[t.index]
 		if unicode.IsLetter(c) || unicode.IsDigit(c) || c == '_' || c == '?' || c == '!' {
@@ -283,12 +282,10 @@ func (t *tokenizer) readValidIdentifier() string {
 			break
 		}
 	}
-	return string(t.source[start:t.index])
 }
 
-func (t *tokenizer) readValidNumeral() string {
+func (t *tokenizer) scanValidNumeral() {
 	sawDot := false
-	start := t.index
 	for {
 		if t.isEOF() {
 			break
@@ -316,7 +313,6 @@ func (t *tokenizer) readValidNumeral() string {
 			break
 		}
 	}
-	return string(t.source[start:t.index])
 }
 
 func isValidNumeralBaseDigit(c rune, base int) bool {
@@ -492,7 +488,12 @@ func (t *tokenizer) nextToken() token {
 		}
 	case '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
 		pos := t.currentPos()
-		payload := string(c) + t.readValidNumeral()
+		start := t.index - 1
+		t.scanValidNumeral()
+		// Convert the complete rune span once instead of concatenating two
+		// separately constructed strings. Keep base-prefix handling below:
+		// even malformed exponent/prefix combinations have legacy behavior.
+		payload := string(t.source[start:t.index])
 		if c == '0' && !t.isEOF() {
 			switch t.peek() {
 			case 'x', 'X':
@@ -510,7 +511,9 @@ func (t *tokenizer) nextToken() token {
 		}
 	default:
 		pos := t.currentPos()
-		payload := string(c) + t.readValidIdentifier()
+		start := t.index - 1
+		t.scanValidIdentifier()
+		payload := string(t.source[start:t.index])
 		switch payload {
 		case "_":
 			return token{kind: underscore, pos: pos}

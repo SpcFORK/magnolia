@@ -749,11 +749,32 @@ ai.temperatureScale([1, 2, 3], 0.5)  // => [2, 4, 6]
 
 ### topPFilter(logits, p)
 
-Nucleus sampling: filters logits to keep only tokens whose cumulative softmax probability mass is ≤ `p`. Rejected positions are set to a large negative value.
+Nucleus sampling: sorts tokens by softmax probability and keeps tokens until
+cumulative mass reaches `p`, including the token that crosses the threshold.
+Rejected positions are set to `-100000`. Ties follow the existing sort order.
 
 ```oak
 ai.topPFilter([1, 2, 3, 0.5], 0.9)
 ```
+
+### topPFilterCompute(logits, p, workers?)
+
+An opt-in alternative for finite numeric logits that uses `compute.softmax`
+for the probabilities and the same ranking and masking code as `topPFilter`.
+The optional positive integer `workers` defaults to 1. More workers split the
+CPU elementwise exponential and normalization passes; the maximum and sum are
+ordered, and no GPU is used. It does not change the default `topPFilter` path.
+
+```oak
+ai.topPFilterCompute([1, 2, 3, 0.5], 0.9, 1)
+```
+
+One-worker cases have been checked on native, bytecode, generated JavaScript
+and generated Go; multiple workers have been checked on native, bytecode and
+generated Go. **Use one worker on generated JavaScript:** its current multiworker compute/channel path fails. C and non-finite inputs
+are not qualified. This option is not a speed guarantee: a small measured
+workload was slower than the existing implementation; see
+[the compute review](kernel-optimization-review.md).
 
 ## Embedding Lookup
 

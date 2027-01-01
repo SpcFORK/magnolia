@@ -1,0 +1,118 @@
+// A bounded, non-executing HTML text preview built on the web lexer. This is
+// not HTML tree construction, CSS layout, sanitization, or a browser DOM.
+web := import('web-syntax')
+xml := import('data-xml')
+std := import('std')
+str := import('str')
+BLOCK := ['p', 'div', 'section', 'article', 'main', 'header', 'footer', 'nav', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'li', 'br', 'hr', 'tr']
+fn _error(message) {type: :error, kind: :web_document, error: message}
+fn _unquote(value) if len(value) >= 2 & (value.0 = '"' | value.0 = '\'') & value.(len(value) - 1) = value.0 {
+ true -> std.slice(value, 1, len(value) - 1)
+ _ -> value
+}
+fn preview(source) if type(source) != :string {
+ true -> _error('HTML preview requires a string')
+ _ -> if len(source) > 4096 {
+  true -> _error('HTML preview exceeds 4096 bytes')
+  _ -> {
+   tokens := web.tokenize(:html, source).tokens
+   s := {inside: false, close: false, tag: '', attribute: '', href: ?, title: '', inTitle: false, head: false,
+    line: '', lines: [], links: [], link: ?, error: ?}
+   fn flush() {
+    text := str.trim(s.line)
+    if text != '' -> if len(s.lines) >= 256 {true -> s.error <- _error('HTML preview line limit exceeded'), _ -> s.lines << text}
+    s.line <- ''
+   }
+   fn finishLink() if s.link != ? -> {
+    if type(s.link.href) = :string & s.link.href != '' -> if len(s.links) >= 128 {
+     true -> s.error <- _error('HTML preview link limit exceeded')
+     _ -> s.links << {href: s.link.href, label: str.trim(s.link.label)}
+    }
+    s.link <- ?
+   }
+   fn appendText(text) {
+    if s.inTitle {true -> s.title <- s.title + text, _ -> if !s.head -> {
+     s.line <- s.line + text
+     if s.link != ? -> s.link.label <- s.link.label + text
+    }}
+   }
+   tokens |> std.each(fn(t) if s.error = ? -> if true {
+    t.type = :punctuation & (t.text = '<' | t.text = '</') -> {
+     s.inside <- true, s.close <- t.text = '</', s.tag <- '', s.attribute <- '', s.href <- ?
+    }
+    s.inside & t.type = :tag -> s.tag <- str.lower(t.text)
+    s.inside & t.type = :attribute -> s.attribute <- str.lower(t.text)
+    s.inside & t.type = :string -> {
+     if s.tag = 'a' & s.attribute = 'href' -> s.href <- xml.decodeReferences(_unquote(t.text))
+     s.attribute <- ''
+    }
+    s.inside & t.type = :punctuation & (t.text = '>' | t.text = '/>') -> {
+     if s.tag = 'head' -> s.head <- !s.close
+     if s.tag = 'title' -> s.inTitle <- !s.close
+     if s.tag = 'a' -> if s.close {true -> finishLink(), _ -> {
+      finishLink()
+      s.link <- {href: s.href, label: ''}
+     }}
+     if std.contains?(BLOCK, s.tag) & !s.head -> flush()
+     s.inside <- false
+    }
+    !s.inside & (t.type = :text | t.type = :entity) -> appendText(xml.decodeReferences(t.text))
+    !s.inside & t.type = :rawText & (s.inTitle | s.tag = 'textarea' | s.tag = 'plaintext') -> appendText(xml.decodeReferences(t.text))
+   })
+   finishLink()
+   flush()
+   if s.error != ? {true -> s.error, _ -> {
+    // Use the normal built-in comprehension path to produce an independent
+    // public snapshot while retaining input order.
+    lines := comprehend(:array, item, s.lines, true, item)
+    {type: :ok, title: str.trim(s.title), lines: lines, links: s.links}
+   }}
+  }
+ }
+}
+
+// Renderable text/link preview from an already parsed Magnolia DOM tree. This
+// is separate from HTML tree construction and deliberately excludes scripts.
+fn previewDOM(tree) {
+ s := {line: '', lines: [], links: [], link: ?, title: '', inTitle: false, inHead: false, error: ?}
+ fn flush() {
+  text := str.trim(s.line)
+  if text != '' -> if len(s.lines) >= 256 {true -> s.error <- _error('HTML preview line limit exceeded'), _ -> s.lines << text}
+  s.line <- ''
+ }
+ fn visit(node, depth) if s.error = ? -> if depth > 64 {
+  true -> s.error <- _error('HTML preview depth limit exceeded')
+  _ -> if node.type = :text {
+   true -> if s.inTitle {true -> s.title <- s.title + node.content, _ -> if !s.inHead -> {
+    s.line <- s.line + node.content
+    if s.link != ? -> s.link.label <- s.link.label + node.content
+   }}
+   _ -> if node.type = :document {true -> node.children |> std.each(fn(child) visit(child, depth + 1)), _ -> if node.type = :element -> {
+    tag := node.tag
+    if tag = 'title' {
+     true -> {s.inTitle <- true, node.children |> std.each(fn(child) visit(child, depth + 1)), s.inTitle <- false}
+     _ -> if tag = 'head' {true -> {s.inHead <- true, node.children |> std.each(fn(child) visit(child, depth + 1)), s.inHead <- false}, _ -> if !(tag = 'script' | tag = 'style' | tag = 'noscript') -> {
+      if std.contains?(BLOCK, tag) -> flush()
+      previous := s.link
+      if tag = 'a' -> {
+       href := import('web-dom').attribute(node, 'href')
+       if type(href) = :string & href != '' -> s.link <- {href: href, label: ''}
+      }
+      node.children |> std.each(fn(child) visit(child, depth + 1))
+      if tag = 'a' & s.link != previous -> {
+       if len(s.links) >= 128 {true -> s.error <- _error('HTML preview link limit exceeded'), _ -> {
+        s.link.label <- str.trim(s.link.label)
+        s.links << s.link
+       }}
+       s.link <- previous
+      }
+      if std.contains?(BLOCK, tag) -> flush()
+     }}
+    }
+   }}
+  }
+ }
+ visit(tree, 0)
+ flush()
+ if s.error != ? {true -> s.error, _ -> {type: :ok, title: str.trim(s.title), lines: s.lines, links: s.links}}
+}

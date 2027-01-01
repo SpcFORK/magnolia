@@ -50,6 +50,12 @@ Creates a comment node: `{type: :comment, content}`.
 
 Converts an XML AST node (or list of nodes) to an XML string. Handles attribute escaping and entity encoding (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`).
 
+### `decodeReferences(text)`
+
+Decodes the same bounded subset of character references used by the parser,
+without parsing a tree. Returns null for a non-string input. It is not the full
+HTML character-reference algorithm.
+
 ### `parse(text)`
 
 Parses XML text into a list of AST nodes. Supports:
@@ -78,4 +84,7 @@ Extracts all text content from a node and its children recursively.
 
 - Entity references `&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;` are handled automatically.
 - Attribute values support both `"` and `'` delimiters.
-- No namespace or DTD support.
+- The parser is permissive: it does not validate matching closing tags or XML well-formedness. It has no namespace, DTD or external-entity support. Do not use it as a security boundary.
+- The five predefined entities and decimal (`&#65;`) and lowercase-`x` hexadecimal (`&#x41;`) numeric character references are decoded once, not recursively. Valid XML scalar values are encoded as UTF-8; invalid or unknown references remain literal. Reference buffering is bounded to 64 bytes, so longer references are left literal.
+- Serialization splits `]]>` inside CDATA into adjacent CDATA sections. The legacy serializer does not validate element names, comment content, character validity or well-formedness; it is not a sanitizer.
+- `data-html.fromXML` converts supported XML nodes to checked HTML nodes, treating CDATA as escaped text. See [HTML construction](data-html.md); it does not make the XML parser strict.

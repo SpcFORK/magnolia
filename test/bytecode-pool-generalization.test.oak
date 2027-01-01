@@ -1,0 +1,85 @@
+// The Magnolia bytecode compiler's literal pool uses shared interning only
+// while its compiler state is private. MGB/Virtual bytecode are tested here;
+// this does not claim execution of the experimental generated Wasm VM.
+std := import('std')
+debug := import('debug')
+Virtual := import('Virtual')
+w := import('wasm-vm')
+b64 := import('b64')
+
+fn sample() {
+ nul := 'a' + char(0) + 'b'
+ {type: :list, elems:[
+  {type: :string,val:'alpha'}, {type: :atom,val:'alpha'}, {type: :float,val:1.5},
+  {type: :string,val:'alpha'}, {type: :atom,val:'beta'}, {type: :string,val:'beta'},
+  {type: :string,val:nul}, {type: :string,val:nul}, {type: :int,val:4294901760},
+  {type: :string,val:'__proto__'}, {type: :atom,val:'__proto__'}]}
+}
+fn run(t) {
+ native := w.compileProgram(sample())
+ mgb := w.compileMGBProgram(sample())
+ 'bytecode and pool indices match frozen i32 target' |> t.eq(native.bytecode,
+  [8,0,0,9,1,0,7,2,0,8,0,0,9,3,0,8,4,0,8,5,0,8,5,0,6,0,0,255,255,8,6,0,9,7,0,35,11,0,0])
+ 'bytecode and pool indices match frozen MGB target' |> t.eq(mgb.bytecode,
+  [8,0,0,9,1,0,7,2,0,8,0,0,9,3,0,8,4,0,8,5,0,8,5,0,63,6,0,8,7,0,9,8,0,35,11,0,0])
+ 'i32 serialized pool matches frozen bytes' |> t.eq(b64.encodeBytes(bits(w.serializeConstantPool(native))),
+  'CAAAAAAFAAAAYWxwaGEBBQAAAGFscGhhAgMAAAAxLjUBBAAAAGJldGEABAAAAGJldGEAAwAAAGEAYgAJAAAAX19wcm90b19fAQkAAABfX3Byb3RvX18')
+ 'MGB serialized pool matches frozen bytes' |> t.eq(b64.encodeBytes(bits(w.serializeConstantPool(mgb))),
+  'CQAAAAAFAAAAYWxwaGEBBQAAAGFscGhhAgMAAAAxLjUBBAAAAGJldGEABAAAAGJldGEAAwAAAGEAYgMKAAAANDI5NDkwMTc2MAAJAAAAX19wcm90b19fAQkAAABfX3Byb3RvX18')
+ 'temporary compiler index does not escape' |> t.eq([len(keys(native)),len(keys(mgb))], [7,7])
+
+ // Direct caller-owned states and returned states remain mutable. Subsequent
+ // addString/addAtom calls must see changed existing entries.
+ direct := w.createCompiler()
+ first := w.addString(direct,'a')
+ direct.constants.0.value <- 'changed'
+ second := w.addString(direct,'a')
+ third := w.addString(direct,'changed')
+ fourth := w.addAtom(direct,'changed')
+ 'direct compiler state mutations retain legacy lookup semantics' |> t.eq([first,second,third,fourth], [0,1,0,2])
+ native.constants.0.value <- 'changed'
+ 'returned compiler state mutations retain legacy lookup semantics' |> t.eq([
+  w.addString(native,'alpha'),w.addString(native,'changed')], [8,0])
+
+ // Compare optimized whole-program compilation to the original public
+ // compileNode path, including shared string/atom names and non-string values.
+ nodes := []
+ std.range(512) |> std.each(fn(i) {
+  value := if true {
+   i % 17 = 0 -> 'nul' + char(0) + string(i % 9)
+   i % 19 = 0 -> '__proto__'
+   _ -> 'key-' + string((i * 37) % 211)
+  }
+  kind := if i % 2 = 0 {true -> :string, _ -> :atom}
+  nodes << {type:kind,val:value}
+  if i % 23 = 0 -> nodes << {type: :int,val:4294901760}
+  if i % 29 = 0 -> nodes << {type: :float,val:1.5}
+ })
+ tree := {type: :list,elems:nodes}
+ reference := w.createCompiler()
+ reference.mgbInt64 <- true
+ w.compileNode(reference,tree)
+ w.emitByte(reference,w.OP_HALT)
+ optimized := w.compileMGBProgram(tree)
+ if string(optimized.bytecode) != string(reference.bytecode) -> debug.println('bytecode constant indices differ')
+ 'indexed MGB compiler matches linear reference corpus' |> t.eq([
+  optimized.bytecode,w.serializeConstantPool(optimized)], [reference.bytecode,w.serializeConstantPool(reference)])
+ binary := char(255) + char(128) + 'x'
+ binaryTree := {type: :list,elems:[{type: :string,val:binary},{type: :atom,val:binary},{type: :string,val:binary}]}
+ binaryResult := w.compileProgram(binaryTree)
+ 'byte-valued literals retain separate typed slots' |> t.eq([
+  binaryResult.bytecode,bits(binaryResult.constants.0.value),bits(binaryResult.constants.1.value)],
+  [[8,0,0,9,1,0,8,0,0,35,3,0,0],[255,128,120],[255,128,120]])
+ oversized := 'x'
+ std.range(17) |> std.each(fn(_) oversized <- oversized + oversized)
+ hugeTree := {type: :list,elems:[{type: :string,val:oversized},{type: :string,val:'short'},
+  {type: :string,val:oversized},{type: :atom,val:oversized}]}
+ huge := w.compileProgram(hugeTree)
+ 'oversized keys retain legacy linear behavior' |> t.eq(huge.bytecode,
+  [8,0,0,8,1,0,8,0,0,9,2,0,35,4,0,0])
+ vm := Virtual.createStandardVM()
+ source := '[\'alpha\', :alpha, \'beta\', \'alpha\', :beta]'
+ expected := ['alpha',:alpha,'beta','alpha',:beta]
+ 'Virtual tree executes mixed literal program' |> t.eq(vm.run(source), expected)
+ 'Virtual bytecode executes mixed literal program' |> t.eq(vm.runBytecode(source,{sync:true}), expected)
+}

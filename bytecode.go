@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math"
 	"os"
@@ -674,8 +675,11 @@ func (co *compiler) addAtom(name string) int {
 }
 
 func (co *compiler) addFloat(v float64) int {
+	// Numeric equality merges +0 and -0, but their signs are observable in
+	// formatting and arithmetic. Intern the exact representation instead.
+	bits := math.Float64bits(v)
 	for i, c := range co.constants {
-		if c.kind == constFloat && c.f == v {
+		if c.kind == constFloat && math.Float64bits(c.f) == bits {
 			return i
 		}
 	}
@@ -1260,6 +1264,38 @@ func bytecodePureExpr(node astNode) bool {
 	return false
 }
 
+// storeDestructured consumes one extracted value and resolves its target with
+// the same local/upvalue rules as a simple assignment. The source container
+// remains below it on the VM stack for the remaining pattern entries.
+func (co *compiler) storeDestructured(name string, isLocal bool) {
+	localIdx := co.resolveLocal(name)
+	if isLocal {
+		localIdx = co.declareLocal(name)
+		co.markMutated(name)
+	}
+	if localIdx >= 0 {
+		if len(co.parentLocals) == 0 {
+			co.markMutated(name)
+		}
+		co.emitOp(opStoreLocal)
+		co.emitU16(localIdx)
+	} else if depth, slot, ok := co.resolveUpvalueCoord(name); ok {
+		if depth == len(co.parentLocals) {
+			co.markMutated(name)
+		}
+		co.emitOp(opStoreUpvalFast)
+		co.emitU16(depth)
+		co.emitU16(slot)
+		co.emitU16(co.addString(name))
+	} else if co.resolveUpvalue(name) {
+		co.emitOp(opStoreUpval)
+		co.emitU16(co.addString(name))
+	} else {
+		co.emitOp(opStoreLocal)
+		co.emitU16(co.declareLocal(name))
+	}
+}
+
 // compileAssignment handles := and <- for identifiers, property access, and
 // destructuring. stmt marks a statement-position assignment (TODO-28b): the
 // assigned value is discarded by the block loop, so identifier/property
@@ -1381,9 +1417,7 @@ func (co *compiler) compileAssignment(n assignmentNode, stmt bool) {
 				co.emitOp(opConstInt)
 				co.emitI32(i)
 				co.emitOp(opGetProp)
-				idx := co.declareLocal(ident.payload)
-				co.emitOp(opStoreLocal)
-				co.emitU16(idx)
+				co.storeDestructured(ident.payload, n.isLocal)
 			}
 		}
 
@@ -1401,9 +1435,7 @@ func (co *compiler) compileAssignment(n assignmentNode, stmt bool) {
 				co.emitOp(opGetProp)
 			}
 			if ident, ok := entry.val.(identifierNode); ok {
-				idx := co.declareLocal(ident.payload)
-				co.emitOp(opStoreLocal)
-				co.emitU16(idx)
+				co.storeDestructured(ident.payload, n.isLocal)
 			} else {
 				co.emitOp(opPop)
 			}
@@ -1495,6 +1527,12 @@ func (co *compiler) compileIfTail(n ifExprNode, isTail bool) {
 			// single shared body emitted after all tests.
 			var toBody []int
 			for _, t := range g.targets {
+				// A failed target must try the next target in the group, not
+				// skip the shared body and all the remaining candidates.
+				if len(groupSkips) > 0 {
+					co.patchI32(groupSkips[len(groupSkips)-1], co.offset())
+					groupSkips = groupSkips[:0]
+				}
 				if bt, isBool := t.(boolNode); isBool {
 					// TODO-28a wave 2 (+2e): equality-with-bool guard.
 					// opEqTrueJump peeks the cond and falls through on
@@ -2735,18 +2773,18 @@ func (vm *VM) fetchU8() byte {
 	return b
 }
 
+// Decode before advancing the PC, including on a truncated operand. The
+// standard little-endian helpers allow these hot methods to inline in VM.run.
 func (vm *VM) fetchU16() int {
-	lo := vm.chunk.code[vm.pc]
-	hi := vm.chunk.code[vm.pc+1]
+	v := binary.LittleEndian.Uint16(vm.chunk.code[vm.pc:])
 	vm.pc += 2
-	return int(lo) | int(hi)<<8
+	return int(v)
 }
 
 func (vm *VM) fetchI32() int {
-	b := vm.chunk.code
-	v := int(int32(b[vm.pc]) | int32(b[vm.pc+1])<<8 | int32(b[vm.pc+2])<<16 | int32(b[vm.pc+3])<<24)
+	v := binary.LittleEndian.Uint32(vm.chunk.code[vm.pc:])
 	vm.pc += 4
-	return v
+	return int(int32(v))
 }
 
 // currentFrame returns the top call frame, or nil at top-level.
@@ -5941,8 +5979,9 @@ func (c *closureVal) Eq(other Value) bool {
 	}
 
 	if oc, ok := other.(*closureVal); ok {
-		// Closures from one template can have different captured scopes.
-		// Aliases share the same closure instance.
+		// A function template may be instantiated multiple times, including
+		// with different captured scopes. Aliases share the closure value;
+		// independently evaluated closures must remain distinct.
 		return c == oc
 	}
 	return false

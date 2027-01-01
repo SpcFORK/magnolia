@@ -1147,15 +1147,10 @@ func (e *runtimeError) Error() string {
 	return fmt.Sprintf("Runtime error %s: %s\n%s", e.pos, e.reason, strings.Join(trace, "\n"))
 }
 
-func (c *Context) evalGo(programReader io.Reader) (Value, error) {
-	c.Lock()
-	defer c.Unlock()
-
-	program, err := io.ReadAll(programReader)
-	if err != nil {
-		return nil, err
-	}
-
+// parseProgram is shared by the tree and bytecode execution modes. The caller
+// holds the context lock. Macro expansion and its declaration state must be
+// identical in both modes before either optimizer or executor runs.
+func (c *Context) parseProgram(program []byte) ([]astNode, error) {
 	fileName := c.currentFile
 	if fileName == "" {
 		fileName = "(input)"
@@ -1179,7 +1174,21 @@ func (c *Context) evalGo(programReader io.Reader) (Value, error) {
 	if declarations != nil {
 		c.macroDeclarations = declarations
 	}
+	return nodes, nil
+}
 
+func (c *Context) evalGo(programReader io.Reader) (Value, error) {
+	c.Lock()
+	defer c.Unlock()
+
+	program, err := io.ReadAll(programReader)
+	if err != nil {
+		return nil, err
+	}
+	nodes, err := c.parseProgram(program)
+	if err != nil {
+		return nil, err
+	}
 	nodes = optimizeAST(nodes)
 	if profiler := c.eng.detailProfile.Load(); profiler != nil {
 		profiler.indexNodes(nodes)
@@ -1210,30 +1219,10 @@ func (c *Context) EvalBytecode(programReader io.Reader) (Value, error) {
 		return nil, err
 	}
 
-	fileName := c.currentFile
-	if fileName == "" {
-		fileName = "(input)"
+	nodes, err := c.parseProgram(program)
+	if err != nil {
+		return nil, err
 	}
-	tokenizer := newTokenizer(string(program), fileName)
-	tokens := tokenizer.tokenize()
-	expanded, declarations, expandErr := c.preprocessMacros(string(program), tokens, fileName)
-	if expandErr != nil {
-		return nil, expandErr
-	}
-	if expanded != string(program) {
-		tokenizer = newTokenizer(expanded, fileName)
-		tokens = tokenizer.tokenize()
-	}
-
-	parser := newParser(tokens)
-	nodes, parseErr := parser.parse()
-	if parseErr != nil {
-		return nil, parseErr
-	}
-	if declarations != nil {
-		c.macroDeclarations = declarations
-	}
-
 	nodes = optimizeAST(nodes)
 
 	chunk := compileToByteCode(nodes)

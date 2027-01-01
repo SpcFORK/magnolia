@@ -9,6 +9,22 @@ The existing [`FWS` 1–7 scanner](../swf-tag-scan.oak) remains **FWS-only**: it
 | `SnakeTutorial.swf`, SHA-256 `f07cc3422d04bfa49713cb71a2db8a55c92a6c258f85fc94c782d6ff76c7f10c` | 2,461 → 4,732 | **22 + 6 = 28; 2** | **2,628** bytes | CWS v15 envelope, no ABC opcode/trait parse |
 | `Virus.swf`, SHA-256 `0332ebd3b8f7110af6298633d2d87504f4bba8156b1b61b449498f6e31a36120` | 171,197 → 236,578 | **303 + 3,867 = 4,170; 58** | **15,916** bytes | CWS v9 envelope, no ABC opcode/trait parse |
 
+## Optional UTF-8 ABC structural composition
+
+The library now also exposes `scanUtf8Structure(raw)`: after the same bounded
+CWS decompression and container checks, it passes the sole top-level DoABC
+payload directly to `swf-as3-abc-structure.scanUtf8`. It returns separate
+`container` and `abc` results without reinflating the movie. The ABC gate has
+its own 65,536-byte input cap and checks length-delimited UTF-8 strings,
+signature headers and the existing bounded structural tables. DoABC's outer
+name remains opaque bytes. A synthetic Oak-authored CWS exercises compressed
+short and extended DoABC tags, multilingual pool strings, malformed UTF-8,
+checksum errors and duplicate tags. An intentionally invalid method opcode
+still passes *only* as opaque data: this is **not opcode verification, class
+linking, AVM2 execution or rendering**. The original `scan` API and the
+historical original-byte reports remain metadata-only; this synthetic test is
+not evidence of an actual multilingual game or an AVM2 runtime oracle.
+
 The CLI limits **compressed input to 500,000 bytes**, **declared inflation to 1,000,000 bytes**, **10,000 combined tags**, **128 sprites**, **depth 8**, and **4,096 frames**, verifies the zlib dictionary/header, DEFLATE consumption and Adler32, requires exact timeline End/ShowFrame counts and a single top-level AS3 16/46 ABC envelope. The offline oracle additionally enforces original SHA/size, read-only staged copies, bounded children and output. The direct CLI is **not provenance-pinned**; only use the separate oracle for historical claims. Reproduce offline with a built Magnolia and both separately hash-checked originals in a cache **outside** the checkout:
 
 ```sh

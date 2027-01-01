@@ -1,0 +1,87 @@
+// Bounded zlib/Adler primitives shared by PNG/MIDP and CWS metadata gates.
+// Neither checksum is an authenticity mechanism; this is not a Flash player.
+std := import('std')
+debug := import('debug')
+Virtual := import('Virtual')
+adler := import('checksum-adler32')
+zlib := import('compression-zlib')
+png := import('image-png')
+cws := import('swf-as3-cws')
+zip := import('zip-store')
+compiler := import('jvm-java-subset')
+midlet := import('midlet')
+appletApi := import('applet-api')
+f := import('./fixtures/zlib-envelope-synthetic.oak')
+
+fn run(t) {
+ allBytes := std.range(256) |> std.map(char) |> import('str').join('')
+ block := 'x'
+ std.range(13) |> std.each(fn(_) block <- block + block)
+ long := std.slice(block, 0, 6000)
+ // Independently obtained Adler-32 reference values include an unsigned
+ // result above 2^31 and data longer than the helper's internal chunk size.
+ 'Adler32 known vectors' |> t.eq([
+  adler.adler32(''), adler.adler32('Wikipedia'), adler.adler32('hello world'),
+  adler.adler32(allBytes), adler.adler32(long)],
+  [1, 300286872, 436929629, 2918612865, 497351959])
+ 'Adler32 incremental updates match one-shot input' |> t.eq([
+  adler.update(adler.update(1, 'hello '), 'world'),
+  adler.update(adler.adler32(''), allBytes)], [436929629, 2918612865])
+ 'Adler32 rejects invalid state and non-byte input' |> t.eq([
+  adler.adler32(0).type, adler.update(-1, '').type,
+  adler.update(4294967295, '').type, adler.update('bad', '').type], [:error, :error, :error, :error])
+ z := zlib.inflate(f.pngZlib(), 5, 262400)
+ 'zlib decodes one exact bounded stream' |> t.eq([
+  z.type, bits(z.value), z.consumed, z.deflateBytes], [:ok, [0, 255, 0, 0, 255], 13, 7])
+ genericCodes := [?, :truncated, :header, :header, :deflate, :deflate, :trailing, :checksum]
+ f.variants(f.pngZlib()) |> std.each(fn(v, i) {
+  r := zlib.inflate(v.raw, 5, 262400)
+  ('zlib wrapper behavior ' + v.name) |> t.eq([r.type, r.code],
+   [if i = 0 {true -> :ok, _ -> :error}, genericCodes.(i)])
+ })
+ 'zlib retains DEFLATE output-size bounds' |> t.eq([
+  zlib.inflate(f.pngZlib(), 4, 262400).code,
+  zlib.inflate(f.pngZlib(), 5, 4).code,
+  zlib.inflate(7, 0, 4).code], [:deflate, :deflate, :input])
+ large := zlib.inflate(f.largeZlib(), 6000, 6000)
+ 'zlib validates decompressed data across checksum chunks' |> t.eq([
+  large.type, large.value = long, large.consumed], [:ok, true, 29])
+
+ // Captured from the pre-extraction PNG, CWS and MIDP adapters.
+ pngErrors := [?, 'PNG: truncated zlib stream', 'PNG: unsupported zlib header or dictionary',
+  'PNG: unsupported zlib header or dictionary', 'PNG: reserved DEFLATE block type',
+  'PNG: truncated DEFLATE stream', 'PNG: trailing DEFLATE data before Adler32', 'PNG: zlib Adler32 differs']
+ cwsErrors := [?, 'compressed input outside 16..500000-byte cap', 'unsupported zlib header or dictionary',
+  'unsupported zlib header or dictionary', 'zlib/DEFLATE size or stream differs',
+  'compressed input outside 16..500000-byte cap', 'trailing data or Adler32 differs', 'trailing data or Adler32 differs']
+ cls := compiler.compile('Demo.java', 'public class Demo { public static int calc() { return 1; } }').classes.0
+ f.variants(f.pngZlib()) |> std.each(fn(v, i) {
+  image := f.png(v.raw)
+  result := png.decode(image)
+  archive := zip.write([{name: 'Demo.class', bytes: cls}, {name: 'photo', bytes: image}])
+  prepared := midlet._prepareImages([cls], {resourceNames: ['photo'], resourceJar: archive.value})
+  expectedType := if i = 0 {true -> :ok, _ -> :error}
+  expectedMidp := if i = 0 {true -> ?, _ -> 'MIDP probe: photo: ' + pngErrors.(i)}
+  if result.type != expectedType | result.message != pngErrors.(i) -> debug.println({name: v.name, actual: result})
+  ('PNG baseline ' + v.name) |> t.eq([result.type, result.message], [expectedType, pngErrors.(i)])
+  ('MIDP image baseline ' + v.name) |> t.eq([prepared.type, prepared.message], [expectedType, expectedMidp])
+  if i = 0 -> 'PNG and MIDP retain decoded pixels' |> t.eq([
+   result.width, result.height, result.pixels.0, prepared.value.('asset:photo').pixels.0], [1, 1, 4294901760, 4294901760])
+  if i = 0 | i = 7 -> {
+   appletImage := appletApi.prepareImage(image)
+   ('applet image API baseline ' + v.name) |> t.eq([appletImage.type, appletImage.message], [expectedType, pngErrors.(i)])
+  }
+ })
+ f.variants(f.cwsZlib()) |> std.each(fn(v, i) {
+  result := cws.scan(f.cws(v.raw))
+  expectedType := if i = 0 {true -> :ok, _ -> :error}
+  if result.type != expectedType | result.message != cwsErrors.(i) -> debug.println({name: v.name, actual: result})
+  ('CWS baseline ' + v.name) |> t.eq([result.type, result.message], [expectedType, cwsErrors.(i)])
+ })
+ vm := Virtual.createStandardVM()
+ vm.globalScope.codec <- zlib
+ vm.globalScope.sample <- f.pngZlib()
+ source := 'r := codec.inflate(sample, 5, 262400)\n[r.type, bits(r.value)]'
+ 'Virtual tree inflates bounded zlib' |> t.eq(vm.run(source), [:ok, [0, 255, 0, 0, 255]])
+ 'Virtual bytecode inflates bounded zlib' |> t.eq(vm.runBytecode(source, {sync: true}), [:ok, [0, 255, 0, 0, 255]])
+}

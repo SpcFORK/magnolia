@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 type astNode interface {
@@ -977,6 +978,15 @@ func (p *parser) parseUnit() (astNode, error) {
 	case qmark:
 		return nullNode{tok: &tok}, nil
 	case stringLiteral:
+		// Most literals have no escapes. Copy directly into owned mutable storage,
+		// retaining the old decoder for escapes and invalid UTF-8. Empty strings
+		// keep its nil payload representation.
+		if !strings.ContainsRune(tok.payload, '\\') && utf8.ValidString(tok.payload) {
+			if len(tok.payload) == 0 {
+				return stringNode{tok: &tok}, nil
+			}
+			return stringNode{payload: []byte(tok.payload), tok: &tok}, nil
+		}
 		payloadBuilder := bytes.Buffer{}
 		runes := []rune(tok.payload)
 		for i := 0; i < len(runes); i++ {

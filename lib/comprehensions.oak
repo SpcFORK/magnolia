@@ -1,6 +1,7 @@
 // Comprehension macro expander and its small runtime helpers. See
 // docs/comprehensions.md for the builtin forms and contract.
 std := import('std')
+str := import('str')
 vt := import('VirtualToken')
 
 fn _failure(message) { type: :error, kind: :comprehension, error: message, message: message }
@@ -97,6 +98,88 @@ fn _fold(xs, initial, step, collect) if type(xs) != :list {
 }
 fn reduce(xs, initial, step) _fold(xs, initial, step, false)
 fn scan(xs, initial, step) _fold(xs, initial, step, true)
+
+// Result-valued fold: no later step runs after an error or malformed result.
+// As with reduce, source and initial expressions have already run before this
+// helper validates and snapshots the input. Errors are not exceptions.
+fn tryReduce(xs, initial, step) if type(xs) != :list {
+	true -> _failure('comprehend :try_reduce expects a list')
+	_ -> {
+		snapshot := std.slice(xs, 0, len(xs))
+		fn visit(i, acc) if i >= len(snapshot) {
+			true -> { type: :ok, value: acc }
+			_ -> {
+				result := step(acc, snapshot.(i))
+				if true {
+					type(result) != :object -> _failure('comprehend :try_reduce step must return an ok or error result')
+					result.type = :error -> result
+					result.type != :ok -> _failure('comprehend :try_reduce ok result requires a value')
+					// A non-null value proves the field exists. Only null/empty
+					// need a keys() scan to distinguish an explicit value from absence.
+					(type(result.value) = :null | type(result.value) = :empty) &
+						!std.contains?(keys(result), 'value') ->
+						_failure('comprehend :try_reduce ok result requires a value')
+					_ -> visit(i + 1, result.value)
+				}
+			}
+		}
+		visit(0, initial)
+	}
+}
+
+// Group the shallow input snapshot by a computed, portable string key.
+// Stop calling key after the first invalid key and discard partial groups.
+fn groupBy(xs, key) if type(xs) != :list {
+	true -> _failure('comprehend :group_by expects a list')
+	_ -> {
+		groups := {}
+		state := { error: ?, indexed: false, created: 0 }
+		// Keep the old, cheap small-bucket path. For larger groups maintain
+		// a private index and verify hits against the original stored name.
+		indices := {}
+		names := []
+		fn risky(k) str.contains?(k, '?') | str.contains?(k, '!') | str.contains?(k, '__oak_')
+		fn remember(k) {
+			indices.('@' + k) <- len(names)
+			names << k
+		}
+		fn known(k) {
+			i := indices.('@' + k)
+			if type(i) != :int {true -> false, _ -> if i < 0 | i >= len(names) {
+				true -> false
+				_ -> names.(i) = k
+			}}
+		}
+		std.slice(xs, 0, len(xs)) |> std.each(fn(item) if state.error = ? -> {
+			k := key(item)
+			if type(k) != :string | k = '__proto__' {
+				true -> state.error <- _failure('comprehend :group_by key must be a portable string')
+				_ -> {
+					if !state.indexed {
+						true -> {
+							if !std.contains?(keys(groups), k) -> {
+								groups.(k) <- []
+								state.created <- state.created + 1
+							}
+							if state.created >= 16 -> {
+								keys(groups) |> std.each(fn(existing) if !risky(existing) -> remember(existing))
+								state.indexed <- true
+							}
+						}
+						_ -> if risky(k) {
+							// Identifier mangling can alias these JS spellings;
+							// preserve the previous output-key lookup for them.
+							true -> if !std.contains?(keys(groups), k) -> groups.(k) <- []
+							_ -> if !known(k) -> {remember(k), groups.(k) <- []}
+						}
+					}
+					groups.(k) << item
+				}
+			}
+		})
+		if state.error = ? { true -> groups, _ -> state.error }
+	}
+}
 
 // Query predicates short-circuit after a complete shallow source snapshot.
 // A find-index predicate receives the original index and item; other query
@@ -344,15 +427,22 @@ fn expand(args) if len(args) = 0 {
 						}
 					}
 				}
-				'reduce', 'scan' -> if len(args) != 6 {
+				'reduce', 'scan', 'try_reduce' -> if len(args) != 6 {
 					true -> _failure('comprehend :' + mode.val + ' expects accumulator, item, list, initial value and step')
 					_ -> {
 						acc := args.(1)
 						item := args.(2)
 						if acc.type != :identifier | item.type != :identifier | acc.val = '_' | item.val = '_' | acc.val = item.val {
 							true -> _failure('comprehend :' + mode.val + ' requires distinct identifier binders')
-							_ -> _runtime(mode.val, [args.(3), args.(4), vt.FunctionNode([acc.val, item.val], args.(5), '', '')])
+							_ -> _runtime(if mode.val = 'try_reduce' { true -> 'tryReduce', _ -> mode.val }, [args.(3), args.(4), vt.FunctionNode([acc.val, item.val], args.(5), '', '')])
 						}
+					}
+				}
+				'group_by' -> if len(args) != 4 {
+					true -> _failure('comprehend :group_by expects binder, list and key')
+					_ -> if args.(1).type != :identifier | args.(1).val = '_' {
+						true -> _failure('comprehend :group_by requires an identifier binder')
+						_ -> _runtime('groupBy', [args.(2), _fn(args.(1).val, args.(3))])
 					}
 				}
 				'flat_map' -> if len(args) != 5 {
@@ -409,7 +499,7 @@ fn expand(args) if len(args) = 0 {
 				}
 				'if' -> if len(args) != 4 {
 					true -> _failure('comprehend :if expects a condition, true and false expression')
-					_ -> vt.IfExprNode(args.(1), [vt.IfBranchNode(vt.BoolNode(true), args.(2)), vt.IfBranchNode(vt.EmptyNode(), args.(3))])
+					_ -> import('syntax-templates').ifElse(args.(1), args.(2), args.(3))
 				}
 				'entity' -> if len(args) != 3 {
 					true -> _failure('comprehend :entity expects an id and components object')

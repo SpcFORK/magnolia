@@ -81,3 +81,7 @@ ffmpeg -f alsa -i default -f s16le -ar 44100 -ac 1 pipe:1 | magnolia process.oak
 - No header is written or expected — the caller must track sample rate, channels, bit depth, and endianness externally.
 - 8-bit audio can be signed (`[-128, 127]`) or unsigned (`[0, 255]`). 16-bit and 32-bit are always signed.
 - Endianness only matters for 16-bit and 32-bit. 8-bit samples are single bytes.
+
+For bounded raw PCM with explicit frame and format validation, see
+`audio.rawEncodeChecked` and `audio.rawDecodeChecked` in
+[checked PCM audio](audio-pcm-checked.md). The legacy raw APIs are unchanged.

@@ -1,0 +1,68 @@
+runtime := import('macro-runtime')
+virtual := import('Virtual')
+std := import('std')
+
+mc quoteAddOne(_) ast(fromAst(__macroArgAst(0)) + 1)
+mc returnNode(_) fromAst(__macroArgAst(0))
+
+fn run(t) {
+ count := 0
+ fn next() { count <- count + 1, 7 }
+ q := ast(next() + missing)
+ 'quotation records syntax without executing it' |> t.eq([q.type, q.left.function.val, q.right.val, count], [:binary, 'next', 'missing', 0])
+ 'a quoted splice in a macro becomes compiled caller code' |> t.eq([quoteAddOne(next()), count, returnNode(9)], [8, 1, 9])
+ x := ast(2)
+ y := ast(2)
+ x.val <- 4
+ 'each evaluation creates separate mutable syntax' |> t.eq([x.val, y.val], [4, 2])
+ expression := ast(item * 3)
+ spliced := ast(1 + fromAst(expression))
+ 'a splice evaluates its expression to construct syntax data' |> t.eq([spliced.type, spliced.right.type, spliced.right.left.val], [:binary, :binary, 'item'])
+ nested := ast(ast(fromAst(next())))
+ 'nested quotations protect their own splices' |> t.eq([nested.function.val, nested.args.0.function.val, count], ['ast', 'fromAst', 1])
+ 'outside a template fromAst is an identity form, not runtime eval' |> t.eq(fromAst(ast(3)).type, :int)
+ templates := import('syntax-templates')
+ cond := {type: :identifier, val: 'condition'}
+ yes := {type: :int, val: 7}
+ no := {type: :int, val: 9}
+ choice := templates.ifElse(cond, yes, no)
+ call := templates.call1(cond, yes)
+ mask := templates.bitMask(cond, no)
+ 'shared templates preserve borrowed nodes and generate expected syntax' |> t.eq([
+  choice.type, choice.cond = cond, choice.branches.0.body = yes, choice.branches.1.body = no,
+  call.type, call.function = cond, call.args.0 = yes,
+  mask.type, mask.op, mask.left = cond, mask.right = no
+ ], [:ifExpr, true, true, true, :fnCall, true, true, :binary, :and, true, true])
+ templateSrc := 't := import(\'syntax-templates\')\nn := {type: :int, val: 5}\nt.bitMask(n, n).op'
+ 'templates are importable in Virtual tree and bytecode' |> t.eq([
+  virtual.createVM().run(templateSrc), virtual.createVM().runBytecode(templateSrc, {sync: true})
+ ], [:and, :and])
+ invalid := ['ast()', 'ast(1, 2)', 'ast([1]...)', 'fromAst()', 'fromAst(1, 2)', 'ast(fromAst(1, 2))', 'mc bad() ast(fromAst(5))\nbad()']
+ 'invalid arity and invalid generated syntax fail expansion' |> t.eq(std.map(invalid, fn(src) runtime.expandSource(src, 'test', []).type), [:error, :error, :error, :error, :error, :error, :error])
+ src := 'mc add(_) ast(fromAst(__macroArgAst(0)) + 1)\nadd(5)'
+ vm := virtual.createStandardVM()
+ 'Virtual uses the shared expander for quotations' |> t.eq([vm.run(src), virtual.createStandardVM().runBytecode(src, {sync: true})], [6, 6])
+ override := 'mc ast(_) \'42\'\nast(unknown())'
+ 'an explicit macro can override the bare ast form' |> t.eq(virtual.createVM().run(override), 42)
+ duplicate := 'mc duplicate(_) ast([fromAst(__macroArgAst(0)), fromAst(__macroArgAst(0))])\nstate := {n: 0}\nfn tick() { state.n <- state.n + 1, state.n }\n[duplicate(tick()), state.n]'
+ 'a splice used twice duplicates the caller expression' |> t.eq(virtual.createStandardVM().run(duplicate), [[1, 2], 2])
+ // Exercise the same ordering used by build: expansion, folding, optimizer.
+ syntax := import('syntax')
+ transform := import('ast-transform')
+ fold := import('comptime').fold
+ optimize := import('ast-optimize').optimizeProgram
+ optSource := 'mc make() ast(fn generated(n, acc) if n = 0 { true -> acc, _ -> generated(n - 1, acc + n) })\nmake()\nfn written(n, acc) if n = 0 { true -> acc, _ -> written(n - 1, acc + n) }'
+ expanded := runtime.expandAst(syntax.parse(optSource), 'test', {})
+ optimized := optimize(fold(transform.wrapBlock(expanded)), true)
+ unlowered := optimize(fold(transform.wrapBlock(expanded)), false)
+ 'macro-generated and written functions both receive allowed tail lowering' |> t.eq([
+  optimized.exprs.0.body.exprs.0.type, optimized.exprs.1.body.exprs.0.type,
+  unlowered.exprs.0.body.type, unlowered.exprs.1.body.type
+ ], [:whileExpr, :whileExpr, :ifExpr, :ifExpr])
+ foldSource := 'mc calc() ast(2 + 3 * 4)\n[calc(), 2 + 3 * 4]'
+ folded := fold(transform.wrapBlock(runtime.expandAst(syntax.parse(foldSource), 'test', {})))
+ 'literal folding treats expanded and handwritten syntax alike' |> t.eq([
+  folded.exprs.0.elems.0.type, folded.exprs.0.elems.0.val,
+  folded.exprs.0.elems.1.type, folded.exprs.0.elems.1.val
+ ], [:int, 14, :int, 14])
+}

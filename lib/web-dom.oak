@@ -1,0 +1,148 @@
+// Bounded HTML source tree for headless inspection. This is not the HTML tree
+// construction algorithm or a live browser DOM. No parent cycles are created.
+web := import('web-syntax')
+xml := import('data-xml')
+css := import('data-css')
+std := import('std')
+str := import('str')
+VOID := ['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr']
+fn _error(message) {type: :error, kind: :web_dom, error: message}
+fn _unquote(value) if len(value) >= 2 & (value.0 = '"' | value.0 = '\'') & value.(len(value) - 1) = value.0 {
+ true -> std.slice(value, 1, len(value) - 1), _ -> value
+}
+fn attribute(node, name) if type(node) != :object | node.type != :element | type(node.attributes) != :list | type(name) != :string {
+ true -> ?
+ _ -> {
+  found := {value: ?}
+  node.attributes |> std.each(fn(a) if found.value = ? & a.name = str.lower(name) -> found.value <- a.value)
+  found.value
+ }
+}
+fn parse(source) if type(source) != :string | len(source) > 4096 {
+ true -> _error('HTML source must be a string of at most 4096 bytes')
+ _ -> {
+  root := {type: :document, children: []}
+  stack := [root]
+  state := {inside: false, closing: false, tag: '', attrs: [], attrIndex: -1, count: 0, error: ?}
+  fn add(node) if state.error = ? {
+   true -> if state.count >= 512 {true -> state.error <- _error('node limit exceeded'), _ -> {
+    state.count <- state.count + 1
+    stack.(len(stack) - 1).children << node
+   }}
+  }
+  fn closeTag(tag) {
+   index := len(stack) - 1
+   fn find() if index > 0 & stack.(index).tag != tag -> {index <- index - 1, find()}
+   find()
+   if index > 0 -> stack <- std.slice(stack, 0, index)
+  }
+  fn complete() if state.tag != '' {
+   true -> if state.closing {true -> closeTag(state.tag), _ -> {
+    node := {type: :element, tag: state.tag, attributes: state.attrs, children: []}
+    add(node)
+    // A slash only self-closes void elements in HTML. It is not XML.
+    if state.error = ? & !std.contains?(VOID, state.tag) -> if len(stack) >= 64 {
+     true -> state.error <- _error('tree depth limit exceeded')
+     _ -> stack << node
+    }
+   }}
+  }
+  web.tokenize(:html, source).tokens |> std.each(fn(t) if state.error = ? -> if true {
+   t.type = :punctuation & (t.text = '<' | t.text = '</') -> {
+    state.inside <- true, state.closing <- t.text = '</', state.tag <- '', state.attrs <- [], state.attrIndex <- -1
+   }
+   state.inside & t.type = :tag -> state.tag <- str.lower(t.text)
+   state.inside & !state.closing & t.type = :attribute -> {
+    name := str.lower(t.text)
+    // First duplicate wins. Attributes are records, never object property keys.
+    duplicate := state.attrs |> std.some(fn(a) a.name = name)
+    if duplicate {true -> state.attrIndex <- -1, _ -> {
+     state.attrs << {name: name, value: ''}
+     state.attrIndex <- len(state.attrs) - 1
+    }}
+   }
+   state.inside & t.type = :string -> {
+    if state.attrIndex >= 0 -> state.attrs.(state.attrIndex).value <- xml.decodeReferences(_unquote(t.text))
+    state.attrIndex <- -1
+   }
+   state.inside & t.type = :punctuation & (t.text = '>' | t.text = '/>') -> {
+    complete()
+    state.inside <- false
+   }
+   !state.inside & (t.type = :text | t.type = :entity | t.type = :rawText) -> {
+    current := stack.(len(stack) - 1)
+    content := if t.type = :rawText & current.tag != 'title' & current.tag != 'textarea' {true -> t.text, _ -> xml.decodeReferences(t.text)}
+    if content != '' -> add({type: :text, content: content})
+   }
+  })
+  if state.error = ? {true -> {type: :ok, value: root}, _ -> state.error}
+ }
+}
+// Only simple tag, #id, .class and * selectors; no compound selectors.
+fn selectAll(root, selector) if type(selector) != :string | selector = '' | len(selector) > 256 {
+ true -> _error('selector must be a nonempty string of at most 256 bytes')
+ _ -> {
+  marker := selector.0
+  value := if marker = '#' | marker = '.' {true -> std.slice(selector, 1), _ -> str.lower(selector)}
+  if value = '' | str.contains?(value, ' ') | str.contains?(value, '#') | str.contains?(value, '.') | str.contains?(value, ':') | str.contains?(value, '[') | str.contains?(value, '>') | str.contains?(value, ',') {
+   true -> _error('only simple tag, id, class or universal selectors are supported')
+   _ -> {
+    result := []
+    state := {count: 0, error: ?}
+    fn visit(node, depth) if state.error = ? {
+     true -> if type(node) != :object | depth > 64 | state.count >= 513 {true -> state.error <- _error('invalid or oversized tree'), _ -> {
+      state.count <- state.count + 1
+      if node.type = :element -> {
+       matched := if marker {
+        '#' -> attribute(node, 'id') = value
+        '.' -> {
+         classes := attribute(node, 'class')
+         normalized := if type(classes) = :string {true -> str.replace(str.replace(str.replace(str.replace(classes, '\t', ' '), '\n', ' '), '\r', ' '), char(12), ' '), _ -> ''}
+         std.contains?(str.split(normalized, ' '), value)
+        }
+        _ -> value = '*' | node.tag = value
+       }
+       if matched -> result << node
+      }
+      if node.type = :element | node.type = :document -> if type(node.children) != :list {
+       true -> state.error <- _error('invalid tree children')
+       _ -> node.children |> std.each(fn(child) visit(child, depth + 1))
+      }
+     }}
+    }
+    visit(root, 0)
+    if state.error = ? {true -> {type: :ok, value: result}, _ -> state.error}
+   }
+  }
+ }
+}
+// Reuse the shared CSS declaration parser; no stylesheet cascade is implied.
+fn inlineStyle(node) {
+ value := attribute(node, 'style')
+ if value = ? {true -> {type: :ok, value: []}, _ -> css.parseDeclarations(value)}
+}
+
+// Bounded text extraction also rejects cyclic or malformed caller-owned trees.
+fn textContent(root) {
+ state := {count: 0, size: 0, parts: [], error: ?}
+ fn visit(node, depth) if state.error = ? {
+  true -> if type(node) != :object | depth > 64 | state.count >= 513 {
+   true -> state.error <- _error('invalid or oversized tree')
+   _ -> {
+    state.count <- state.count + 1
+    if node.type = :text {
+     true -> if type(node.content) != :string | state.size + len(node.content) > 65536 {
+      true -> state.error <- _error('invalid or oversized text')
+      _ -> {state.parts << node.content, state.size <- state.size + len(node.content)}
+     }
+     _ -> if node.type = :element | node.type = :document -> if type(node.children) != :list {
+      true -> state.error <- _error('invalid tree children')
+      _ -> node.children |> std.each(fn(child) visit(child, depth + 1))
+     }
+    }
+   }
+  }
+ }
+ visit(root, 0)
+ if state.error = ? {true -> {type: :ok, value: str.join(state.parts, '')}, _ -> state.error}
+}

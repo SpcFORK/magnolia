@@ -1,0 +1,105 @@
+core := import('app-core')
+events := import('app-core-events')
+buslib := import('async/event-bus')
+
+fn run(t) {
+	{
+		s := core.create()
+		bus := buslib.create()
+		seen := []
+		sub := events.subscribe(s, bus, 'tick', fn(x) seen << x)
+		a := bus.emitSync('tick', 7)
+		released := s.release(sub.value)
+		b := bus.emitSync('tick', 8)
+		'scoped subscription delivers and unsubscribes' |> t.eq(
+			[sub.type, a, released.type, b, seen, s.size(), bus.listenerCount('tick')]
+			[:ok, 1, :ok, 0, [7], 0, 0]
+		)
+	}
+	{
+		s := core.create()
+		bus := buslib.create()
+		s.dispose()
+		sub := events.subscribe(s, bus, :tick, fn(_) ?)
+		'failed ownership leaves the event bus unchanged' |> t.eq([sub.type, bus.listenerCount(:tick)], [:error, 0])
+	}
+	{
+		s := core.create()
+		probe := { onCalls: 0, offCalls: 0 }
+		bus := {
+			on: fn(_, _) { probe.onCalls <- probe.onCalls + 1, 1 }
+			off: fn(_, _) { probe.offCalls <- probe.offCalls + 1, 1 }
+		}
+		s.dispose()
+		result := events.subscribe(s, bus, :tick, fn(_) ?)
+		'closed scope rejects registration before calling the bus' |> t.eq([result.type, probe.onCalls, probe.offCalls], [:error, 0, 0])
+	}
+	{
+		s := core.create()
+		probe := { onCalls: 0, offCalls: 0 }
+		bus := {
+			on: fn(_, _) { probe.onCalls <- probe.onCalls + 1, s.dispose(), 1 }
+			off: fn(_, _) { probe.offCalls <- probe.offCalls + 1, 1 }
+		}
+		result := events.subscribe(s, bus, :tick, fn(_) ?)
+		'disposal inside registration rolls back the returned listener' |> t.eq([result.type, probe.onCalls, probe.offCalls, s.state()], [:error, 1, 1, :disposed])
+	}
+	{
+		s := core.create()
+		bus := buslib.create()
+		seen := []
+		events.subscribe(s, bus, :tick, fn(_) { seen << :first, s.dispose() })
+		events.subscribe(s, bus, :tick, fn(_) seen << :second)
+		count := bus.emitSync(:tick, 1)
+		'disposal suppresses later callbacks in an existing bus snapshot' |> t.eq(
+			[count, seen, s.state(), bus.listenerCount(:tick)]
+			[2, [:first], :disposed, 0]
+		)
+	}
+	{
+		s := core.create()
+		bus := buslib.create()
+		name := 'tick'
+		sub := events.subscribe(s, bus, name, fn(_) ?)
+		name << '!'
+		released := s.release(sub.value)
+		'event names are snapshotted for cleanup' |> t.eq([released.type, bus.listenerCount('tick')], [:ok, 0])
+	}
+	{
+		s := core.create()
+		saved := { handler: ?, offs: 0, called: 0 }
+		bus := {
+			on: fn(_, handler) { saved.handler <- handler, 42 }
+			off: fn(_, _) { saved.offs <- saved.offs + 1, 1 }
+		}
+		events.subscribe(s, bus, :tick, fn(_) saved.called <- saved.called + 1)
+		s.dispose()
+		saved.handler(1, 'tick')
+		'previously queued wrapped callbacks do not deliver after disposal' |> t.eq([saved.called, saved.offs], [0, 1])
+	}
+	{
+		s := core.create()
+		bus := buslib.create()
+		a := events.subscribe(s, bus, 12, fn(_) ?)
+		b := events.subscribe(s, bus, :tick, 3)
+		c := events.subscribe(s, {}, :tick, fn(_) ?)
+		'invalid arguments do not create listeners' |> t.eq([a.type, b.type, c.type, bus.listenerCount(:tick), s.size()], [:error, :error, :error, 0, 0])
+	}
+	{
+		bus := buslib.create()
+		counts := { delivered: 0, failed: 0 }
+		fn cycle(i) if i < 300 -> {
+			s := core.create()
+			sub := events.subscribe(s, bus, :tick, fn(_) counts.delivered <- counts.delivered + 1)
+			before := bus.emitSync(:tick, i)
+			closed := s.dispose()
+			after := bus.emitSync(:tick, i)
+			if sub.type != :ok | before != 1 | closed.type != :ok | closed.released != 1 |
+				after != 0 | bus.listenerCount(:tick) != 0 | s.size() != 0 -> counts.failed <- counts.failed + 1
+			cycle(i + 1)
+		}
+		cycle(0)
+		'repeated scoped event lifecycles leave no listeners' |>
+			t.eq([counts.delivered, counts.failed], [300, 0])
+	}
+}

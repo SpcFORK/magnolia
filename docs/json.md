@@ -129,9 +129,77 @@ parse('"Say \\"Hi\\""') // => 'Say "Hi"'
 // Error cases
 parse('invalid') // => :error
 parse('{broken') // => :error
-parse('[1, 2,]') // => :error (trailing comma)
 parse('{"key": }') // => :error (missing value)
 ```
+
+The legacy reader is permissive and is not a strict JSON validator; for
+example, it accepts some missing or trailing commas. Validate untrusted JSON
+with an appropriate strict parser.
+
+### Exact signed 64-bit integers
+
+`Int64(value)` wraps an `int64.long` limb value for `serializeLongs`, which
+emits its exact signed decimal JSON number even when it exceeds JavaScript's
+safe integer range. It returns `:error` for malformed wrappers, including
+nested ones. The wrapper borrows its value and is revalidated at serialization.
+`int64?(value)` identifies this wrapper. Raw limb records remain normal JSON
+objects, and ordinary `serialize` is unchanged. Objects with
+`__json_i64__: true` are reserved for the opt-in serializer.
+
+`parseLongs(text)` turns **every integer token**, including small integers,
+into such a wrapper. It rejects signed overflow, integer leading zeros,
+incomplete or trailing input, and numeric mantissas or exponents longer than
+4,096 characters; signed integer text including its sign is also limited to
+4,096 characters. Decimal-point and exponent numbers remain ordinary Oak
+floats, so they are not exact 64-bit integers. Aside from requiring complete
+input and checking integer tokens, `parseLongs` shares the permissive legacy
+reader: it is **not** a strict JSON validator. `serializeLongs` likewise
+retains the existing serializer's behavior for ordinary floats and values.
+A conventional JavaScript `JSON.parse` will still round large numbers; use an
+exact-aware reader at the receiving end.
+
+```oak
+json := import('json')
+i64 := import('int64')
+v := i64.long(2097152, 1)
+wire := json.serializeLongs({id: json.Int64(v)})
+// wire is '{"id":9007199254740993}'
+decoded := json.parseLongs(wire)
+i64.toText(decoded.id.value) // '9007199254740993'
+```
+
+### Unicode text mode
+
+The original `serialize` and `parse` deliberately preserve arbitrary Oak
+**bytes**, escaping each non-ASCII byte as a `\u00xx` unit. That is useful for
+binary round trips but is not standard Unicode JSON text. The opt-in pair
+`serializeUnicode(value)` and `parseUnicode(text)` instead interprets strings
+as standard UTF-8:
+
+- Serialization retains valid UTF-8, escapes ASCII JSON controls and returns
+  `:error` if any string or object key contains invalid UTF-8.
+- Parsing accepts standard UTF-8 and JSON string escapes, combines UTF-16
+  surrogate pairs, and rejects malformed UTF-8, invalid escapes, unescaped
+  controls, and lone surrogates. It requires complete input.
+- `serializeUnicodeLongs` and `parseUnicodeLongs` combine this text mode with
+  the explicit exact-int64 wrappers above. Without `Longs`, numbers use the
+  ordinary parser and serializer.
+
+These methods share the existing reader's **permissive non-string grammar**;
+for example, they do not establish strict comma or number syntax. They impose
+no global input, nesting or allocation limit and are not a security validator.
+Apply appropriate limits and validation to untrusted data. Unpaired surrogate
+escapes are rejected because they do not represent Unicode scalar values.
+
+```oak
+j := import('json')
+j.parseUnicode('"\\u00e9 \\ud83d\\ude00"') // 'é 😀'
+j.serializeUnicode('é 😀') // '"é 😀"'
+```
+
+Do not mix the binary and Unicode pairs to round-trip arbitrary non-ASCII
+bytes: `parseUnicode(serialize(value))` interprets each escaped byte as a
+Unicode code point.
 
 ## Examples
 
@@ -276,8 +344,9 @@ with map(parsedUsers) fn(user) user.name
 - No streaming parser (entire string must be in memory)
 - No custom serialization hooks
 - Cannot distinguish between atoms and strings after round-trip
-- No support for JSON5 extensions (comments, trailing commas, etc.)
-- Large numbers may lose precision due to floating-point representation
+- Not a strict JSON validator; some malformed container separators are accepted
+- Ordinary numeric parsing may lose precision; `parseLongs` preserves bounded
+  signed integer tokens, but not decimal or exponent forms
 
 ## Related Functions
 

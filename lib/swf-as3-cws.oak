@@ -1,25 +1,27 @@
 // Opt-in, bounded CWS v9/v15 AS3 *container* envelope inventory.
-// This does not parse ABC pools/opcodes, validate Flash APIs, execute scripts,
-// render frames, admit ZWS, or alter the FWS1..7 player's default gate.
+// scan remains metadata-only. The separate scanUtf8Structure composes the
+// bounded CWS envelope with the UTF-8 ABC structural gate; neither validates
+// opcodes or Flash APIs, executes scripts, renders frames, admits ZWS, or
+// alters the FWS1..7 player's default gate.
 // The two original SHA-pinned CWS inputs are checked by a separate Python
 // oracle before any CLI invocation; this library accepts untrusted bytes only
 // behind the small independent zlib/size/tag/recursion budgets below.
 std := import('std')
 { error: _error } := import('std')
-zip := import('./applet-zip.oak')
-{ at: _at, u32be: _be32, u16: _u16, u32: _u32 } := import('bytes')
+zlibCodec := import('compression-zlib')
+adler := import('checksum-adler32')
+spans := import('byte-spans')
+tagHeader := import('swf-tag-header')
+abcStructure := import('swf-as3-abc-structure')
+{ at: _at, u16: _u16, u32: _u32 } := import('bytes')
 
-fn _adler(raw) {
-	a := 1
-	b := 0
-	std.range(len(raw)) |> std.each(fn(i) {
-		a <- (a + _at(raw, i)) % 65521
-		b <- (b + a) % 65521
-	})
-	(b << 16) + a
-}
+fn _adler(raw) adler.adler32(raw)
 
-fn scan(raw) if true {
+fn scan(raw) _scanInput(raw, false)
+// Compose the same bounded CWS envelope with the separate UTF-8 ABC
+// structural gate. The method bodies remain opaque and are never executed.
+fn scanUtf8Structure(raw) _scanInput(raw, true)
+fn _scanInput(raw, utf8Structure?) if true {
 	type(raw) != :string | len(raw) < 16 |
 		len(raw) > 500000 -> _error('compressed input outside 16..500000-byte cap')
 	std.slice(raw, 0, 3) != 'CWS' |
@@ -29,30 +31,19 @@ fn scan(raw) if true {
 		if declared < 16 | declared > 1000000 | len(raw) < 18 {
 			true -> _error('declared uncompressed size outside finite cap')
 			_ -> {
-				cmf := _at(raw, 8)
-				flg := _at(raw, 9)
-				if (cmf & 15) != 8 | (cmf >> 4) > 7 |
-					((cmf << 8) + flg) % 31 != 0 | (flg & 32) != 0 {
-					true -> _error('unsupported zlib header or dictionary')
-					_ -> {
-						compressed := std.slice(raw, 10, len(raw) - 4)
-						decoded := zip.inflate(compressed
-							declared - 8, 1000000)
-						if true {
-							decoded.type != :ok -> _error('zlib/DEFLATE size or stream differs')
-							decoded.consumed != len(compressed) |
-								_adler(decoded.value) != _be32(raw, len(raw) - 4) -> _error('trailing data or Adler32 differs')
-							_ -> _scanBody(decoded.value
-								_at(raw, 3), len(raw), declared)
-						}
-					}
+				decoded := zlibCodec.inflate(std.slice(raw, 8), declared - 8, 1000000)
+				if true {
+					decoded.code = :header -> _error('unsupported zlib header or dictionary')
+					decoded.code = :trailing | decoded.code = :checksum -> _error('trailing data or Adler32 differs')
+					decoded.type != :ok -> _error('zlib/DEFLATE size or stream differs')
+					_ -> _scanBody(decoded.value, _at(raw, 3), len(raw), declared, utf8Structure?)
 				}
 			}
 		}
 	}
 }
 
-fn _scanBody(body, version, compressedBytes, declared) {
+fn _scanBody(body, version, compressedBytes, declared, utf8Structure?) {
 	bits := _at(body, 0) >> 3
 	rectBytes := (5 + 4 * bits + 7) >> 3
 	if bits < 1 | bits > 31 | rectBytes + 4 >= len(body) {
@@ -69,6 +60,8 @@ fn _scanBody(body, version, compressedBytes, declared) {
 					topAvm1 := 0
 					nestedAvm1 := 0
 					topABC := []
+					abcStart := ?
+					abcEnd := ?
 					fileFlags := []
 					sprites := []
 					problem := ?
@@ -84,16 +77,12 @@ fn _scanBody(body, version, compressedBytes, declared) {
 								if stop - cursor < 2 {
 									true -> problem <- 'truncated tag header'
 									_ -> {
-										header := _u16(body, cursor)
-										cursor <- cursor + 2
-										code := header >> 6
-										size := header & 63
-										if size = 63 -> if stop - cursor < 4 {
-											true -> problem <- 'truncated long tag length'
-											_ -> {
-												size <- _u32(body, cursor)
-												cursor <- cursor + 4
-											}
+										header := tagHeader.read(body, cursor, stop)
+										code := header.tag
+										size := header.size
+										if header.type = :ok {
+											true -> cursor <- header.payload
+											_ -> {cursor <- cursor + 2, problem <- 'truncated long tag length'}
 										}
 										if problem = ? {
 											true -> if size > stop - cursor |
@@ -128,16 +117,21 @@ fn _scanBody(body, version, compressedBytes, declared) {
 															len(topABC) != 0 {
 															true -> problem <- 'nested/duplicate/truncated DoABC header'
 															_ -> {
-																nameEnd := ?
-																std.range(size - 4) |> std.each(fn() if
-																	nameEnd = ? & _at(body, cursor + 4 + i) = 0 ->
-																	nameEnd <- cursor + 4 + i)
-																if nameEnd = ? | nameEnd + 5 > cursor + size {
+																// The name is an opaque byte string; this layer
+																// does not claim UTF-8 or ABC verification.
+																name := spans.readZero(body, cursor + 4,
+																	cursor + size, size - 4, 0, 255)
+																if name.type != :ok {
 																	true -> problem <- 'invalid DoABC name/header'
-																	_ -> topABC << {
-																		bytes: cursor + size - nameEnd - 1
-																		minor: _u16(body, nameEnd + 1)
-																		major: _u16(body, nameEnd + 3)
+																	_ -> if name.next + 4 > cursor + size {
+																		true -> problem <- 'invalid DoABC name/header'
+																			_ -> {
+																				abcStart <- name.next
+																				abcEnd <- cursor + size
+																				topABC << { bytes: abcEnd - abcStart
+																					minor: _u16(body, abcStart)
+																					major: _u16(body, abcStart + 2) }
+																			}
 																	}
 																}
 															}
@@ -186,19 +180,33 @@ fn _scanBody(body, version, compressedBytes, declared) {
 						len(fileFlags) != 1 |
 							(fileFlags.(0) & 8) = 0 | len(topABC) != 1 |
 							topABC.(0).major != 46 | topABC.(0).minor != 16 -> _error('not a single AS3 16/46 ABC envelope')
-						_ -> { type: :ok, profile: 'CWS9/15-AS3-metadata-only'
-							signature: 'CWS', version: version
-							compressedBytes: compressedBytes
-							declaredUncompressedBytes: declared
-							frames: frames, fpsFixed: fpsFixed
-							topTags: topTags, nestedTags: nestedTags
-							totalTags: totalTags
-							topAvm1ActionTags: topAvm1
-							nestedAvm1ActionTags: nestedAvm1
-							fileAttributes: fileFlags
-							topDoABCHeaders: topABC, sprites: sprites
-							ABCParsedOrExecuted: false
-							framesRendered: false }
+							_ -> {
+								metadata := { type: :ok, profile: 'CWS9/15-AS3-metadata-only'
+									signature: 'CWS', version: version
+									compressedBytes: compressedBytes
+									declaredUncompressedBytes: declared
+									frames: frames, fpsFixed: fpsFixed
+									topTags: topTags, nestedTags: nestedTags
+									totalTags: totalTags
+									topAvm1ActionTags: topAvm1
+									nestedAvm1ActionTags: nestedAvm1
+									fileAttributes: fileFlags
+									topDoABCHeaders: topABC, sprites: sprites
+									ABCParsedOrExecuted: false
+									framesRendered: false }
+								if utf8Structure? = true {
+									true -> {
+										checked := abcStructure.scanUtf8(body |> std.slice(abcStart, abcEnd))
+										if checked.type = :error {
+											true -> _error('UTF-8 ABC structural gate: ' + checked.message)
+											_ -> { type: :ok, profile: 'CWS9/15-UTF8-ABC-structure-only'
+												container: metadata, abc: checked
+												opcodeBytesVerified: 0, AVM2Executed: false, framesRendered: false }
+										}
+									}
+									_ -> metadata
+								}
+							}
 					}
 				}
 			}

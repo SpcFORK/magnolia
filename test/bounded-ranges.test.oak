@@ -1,0 +1,88 @@
+// Format-neutral checked ranges, with JVM, JAR/MIDlet and SWF adapters.
+std := import('std')
+debug := import('debug')
+Virtual := import('Virtual')
+ranges := import('bounded-ranges')
+bytes := import('bytes')
+zip := import('zip-store')
+reader := import('applet-zip')
+compiler := import('jvm-java-subset')
+swf := import('avm1-swf-timeline-prefix')
+
+fn replace2(raw, at, n) std.slice(raw, 0, at) + bytes.le2(n) + std.slice(raw, at + 2)
+
+fn run(t) {
+ 'checked endpoints permit empty and exact-boundary spans' |> t.eq([
+  ranges.end(0, 0, 0), ranges.end(3, 4, 7), ranges.end(7, 0, 7),
+  ranges.end(3, 5, 7), ranges.end(-1, 0, 7), ranges.end(0, -1, 7),
+  ranges.end('bad', 1, 2), ranges.end(0, 1, 9007199254740992)],
+  [0, 7, 7, ?, ?, ?, ?, ?])
+ max := ranges.MAX_OFFSET
+ 'range arithmetic stays within the exact integer limit' |> t.eq([
+  ranges.end(max - 2, 2, max), ranges.end(max - 2, 3, max)], [max, ?])
+ p := ranges.partition(3, [2, 0, 3], 8)
+ failure := ranges.partition(3, [2, 1, 4], 8)
+ 'consecutive ranges provide offsets and preserve partial cursor' |> t.eq([
+  p.type, p.offsets, p.end, failure.type, failure.code, failure.index,
+  failure.offsets, failure.end], [:ok, [3, 5, 5], 8, :error, :overflow, 2, [3, 5], 6])
+ 'invalid bounds and widths are rejected' |> t.eq([
+  ranges.partition(3, 'x', 8).code, ranges.partition(9, [], 8).code,
+  ranges.partition(0, [1, -1], 8).code, ranges.partition(0, [1, 'x'], 8).index,
+  ranges.partition(0, std.zeros(4097), 8).code], [:lengths, :bounds, :length, 1, :limit])
+
+ r := bytes.Reader('abcd')
+ first := r.take(2)
+ failed := r.take(3)
+ after := r.take(1)
+ negative := bytes.Reader('a')
+ negative.take(-1)
+ 'JVM reader keeps cursor and sticky diagnostics on failure' |> t.eq([
+  first, failed, after, r.pos(), r.problem(), negative.pos(), negative.problem()],
+  ['ab', ?, ?, 2, 'at byte 2: truncated binary (need 3 bytes)',
+   0, 'at byte 0: truncated binary (need -1 bytes)'])
+
+ // Frozen diagnostics from the prior readers over centrally declared lengths.
+ cls := compiler.compile('Demo.java', 'public class Demo { public static int calc() { return 1; } }').classes.0
+ raw := zip.write([{name: 'Demo.class', bytes: cls}, {name: 'asset', bytes: 'hello'}]).value
+ central := bytes.u32(raw, len(raw) - 6)
+ ok := [:ok, ?, :ok, ?, :ok, ?]
+ unsafe := [:error, 'unsafe ZIP entry name', :error, 'unsafe ZIP entry name', :error, 'unsafe or duplicate resource JAR name/offset']
+ header := [:error, 'invalid ZIP central-directory entry', :error, 'invalid selective ZIP central-directory entry', :error, 'invalid resource JAR central entry']
+ over := [:error, 'invalid ZIP entry size or ZIP64 extension', :error, 'invalid selective ZIP entry size or ZIP64 extension', :error, 'resource JAR has unsupported size, offset, flags or method']
+ cases := [
+  {field: 28, values: [0, 1, 10, 255, 65535], expect: [unsafe, header, ok, over, over]},
+  {field: 30, values: [0, 1, 10, 255, 65535], expect: [ok, header, header, over, over]},
+  {field: 32, values: [0, 1, 10, 255, 65535], expect: [ok, header, header, over, over]}
+ ]
+ cases |> std.each(fn(c) c.values |> std.each(fn(n, i) {
+  changed := replace2(raw, central + c.field, n)
+  a := reader.entries(changed)
+  b := reader.selectClass(changed, 'Demo')
+  d := reader.selectResource(changed, 'asset', 1024)
+  actual := [a.type, a.message, b.type, b.message, d.type, d.message]
+  if string(actual) != string(c.expect.(i)) -> debug.println({field: c.field, length: n, actual: actual, expected: c.expect.(i)})
+  ('ZIP length baseline ' + string(c.field) + '/' + string(n)) |> t.eq(actual, c.expect.(i))
+ }))
+ tagCases := [
+  {input: [], expected: [:error, 'SWF5 timeline prefix: truncated tag header', ?, ?, ?, ?]},
+  {input: [1], expected: [:error, 'SWF5 timeline prefix: truncated tag header', ?, ?, ?, ?]},
+  {input: [0, 0], expected: [:ok, ?, 0, 2, 0, 2]},
+  {input: [65, 0, 7], expected: [:ok, ?, 1, 2, 1, 3]},
+  {input: [65, 0], expected: [:error, 'SWF5 timeline prefix: tag crosses enclosing frame/sprite', ?, ?, ?, ?]},
+  {input: [127, 0], expected: [:error, 'SWF5 timeline prefix: truncated extended tag header', ?, ?, ?, ?]},
+  {input: [127, 0, 0, 0, 0, 0], expected: [:ok, ?, 1, 6, 0, 6]},
+  {input: [127, 0, 1, 0, 0, 0], expected: [:error, 'SWF5 timeline prefix: tag crosses enclosing frame/sprite', ?, ?, ?, ?]},
+  {input: [127, 0, 255, 255, 255, 255], expected: [:error, 'SWF5 timeline prefix: tag crosses enclosing frame/sprite', ?, ?, ?, ?]}
+ ]
+ tagCases |> std.each(fn(c, i) {
+  raw := bits(c.input)
+  tag := swf._tag(raw, 0, len(raw))
+  ('SWF tag boundary baseline ' + string(i)) |> t.eq([
+   tag.type, tag.message, tag.code, tag.payload, tag.size, tag.next], c.expected)
+ })
+ vm := Virtual.createStandardVM()
+ vm.globalScope.range <- ranges
+ source := 'r := range.partition(2, [1, 0, 3], 6)\n[r.type, r.offsets, r.end]'
+ 'Virtual tree partitions checked ranges' |> t.eq(vm.run(source), [:ok, [2, 3, 3], 6])
+ 'Virtual bytecode partitions checked ranges' |> t.eq(vm.runBytecode(source, {sync: true}), [:ok, [2, 3, 3], 6])
+}

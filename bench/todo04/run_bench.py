@@ -16,11 +16,11 @@ M5 ledger (-b vs --c vs --go only; the full 4-language matrix stays
 here).
 
 Protocol: build once, run each variant N times, keep the MINIMUM wall time
-(min is the stable statistic on shared machines), and verify that every
-engine prints the same checksum line (differential oracle). Results are
-written as CSV to bench/todo04/results.csv and printed as a table.
+and verify every repetition against a checked-in checksum. Results are
+written as CSV to bench/todo04/results.csv and printed as a table. A minimum
+is not a measure of variability; use a controlled paired experiment for claims.
 
-Usage: python3 bench/todo04/run_bench.py [--runs 3] [--filter sieve]
+Usage: python3 bench/todo04/run_bench.py [--runs 3] [--filter sieve --output results.csv]
 """
 
 import argparse
@@ -30,6 +30,8 @@ import subprocess
 import sys
 import tempfile
 import time
+
+from run_m5 import EXPECTED
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
@@ -43,8 +45,12 @@ GOROOT = os.environ.get("GOROOT", "")
 WORKLOADS = ["fib", "arith", "sieve", "lru", "records", "pipe", "computefuse", "particles_soa", "stride_jit"]
 
 
-def sh(cmd, **kw):
-    return subprocess.run(cmd, shell=True, capture_output=True, text=True, **kw)
+def run_command(args, **kw):
+    # Paths and executable names may contain spaces or shell metacharacters.
+    try:
+        return subprocess.run(args, capture_output=True, text=True, **kw)
+    except OSError as exc:
+        raise SystemExit(f'cannot execute {args[0]!r}: {exc}') from exc
 
 
 def build_all():
@@ -54,8 +60,8 @@ def build_all():
         env.setdefault("GOROOT", "/tmp/ref/go_bin/go")
         env.setdefault("GOPROXY", "direct")
         env.setdefault("GOSUMDB", "off")
-        env["PATH"] = "/tmp/ref/go_bin/go/bin:" + env["PATH"]
-        r = sh(f"go build -o {MAGNOLIA} .", cwd=REPO, env=env)
+        env["PATH"] = "/tmp/ref/go_bin/go/bin" + os.pathsep + env["PATH"]
+        r = run_command(['go', 'build', '-o', MAGNOLIA, '.'], cwd=REPO, env=env)
         if r.returncode != 0:
             sys.exit(f"magnolia build failed:\n{r.stderr}")
 
@@ -68,7 +74,7 @@ def build_all():
         src = os.path.join(HERE, "goose", f"{w}.goose")
         dst = os.path.join(HERE, "goose", w)
         if not os.path.exists(dst):
-            r = sh(f"{GOOSE} build {src}")
+            r = run_command([GOOSE, 'build', src])
             if r.returncode != 0:
                 sys.exit(f"goose build {w} failed:\n{r.stdout}\n{r.stderr}")
             # goose writes the binary next to the source as `<name>` (no ext)
@@ -86,7 +92,7 @@ def build_all():
         src = os.path.join(HERE, "cpp", f"{w}.cpp")
         dst = os.path.join(HERE, "cpp", w)
         if not os.path.exists(dst):
-            r = sh(f"g++ -O3 -march=native -std=c++20 -o {dst} {src}")
+            r = run_command(['g++', '-O3', '-march=native', '-std=c++20', '-o', dst, src])
             if r.returncode != 0:
                 sys.exit(f"g++ build {w} failed:\n{r.stderr}")
 
@@ -98,7 +104,8 @@ def reps_of(kind, w):
         f = os.path.join(HERE, "goose", f"{w}.goose")
     else:
         f = os.path.join(HERE, "cpp", f"{w}.cpp")
-    m = re.search(r"REPS=(\d+)", open(f).read())
+    with open(f, encoding="utf-8") as source:
+        m = re.search(r"REPS=(\d+)", source.read())
     return int(m.group(1)) if m else 1
 
 
@@ -126,11 +133,18 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--runs", type=int, default=3)
     ap.add_argument("--filter", default="")
+    ap.add_argument("--output", help="CSV path (required for filtered runs)")
     args = ap.parse_args()
-
-    build_all()
-    todo04 = sys.argv[0] if False else os.path.join(REPO, "docs", "magnolia-hyper-optimization-plan.md")
+    if args.runs < 1:
+        ap.error("--runs must be positive")
+    if args.filter and not args.output:
+        ap.error("filtered runs require --output, to preserve the complete ledger")
     workloads = [w for w in WORKLOADS if args.filter in w]
+    if not workloads:
+        ap.error("no workloads matched --filter")
+    if any(w not in EXPECTED for w in workloads):
+        ap.error("missing independent checksum oracle")
+    build_all()
     kinds = ["magnolia-n", "magnolia-b", "goose", "cpp"]
     if not os.path.exists(GOOSE):
         kinds.remove("goose")
@@ -143,15 +157,16 @@ def main():
             best, csum = None, None
             for _ in range(args.runs):
                 csum, dt = run_variant(kind, w)
+                checksums.add(csum)
                 if best is None or dt < best:
                     best = dt
-            checksums.add(csum)
             entry[kind] = best
         for kind in ("goose",):
             if kind not in kinds:
                 entry[kind] = None
-        entry["oracle_ok"] = len(checksums) == 1
-        entry["checksum"] = sorted(checksums)[0] if len(checksums) else "?"
+        entry["oracle_ok"] = checksums == {EXPECTED[w]}
+        entry["checksum"] = EXPECTED[w]
+        entry["observed"] = sorted(checksums)
         rows.append(entry)
 
     # report
@@ -170,12 +185,15 @@ def main():
               f"{'OK' if e['oracle_ok'] else 'MISMATCH'}")
         csv_lines.append(f"{e['workload']},{e['checksum']},{e['magnolia-n']:.4f},"
                          f"{e['magnolia-b']:.4f},{goose_v},{e['cpp']:.4f},{e['oracle_ok']}")
+        if not e['oracle_ok']:
+            print(f"  expected {e['checksum']!r}; observed {e['observed']!r}")
 
-    out = os.path.join(HERE, "results.csv")
+    out = args.output or os.path.join(HERE, "results.csv")
     with open(out, "w") as f:
         f.write("\n".join(csv_lines) + "\n")
     print(f"\nresults written to {out}")
+    return 0 if all(e["oracle_ok"] for e in rows) else 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

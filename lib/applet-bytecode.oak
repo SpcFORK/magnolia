@@ -9,6 +9,10 @@ classfile := import('./applet-class.oak')
 vmLib := import('./jvm-vm-libs.oak')
 int64 := import('int64')
 bytes := import('bytes')
+worklist := import('index-worklist')
+fifoWorklist := import('fifo-worklist')
+boundaries := import('instruction-boundaries')
+referenceSubtype := import('jvm-reference-subtype')
 map := std.map
 format := fmt.format
 
@@ -163,19 +167,10 @@ fn _frameArrayOpcode?(kind, op) if !_frameArray?(kind) {
 // The bounded frame gate and the interpreter share the same host hierarchy.
 // Unlike a runtime check, these functions only examine verifier-known types;
 // an unknown A is deliberately not promoted to an invented class.
-fn _frameComponent(name) if type(name) != :string | len(name) < 2 |
-	name.(0) != '[' {
-	true -> ?
-	_ -> {
-		tail := std.slice(name, 1)
-		if true {
-			tail.(0) = '[' -> tail
-			tail.(0) = 'L' & len(tail) > 2 &
-				tail.(len(tail) - 1) = ';' -> std.slice(tail, 1, len(tail) - 1)
-		}
-	}
-}
-fn _frameSubtype?(current, owner, classes, depth) if true {
+fn _frameComponent(name) referenceSubtype.arrayComponent(name)
+// Legacy traversal for direct callers passing a negative or non-integer
+// depth, outside the bounded graph helper's contract.
+fn _frameSubtypeLegacy?(current, owner, classes, depth) if true {
 	depth >= 64 |
 		type(current) != :string | type(owner) != :string -> false
 	current = owner -> true
@@ -184,17 +179,24 @@ fn _frameSubtype?(current, owner, classes, depth) if true {
 			owner = 'java/lang/Cloneable' | owner = 'java/io/Serializable' -> true
 		str.startsWith?(owner, '[') &
 			_frameComponent(current) != ? &
-			_frameComponent(owner) != ? -> _frameSubtype?(_frameComponent(current)
+			_frameComponent(owner) != ? -> _frameSubtypeLegacy?(_frameComponent(current)
 			_frameComponent(owner), classes, depth + 1)
 		_ -> false
 	}
 	vmLib.jvmReferenceSubtype?(current, owner) -> true
 	classes.(current) = ? -> false
-	_ -> _frameSubtype?(classes.(current).super, owner
+	_ -> _frameSubtypeLegacy?(classes.(current).super, owner
 		classes, depth + 1) |
 		(classes.(current).interfaces |> std.default([]) |>
-			std.some(fn(parent) _frameSubtype?(parent
+			std.some(fn(parent) _frameSubtypeLegacy?(parent
 		owner, classes, depth + 1)))
+}
+
+fn _frameSubtype?(current, owner, classes, depth) if
+	type(depth) != :int | depth < 0 {
+	true -> _frameSubtypeLegacy?(current, owner, classes, depth)
+	_ -> referenceSubtype.subtype?(current, owner, depth,
+		fn(name) classes.(name), fn(cls) cls.super)
 }
 fn _frameInterface?(name, classes) name = 'java/lang/Cloneable' |
 	name = 'java/io/Serializable' |
@@ -675,8 +677,14 @@ fn _verifyStackHeights(cls, method, code, optimized, handlers) {
 		'max_locals cannot hold method arguments')
 	heights := std.range(len(code)) |> std.map(fn(_) ?)
 	heights.(0) <- 0
-	queue := [0]
-	cursor := 0
+	// Stack heights are immutable after first discovery; conflicts are
+	// rejected rather than re-enqueued. The frame verifier below has
+	// different fixpoint semantics and intentionally keeps its own queue.
+	pending := worklist.once(len(code))
+	if problem = ? & pending.type = :error ->
+		problem <- errorAt(cls.name, method.name, method.desc, 0
+			'stack height analysis exceeds bounded method limits')
+	if pending.type = :ok -> pending.offer(0)
 	returnDesc := import('str').cut(method.desc, ')').(1)
 	fn reject(index, message) if problem = ? ->
 		problem <- errorAt(cls.name, method.name, method.desc
@@ -686,15 +694,14 @@ fn _verifyStackHeights(cls, method, code, optimized, handlers) {
 			'control flow leaves the method')
 		heights.(target) = ? -> {
 			heights.(target) <- height
-			queue << target
+			pending.offer(target)
 		}
 		_ -> if heights.(target) != height ->
 			reject(target, 'inconsistent operand stack height at merge')
 	}
-	fn visit() if cursor < len(queue) & problem = ? {
+	fn visit() if pending.pending?() & problem = ? {
 		true -> {
-			index := queue.(cursor)
-			cursor <- cursor + 1
+			index := pending.take()
 			inst := code.(index)
 			op := inst.(0)
 			shape := _stackShape(inst)
@@ -837,16 +844,18 @@ fn _verifyLongFramesBounded(cls, method, code, optimized, handlers, classes) {
 	frames := std.range(len(code)) |> std.map(fn(_) ?)
 	frames.(0) <- { stack: [], locals: initialLocals
 		thisReady?: method.name != '<init>' }
-	queue := [0]
-	cursor := 0
+	// Unlike the height gate, this fixed-point gate may schedule the same
+	// instruction more than once before it runs. Preserve every offer: even
+	// redundant scans count towards the existing limit and error ordering.
+	queue := fifoWorklist.create()
+	queue.offer(0)
 	scans := 0
 	fn reject(index, message) if problem = ? ->
 		problem <- errorAt(cls.name, method.name, method.desc
 		optimized.(index).pc, message)
-	fn visit() if cursor < len(queue) & problem = ? {
+	fn visit() if queue.pending?() & problem = ? {
 		true -> {
-			index := queue.(cursor)
-			cursor <- cursor + 1
+			index := queue.take()
 			scans <- scans + 1
 			if scans > len(code) * 12 -> reject(index, 'long frame analysis work limit exceeded')
 			if problem = ? -> {
@@ -1399,7 +1408,7 @@ fn _verifyLongFramesBounded(cls, method, code, optimized, handlers, classes) {
 							true -> {
 								frames.(target) <- { stack: stack, locals: locals
 									thisReady?: thisReady? }
-								queue << target
+								queue.offer(target)
 							}
 							_ -> {
 								if len(prior.stack) != len(stack) ->
@@ -1440,7 +1449,7 @@ fn _verifyLongFramesBounded(cls, method, code, optimized, handlers, classes) {
 												locals: merged
 												thisReady?: prior.thisReady? &
 												thisReady? }
-											queue << target
+											queue.offer(target)
 										}
 									}
 								}
@@ -1569,14 +1578,29 @@ fn _finishLower(cls, method, items, classes, optimize?) {
 		}
 	}
 	fold(0)
+	pcIndex := boundaries.build(optimized |> std.map(fn(item) item.pc))
 	pcMap := {}
-	optimized |> std.each(fn(item, i) pcMap.(string(item.pc)) <- i)
+	// Retain the original map semantics for unusual direct callers whose
+	// entries exceed the shared caps, are duplicated, or are not ordered.
+	if pcIndex.type != :ok -> optimized |> std.each(fn(item, i) pcMap.(string(item.pc)) <- i)
+	fn lookupPc(pc) if pcIndex.type = :ok & type(pc) = :int {
+		true -> pcIndex.find(pc)
+		_ -> if pcIndex.type != :ok {
+			true -> pcMap.(string(pc))
+			_ -> {
+				// Preserve string-key coercion for unusual direct callers.
+				found := ?
+				optimized |> std.each(fn(item, i) if string(item.pc) = string(pc) -> found <- i)
+				found
+			}
+		}
+	}
 	handlers := []
 	method.handlers |> std.default([]) |> std.each(fn(handler) if problem = ? -> {
-		start := pcMap.(string(handler.start))
+		start := lookupPc(handler.start)
 		end := if handler.end = len(method.code) {
-			true -> len(optimized), _ -> pcMap.(string(handler.end)) }
-		target := pcMap.(string(handler.target))
+			true -> len(optimized), _ -> lookupPc(handler.end) }
+		target := lookupPc(handler.target)
 		if start = ? | end = ? | target = ? | start >= end {
 			true -> problem <- errorAt(cls.name, method.name, method.desc
 				handler.start, 'exception handler is not on instruction boundaries')
@@ -1591,7 +1615,7 @@ fn _finishLower(cls, method, items, classes, optimize?) {
 		if (item.op >= 153 & item.op <= 166) | item.op = 167 |
 			item.op = 198 | item.op = 199 | item.op = 170 | item.op = 171 {
 			true -> {
-				target := pcMap.(string(arg))
+				target := lookupPc(arg)
 				if target = ? -> problem <- errorAt(cls.name, method.name, method.desc
 					item.pc, 'branch target is not an instruction boundary')
 				arg <- target
@@ -1605,7 +1629,7 @@ fn _finishLower(cls, method, items, classes, optimize?) {
 			std.range(cases) |> std.each(fn(i) {
 				index := if item.op = 170 { true -> i + 1, _ -> 2 * i + 1 }
 				if item.op = 171 -> ref << item.ref.(index - 1)
-				target := pcMap.(string(item.ref.(index)))
+				target := lookupPc(item.ref.(index))
 				if target = ? -> problem <- errorAt(cls.name, method.name
 					method.desc, item.pc, 'switch target is not an instruction boundary')
 				ref << target

@@ -450,3 +450,32 @@ Decodes multiple query strings into parameter objects in parallel.
 ```oak
 http.pbatchQueryDecode(['a=1', 'b=2'])  // => [{a: '1'}, {b: '2'}]
 ```
+
+## Request diagnostics
+
+`req({url, method?, headers?, body?})` returns `{type: :resp, resp: ...}`
+for HTTP responses, including 4xx and 5xx. Transport failures return
+`{type: :error, kind: :network, operation: 'req', phase, method, url,
+cause, hint, error}`. `phase` is `:validate`, `:send`, `:read`, `:redirect`,
+or `:availability` where applicable. Existing `.error` remains a readable
+summary; `.cause` and `.hint` distinguish common problems such as connection
+refusal, DNS, timeout or certificate errors. `web-fetch.fetch` carries this
+error through its Thenable. `web-browser` preserves it for page and image
+requests rather than replacing it with a generic image error.
+
+The displayed URL removes userinfo, query contents and fragments. Request
+headers and body and arbitrary host exception messages are not included. The
+URL path and hostname remain visible and can themselves contain sensitive
+information; treat diagnostic output as potentially sensitive. Invalid request
+argument types may still raise an Oak runtime error rather than returning an
+error object. A successful HTTP error status is not a transport failure.
+
+Browser Fetch deliberately hides the reason for many failures. Its diagnostic
+says the browser could not complete the request and suggests checking CORS,
+DNS, TLS, mixed-content restrictions, method/headers and connectivity; it
+cannot establish which one caused the failure. Browser Fetch rejects URL
+userinfo; the diagnostic suggests using an appropriate Authorization header.
+A browser's opaque redirect is
+reported separately. Native, generated Go and JavaScript differ in underlying
+host details and supported request options. Response bodies are still read
+into memory without a transport-level size cap.

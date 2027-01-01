@@ -24,6 +24,10 @@
 } := import('std')
 
 bytes := import('bytes')
+int64 := import('int64')
+ieee := import('ieee754')
+int64varint := import('int64-varint')
+str := import('str')
 watErr := fn(msg) { type: :error, error: 'wat: ' + msg }
 
 // isErr distinguishes :error objects from every other result (states, lists).
@@ -31,8 +35,17 @@ fn isErr(v) type(v) = :object & v.type = :error
 
 // ---- number encoding -------------------------------------------------------
 
-// uleb encodes a non-negative integer as unsigned LEB128 bytes.
-fn uleb(n) {
+// Use Magnolia's shared unsigned encoder for Wasm's ordinary U32 values.
+// Preserve the old behavior for out-of-range or non-integer inputs: deciding
+// whether those values are legal in a particular field remains WAT's job.
+fn uleb(n) if type(n) = :int {
+	true -> if n >= 0 & n <= 4294967295 {
+		true -> bytes.uvarint(n)
+		_ -> _legacyUleb(n)
+	}
+	_ -> _legacyUleb(n)
+}
+fn _legacyUleb(n) {
 	fn go(acc, n) if int(n / 128) {
 		0 -> acc |> append([n & 0x7f])
 		_ -> go(acc |> append([(n & 0x7f) | 0x80]), int(n / 128))
@@ -57,6 +70,55 @@ fn sleb(v, width) {
 	go([], groups, v)
 }
 
+// Parse an i64 WAT literal without a host integer conversion. WAT accepts
+// signed negative values and nonnegative unsigned 64-bit bit patterns, in
+// decimal or 0x hexadecimal, with underscores only between digits.
+fn i64Literal(raw) if isErr(raw) {
+	true -> raw
+	_ -> if type(raw) != :string | len(raw) = 0 | len(raw) > 4096 {
+		true -> watErr('invalid i64 constant')
+		_ -> {
+			first := raw.(0)
+			negative? := first = '-'
+			start := if negative? | first = '+' { true -> 1, _ -> 0 }
+			hex? := start + 1 < len(raw) & raw.(start) = '0' & raw.(start + 1) = 'x'
+			if hex? -> start <- start + 2
+			digits := []
+			problem := start >= len(raw)
+			separator? := false
+			range(start, len(raw)) |> each(fn(i) {
+				c := raw.(i)
+				if c = '_' {
+					true -> {
+						if len(digits) = 0 | separator? | i = len(raw) - 1 -> problem <- true
+						separator? <- true
+					}
+					_ -> { digits << c, separator? <- false }
+				}
+			})
+			if problem {
+				true -> watErr('invalid i64 constant')
+				_ -> {
+					text := (if negative? { true -> '-', _ -> '' }) + (digits |> str.join(''))
+					parsed := int64.parse(text, if hex? { true -> 16, _ -> 10 }, !negative?)
+					if parsed.type = :error {
+						true -> watErr('invalid or out-of-range i64 constant')
+						_ -> parsed.value
+					}
+				}
+			}
+		}
+	}
+}
+
+// Preserve WAT's existing ten-byte signed representation while sharing its
+// exact-limb implementation with the general 64-bit varint adapter.
+fn slebLong(value) int64varint.signedPadded(value).value
+fn i64Const(op, raw) {
+	value := i64Literal(raw)
+	if isErr(value) { true -> value, _ -> [op] |> append(slebLong(value)) }
+}
+
 // f32/f64 IEEE-754 bit encoders are canonically defined in lib/bytes.oak
 // (shared with state.oak and every other wire format). The wat-facing names
 // remain local so assembler call sites are untouched.
@@ -65,6 +127,98 @@ fn sleb(v, width) {
 fn f32bits(f) bytes.f32Bits(f)
 
 fn f64bits(f) bytes.f64Bits(f)
+
+// Recognize explicitly negative decimal zero without converting through a
+// host float (which may discard its sign). Separators must sit between digits.
+fn negativeZeroLiteral?(raw) if type(raw) != :string | len(raw) < 2 | len(raw) > 4096 {
+	true -> false
+	_ -> if raw.(0) != '-' {
+		true -> false
+		_ -> {
+			st := {digit:false, exp:false, expDigit:false, dot:false, zero:true, bad:false}
+			range(1,len(raw)) |> each(fn(i) {
+				c := codepoint(raw.(i))
+				prev := codepoint(raw.(i-1))
+				next := if i+1 < len(raw) {true -> codepoint(raw.(i+1)), _ -> -1}
+				if true {
+					c >= 48 & c <= 57 -> if st.exp {
+						true -> st.expDigit <- true
+						_ -> {st.digit <- true, if c != 48 -> st.zero <- false}
+					}
+					c = 95 -> if prev < 48 | prev > 57 | next < 48 | next > 57 -> st.bad <- true
+					c = 46 -> if st.dot | st.exp | !st.digit | prev = 95 {
+						true -> st.bad <- true
+						_ -> st.dot <- true
+					}
+					c = 101 | c = 69 -> if st.exp | !st.digit | prev = 95 {
+						true -> st.bad <- true
+						_ -> st.exp <- true
+					}
+					c = 43 | c = 45 -> if !st.exp | (prev != 101 & prev != 69) -> st.bad <- true
+					_ -> st.bad <- true
+				}
+			})
+			st.digit & st.zero & !st.bad & (!st.exp | st.expDigit)
+		}
+	}
+}
+
+// Return a shared raw IEEE value for WAT's special literals, ? for an
+// ordinary literal, or a WAT error for a malformed/out-of-range NaN payload.
+// NaN payloads are parsed as exact unsigned limbs rather than host numbers.
+fn specialFloat(raw, wide?) if type(raw) != :string | len(raw) = 0 {
+	true -> ?
+	_ -> {
+		negative? := raw.(0) = '-'
+		start := if negative? | raw.(0) = '+' {true -> 1, _ -> 0}
+		body := str.slice(raw, start)
+		if true {
+			negativeZeroLiteral?(raw) -> ieee.zero(wide?, true)
+			body = 'inf' -> ieee.infinity(wide?, negative?)
+			body = 'nan' -> {
+				v := ieee.nan(wide?)
+				if negative? {true -> ieee.negative(v), _ -> v}
+			}
+			str.startsWith?(body, 'nan:') -> if !str.startsWith?(body, 'nan:0x') {
+				true -> watErr('invalid NaN payload')
+				_ -> {
+					hex := str.slice(body, 6)
+					// i64Literal permits signs, so disallow them in the payload.
+					if len(hex) = 0 | hex.(0) = '+' | hex.(0) = '-' {
+						true -> watErr('invalid NaN payload')
+						_ -> {
+							p := i64Literal('0x' + hex)
+							if isErr(p) {true -> watErr('invalid NaN payload'), _ -> if true {
+								p.hi < 0 | (p.hi = 0 & p.lo = 0) -> watErr('invalid NaN payload')
+								!wide? & (p.hi != 0 | p.lo > 8388607) -> watErr('invalid NaN payload')
+								wide? & p.hi > 1048575 -> watErr('invalid NaN payload')
+								wide? -> ieee.f64(2146435072 + p.hi + if negative? {true -> 2147483648, _ -> 0},p.lo)
+								_ -> ieee.f32(2139095040 + p.lo + if negative? {true -> 2147483648, _ -> 0})
+							}}
+						}
+					}
+				}
+			}
+			_ -> ?
+		}
+	}
+}
+fn floatConst(op, raw) if isErr(raw) {
+	true -> raw
+	_ -> {
+		wide? := op = 0x44
+		special := specialFloat(raw, wide?)
+		if true {
+			isErr(special) -> special
+			special != ? -> if wide? {
+				true -> [op] |> append(bytes._u32LE(special.lo)) |> append(bytes._u32LE(special.hi))
+				_ -> [op] |> append(bytes._u32LE(special.bits))
+			}
+			wide? -> [op] |> append(f64bits(float(raw)))
+			_ -> [op] |> append(f32bits(float(raw)))
+		}
+	}
+}
 
 valtype := { i32: 0x7f, i64: 0x7e, f32: 0x7d, f64: 0x7c, funcref: 0x70 }
 blockTypeCode := { i32: 0x7f, i64: 0x7e, f32: 0x7d, f64: 0x7c }
@@ -411,9 +565,8 @@ fn collectSignature(items) {
 // constBytes emits [opcode, encoded value] for a const instruction.
 fn constBytes(op, raw) if op {
 	0x41 -> [op] |> append(sleb(int(raw), 32))
-	0x42 -> [op] |> append(sleb(int(raw), 64))
-	0x43 -> [op] |> append(f32bits(float(raw)))
-	_ -> [op] |> append(f64bits(float(raw)))
+	0x42 -> i64Const(op, raw)
+	_ -> floatConst(op, raw)
 }
 
 // splitEq splits an atom like offset=16 into [key, value]; key is ? when the
@@ -586,12 +739,7 @@ fn flatConst(op, items, next, st, width) if next >= len(items) {
 	true -> watErr('constant needs a value')
 	_ -> {
 		raw := items.(next)
-		cb := if true {
-			width == 32 -> if op { 0x41 -> [op] |> append(sleb(int(raw), 32)), _ -> [op] |>
-				append(f32bits(float(raw))) }
-			op == 0x42 -> [op] |> append(sleb(int(raw), 64))
-			_ -> [op] |> append(f64bits(float(raw)))
-		}
+		cb := constBytes(op, raw)
 		if isErr(cb) {
 			true -> cb
 			_ -> {

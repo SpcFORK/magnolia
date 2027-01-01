@@ -1,10 +1,14 @@
 // Opt-in ABC 16/46 constant-pool STRUCTURAL preflight, not AVM2 verification.
 // This intentionally stops at the exact end of the constant-pool sections:
 // method signatures, traits, scripts, exception tables and opcodes are NEVER
-// parsed or admitted. ASCII-only strings and observed namespace/multiname
-// kinds are a deliberately finite profile, not the full ABC specification.
+// parsed or admitted. scan retains the ASCII-only profile; scanUtf8 separately
+// admits valid UTF-8 strings. The observed namespace/multiname kinds remain a
+// deliberately finite profile, not the full ABC specification.
 std := import('std')
 bytes := import('bytes')
+varint := import('unsigned-varint')
+spans := import('byte-spans')
+utf8 := import('unicode-utf8-index')
 
 fn _error(message) std.error('ABC16/46 pool: ' + message)
 fn _byte(s, errMsg) if s.problem != ? | s.pos >= len(s.raw) {
@@ -25,28 +29,18 @@ fn _u16(s) {
 }
 // Canonical U30/U32: high bits and continuation on byte 5 are forbidden.
 // The counted variables (not just the byte input) are capped before loops.
-fn _var(s, bits) {
-	value := 0
-	done? := false
-	std.range(5) |> std.each(fn(i) if s.problem = ? & !done? -> {
-		b := _byte(s, 'truncated pool')
-		part := b & 127
-		if s.problem = ? -> {
-			value <- value + (part << (7 * i))
-			if i = 4 & (part > if bits = 30 { true -> 3, _ -> 15 } |
-				(b & 128) != 0) ->
-				s.problem <- 'oversized or unterminated ABC variable integer'
-			if (b & 128) = 0 {
-				true -> {
-					done? <- true
-					if i > 0 & value < (1 << (7 * i)) ->
-						s.problem <- 'noncanonical ABC variable integer'
-				}
-			}
-		}
-	})
-	if s.problem = ? & !done? -> s.problem <- 'unterminated ABC variable integer'
-	value
+fn _var(s, bits) if s.problem != ? {
+ true -> 0
+ _ -> {
+  r := varint.read(s.raw, s.pos, bits)
+  s.pos <- r.next
+  if r.type = :error -> s.problem <- if r.code {
+   :truncated, :offset -> 'truncated pool'
+   :noncanonical -> 'noncanonical ABC variable integer'
+   _ -> 'oversized or unterminated ABC variable integer'
+  }
+  r.value
+ }
 }
 fn _count(s, kind) {
 	n := _var(s, 30)
@@ -61,33 +55,47 @@ fn _index(s, count, kind) {
 	value
 }
 fn _strings(s, count) {
-	bytes := 0
+	totalBytes := 0
 	std.range(_items(count)) |> std.each(fn(_) if s.problem = ? -> {
 		n := _var(s, 30)
-		if n > 4096 | n > 32768 - bytes | n > len(s.raw) - s.pos {
+		if n > 4096 | n > 32768 - totalBytes | n > len(s.raw) - s.pos {
 			true -> s.problem <- 'string length/budget overflows ABC pool'
 			_ -> {
-				// Oak raw strings are byte-oriented; do not pretend that
-				// modified/JVM or JS UTF-16 strings implement ABC UTF-8.
-				std.range(n) |> std.each(fn(i) if s.problem = ? &
-					(bytes.at(s.raw, s.pos + i)) > 127 ->
-				s.problem <- 'non-ASCII ABC string outside pool profile')
+				// The original profile remains ASCII-only. The separate UTF-8
+				// profile validates precisely this length-delimited string,
+				// never borrowing continuation bytes from the next pool entry.
+				if s.problem = ? -> if s.utf8Strings? = true {
+					true -> {
+						text := s.raw |> std.slice(s.pos, s.pos + n)
+						if !utf8.valid?(text) {
+							true -> s.problem <- 'malformed UTF-8 ABC string outside pool profile'
+							_ -> if spans.validate(s.raw, s.pos, s.pos + n, 0, 127).type != :ok ->
+								s.nonAsciiStrings <- s.nonAsciiStrings + 1
+						}
+					}
+					_ -> if spans.validate(s.raw, s.pos, s.pos + n, 0, 127).type != :ok ->
+						s.problem <- 'non-ASCII ABC string outside pool profile'
+				}
 				if s.problem = ? -> {
 					s.pos <- s.pos + n
-					bytes <- bytes + n
+					totalBytes <- totalBytes + n
 				}
 			}
 		}
 	})
-	bytes
+	totalBytes
 }
-fn scan(raw) if type(raw) != :string | len(raw) < 12 |
+fn scan(raw) _scanChecked(raw, false)
+// Opt-in UTF-8 strings; all other structural limits and gates are identical.
+fn scanUtf8(raw) _scanChecked(raw, true)
+fn _scanChecked(raw, utf8Strings?) if type(raw) != :string | len(raw) < 12 |
 	len(raw) > 65536 {
 	true -> _error('input outside 12..65536-byte ABC cap')
-	_ -> _scan(raw)
+	_ -> _scan(raw, utf8Strings?)
 }
-fn _scan(raw) {
-	s := { raw: raw, pos: 0, problem: ? }
+fn _scan(raw, utf8Strings?) {
+	s := { raw: raw, pos: 0, problem: ?, utf8Strings?: utf8Strings? = true
+		nonAsciiStrings: 0 }
 	minor := _u16(s)
 	major := _u16(s)
 	if minor != 16 | major != 46 ->
@@ -163,14 +171,23 @@ fn _scan(raw) {
 			if s.problem = ? & s.pos >= len(raw) ->
 				s.problem <- 'ABC method/trait/code tail is missing (unverified)'
 			if s.problem = ? {
-				true -> { type: :ok, profile: 'ABC16/46-ASCII-pool-only'
-					minor: minor, major: major, abcBytes: len(raw)
-					constantPoolEndOffset: s.pos
-					postPoolUnverifiedBytes: len(raw) - s.pos
-					poolCounts: counts, asciiStringBytes: stringBytes
-					qnameCount: qnames, multinameCount: multinames
-					multinameLCount: lateNames
-					methodTraitOrOpcodeVerified: false, AVM2Executed: false }
+				true -> {
+					out := { type: :ok, profile: if s.utf8Strings? {
+						true -> 'ABC16/46-UTF8-pool-only', _ -> 'ABC16/46-ASCII-pool-only' }
+						minor: minor, major: major, abcBytes: len(raw)
+						constantPoolEndOffset: s.pos
+						postPoolUnverifiedBytes: len(raw) - s.pos
+						poolCounts: counts
+						qnameCount: qnames, multinameCount: multinames
+						multinameLCount: lateNames
+						methodTraitOrOpcodeVerified: false, AVM2Executed: false }
+					if s.utf8Strings? {
+						true -> { out.utf8StringBytes <- stringBytes
+							out.nonAsciiStringCount <- s.nonAsciiStrings }
+						_ -> out.asciiStringBytes <- stringBytes
+					}
+					out
+				}
 				_ -> _error(s.problem)
 			}
 		}

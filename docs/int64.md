@@ -24,6 +24,14 @@ range are ever involved.
 `u32(n)`, `s32(n)` — wrap any number into unsigned/signed 32-bit limb form.
 `long?(v)` — predicate for the interchange shape.
 `long(hi, lo)` — construct a value (limbs are normalized).
+`parse(text, radix, unsigned?)` — parse up to 4,096 ASCII bytes in radix
+2–36 into `{type: :ok, value: long}`; invalid digits, invalid radix or
+out-of-range magnitudes return `{type: :error, message: ...}`. Signed mode
+accepts `-2^63` through `2^63-1`; unsigned mode accepts `0` through `2^64-1`
+and rejects a minus sign. Unsigned values above `2^63-1` retain their bits in
+the same limbs; `toText` renders those limbs as a signed value. A leading plus
+is accepted. Prefixes, whitespace, and digit separators are not accepted;
+format adapters own those rules.
 `add(a, b)`, `sub(a, b)`, `mul(a, b)` — wrapping two's-complement arithmetic
 (`add`/`sub`/`mul` wrap modulo 2^64, matching the JVM).
 `neg(a)` — two's-complement negation (`MIN_VALUE` wraps to itself).
@@ -42,9 +50,20 @@ intermediate; at most twenty digits.
 
 `lib/applet-runtime.oak` owns the JVM-side policy: argument validation,
 raising `java/lang/ArithmeticException` on division by zero, and the
-`lshl`/`lshr`/`lushr` opcode dispatch. It delegates all limb arithmetic to
-`import('int64')`, so generated standalone Oak (which inlines this module,
-see `docs/applet.md`) keeps the same behavior.
+`lshl`/`lshr`/`lushr` opcode dispatch. Static JVM `Long.parseLong` also
+delegates to the shared signed radix parser, with catchable Java exceptions,
+a bounded ASCII profile and per-character VM metering; see
+[JVM VM libraries](jvm-vm-libraries.md). Generated standalone Oak inlines
+the module and keeps the same behavior. Magnolia's MessagePack codec
+also accepts explicit `msgpack.Int64(value)` and `msgpack.UInt64(value)`
+wrappers. They serialize these limbs as MessagePack integers without a
+JavaScript `Number` conversion; see [MessagePack](msgpack.md). NIO-style
+buffers can also read and write the same values as little-endian or explicit
+big-endian bytes. The shared fixed-width codec and its bounded reads are
+described in [64-bit bytes](int64-bytes.md); see also [NIO](nio.md).
+The opt-in JSON integer adapter shares the same limbs and
+bounded decimal parser; see [JSON](json.md). State serialization and the WAT
+assembler also share exact 64-bit varint primitives; see [State](state.md).
 
 ## Status and verification
 
@@ -69,7 +88,8 @@ see `docs/applet.md`) keeps the same behavior.
 
 ## Portability notes
 
-- Every operation is constant-time by construction (fixed upper bound of
-  limb steps), with no host floating-point involvement for arithmetic.
+- Operations have bounded work, but are not guaranteed constant-time;
+  parsing and formatting in particular depend on input length and values.
+  Limb arithmetic does not rely on host 64-bit integer precision.
 - `divRem` is a bit-by-bit unsigned-magnitude algorithm (64 iterations);
   it is correct, not fast.

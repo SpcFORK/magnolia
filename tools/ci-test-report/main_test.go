@@ -22,6 +22,22 @@ func TestFailureAnnotationIncludesEscapedTestOutput(t *testing.T) {
 	}
 }
 
+func TestLongFailureAnnotationRetainsBothEnds(t *testing.T) {
+	var out bytes.Buffer
+	r := newReporter(&out)
+	r.handle(event{Action: "output", Package: "p", Test: "bad", Output: "FIRST " + strings.Repeat("x", 4000) + " LAST\n"})
+	r.handle(event{Action: "fail", Package: "p", Test: "bad"})
+	annotation := out.String()[strings.Index(out.String(), "::error title="):]
+	for _, want := range []string{"FIRST ", "[...long line truncated...]", " LAST"} {
+		if !strings.Contains(annotation, want) {
+			t.Fatalf("annotation missing %q: %q", want, annotation)
+		}
+	}
+	if len(annotation) > 2200 {
+		t.Fatalf("annotation unbounded: %d bytes", len(annotation))
+	}
+}
+
 func TestGeneratedSourceDoesNotHideException(t *testing.T) {
 	var out bytes.Buffer
 	r := newReporter(&out)
@@ -100,6 +116,10 @@ func TestModes(t *testing.T) {
 	full, err := testArgs("full")
 	if err != nil || strings.Contains(strings.Join(full, " "), "-short") || !strings.Contains(strings.Join(full, " "), "-timeout 35m") {
 		t.Fatalf("full mode: %v %v", full, err)
+	}
+	presenter, err := testArgs("gui-presenter")
+	if err != nil || !strings.Contains(strings.Join(presenter, " "), "-json") || !strings.Contains(strings.Join(presenter, " "), "^TestGUIWin32PresenterFrames$") {
+		t.Fatalf("presenter mode: %v %v", presenter, err)
 	}
 	if _, err := testArgs("anything else"); err == nil {
 		t.Fatal("invalid mode accepted")

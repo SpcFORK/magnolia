@@ -1,6 +1,10 @@
 # Original ABC method signature headers — still **not** ABC verification
 
-The opt-in [`ABC16/46 ASCII constant-pool gate`](swf-as3-abc-pool-static.md) is followed by a **separate bounded `method_info` *signature-header* parser** for exactly the observed **zero-flag** entries in two pinned original games. It validates a finite count, parameter count/type indices, return type, optional name index and one-byte flags, then **stops before metadata and all class/script/trait/method-body/exception/opcode bytes**. Nonzero flags (default/optional/rest/parameter-name semantics) refuse; this does not imply AVM2 method semantics, verified ABC or a source frontend.
+The opt-in [`ABC16/46 constant-pool gate`](swf-as3-abc-pool-static.md) is followed by a **separate bounded `method_info` *signature-header* parser** for exactly the observed **zero-flag** entries in two pinned original games. It validates a finite count, parameter count/type indices, return type, optional name index and one-byte flags, then **stops before metadata and all class/script/trait/method-body/exception/opcode bytes**. Nonzero flags (default/optional/rest/parameter-name semantics) refuse; this does not imply AVM2 method semantics, verified ABC or a source frontend.
+
+The separate `scanUtf8` API accepts the checked UTF-8 pool profile described
+in the [pool documentation](swf-as3-abc-pool-static.md), with the same
+zero-flag and count limits. The original `scan` remains ASCII-only.
 
 | SHA-pinned CWS original | ABC bytes | Method signatures counted; parameter-type references | Parsed signature end → **UNVERIFIED tail** |
 | --- | ---: | ---: | ---: |

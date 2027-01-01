@@ -2615,7 +2615,7 @@ on the existing boxed Go path. No representation or workload changes:
 - Regression tests found that an empty function body previously emitted
   no Go return statement. Empty hoisted blocks now return OakValue(nil).
 
-`codegen_go_fastpaths_test.go` builds a real Magnolia binary, transpiles
+`test/go/codegen_go_fastpaths_test.go` builds a real Magnolia binary, transpiles
 and runs a fixture, and compares its output with bytecode interpretation.
 It covers parentheses, assignment/push tails, empty functions, nested
 argument bindings, integer-key boundaries and string-key aliases. Tests
@@ -2674,7 +2674,7 @@ helper follows the consumer's arithmetic/recursive-call order; no memoization,
 recurrence solving, workload-name checks or precomputed answers are involved.
 `MGO_NO_DEFOREST=1` disables the pass for differential runs.
 
-**Verification:** `codegen_go_deforest_test.go` has 25 fixtures, comparing
+**Verification:** `test/go/codegen_go_deforest_test.go` has 25 fixtures, comparing
 bytecode and tree-walker output, checking admission/rejection in emitted Go,
 and executing the generated Go. Positive cases also run with the pass disabled
 (and assert no helper was emitted). Cases cover renamed/weighted/three-field
@@ -2808,6 +2808,13 @@ C18's duplicate-key rejection now compiles/runs as well. The remaining C19
 reentrant-push rejection checks a valid tree/VM oracle (`1:2:8:4`) but still
 excludes generated-Go execution because generic slice-header alias semantics
 remain unresolved. This limitation is not relabelled as a passing test.
+
+**Later follow-up:** the list-push case now executes in generated Go after
+capturing the left operand before the RHS and avoiding list-root writeback.
+Selected reentrant and alias cases pass; mutable-string and broader append
+semantics remain open. See [optimization closeout](optimization-closeout.md)
+for the current scope rather than treating the historical exclusion above as
+current status.
 
 Verification tooling now audits **transpile, native compile and optional
 execution separately**, with stale-output removal, deadlines, per-stage logs,
