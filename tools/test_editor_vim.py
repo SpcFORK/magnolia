@@ -14,8 +14,10 @@ ROOT = Path(__file__).resolve().parent.parent
 def _validated_vim_binary(candidate):
     if not candidate:
         return None
-    path = Path(candidate)
-    if path.name not in ('vim', 'nvim'):
+    if _vim_env in ('vim', 'nvim'):
+        VIM = shutil.which(_vim_env)
+    elif _candidate.is_absolute() and _candidate.name in ('vim', 'nvim') and _candidate.is_file() and os.access(_candidate, os.X_OK):
+        VIM = str(_candidate.resolve())
         return None
     if not path.is_absolute():
         return None
