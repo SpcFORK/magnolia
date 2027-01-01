@@ -11,6 +11,9 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
+TRUSTED_VIM_ROOTS = tuple(
+    Path(p) for p in ('/usr/bin', '/usr/local/bin', '/bin', '/opt/homebrew/bin')
+)
 
 
 def _validated_vim_binary(candidate):
@@ -25,6 +28,13 @@ def _validated_vim_binary(candidate):
         if not found:
             return None
         path = Path(found)
+    elif path.is_absolute():
+        normalized = path.resolve(strict=False)
+        if not any(
+            normalized == root or root in normalized.parents
+            for root in TRUSTED_VIM_ROOTS
+        ):
+            return None
     path = path.absolute()
     try:
         resolved = path.resolve(strict=True)
