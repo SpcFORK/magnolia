@@ -30,7 +30,7 @@ REPO = os.path.dirname(os.path.dirname(HERE))
 def _validated_exec_path(value, default):
     if not value:
         return default  # Missing optional tools are reported per backend.
-    candidate = value
+    candidate = os.path.realpath(value)
     if not os.path.isabs(candidate):
         raise RuntimeError(f"executable path must be absolute: {candidate!r}")
     candidate_real = os.path.realpath(candidate)
