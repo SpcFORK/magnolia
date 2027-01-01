@@ -225,7 +225,6 @@ Start with the [GUI and retained UI guide](gui-ui-guide.md), [standard macros gu
 | [`js-tokenize.oak`](../lib/js-tokenize.oak) | Not indexed by matching name |
 | [`json.oak`](../lib/json.oak) | [json.md](json.md) |
 | [`jvm-bridge.oak`](../lib/jvm-bridge.oak) | Not indexed by matching name |
-| [`jvm-fp.oak`](../lib/jvm-fp.oak) | Not indexed by matching name |
 | [`jvm-graphics-font-metrics.oak`](../lib/jvm-graphics-font-metrics.oak) | Not indexed by matching name |
 | [`jvm-jar-manifest.oak`](../lib/jvm-jar-manifest.oak) | Not indexed by matching name |
 | [`jvm-jar-write.oak`](../lib/jvm-jar-write.oak) | Not indexed by matching name |

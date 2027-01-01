@@ -48,7 +48,8 @@ values outside the modeled subset return `?`.
 `lib/applet-runtime.oak` imports `ieee754` for constant-pool payloads and
 category-two operations; the generated Java preamble (`WideFloat`/`WideDouble`)
 is a separate implementation of the same shapes and must be kept in sync by
-hand (there is no JDK oracle in CI).
+hand (there is no JDK oracle in CI). The former `jvm-fp` re-export module has
+been removed; replace imports of `jvm-fp` with `ieee754`.
 
 ## Status and verification
 
