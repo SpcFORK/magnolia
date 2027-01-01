@@ -264,6 +264,23 @@ repeated graph paths rather than representing typical Java programs. A
 38,096-case verifier comparison and 4,056 runtime subtype cases matched their
 respective pre-change implementations; this is not a completeness proof.
 
+AVM1 root and CWS tag walkers use the existing `std.loop` breaker instead of
+allocating and traversing a full budget-sized `std.range` after parsing ends.
+They retain their 10,000-step limits and existing failure diagnostics. The
+Applet/JAR class and resource selectors use the same loop and stop only on
+validation failure: finding the requested entry still checks later entries for
+duplicate or unsafe names. This also feeds MIDlet local-resource loading. The
+caller remains responsible for supplying a finite nonnegative limit; `std.loop`
+also supports intentionally unbounded iteration. See the `std.loop` entry in
+[the standard library reference](spec/std.md).
+
+In local native-interpreter ablations, 50 malformed small CWS scans
+(`bench/cws-early-exit.oak`) used 2.48 s CPU before and 0.036 s after. Ten
+malformed selective JAR scans (`bench/jar-invalid-early-exit.oak`) used 2.33 s
+before and 0.026 s after. One valid 4,100-tag scan (`bench/cws-full-scan.oak`)
+used 0.172 s before and 0.188 s after. These are workload-specific measurements,
+not general throughput guarantees.
+
 `instruction-boundaries.build(offsets)` snapshots strictly increasing
 instruction-start byte offsets and provides exact offset-to-index lookup.
 It accepts up to 65,536 starts no greater than 1 MiB, rejecting duplicates,

@@ -114,6 +114,15 @@ _Auto-generated from Magnolia source._
 
 ### `loop(max, f)`
 
+Calls `f(index, break)` in increasing index order, starting at zero. A
+nonnegative integer `max` limits the number of calls; a negative or omitted
+limit loops until the callback invokes `break(value)`. The callback's own
+return value does not stop the loop. Calling `break` marks the loop to stop
+when the callback returns, and normally makes `loop` return the supplied value
+(or `?` if none). For compatibility, a break in the last permitted iteration
+of a finite loop returns `?`: reaching the limit is checked first. Callers
+processing untrusted data should supply and validate their own finite limit.
+
 ### `aloop(max, f, done)`
 
 ### `serial(xs, f, done)`
