@@ -20,6 +20,16 @@ import time
 
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURES = ROOT / 'tools' / 'memory-fixtures'
+
+
+def fixture_path(name: str) -> Path:
+    base = FIXTURES.resolve(strict=True)
+    candidate = (base / (name + '.oak')).resolve(strict=True)
+    try:
+        candidate.relative_to(base)
+    except ValueError as exc:
+        raise ValueError(f'invalid fixture path for scenario {name!r}') from exc
+    return candidate
 SCENARIOS = ('empty', 'objects', 'classes', 'class_methods', 'gui_import')
 STAT = re.compile(rb'MAGSTAT TotalAlloc=(\d+) Mallocs=(\d+) HeapAlloc=(\d+)')
 
@@ -140,7 +150,7 @@ def main():
         report = {'binary_sha256': h.hexdigest(), 'binary_bytes': binary.stat().st_size,
                   'platform': sys.platform, 'gomaxprocs': '1',
                   'go_environment': {k: os.environ.get(k) for k in ('GOGC', 'GOMEMLIMIT', 'GODEBUG')},
-                  'fixture_sha256': {name: hashlib.sha256((FIXTURES / (name + '.oak')).read_bytes()).hexdigest()
+                  'fixture_sha256': {name: hashlib.sha256(fixture_path(name).read_bytes()).hexdigest()
                                      for name in args.scenarios},
                   'samples': results}
         payload = json.dumps(report, indent=2) + '\n'
