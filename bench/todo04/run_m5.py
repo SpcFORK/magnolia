@@ -18,14 +18,40 @@ Env: MAGNOLIA_BIN, GO_CMD, GOROOT (defaults match the sandbox provisioning).
 import argparse
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
-MAGNOLIA = os.environ.get("MAGNOLIA_BIN", "/tmp/ref/magnolia")
-GO_CMD = os.environ.get("GO_CMD", "go")
+
+
+def _validated_exec_path(value, default):
+    candidate = value if value else default
+    if not os.path.isabs(candidate):
+        raise RuntimeError(f"executable path must be absolute: {candidate!r}")
+    if not os.path.isfile(candidate) or not os.access(candidate, os.X_OK):
+        raise RuntimeError(f"executable is missing or not executable: {candidate!r}")
+    return candidate
+
+
+def _validated_exec_cmd(value, default):
+    candidate = value if value else default
+    if os.path.isabs(candidate):
+        if not os.path.isfile(candidate) or not os.access(candidate, os.X_OK):
+            raise RuntimeError(f"command is missing or not executable: {candidate!r}")
+        return candidate
+    if os.path.sep in candidate or (os.path.altsep and os.path.altsep in candidate):
+        raise RuntimeError(f"command name must not contain path separators: {candidate!r}")
+    resolved = shutil.which(candidate)
+    if not resolved:
+        raise RuntimeError(f"command not found on PATH: {candidate!r}")
+    return resolved
+
+
+MAGNOLIA = _validated_exec_path(os.environ.get("MAGNOLIA_BIN"), "/tmp/ref/magnolia")
+GO_CMD = _validated_exec_cmd(os.environ.get("GO_CMD"), "go")
 GOROOT = os.environ.get("GOROOT", "")
 
 WORKLOADS = ["fib", "fib35", "arith", "sieve", "records", "pipe",
