@@ -3,12 +3,24 @@ import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { performance } from 'node:perf_hooks';
+import { resolve, relative, isAbsolute } from 'node:path';
 
 const [bundle, fixture, countArg = '50'] = process.argv.slice(2);
 const count = Number(countArg);
 if (!bundle || !fixture || !Number.isSafeInteger(count) || count < 1 || count > 10000) throw Error('usage: node bench-browser-redraw.mjs BUNDLE HTML [ITERATIONS]');
-const api = (await import(pathToFileURL(bundle))).default.api;
-const html = readFileSync(fixture, 'utf8');
+
+const ROOT = resolve(process.cwd());
+const ensureWithinRoot = (inputPath, label) => {
+  const absolutePath = resolve(ROOT, inputPath);
+  const rel = relative(ROOT, absolutePath);
+  if (rel.startsWith('..') || isAbsolute(rel)) throw Error(`${label} must be within ${ROOT}`);
+  return absolutePath;
+};
+
+const bundlePath = ensureWithinRoot(bundle, 'BUNDLE');
+const fixturePath = ensureWithinRoot(fixture, 'HTML');
+const api = (await import(pathToFileURL(bundlePath))).default.api;
+const html = readFileSync(fixturePath, 'utf8');
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const b = api.createSimulation();
 if (b.route('/study', html).type !== 'ok') throw Error('route failed');
