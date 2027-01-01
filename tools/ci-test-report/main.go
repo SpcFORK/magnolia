@@ -158,6 +158,10 @@ func testArgs(mode string) ([]string, error) {
 		return []string{"test", "-json", "-count=1", "-timeout=3m", "-run", "^TestGUIWin32PresenterFrames$", "."}, nil
 	case "gui-renderer":
 		return []string{"test", "-json", "-count=1", "-timeout=4m", "-run", "^TestGUIRenderer", "./test/go"}, nil
+	case "gui-portable":
+		return []string{"test", "-json", "-count=1", "-timeout=4m", "-run", "^TestGUI(RenderBufferReferenceParity|PixelRunReferenceParity|PixelValidationAndPlanning|PixelMaximumRunPlanning|ShaderWebGLContextProgramReuse)$", "./test/go"}, nil
+	case "installer-parity":
+		return []string{"test", "-json", "-count=1", "-timeout=4m", "-run", "^TestInstaller(BackgroundOptimizedParityAndContourCache|RetainedUIOverlayCache)$", "."}, nil
 	default:
 		return nil, fmt.Errorf("unknown test mode %q", mode)
 	}
@@ -208,7 +212,7 @@ func execute(out io.Writer, stderr io.Writer, mode string) error {
 func main() {
 	mode := "short"
 	if len(os.Args) > 2 {
-		fmt.Fprintln(os.Stderr, "usage: ci-test-report [short|full|gui-presenter|gui-renderer]")
+		fmt.Fprintln(os.Stderr, "usage: ci-test-report [short|full|gui-presenter|gui-renderer|gui-portable|installer-parity]")
 		os.Exit(2)
 	}
 	if len(os.Args) == 2 {

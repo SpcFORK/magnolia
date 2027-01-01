@@ -125,6 +125,12 @@ func TestModes(t *testing.T) {
 	if err != nil || !strings.Contains(strings.Join(renderer, " "), "-json") || !strings.Contains(strings.Join(renderer, " "), "^TestGUIRenderer") {
 		t.Fatalf("renderer mode: %v %v", renderer, err)
 	}
+	for _, mode := range []string{"gui-portable", "installer-parity"} {
+		args, err := testArgs(mode)
+		if err != nil || !strings.Contains(strings.Join(args, " "), "-json") || !strings.Contains(strings.Join(args, " "), "-timeout=4m") {
+			t.Fatalf("%s mode: %v %v", mode, args, err)
+		}
+	}
 	if _, err := testArgs("anything else"); err == nil {
 		t.Fatal("invalid mode accepted")
 	}
