@@ -33,9 +33,19 @@ def _validated_exec_path(value, default):
     candidate = value
     if not os.path.isabs(candidate):
         raise RuntimeError(f"executable path must be absolute: {candidate!r}")
-    if not os.path.isfile(candidate) or not os.access(candidate, os.X_OK):
+    candidate_real = os.path.realpath(candidate)
+    allowed_root = os.path.realpath("/tmp/ref")
+    try:
+        common = os.path.commonpath([allowed_root, candidate_real])
+    except ValueError:
+        common = ""
+    if common != allowed_root:
+        raise RuntimeError(
+            f"executable path must be under {allowed_root!r}: {candidate!r}"
+        )
+    if not os.path.isfile(candidate_real) or not os.access(candidate_real, os.X_OK):
         raise RuntimeError(f"executable is missing or not executable: {candidate!r}")
-    return candidate
+    return candidate_real
 
 
 def _validated_exec_cmd(value, default):
