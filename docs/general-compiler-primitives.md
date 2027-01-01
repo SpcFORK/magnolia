@@ -208,20 +208,14 @@ retains its stricter no-comment policy. The rewriter still checks member CRCs,
 class identities and signature policy independently. Class identity, member checksums, resource limits and VM
 semantics remain in their respective layers.
 
-`bounded-lines.each(raw, maxBytes, maxLine, stripCR?, callback)` iterates
-LF-delimited physical lines, optionally removing one trailing CR before
-checking line length. The callback gets the line and its one-based number;
-returning `false` stops iteration without validating later lines. Empty input
-and trailing LF produce an empty line. Input is capped at 1 MiB, and callers
-choose lower byte and line limits. A small prefix is split first; if iteration
-continues, the remaining input is split eagerly. The JAR manifest reader keeps
-its header, continuation and duplicate policies separately. The browser's
-plain-text preview uses the same line reader with CR preservation and its own
-256-line limit. This helper does not decode Unicode or interpret headers.
-In one native-interpreter ablation, ten first-line stops on a 128 KiB input
-(`bench/bounded-lines-traversal.oak early`) used 2.15 s CPU before and 0.010 s
-after; two complete 65,537-line traversals (`full`) used 0.98 s and 1.10 s.
-These are workload-specific measurements, not general throughput guarantees.
+The JAR manifest reader uses `str.split` and `std.loop` directly for physical
+lines. It retains its 64 KiB input cap, 8,192-byte line limit after stripping
+one trailing CR, and early termination at the first blank line or error. The
+browser's plain-text preview uses `str.split` without stripping CR and retains
+its 256-line limit, including empty and trailing lines. The former
+`bounded-lines` module has been removed; callers must migrate to the standard
+string and iteration APIs and enforce their own limits.
+
 
 `unsigned-varint.read(raw, offset, width)` and `write(value, width)` handle
 canonical unsigned LEB128 for widths from 1 through 32 bits. Reads return a

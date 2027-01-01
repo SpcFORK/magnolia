@@ -271,9 +271,8 @@ and [W3C CSP](https://www.w3.org/TR/CSP3/).
 navigation or `close()` invalidates an earlier pending navigation. Back and
 forward refetch; up to 128 history entries are retained. HTTP errors with a
 text body may be displayed. HTML, `text/*` and JSON bodies are limited to
-4,096 bytes, 256 preview lines and 128 links. Plain-text and JSON previews use
-the shared bounded physical-line reader: they split on LF without stripping CR,
-and preserve empty and trailing lines. The limit is checked **after**
+4,096 bytes, 256 preview lines and 128 links. Plain-text and JSON previews split
+on LF without stripping CR and preserve empty and trailing lines. The limit is checked **after**
 the transport reads the response. Image input is checked after fetching: PNG is limited to 64 KiB, JPEG to
 1 MiB, and each is limited to 65,536 pixels; up to 16 image fetches may
 be initiated per HTML document. Transport/network allocations can therefore
