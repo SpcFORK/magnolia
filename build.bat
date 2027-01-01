@@ -1,5 +1,12 @@
 @echo off
 setlocal enabledelayedexpansion
+cd /d "%~dp0"
+
+rem Editor installation also works independently of the compiler and rsrc.
+echo Installing highlighting for detected editors...
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0tools\install-editor-support.ps1"
+if errorlevel 1 exit /b 1
+if /i "%~1"=="--install-highlighting" exit /b 0
 
 set "LOGO_1=./Magnolia.jpg"
 set "LOGO_2=./Magnolia2.png"

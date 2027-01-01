@@ -1,4 +1,4 @@
-"""Verify the shipped extension ZIP matches its source files."""
+"""Verify the reproducible extension ZIP matches its source files."""
 import importlib.util
 import io
 import unittest
@@ -12,9 +12,8 @@ spec.loader.exec_module(package)
 
 
 class EditorPackageTests(unittest.TestCase):
-    def test_archive_is_current_and_contains_only_runtime_files(self):
+    def test_archive_is_reproducible_and_contains_only_runtime_files(self):
         data = package.archive_bytes()
-        self.assertEqual(package.OUTPUT.read_bytes(), data)
         self.assertEqual(package.archive_bytes(), data)
         with zipfile.ZipFile(io.BytesIO(data)) as archive:
             expected = {'oak-vscode/' + name for name in package.FILES}

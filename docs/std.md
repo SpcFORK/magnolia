@@ -189,6 +189,30 @@ reduce([1, 2, 3], 0, fn(acc, x) acc + x) // => 6
 reduce(['a', 'b', 'c'], '', fn(acc, x) acc + x) // => 'abc'
 ```
 
+### `reduceUntil(xs, seed, f)`
+
+Folds a list or string left to right. `f(acc, item, index, stop)` normally
+returns the next accumulator; calling `stop(value)` chooses the final result
+and prevents later calls. The current callback still finishes, its ordinary
+return is ignored, and the last `stop` call wins. Empty input returns `seed`;
+`?` and `_` are valid accumulator and stop values.
+
+```oak
+result := std.reduceUntil([2, 4, 5, 8], 0, fn(sum, n, i, stop) {
+    if n % 2 = 1 -> stop({ index: i, sum: sum })
+    sum + n
+}) // => { index: 2, sum: 6 }
+```
+
+The input length is captured once; elements are read from the original list as
+they are visited, so later element changes are visible but appended items are
+not visited. A string is visited by Oak string indices (bytes), not Unicode
+code points or grapheme clusters. Values are borrowed, not deep-copied. Call
+`stop` synchronously from the callback. This is different from
+[`comprehend(:try_reduce, ...)`](comprehensions.md#fail-fast-result-fold):
+that form snapshots a list and stops on an error result, whereas `reduceUntil`
+accepts a normal early result and also handles strings and indices.
+
 ### `flatten(xs)`
 
 Flattens a list of lists by one level.

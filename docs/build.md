@@ -41,6 +41,19 @@ build := import('build')
 - **Minification**: Optimizes output for production
 - **Tree shaking**: Removes unused code
 
+## Builtins in bundled modules
+
+The builder includes public runtime builtin names in a module's exports unless
+that module declares the name itself. This lets bundled imports use values
+such as `std.len` or `math.pow` without source-level capture aliases. Explicit
+local declarations, including `?`, win. Capability support still differs by
+target: JavaScript has host-specific stubs and the C target currently exposes
+some host-only builtins as `?`. Internal `___` hooks are not covered by this
+public export list. First-class `import` in a generated bundle can resolve
+included modules; it does not make dynamically named modules discoverable at
+build time. Relative dynamic imports are not generally portable. Generating
+these exports increases bundle size; this is not yet optimized away.
+
 ## Functions
 
 ### `configure(config)`

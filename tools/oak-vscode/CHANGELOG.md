@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Highlight class declarations, member names, separators, and Vim string escapes.
+- Add a Windows installer for detected VS Code, Vim and Neovim configurations.
+
 ## 0.1.0
 
 - Updated syntax highlighting for current Magnolia/Oak keywords, `mc` macros,

@@ -865,8 +865,12 @@ The [samples/](samples/) directory contains **67 example programs** covering the
 
 | Editor | Plugin | Location |
 |--------|--------|----------|
-| **VS Code** | Oak/Magnolia syntax highlighting | [tools/oak-vscode/](tools/oak-vscode/) (also available as [oak-vscode.zip](tools/oak-vscode.zip)) — editor plugin, kept out of the core tree |
-| **Vim** | Syntax file | [tools/oak.vim](tools/oak.vim) — editor plugin, kept out of the core tree |
+| **VS Code** | Oak/Magnolia syntax highlighting | [tools/oak-vscode/](tools/oak-vscode/) — source extension; a ZIP can be generated locally |
+| **Vim / Neovim** | Syntax and filetype files | [tools/oak.vim](tools/oak.vim), [tools/oak-filetype.vim](tools/oak-filetype.vim) |
+
+On Windows, `build.bat --install-highlighting` installs or updates the files
+for detected editors without running the build. See the [editor setup](tools/oak-vscode/README.md)
+for custom paths and manual installation.
 
 ---
 

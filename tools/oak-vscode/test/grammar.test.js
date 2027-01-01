@@ -30,6 +30,13 @@ async function main() {
   }
   const cases = [
     ['mc twice(x) x + x', 'mc', 'keyword.control.oak'],
+    ['cs Counter(start) start', 'cs', 'keyword.control.oak'],
+    ['cs Counter(start) start', 'Counter', 'entity.name.type.class.oak'],
+    ['cs λ?(x) x', 'λ?', 'entity.name.type.class.oak'],
+    ['obj.member', 'member', 'variable.other.property.oak'],
+    ['obj.method()', 'method', 'entity.name.function.oak'],
+    ["'a\\\\n'", '\\\\n', 'constant.character.escape.oak'],
+    ['x := {a: 1, b: 2}', ',', 'punctuation.separator.oak'],
     ['fn valid?(x) true', 'valid?', 'entity.name.function.oak'],
     ['fn λ?(x) x', 'λ?', 'entity.name.function.oak'],
     ['name := :ready', ':ready', 'constant.other.symbol.oak'],

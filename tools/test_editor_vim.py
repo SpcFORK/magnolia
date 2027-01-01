@@ -16,9 +16,34 @@ VIM = os.environ.get('VIM_BIN') or shutil.which('vim')
 
 @unittest.skipUnless(VIM, 'Vim not installed; set VIM_BIN to run')
 class VimSyntaxTests(unittest.TestCase):
+    def test_filetype_detection_for_all_extensions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            temp = Path(directory)
+            (temp / 'ftdetect').mkdir()
+            shutil.copyfile(ROOT / 'tools/oak-filetype.vim', temp / 'ftdetect/magnolia.vim')
+            output, script = temp / 'types.txt', temp / 'check.vim'
+            def quote(value):
+                return "'" + str(value).replace("'", "''") + "'"
+            commands = [
+                f'execute "set runtimepath^=" . fnameescape({quote(temp)})',
+                'filetype on', 'let out = []',
+            ]
+            for extension in ('oak', 'ok', 'mag', 'mg'):
+                commands += [f'execute "edit " . fnameescape({quote(temp / ("sample." + extension))})',
+                             'call add(out, &filetype)']
+            commands += [f'call writefile(out, {quote(output)})', 'qa!']
+            script.write_text('\n'.join(commands) + '\n', encoding='utf-8')
+            result = subprocess.run([VIM, '-Nu', 'NONE', '-n', '-es', '-S', str(script)],
+                                    capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(output.read_text().splitlines(), ['oak'] * 4)
+
     def test_syntax_groups_in_real_vim(self):
         cases = [
             ('mc twice(x) x + x', 'mc', 'oakKeyword'),
+            ('cs Counter(start) start', 'Counter', 'oakClass'),
+            ('cs λ?(x) x', 'λ?', 'oakClass'),
+            (r"x := 'a\n'", r'\n', 'oakEscape'),
             ('fn valid?(x) true', 'valid?', 'oakFunction'),
             ('fn λ?(x) x', 'λ?', 'oakFunction'),
             ('x := :ready', ':ready', 'oakAtom'),

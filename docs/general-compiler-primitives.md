@@ -315,6 +315,14 @@ its end-relative displacements, record and execution limits and diagnostics;
 JVM target/handler validation and stack/frame verification remain separate.
 This does not add AVM2 execution or complete JVM or AVM verification.
 
+`std.reduceUntil(xs, seed, f)` is a general left-to-right fold with an
+explicit early result, an index and support for lists and byte strings. Unlike
+`comprehend(:try_reduce, ...)`, it does not require result objects or snapshot
+its input. `bounded-ranges.partition` uses it to stop at the first invalid
+field. `std.loop` now returns a breaker value even on its final finite
+iteration; code that relied on the former `?` must ignore the value or break
+with `?`. See [std](std.md) and [its reference](spec/std.md).
+
 `bounded-ranges.end(start, length, limit)` checks a half-open range before
 adding its endpoint. `partition` computes consecutive field starts and retains
 the cursor and index of the first rejected field. Positions are capped at

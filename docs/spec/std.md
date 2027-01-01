@@ -60,6 +60,18 @@ _Auto-generated from Magnolia source._
 
 ### `reduce(xs, seed, f)`
 
+### `reduceUntil(xs, seed, f)`
+
+Fold a list or byte string in index order. The callback receives
+`(accumulator, item, index, stop)`. Its return becomes the next accumulator,
+except that `stop(value)` selects the result and prevents subsequent callbacks.
+The current callback finishes; if it calls `stop` more than once, the last
+value wins. Empty input returns `seed`. `?` and `_` are valid values. The
+initial length is fixed, but each item is read from the original input when
+visited, without a snapshot; appended items are ignored. Use `stop`
+synchronously. See [the standard library guide](../std.md) for an example
+and the distinction from `comprehend(:try_reduce, ...)`.
+
 ### `flatten(xs)`
 
 ### `compact(xs)`
@@ -118,10 +130,14 @@ Calls `f(index, break)` in increasing index order, starting at zero. A
 nonnegative integer `max` limits the number of calls; a negative or omitted
 limit loops until the callback invokes `break(value)`. The callback's own
 return value does not stop the loop. Calling `break` marks the loop to stop
-when the callback returns, and normally makes `loop` return the supplied value
-(or `?` if none). For compatibility, a break in the last permitted iteration
-of a finite loop returns `?`: reaching the limit is checked first. Callers
-processing untrusted data should supply and validate their own finite limit.
+when the callback returns, and makes `loop` return the supplied value (or `?`
+if none), including on the last permitted iteration. A finite loop that
+finishes without a break returns `?`. Callers processing untrusted data should
+supply and validate their own finite limit.
+
+**Migration:** previously a break on the final iteration returned `?` even when
+a value was supplied. Code that deliberately depended on that behavior should
+ignore the result or explicitly supply `?` to the breaker.
 
 ### `aloop(max, f, done)`
 
