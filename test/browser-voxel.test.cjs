@@ -7,6 +7,9 @@ const { TextEncoder, TextDecoder } = require('node:util');
 const projectFile = require('../tools/trusted-project-file.cjs');
 const bundle = process.argv[2];
 if (!bundle) throw new Error('usage: node --experimental-vm-modules test/browser-voxel.test.cjs bundle.mjs');
+if (!/^[A-Za-z0-9._-]+\.mjs$/.test(bundle)) {
+ throw new Error('invalid bundle name: expected a .mjs filename with only [A-Za-z0-9._-]');
+}
 const bundlePath = projectFile(bundle, '.mjs', 'bundle');
 (async () => {
  const context = vm.createContext({TextEncoder, TextDecoder, URL, console, setTimeout, clearTimeout, setInterval, clearInterval});
