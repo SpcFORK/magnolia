@@ -58,9 +58,25 @@ def _validated_exec_cmd(value, default):
     candidate = value
     if os.path.isabs(candidate):
         canonical = os.path.realpath(candidate)
-        if not os.path.isfile(canonical) or not os.access(canonical, os.X_OK):
+        if not os.path.isabs(canonical):
+            raise RuntimeError(f"command path must be absolute: {canonical!r}")
+
+        allowed_root = os.path.realpath("/tmp/ref")
+        try:
+            common = os.path.commonpath([allowed_root, canonical])
+        except ValueError:
+            common = ""
+        if common != allowed_root:
+            raise RuntimeError(
+                f"command path must be under {allowed_root!r}: {canonical!r}"
+            )
+
+        rel = os.path.relpath(canonical, allowed_root)
+        trusted_cmd = os.path.realpath(os.path.join(allowed_root, rel))
+
+        if not os.path.isfile(trusted_cmd) or not os.access(trusted_cmd, os.X_OK):
             raise RuntimeError(f"command is missing or not executable: {candidate!r}")
-        return canonical
+        return trusted_cmd
     if os.path.sep in candidate or (os.path.altsep and os.path.altsep in candidate):
         raise RuntimeError(f"command name must not contain path separators: {candidate!r}")
     resolved = shutil.which(candidate)
