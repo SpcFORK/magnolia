@@ -4,7 +4,7 @@
 
 `libemail-imap` provides a compact IMAP client/server subset built on `socket`.
 
-This is the `email-`prefixed version of `imap`. The legacy `import('imap')` still works.
+Migration: `import('imap')` was removed; use `import('email-imap')` or `import('email').imap` instead.
 
 This library currently works on Magnolia's native runtime. In the JavaScript runtime it will fail with structured socket `:error` results until stream socket support is added there.
 
@@ -74,7 +74,7 @@ Mailbox shape:
 }
 ```
 
-Listener `options.startTLS? = true` enables `STARTTLS` and requires `certFile` / `keyFile`.
+Listener `options.startTLS? = true` enables `STARTTLS` and requires `certFile` / `keyFile`. STARTTLS availability is read when each connection is served; configure it before connecting rather than changing it during a session.
 
 ## Example
 

@@ -211,7 +211,6 @@ Start with the [GUI and retained UI guide](gui-ui-guide.md), [standard macros gu
 | [`image-qoi.oak`](../lib/image-qoi.oak) | [image-qoi.md](image-qoi.md) |
 | [`image-tga.oak`](../lib/image-tga.oak) | [image-tga.md](image-tga.md) |
 | [`image.oak`](../lib/image.oak) | [image.md](image.md) |
-| [`imap.oak`](../lib/imap.oak) | [imap.md](imap.md) |
 | [`installer-path.oak`](../lib/installer-path.oak) | Not indexed by matching name |
 | [`installer-ui.oak`](../lib/installer-ui.oak) | Not indexed by matching name |
 | [`installer-view.oak`](../lib/installer-view.oak) | Not indexed by matching name |
@@ -260,7 +259,6 @@ Start with the [GUI and retained UI guide](gui-ui-guide.md), [standard macros gu
 | [`pack-utils.oak`](../lib/pack-utils.oak) | [pack-utils.md](pack-utils.md) |
 | [`pack.oak`](../lib/pack.oak) | [pack.md](pack.md) |
 | [`path.oak`](../lib/path.oak) | [path.md](path.md) |
-| [`pop.oak`](../lib/pop.oak) | [pop.md](pop.md) |
 | [`random.oak`](../lib/random.oak) | [random.md](random.md) |
 | [`rmqr.oak`](../lib/rmqr.oak) | [rmqr.md](rmqr.md) |
 | [`runtime-codegen.oak`](../lib/runtime-codegen.oak) | [runtime-codegen.md](runtime-codegen.md) |
@@ -270,7 +268,6 @@ Start with the [GUI and retained UI guide](gui-ui-guide.md), [standard macros gu
 | [`sample.oak`](../lib/sample.oak) | [sample.md](sample.md) |
 | [`selfupdate.oak`](../lib/selfupdate.oak) | Not indexed by matching name |
 | [`shell.oak`](../lib/shell.oak) | [shell.md](shell.md) |
-| [`smtp.oak`](../lib/smtp.oak) | [smtp.md](smtp.md) |
 | [`socket.oak`](../lib/socket.oak) | [socket.md](socket.md) |
 | [`sort.oak`](../lib/sort.oak) | [sort.md](sort.md) |
 | [`state.oak`](../lib/state.oak) | Not indexed by matching name |

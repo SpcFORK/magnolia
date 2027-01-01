@@ -977,7 +977,7 @@ The [docs/spec/](docs/spec/) directory provides per-module API specifications or
 - **Data Formats** — [data.md](docs/spec/data.md) · [data-csv.md](docs/spec/data-csv.md) · [data-ini.md](docs/spec/data-ini.md) · [data-toml.md](docs/spec/data-toml.md) · [data-xml.md](docs/spec/data-xml.md) · [data-yaml.md](docs/spec/data-yaml.md) · [json.md](docs/spec/json.md) · [md.md](docs/spec/md.md) · [msgpack.md](docs/spec/msgpack.md)
 - **Image Formats** — [image.md](docs/spec/image.md) · [image-bmp.md](docs/spec/image-bmp.md) · [image-ico.md](docs/spec/image-ico.md) · [image-ppm.md](docs/spec/image-ppm.md) · [image-qoi.md](docs/spec/image-qoi.md) · [image-tga.md](docs/spec/image-tga.md)
 - **Compression** — [compression.md](docs/spec/compression.md) · [compression-huffman.md](docs/spec/compression-huffman.md) · [compression-lzw.md](docs/spec/compression-lzw.md) · [compression-rle.md](docs/spec/compression-rle.md)
-- **Networking** — [socket.md](docs/spec/socket.md) · [websocket.md](docs/spec/websocket.md) · [http.md](docs/spec/http.md) · [p2p.md](docs/spec/p2p.md) · [email.md](docs/spec/email.md) · [email-smtp.md](docs/spec/email-smtp.md) · [email-imap.md](docs/spec/email-imap.md) · [email-pop.md](docs/spec/email-pop.md) · [smtp.md](docs/spec/smtp.md) · [imap.md](docs/spec/imap.md) · [pop.md](docs/spec/pop.md) · [WLAN.md](docs/spec/WLAN.md)
+- **Networking** — [socket.md](docs/spec/socket.md) · [websocket.md](docs/spec/websocket.md) · [http.md](docs/spec/http.md) · [p2p.md](docs/spec/p2p.md) · [email.md](docs/spec/email.md) · [email-smtp.md](docs/spec/email-smtp.md) · [email-imap.md](docs/spec/email-imap.md) · [email-pop.md](docs/spec/email-pop.md) · [WLAN.md](docs/spec/WLAN.md)
 - **Crypto & Security** — [crypto.md](docs/spec/crypto.md) · [dataprot.md](docs/spec/dataprot.md)
 - **Math** — [math.md](docs/spec/math.md) · [math-base.md](docs/spec/math-base.md) · [math-geo.md](docs/spec/math-geo.md) · [math-stats.md](docs/spec/math-stats.md)
 - **Runtime & VMs** — [Virtual.md](docs/spec/Virtual.md) · [Virtual-Bytecode.md](docs/spec/Virtual-Bytecode.md) · [VirtualToken.md](docs/spec/VirtualToken.md) · [wasm-vm.md](docs/spec/wasm-vm.md) · [wasm-vm-runtime.md](docs/spec/wasm-vm-runtime.md) · [runtime-native.md](docs/spec/runtime-native.md) · [runtime-js.md](docs/spec/runtime-js.md) · [runtime-codegen.md](docs/spec/runtime-codegen.md) · [codegen-common.md](docs/spec/codegen-common.md)
@@ -1002,9 +1002,9 @@ The [docs/spec/](docs/spec/) directory provides per-module API specifications or
 </details>
 
 <details>
-<summary><strong>Networking</strong> (12 docs)</summary>
+<summary><strong>Networking</strong> (9 docs)</summary>
 
-[http.md](docs/http.md) · [websocket.md](docs/websocket.md) · [socket.md](docs/socket.md) · [p2p.md](docs/p2p.md) · [smtp.md](docs/smtp.md) · [imap.md](docs/imap.md) · [pop.md](docs/pop.md) · [wlan.md](docs/wlan.md) · [email.md](docs/email.md) · [email-imap.md](docs/email-imap.md) · [email-pop.md](docs/email-pop.md) · [email-smtp.md](docs/email-smtp.md)
+[http.md](docs/http.md) · [websocket.md](docs/websocket.md) · [socket.md](docs/socket.md) · [p2p.md](docs/p2p.md) · [wlan.md](docs/wlan.md) · [email.md](docs/email.md) · [email-imap.md](docs/email-imap.md) · [email-pop.md](docs/email-pop.md) · [email-smtp.md](docs/email-smtp.md)
 
 </details>
 
@@ -1073,7 +1073,7 @@ The [docs/spec/](docs/spec/) directory also contains Mermaid dependency graphs f
 - **Data Formats** — [data.mmd](docs/spec/data.mmd) · [data-csv.mmd](docs/spec/data-csv.mmd) · [data-ini.mmd](docs/spec/data-ini.mmd) · [data-toml.mmd](docs/spec/data-toml.mmd) · [data-xml.mmd](docs/spec/data-xml.mmd) · [data-yaml.mmd](docs/spec/data-yaml.mmd) · [json.mmd](docs/spec/json.mmd) · [md.mmd](docs/spec/md.mmd) · [msgpack.mmd](docs/spec/msgpack.mmd)
 - **Image Formats** — [image.mmd](docs/spec/image.mmd) · [image-bmp.mmd](docs/spec/image-bmp.mmd) · [image-ico.mmd](docs/spec/image-ico.mmd) · [image-ppm.mmd](docs/spec/image-ppm.mmd) · [image-qoi.mmd](docs/spec/image-qoi.mmd) · [image-tga.mmd](docs/spec/image-tga.mmd)
 - **Compression** — [compression.mmd](docs/spec/compression.mmd) · [compression-huffman.mmd](docs/spec/compression-huffman.mmd) · [compression-lzw.mmd](docs/spec/compression-lzw.mmd) · [compression-rle.mmd](docs/spec/compression-rle.mmd)
-- **Networking** — [http.mmd](docs/spec/http.mmd) · [p2p.mmd](docs/spec/p2p.mmd) · [socket.mmd](docs/spec/socket.mmd) · [websocket.mmd](docs/spec/websocket.mmd) · [WLAN.mmd](docs/spec/WLAN.mmd) · [email.mmd](docs/spec/email.mmd) · [email-imap.mmd](docs/spec/email-imap.mmd) · [email-pop.mmd](docs/spec/email-pop.mmd) · [email-smtp.mmd](docs/spec/email-smtp.mmd) · [imap.mmd](docs/spec/imap.mmd) · [pop.mmd](docs/spec/pop.mmd) · [smtp.mmd](docs/spec/smtp.mmd)
+- **Networking** — [http.mmd](docs/spec/http.mmd) · [p2p.mmd](docs/spec/p2p.mmd) · [socket.mmd](docs/spec/socket.mmd) · [websocket.mmd](docs/spec/websocket.mmd) · [WLAN.mmd](docs/spec/WLAN.mmd) · [email.mmd](docs/spec/email.mmd) · [email-imap.mmd](docs/spec/email-imap.mmd) · [email-pop.mmd](docs/spec/email-pop.mmd) · [email-smtp.mmd](docs/spec/email-smtp.mmd)
 - **Crypto & Security** — [crypto.mmd](docs/spec/crypto.mmd) · [dataprot.mmd](docs/spec/dataprot.mmd)
 - **Math** — [math.mmd](docs/spec/math.mmd) · [math-base.mmd](docs/spec/math-base.mmd) · [math-geo.mmd](docs/spec/math-geo.mmd) · [math-stats.mmd](docs/spec/math-stats.mmd)
 - **Runtime & VMs** — [Virtual.mmd](docs/spec/Virtual.mmd) · [Virtual-Bytecode.mmd](docs/spec/Virtual-Bytecode.mmd) · [VirtualToken.mmd](docs/spec/VirtualToken.mmd) · [wasm-vm.mmd](docs/spec/wasm-vm.mmd) · [wasm-vm-runtime.mmd](docs/spec/wasm-vm-runtime.mmd) · [runtime-native.mmd](docs/spec/runtime-native.mmd) · [runtime-js.mmd](docs/spec/runtime-js.mmd) · [runtime-codegen.mmd](docs/spec/runtime-codegen.mmd) · [codegen-common.mmd](docs/spec/codegen-common.mmd)

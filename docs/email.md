@@ -30,7 +30,7 @@ pop := import('email-pop')
 imap := import('email-imap')
 ```
 
-The legacy import names `import('smtp')`, `import('pop')`, and `import('imap')` remain available for backward compatibility.
+**Migration:** The legacy `import('smtp')`, `import('pop')`, and `import('imap')` modules have been removed. Replace them with `import('email-smtp')`, `import('email-pop')`, and `import('email-imap')`, respectively, or use the corresponding fields of `import('email')`.
 
 ## Example
 

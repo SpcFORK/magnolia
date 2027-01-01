@@ -4,7 +4,7 @@
 
 `libemail-smtp` provides a practical SMTP client/server subset built on `socket`.
 
-This is the `email-`prefixed version of `smtp`. The legacy `import('smtp')` still works.
+Migration: `import('smtp')` was removed; use `import('email-smtp')` or `import('email').smtp` instead.
 
 This library currently works on Magnolia's native runtime. In the JavaScript runtime it will fail with structured socket `:error` results until stream socket support is added there.
 
