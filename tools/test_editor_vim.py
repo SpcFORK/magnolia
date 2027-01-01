@@ -23,7 +23,8 @@ def _validated_vim_binary(candidate):
     path = Path(candidate)
     if path.name.lower() not in ('vim', 'nvim', 'vim.exe', 'nvim.exe'):
         return None
-    if not path.is_absolute() and path.parent == Path('.'):
+    user_provided_absolute = path.is_absolute()
+    if not user_provided_absolute and path.parent == Path('.'):
         found = shutil.which(str(path))
         if not found:
             return None
@@ -40,6 +41,10 @@ def _validated_vim_binary(candidate):
         resolved = path.resolve(strict=True)
     except (OSError, RuntimeError):
         return None
+    if user_provided_absolute:
+        allowed_roots = [Path('/usr/bin'), Path('/usr/local/bin'), Path('/bin'), Path('/opt/homebrew/bin')]
+        if not any(root == resolved or root in resolved.parents for root in allowed_roots):
+            return None
     if not resolved.is_file() or not os.access(resolved, os.X_OK):
         return None
     # Preserve the selected path: system /usr/bin/vim commonly resolves to
