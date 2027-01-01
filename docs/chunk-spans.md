@@ -12,4 +12,6 @@ present; streaming callers must check availability before reading them.
 Malformed input, an invalid order, an out-of-range header or a payload/pad
 outside the limit returns `{type: :error, code}`. The helper does not enforce
 file type, inspect padding contents, reject duplicates or set overall resource
-limits; those decisions belong to the caller.
+limits; those decisions belong to the caller. Consumers include the checked
+PCM and IEEE WAV readers, the streaming AIFF probe, and the native GUI sound
+WAV parser; each retains its own format rules and diagnostics.

@@ -29,9 +29,11 @@ if player.type != :error -> {
 
 - `load(source)` accepts a local WAV path for the native player. The supported
   format is uncompressed signed 16-bit little-endian PCM, mono or stereo,
-  8–48 kHz, with a maximum file size of 32 MiB. Compressed audio, URLs and
-  direct sample buffers are not supported. Custom backends interpret sources
-  themselves. On the web, the source is a media URL (ASCII or percent-encoded,
+  8–48 kHz, with a maximum file size of 32 MiB. The RIFF file must have one
+  `fmt ` chunk and one nonempty `data` chunk, complete frames, and at most
+  4,096 chunks; unknown chunks and their word-alignment padding are supported.
+  Compressed audio, URLs and direct sample buffers are not supported. Custom
+  backends interpret sources themselves. On the web, the source is a media URL (ASCII or percent-encoded,
   including caller-owned `blob:` URLs); format and codec support depend on the
   browser. The caller is responsible for revoking its own blob URLs.
 - `play()`, `pause()`, `stop()` and `seek(seconds)` submit commands.
