@@ -121,6 +121,10 @@ func TestModes(t *testing.T) {
 	if err != nil || !strings.Contains(strings.Join(presenter, " "), "-json") || !strings.Contains(strings.Join(presenter, " "), "^TestGUIWin32PresenterFrames$") {
 		t.Fatalf("presenter mode: %v %v", presenter, err)
 	}
+	renderer, err := testArgs("gui-renderer")
+	if err != nil || !strings.Contains(strings.Join(renderer, " "), "-json") || !strings.Contains(strings.Join(renderer, " "), "^TestGUIRenderer") {
+		t.Fatalf("renderer mode: %v %v", renderer, err)
+	}
 	if _, err := testArgs("anything else"); err == nil {
 		t.Fatal("invalid mode accepted")
 	}

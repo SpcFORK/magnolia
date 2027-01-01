@@ -72,6 +72,8 @@ func TestGoCodegenRecordStorage(t *testing.T) {
 		{"rebind-alias", base + `other := []; rows <- other; rows << { a: 8, b: 9 }; print(string(rows.(0).a))`, false},
 		{"nonlist-rebind", base + `rows <- 4; print(string(rows << 1))`, false},
 		{"builtin-shadow", base + `fn len(xs) 10; print(string(len(rows)))`, false},
+		{"real-exec-reference", base + `x := exec; print(string(type(x)))`, false},
+		{"shadowed-exec", base + `fn exec() 9; print(string(exec()))`, false},
 		{"expression-push", base + `print(string(len(rows << { a: 3, b: 4 })))`, false},
 		{"helper-shadow", base + `__mg_records_0_box := 5; print(string(rows.(0).a) + ':' + string(__mg_records_0_box))`, false},
 	}

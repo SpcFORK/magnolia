@@ -156,6 +156,8 @@ func testArgs(mode string) ([]string, error) {
 		return []string{"test", "-json", "./...", "-timeout", "35m"}, nil
 	case "gui-presenter":
 		return []string{"test", "-json", "-count=1", "-timeout=3m", "-run", "^TestGUIWin32PresenterFrames$", "."}, nil
+	case "gui-renderer":
+		return []string{"test", "-json", "-count=1", "-timeout=4m", "-run", "^TestGUIRenderer", "./test/go"}, nil
 	default:
 		return nil, fmt.Errorf("unknown test mode %q", mode)
 	}
@@ -206,7 +208,7 @@ func execute(out io.Writer, stderr io.Writer, mode string) error {
 func main() {
 	mode := "short"
 	if len(os.Args) > 2 {
-		fmt.Fprintln(os.Stderr, "usage: ci-test-report [short|full|gui-presenter]")
+		fmt.Fprintln(os.Stderr, "usage: ci-test-report [short|full|gui-presenter|gui-renderer]")
 		os.Exit(2)
 	}
 	if len(os.Args) == 2 {

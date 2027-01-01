@@ -5,7 +5,7 @@ Source commit: `__COMMIT__` on `arena/13fb0762-magnolia`.
 ### Highlights
 
 - Generalized bounded parser scans, byte spans, ZIP directory lookup, and Virtual bytecode host-library resolution.
-- Added `std.reduceUntil`, corrected `std.loop` final-iteration breaks, and consolidated shared modules. The loop change and removed legacy module names are API changes.
+- Added `std.reduceUntil`, corrected `std.loop` final-iteration breaks, made `std.some` and `std.every` stop traversal when their result is known, and consolidated shared modules. The loop change and removed legacy module names are API changes.
 - Export public runtime builtin names from bundled modules without the old std/math capture groups. Target capabilities still differ; C does not implement every host-only builtin, and generated bundles cannot discover dynamically named modules automatically.
 - Updated VS Code and Vim highlighting. On Windows, `build.bat --install-highlighting` updates detected editor configurations.
 
