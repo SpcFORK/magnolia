@@ -53,9 +53,10 @@ def _validated_exec_cmd(value, default):
         return default  # Preserve PATH/GOROOT lookup at execution time.
     candidate = value
     if os.path.isabs(candidate):
-        if not os.path.isfile(candidate) or not os.access(candidate, os.X_OK):
+        canonical = os.path.realpath(candidate)
+        if not os.path.isfile(canonical) or not os.access(canonical, os.X_OK):
             raise RuntimeError(f"command is missing or not executable: {candidate!r}")
-        return candidate
+        return canonical
     if os.path.sep in candidate or (os.path.altsep and os.path.altsep in candidate):
         raise RuntimeError(f"command name must not contain path separators: {candidate!r}")
     resolved = shutil.which(candidate)
