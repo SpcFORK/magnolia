@@ -19,6 +19,28 @@ const context = vm.createContext({
   }
 });
 const source = fs.readFileSync(bundlePath, 'utf8');
+
+function assertTrustedBundleSource(filePath, code) {
+  if (!path.isAbsolute(filePath)) throw new Error('bundle path must be absolute');
+  if (path.extname(filePath) !== '.mjs') throw new Error('bundle must be a .mjs file');
+  const st = fs.statSync(filePath);
+  if (!st.isFile()) throw new Error('bundle path must reference a file');
+  if (typeof code !== 'string') throw new Error('bundle source must be text');
+
+  // Browser-like generated bundle should not access Node/process internals.
+  const forbidden = [
+    /\bprocess\b/,
+    /\brequire\s*\(/,
+    /\bimport\s+['"]node:/,
+    /\bimport\s*\(\s*['"]node:/
+  ];
+  if (forbidden.some((re) => re.test(code))) {
+    throw new Error('bundle contains forbidden host runtime access');
+  }
+}
+
+assertTrustedBundleSource(bundlePath, source);
+
 async function load(context) {
   const module = new vm.SourceTextModule(source, {context, identifier: bundlePath});
   await module.link(() => { throw new Error('unexpected module import'); });
