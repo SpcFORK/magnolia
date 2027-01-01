@@ -2,10 +2,19 @@
 // node:vm is not a security boundary. Only load a trusted generated bundle.
 const fs = require('node:fs');
 const path = require('node:path');
+const path = require('node:path');
 const vm = require('node:vm');
 const assert = require('node:assert/strict');
-const { TextEncoder, TextDecoder } = require('node:util');
-const bundle = process.argv[2];
+const bundleArg = process.argv[2];
+if (!bundleArg) throw new Error('usage: node --experimental-vm-modules test/browser-voxel.test.cjs bundle.mjs');
+const safeRoot = path.resolve(__dirname, '..');
+const bundle = path.resolve(safeRoot, bundleArg);
+if (!bundle.startsWith(safeRoot + path.sep)) {
+ throw new Error('bundle path must be within repository root');
+}
+if (path.extname(bundle) !== '.mjs') {
+ throw new Error('bundle must be a .mjs file');
+}
 if (!bundle) throw new Error('usage: node --experimental-vm-modules test/browser-voxel.test.cjs bundle.mjs');
 const allowedRoot = path.resolve(__dirname);
 const bundlePath = path.resolve(process.cwd(), bundle);
