@@ -1,11 +1,17 @@
 const fs = require('node:fs');
 const vm = require('node:vm');
+const path = require('node:path');
 const projectFile = require('../tools/trusted-project-file.cjs');
 const assert = require('node:assert/strict');
 const bundle = process.argv[2];
 if (!bundle) throw new Error('usage: node test/req-browser.test.cjs bundle.js');
 const resolvedBundle = projectFile(bundle, '.js', 'bundle');
-const code = fs.readFileSync(resolvedBundle, 'utf8');
+const absoluteBundle = path.resolve(resolvedBundle);
+if (path.extname(absoluteBundle) !== '.js') throw new Error('bundle must be a .js file');
+const stat = fs.statSync(absoluteBundle);
+if (!stat.isFile()) throw new Error('bundle must be a regular file');
+if (stat.size > 10 * 1024 * 1024) throw new Error('bundle too large');
+const code = fs.readFileSync(absoluteBundle, 'utf8');
 function context(fetch) {
  const g = {URL, console, setTimeout, clearTimeout};
  if (fetch !== undefined) g.fetch = fetch;
