@@ -7,6 +7,15 @@ const { TextEncoder, TextDecoder } = require('node:util');
 const path = require('node:path');
 const bundle = process.argv[2];
 if (!bundle) throw new Error('usage: node --experimental-vm-modules test/browser-web.test.cjs bundle.mjs');
+const projectRoot = path.resolve(__dirname, '..');
+const bundlePath = path.resolve(projectRoot, bundle);
+const rel = path.relative(projectRoot, bundlePath);
+if (rel.startsWith('..') || path.isAbsolute(rel)) {
+  throw new Error('bundle path must stay within project root');
+}
+if (path.extname(bundlePath) !== '.mjs') {
+  throw new Error('bundle must be a .mjs file');
+}
 let requests = [];
 const context = vm.createContext({
   TextEncoder, TextDecoder, URL, console, setTimeout, clearTimeout, setInterval, clearInterval,
@@ -16,9 +25,9 @@ const context = vm.createContext({
     return { type: 'basic', status: 200, headers: {forEach: f => f('text/html', 'content-type')}, arrayBuffer: async () => bytes.buffer };
   }
 });
-const source = fs.readFileSync(bundle, 'utf8');
+const source = fs.readFileSync(bundlePath, 'utf8');
 async function load(context) {
-  const module = new vm.SourceTextModule(source, {context, identifier: bundle});
+  const module = new vm.SourceTextModule(source, {context, identifier: bundlePath});
   await module.link(() => { throw new Error('unexpected module import'); });
   await module.evaluate({timeout: 30000});
   assert.equal(context.MagnoliaBrowser, undefined);
