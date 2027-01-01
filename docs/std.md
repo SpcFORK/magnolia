@@ -233,7 +233,10 @@ compact([1, ?, 2, ?, 3]) // => [1, 2, 3]
 
 ### `some(xs, pred)`
 
-Returns true if at least one element satisfies the predicate (or is truthy if no predicate given).
+Returns true if at least one element satisfies the predicate. The predicate
+receives `(item, index)` and must return a boolean; if omitted, the elements
+themselves must be booleans. Empty input returns false. Traversal stops as
+soon as the result is true.
 
 ```oak
 some([false, true, false]) // => true
@@ -243,7 +246,15 @@ some([1, 2, 3], fn(x) x > 5) // => false
 
 ### `every(xs, pred)`
 
-Returns true if all elements satisfy the predicate (or are truthy if no predicate given).
+Returns true if all elements satisfy the predicate. Like `some`, it accepts
+lists or byte strings, passes `(item, index)` to the predicate, and requires
+boolean results (or boolean elements if the predicate is omitted). Empty input
+returns true. Traversal stops as soon as the result is false.
+
+Both functions read the current length and each element as they visit it; list
+changes and appended elements are visible until a decisive result is found.
+Unlike `reduceUntil`, they do not capture the initial length. A string is
+visited by byte index.
 
 ```oak
 every([true, true, true]) // => true

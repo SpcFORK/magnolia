@@ -78,7 +78,17 @@ and the distinction from `comprehend(:try_reduce, ...)`.
 
 ### `some(xs, pred)`
 
+Return true on the first true predicate result, or false if none. Empty input
+returns false.
+
 ### `every(xs, pred)`
+
+Return false on the first false predicate result, or true if none. Empty input
+returns true. Both functions visit lists or byte strings in index order; the
+predicate receives `(item, index)` and must return a boolean. If omitted, it
+defaults to identity, so elements must be booleans. Traversal ends when the
+result is known. Until then, the current length and elements are read live;
+list mutations and appends may affect later visits.
 
 ### `append(xs, ys)`
 
