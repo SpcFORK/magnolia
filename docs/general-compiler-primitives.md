@@ -211,9 +211,19 @@ comment reaches the end of the input, within the 64 MiB archive and 65,535-byte
 comment bounds. It only locates a candidate; it does not validate directory
 entries or make an archive safe. The applet and JAR class readers and the JAR
 rewriter allow ZIP comments, while the MIDlet resource selector deliberately
-retains its stricter no-comment policy. The rewriter still checks member CRCs,
-class identities and signature policy independently. Class identity, member checksums, resource limits and VM
-semantics remain in their respective layers.
+retains its stricter no-comment policy. The locator checks the common
+no-comment case directly; otherwise it searches backwards in windows of at
+most 2,048 candidate offsets using `str.indexOf`, retaining the last candidate
+whose comment reaches EOF. The windows bound temporary slices even when input
+contains many false signatures. It does not replace directory validation: the
+rewriter still checks member CRCs, class identities and signature policy
+independently. On `bench/zip-directory-comments.oak` (`plain 5`, `dense 1`
+and `empty 10000`), five maximum-length
+plain-comment searches took 3.703 s versus 0.038 s of process CPU locally;
+one dense-signature comment took 0.983 s versus 0.464 s, and 10,000 no-comment
+lookups took 0.330 s versus 0.294 s. These are synthetic, workload-specific
+measurements, not general speed guarantees. Class identity, member checksums,
+resource limits and VM semantics remain in their respective layers.
 
 The JAR manifest reader uses `str.split` and `std.loop` directly for physical
 lines. It retains its 64 KiB input cap, 8,192-byte line limit after stripping
