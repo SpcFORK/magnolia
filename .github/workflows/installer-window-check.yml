@@ -38,7 +38,7 @@ jobs:
           }
   windows:
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -48,8 +48,24 @@ jobs:
       - name: Focused Oak installer tests
         shell: pwsh
         run: |
-          go test -json -short -timeout 8m -count=1 -run 'TestInstaller(Scene|Labels|Motion|Ambient|Folder|Path|Background|User|Self|Input|Interaction)|TestOakInstaller' . ./internal/userpath | Tee-Object -FilePath "$env:RUNNER_TEMP/test-log.jsonl"
-          $code = $LASTEXITCODE
+          $pattern = '^(TestInstaller(Scene|Labels|Motion|Ambient|Folder|Path|Background|User|Self|Input|Interaction)|TestOakInstaller)'
+          $binary = Join-Path $env:RUNNER_TEMP 'installer-tests.exe'
+          $log = Join-Path $env:RUNNER_TEMP 'test-log.jsonl'
+          go test -c -o $binary .
+          if ($LASTEXITCODE -ne 0) { throw 'Installer test compilation failed' }
+          $tests = @(& $binary -test.list $pattern | Where-Object { $_ -match '^Test' })
+          if ($LASTEXITCODE -ne 0 -or $tests.Count -eq 0) { throw 'No installer tests discovered' }
+          # Isolate expensive interpreter imports and memory per case. Each
+          # selected test still runs, with its own bounded timeout.
+          $code = 0
+          foreach ($test in $tests) {
+            go tool test2json -t -p github.com/spcfork/magnolia $binary '-test.v=test2json' -test.short -test.count=1 -test.timeout=3m "-test.run=^${test}`$" | Tee-Object -FilePath $log -Append
+            if ($LASTEXITCODE -ne 0) { $code = $LASTEXITCODE; break }
+          }
+          if ($code -eq 0) {
+            go test -json -short -timeout 3m -count=1 -run $pattern ./internal/userpath | Tee-Object -FilePath $log -Append
+            $code = $LASTEXITCODE
+          }
           if ($code -ne 0) {
             $rows = Get-Content "$env:RUNNER_TEMP/test-log.jsonl" | ForEach-Object { try { $_ | ConvertFrom-Json } catch {} }
             $failures = @($rows | Where-Object { $_.Action -eq 'fail' -and $_.Test } | ForEach-Object { $_.Test })
@@ -66,9 +82,20 @@ jobs:
                 elseif ($row.Action -in @('pass', 'fail', 'skip')) { $active.Remove($key) }
               }
               if ($active.Count -gt 0) { Write-Output ("::error::Tests still active: " + (($active.Keys -join ', ').Replace('%','%25'))) }
-              # Keep more of a timeout stack in annotations as well as the
-              # artifact: some restricted environments cannot download logs.
-              $tail = @($rows | Where-Object { $_.Action -eq 'output' } | ForEach-Object { $_.Output.Trim() } | Select-Object -Last 100)
+              # Include the top of the timeout stack (the active operation),
+              # not just its callers at the end of a deeply nested import.
+              $allOutput = @($rows | Where-Object { $_.Action -eq 'output' } | ForEach-Object { $_.Output.Trim() })
+              $panicIndex = -1
+              for ($n = 0; $n -lt $allOutput.Count; $n++) {
+                if ($allOutput[$n] -match '^panic: test timed out') { $panicIndex = $n; break }
+              }
+              if ($panicIndex -ge 0) {
+                $end = [Math]::Min($panicIndex + 60, $allOutput.Count - 1)
+                $head = ($allOutput[$panicIndex..$end] -join ' | ').Replace('%','%25').Replace("`r",'%0D').Replace("`n",'%0A')
+                Write-Output ("::error::Timeout stack start: $head")
+              }
+              # Preserve the end too for the enclosing call chain.
+              $tail = @($allOutput | Select-Object -Last 100)
               for ($i = 0; $i -lt $tail.Count; $i += 20) {
                 $last = [Math]::Min($i + 19, $tail.Count - 1)
                 $chunk = ($tail[$i..$last] -join ' | ').Replace('%','%25').Replace("`r",'%0D').Replace("`n",'%0A')

@@ -24,27 +24,21 @@ def _validated_vim_binary(candidate):
     path = Path(candidate)
     if path.name.lower() not in ('vim', 'nvim', 'vim.exe', 'nvim.exe'):
         return None
-    user_provided_absolute = path.is_absolute()
-    if not user_provided_absolute and path.parent == Path('.'):
+    if not path.is_absolute() and path.parent == Path('.'):
         found = shutil.which(str(path))
         if not found:
             return None
         path = Path(found)
-    elif path.is_absolute():
-        normalized = path.resolve(strict=False)
-        if not any(
-            normalized == root or root in normalized.parents
-            for root in TRUSTED_VIM_ROOTS
-        ):
-            return None
+    elif not path.is_absolute():
+        return None
     path = path.absolute()
     try:
         resolved = path.resolve(strict=True)
     except (OSError, RuntimeError):
         return None
-    if user_provided_absolute and not any(
-        root == resolved or root in resolved.parents for root in TRUSTED_VIM_ROOTS
-    ):
+    # PATH lookup must obey the same trust boundary as an absolute selection.
+    # Check the resolved target, so a symlink cannot escape a trusted root.
+    if not any(root == resolved or root in resolved.parents for root in TRUSTED_VIM_ROOTS):
         return None
     if not resolved.is_file() or not os.access(resolved, os.X_OK):
         return None
@@ -77,6 +71,10 @@ class VimBinarySelectionTests(unittest.TestCase):
             with mock.patch(__name__ + '.TRUSTED_VIM_ROOTS', (Path(directory),)):
                 self.assertEqual(_validated_vim_binary(link), str(link))
             self.assertIsNone(_validated_vim_binary(link))
+            with mock.patch('shutil.which', return_value=str(link)):
+                self.assertIsNone(_validated_vim_binary('vim'))
+                with mock.patch(__name__ + '.TRUSTED_VIM_ROOTS', (Path(directory),)):
+                    self.assertEqual(_validated_vim_binary('vim'), str(link))
 
 
 @unittest.skipUnless(VIM, 'Vim not installed; set VIM_BIN to run')

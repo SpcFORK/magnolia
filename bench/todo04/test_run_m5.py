@@ -1,6 +1,7 @@
 """Fast tests for the benchmark verifier; no compiler or timing runs needed."""
 import contextlib
 import io
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -55,6 +56,44 @@ class M5VerificationTests(unittest.TestCase):
         status, csv, _ = self.run_ledger(lambda workload, kind: ("fib35=9227465", 0.01))
         self.assertEqual(status, 0)
         self.assertIn("True", csv)
+
+
+class ExecutableValidationTests(unittest.TestCase):
+    def test_absolute_containment_and_symlink_escape(self):
+        with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as outside:
+            root = Path(directory)
+            binary = root / 'magnolia'
+            binary.write_text('fixture')
+            binary.chmod(0o755)
+            escape = Path(outside) / 'magnolia'
+            escape.write_text('fixture')
+            escape.chmod(0o755)
+            link = root / 'link'
+            try:
+                link.symlink_to(escape)
+            except (OSError, NotImplementedError):
+                self.skipTest('symlinks unavailable')
+            with mock.patch.object(run_m5, 'TRUSTED_EXEC_ROOT', os.path.realpath(root)):
+                self.assertEqual(run_m5._validated_exec_path(str(binary), ''), str(binary))
+                for bad in ('relative/magnolia', str(escape), str(link)):
+                    with self.subTest(path=bad), self.assertRaises(RuntimeError):
+                        run_m5._validated_exec_path(bad, '')
+
+    def test_go_command_is_constrained(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            go = root / 'go'
+            go.write_text('fixture')
+            go.chmod(0o755)
+            other = root / 'other'
+            other.write_text('fixture')
+            other.chmod(0o755)
+            with mock.patch.object(run_m5, 'TRUSTED_EXEC_ROOT', os.path.realpath(root)):
+                self.assertEqual(run_m5._validated_exec_cmd(str(go), 'go'), str(go))
+                for bad in ('sh', './go', str(other)):
+                    with self.subTest(command=bad), self.assertRaises(RuntimeError):
+                        run_m5._validated_exec_cmd(bad, 'go')
+
 
 
 if __name__ == "__main__":

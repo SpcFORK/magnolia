@@ -93,6 +93,24 @@ func TestPackageFailureReportsUnfinishedTests(t *testing.T) {
 	}
 }
 
+func TestPackageTimeoutRetainsStackStart(t *testing.T) {
+	var out bytes.Buffer
+	r := newReporter(&out)
+	r.handle(event{Action: "run", Package: "p", Test: "TestStalled"})
+	r.handle(event{Action: "output", Package: "p", Output: "panic: test timed out\ngoroutine 19 [running]:\nactiveOperation()\n"})
+	for i := 0; i < 100; i++ {
+		r.handle(event{Action: "output", Package: "p", Output: "outer caller\n"})
+	}
+	r.handle(event{Action: "fail", Package: "p"})
+	annotation := out.String()[strings.Index(out.String(), "::error title="):]
+	if !strings.Contains(annotation, "activeOperation()") || !strings.Contains(annotation, "TestStalled") {
+		t.Fatalf("missing timeout stack start: %q", annotation)
+	}
+	if len(r.timeoutHead) != 0 {
+		t.Fatal("timeout details retained after failure")
+	}
+}
+
 func TestStderrTailIsBoundedAndSanitized(t *testing.T) {
 	var out bytes.Buffer
 	writer := &stderrTail{out: &out}

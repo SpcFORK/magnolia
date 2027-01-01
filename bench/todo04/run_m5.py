@@ -25,15 +25,16 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
+TRUSTED_EXEC_ROOT = os.path.realpath("/tmp/ref")
 
 
 def _validated_exec_path(value, default):
     if not value:
         return default  # Missing optional tools are reported per backend.
+    if not os.path.isabs(value):
+        raise RuntimeError(f"executable path must be absolute: {value!r}")
     candidate_real = os.path.realpath(value)
-    if not os.path.isabs(candidate_real):
-        raise RuntimeError(f"executable path must be absolute: {candidate_real!r}")
-    allowed_root = os.path.realpath("/tmp/ref")
+    allowed_root = TRUSTED_EXEC_ROOT
     try:
         common = os.path.commonpath([allowed_root, candidate_real])
     except ValueError:
@@ -43,46 +44,26 @@ def _validated_exec_path(value, default):
             f"executable path must be under {allowed_root!r}: {candidate_real!r}"
         )
 
-    # Rebuild a trusted path anchored at allowed_root after containment check.
-    rel = os.path.relpath(candidate_real, allowed_root)
-    trusted_exec = os.path.realpath(os.path.join(allowed_root, rel))
-
-    if not os.path.isfile(trusted_exec) or not os.access(trusted_exec, os.X_OK):
+    if not os.path.isfile(candidate_real) or not os.access(candidate_real, os.X_OK):
         raise RuntimeError(f"executable is missing or not executable: {candidate_real!r}")
-    return trusted_exec
+    return candidate_real
 
 
 def _validated_exec_cmd(value, default):
     if not value:
         return default  # Preserve PATH/GOROOT lookup at execution time.
-    candidate = value
-    if os.path.isabs(candidate):
-        canonical = os.path.realpath(candidate)
-        if not os.path.isabs(canonical):
-            raise RuntimeError(f"command path must be absolute: {canonical!r}")
-
-        allowed_root = os.path.realpath("/tmp/ref")
-        try:
-            common = os.path.commonpath([allowed_root, canonical])
-        except ValueError:
-            common = ""
-        if common != allowed_root:
-            raise RuntimeError(
-                f"command path must be under {allowed_root!r}: {canonical!r}"
-            )
-
-        rel = os.path.relpath(canonical, allowed_root)
-        trusted_cmd = os.path.realpath(os.path.join(allowed_root, rel))
-
-        if not os.path.isfile(trusted_cmd) or not os.access(trusted_cmd, os.X_OK):
-            raise RuntimeError(f"command is missing or not executable: {candidate!r}")
-        return trusted_cmd
-    if os.path.sep in candidate or (os.path.altsep and os.path.altsep in candidate):
-        raise RuntimeError(f"command name must not contain path separators: {candidate!r}")
-    resolved = shutil.which(candidate)
-    if not resolved:
-        raise RuntimeError(f"command not found on PATH: {candidate!r}")
-    return resolved
+    # A bare command may only request the Go tool, not an arbitrary program.
+    # Absolute overrides must resolve within the trusted toolchain directory.
+    if value == "go":
+        if not shutil.which("go"):
+            raise RuntimeError("go command not found on PATH")
+        return "go"
+    if not os.path.isabs(value):
+        raise RuntimeError(f"command must be 'go' or an absolute trusted path: {value!r}")
+    canonical = _validated_exec_path(value, default)
+    if os.path.basename(canonical).lower() not in ("go", "go.exe"):
+        raise RuntimeError(f"command must be the Go executable: {value!r}")
+    return canonical
 
 
 MAGNOLIA = _validated_exec_path(os.environ.get("MAGNOLIA_BIN"), "/tmp/ref/magnolia")

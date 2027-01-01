@@ -24,12 +24,13 @@ type event struct {
 type reporter struct {
 	out         io.Writer
 	tails       map[string][]string
+	timeoutHead map[string][]string
 	active      map[string]map[string]bool
 	annotations int
 }
 
 func newReporter(out io.Writer) *reporter {
-	return &reporter{out: out, tails: make(map[string][]string), active: make(map[string]map[string]bool)}
+	return &reporter{out: out, tails: make(map[string][]string), timeoutHead: make(map[string][]string), active: make(map[string]map[string]bool)}
 }
 
 func key(e event) string { return e.Package + "\x00" + e.Test }
@@ -73,8 +74,22 @@ func (r *reporter) handle(e event) {
 			}
 		}
 		r.tails[k] = appendDiagnosticLines(r.tails[k], e.Output)
+		// Retain the start of a timeout stack, where the active operation is;
+		// the ordinary bounded tail contains only deeply nested callers.
+		if _, collecting := r.timeoutHead[k]; collecting || strings.Contains(e.Output, "panic: test timed out") {
+			for _, line := range strings.SplitAfter(e.Output, "\n") {
+				if len(r.timeoutHead[k]) >= 40 {
+					break
+				}
+				if line != "" {
+					short := appendDiagnosticLines(nil, line)
+					r.timeoutHead[k] = append(r.timeoutHead[k], short...)
+				}
+			}
+		}
 	case "pass", "skip":
 		delete(r.tails, k)
+		delete(r.timeoutHead, k)
 		if e.Test != "" {
 			delete(r.active[e.Package], e.Test)
 		} else {
@@ -105,6 +120,12 @@ func (r *reporter) handle(e event) {
 				}
 				detail += fmt.Sprintf("\nTests still active (%d): %s", total, strings.Join(names, ", "))
 			}
+			if head := []rune(strings.Join(r.timeoutHead[k], "")); len(head) > 0 {
+				if len(head) > 5000 {
+					head = head[:5000]
+				}
+				detail += "\nTimeout stack start:\n" + string(head)
+			}
 			tail := []rune(strings.Join(r.tails[k], ""))
 			if len(tail) > 6000 {
 				// Protect the annotation size even for unusual Unicode output.
@@ -119,6 +140,7 @@ func (r *reporter) handle(e event) {
 			r.annotations++
 		}
 		delete(r.tails, k)
+		delete(r.timeoutHead, k)
 		if e.Test != "" {
 			delete(r.active[e.Package], e.Test)
 		} else {
