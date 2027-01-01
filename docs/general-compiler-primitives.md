@@ -1,7 +1,8 @@
 # Reusable compiler and analysis primitives
 
-These Oak modules extract mechanisms from the bounded Java pipeline without
-turning JVM-specific rules into a purported general virtual machine.
+These Oak modules extract reusable mechanisms, including some first developed
+for the bounded Java pipeline, without turning JVM-specific rules into a
+purported general virtual machine.
 
 - `instruction-layout.layout(widths, maxBytes)` computes byte offsets for
   fixed-width instructions; `slots(widths, maxBytes)` also accepts zero-width
@@ -211,10 +212,16 @@ semantics remain in their respective layers.
 LF-delimited physical lines, optionally removing one trailing CR before
 checking line length. The callback gets the line and its one-based number;
 returning `false` stops iteration without validating later lines. Empty input
-and trailing LF produce an empty line. Input is eagerly split, capped at 1 MiB,
-and callers choose lower byte and line limits. The JAR manifest reader keeps
-its header, continuation and duplicate policies separately. This helper does
-not decode Unicode or interpret headers.
+and trailing LF produce an empty line. Input is capped at 1 MiB, and callers
+choose lower byte and line limits. A small prefix is split first; if iteration
+continues, the remaining input is split eagerly. The JAR manifest reader keeps
+its header, continuation and duplicate policies separately. The browser's
+plain-text preview uses the same line reader with CR preservation and its own
+256-line limit. This helper does not decode Unicode or interpret headers.
+In one native-interpreter ablation, ten first-line stops on a 128 KiB input
+(`bench/bounded-lines-traversal.oak early`) used 2.15 s CPU before and 0.010 s
+after; two complete 65,537-line traversals (`full`) used 0.98 s and 1.10 s.
+These are workload-specific measurements, not general throughput guarantees.
 
 `unsigned-varint.read(raw, offset, width)` and `write(value, width)` handle
 canonical unsigned LEB128 for widths from 1 through 32 bits. Reads return a
