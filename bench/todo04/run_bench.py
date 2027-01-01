@@ -44,6 +44,11 @@ def _env_executable(var_name, default_path, expected_basename):
     resolved = os.path.realpath(value)
     if not os.path.isabs(resolved):
         raise SystemExit(f"{var_name} must be an absolute path, got: {value!r}")
+    trusted_root = os.path.realpath("/tmp/ref")
+    if os.path.commonpath([trusted_root, resolved]) != trusted_root:
+        raise SystemExit(
+            f"{var_name} must be under trusted root {trusted_root!r}, got: {resolved!r}"
+        )
     if os.path.basename(resolved) != expected_basename:
         raise SystemExit(
             f"{var_name} must point to '{expected_basename}', got: {resolved!r}"
