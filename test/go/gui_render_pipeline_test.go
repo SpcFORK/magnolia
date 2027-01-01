@@ -92,23 +92,36 @@ d := r.info(win)
 }
 
 func TestGUIRendererNativeCallGuards(t *testing.T) {
-	const src = `
-gl := import('gui-native-win-opengl')
-vk := import('gui-native-win-vulkan-constants')
-dx := import('gui-native-win-d3d11')
-frame := import('gui-native-win-frame')
-[
- !gl._glValidProc(0), !gl._glValidProc(1), !gl._glValidProc(2), !gl._glValidProc(3),
- !gl._glValidProc(4294967295), !gl._glValidProc(-1), gl._glValidProc(4096),
- vk._vkCallOk?({ type: :ok, r1: 0 }), vk._vkCallOk?({ type: :error, r1: 0, errno: 123 }),
- !vk._vkCallOk?({ type: :error, error: 'unresolved' }), !vk._vkCallOk?({ type: :error, errno: 0, r1: 0 }), !vk._vkCallOk?({ type: :ok, r1: 2 }),
- dx._hrSuccess({ type: :error, errno: 123, r1: 0 }), !dx._hrSuccess({ type: :error, errno: 0, r1: 0 }), !dx._hrSuccess({ type: :ok, r1: 1 }),
- frame.readBackbuffer({ frameHdc: 0, frameTargetHdc: 0, frameBitmap: 0, framePrevBitmap: 0, frameWidth: 1, frameHeight: 1 }, 1, 1, 0, 0).type = :error
-]`
-	for _, bc := range []bool{false, true} {
-		if got := evalInstaller(t, src, bc).String(); got != "[true, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true]" {
-			t.Fatalf("bytecode=%v: %s", bc, got)
-		}
+	// Isolate the independent module imports so a slow Windows runner gives
+	// each probe its own bounded budget and identifies the failing module.
+	cases := []struct{ name, source, want string }{
+		{"opengl", `
+ gl := import('gui-native-win-opengl')
+ [!gl._glValidProc(0), !gl._glValidProc(1), !gl._glValidProc(2), !gl._glValidProc(3),
+  !gl._glValidProc(4294967295), !gl._glValidProc(-1), gl._glValidProc(4096)]`,
+			"[true, true, true, true, true, true, true]"},
+		{"vulkan", `
+ vk := import('gui-native-win-vulkan-constants')
+ [vk._vkCallOk?({ type: :ok, r1: 0 }), vk._vkCallOk?({ type: :error, r1: 0, errno: 123 }),
+  !vk._vkCallOk?({ type: :error, error: 'unresolved' }), !vk._vkCallOk?({ type: :error, errno: 0, r1: 0 }), !vk._vkCallOk?({ type: :ok, r1: 2 })]`,
+			"[true, true, true, true, true]"},
+		{"d3d11", `
+ dx := import('gui-native-win-d3d11')
+ [dx._hrSuccess({ type: :error, errno: 123, r1: 0 }), !dx._hrSuccess({ type: :error, errno: 0, r1: 0 }), !dx._hrSuccess({ type: :ok, r1: 1 })]`,
+			"[true, true, true]"},
+		{"backbuffer", `
+ frame := import('gui-native-win-frame')
+ frame.readBackbuffer({ frameHdc: 0, frameTargetHdc: 0, frameBitmap: 0, framePrevBitmap: 0, frameWidth: 1, frameHeight: 1 }, 1, 1, 0, 0).type = :error`,
+			"true"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, bc := range []bool{false, true} {
+				if got := evalInstaller(t, tc.source, bc).String(); got != tc.want {
+					t.Fatalf("bytecode=%v: %s", bc, got)
+				}
+			}
+		})
 	}
 }
 

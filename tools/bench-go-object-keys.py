@@ -31,8 +31,10 @@ a = p.parse_args()
 if platform.system() != 'Linux': p.error('Linux wait4 RSS units required')
 if a.samples < 1 or any(n < 1 or n > 10000000 for n in a.iterations):
     p.error('samples must be positive and iterations must be within 1..10000000')
-if not re.fullmatch(r'[1-9][0-9]*(?:ms|s)', a.benchtime):
-    p.error('benchtime must be a positive integer followed by ms or s')
+# Bound argument length before the regular expression and before passing it
+# to Go; absurd durations are not useful benchmark settings.
+if not re.fullmatch(r'[1-9][0-9]{0,8}(?:ms|s)', a.benchtime):
+    p.error('benchtime must be 1 to 9 digits followed by ms or s')
 clis = [a.before.resolve(), a.after.resolve()]
 env = dict(os.environ, GOMAXPROCS='1', GOTOOLCHAIN='local', GOWORK='off')
 go_version = subprocess.run(['go', 'version'], env=env, capture_output=True, text=True, check=True, timeout=20).stdout.strip()

@@ -17,6 +17,6 @@ Linux example: `chmod +x Magnolia-Setup-Linux-x64 && ./Magnolia-Setup-Linux-x64 
 
 ### Verification and limitations
 
-Full CI for this commit: **__CI_STATUS__**. The release packaging job exercises the Linux x64 offline installer in an isolated directory, compares the installed runtime byte-for-byte, and runs std/build/web-syntax tests in both native and bytecode interpreters. The builtin-module export fixture was tested on native, bytecode, JS, Go, and C; editor highlighting was tested with TextMate and Vim. Windows editor installation and installer checks run in CI.
+Full CI and CodeQL for this commit: **__CI_STATUS__**. The release packaging job exercises the Linux x64 offline installer in an isolated directory, compares the installed runtime byte-for-byte, and runs std/build/web-syntax tests in both native and bytecode interpreters. The builtin-module export fixture was tested on native, bytecode, JS, Go, and C; editor highlighting was tested with TextMate and Vim. Windows editor installation and installer checks run in CI.
 
 Cross-compilation is not a target-OS runtime, GUI, audio, or installer test. The macOS native GUI is not implemented; platform libraries and audio support have additional requirements. The binaries are unsigned and unnotarized; checksums do not authenticate the publisher. All runtimes were built with CGO disabled, so Linux native shared-library resolution through cgo is unavailable. See `docs/platform-dependencies.md` and `docs/build.md`.

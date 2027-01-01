@@ -69,6 +69,9 @@ func evalFixture(t *testing.T, source string, bytecode, rawString bool) evalProb
 		"MAGNOLIA_TEST_EVAL_BYTECODE="+mode, "MAGNOLIA_TEST_EVAL_STRING="+stringMode,
 		"MAGNOLIA_TEST_EVAL_RESULT="+resultPath)
 	if out, err := cmd.CombinedOutput(); err != nil {
+		if ctx.Err() != nil {
+			t.Fatalf("evaluate bytecode=%v timed out: %v\n%s", bytecode, ctx.Err(), out)
+		}
 		t.Fatalf("evaluate bytecode=%v: %v\n%s", bytecode, err, out)
 	}
 	result, err := os.ReadFile(resultPath)
