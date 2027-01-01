@@ -265,7 +265,7 @@ repeated graph paths rather than representing typical Java programs. A
 38,096-case verifier comparison and 4,056 runtime subtype cases matched their
 respective pre-change implementations; this is not a completeness proof.
 
-AVM1 root and CWS tag walkers use the existing `std.loop` breaker instead of
+AVM1 root, FWS and CWS tag walkers use the existing `std.loop` breaker instead of
 allocating and traversing a full budget-sized `std.range` after parsing ends.
 They retain their 10,000-step limits and existing failure diagnostics. The
 Applet/JAR class and resource selectors use the same loop and stop only on
@@ -279,8 +279,11 @@ In local native-interpreter ablations, 50 malformed small CWS scans
 (`bench/cws-early-exit.oak`) used 2.48 s CPU before and 0.036 s after. Ten
 malformed selective JAR scans (`bench/jar-invalid-early-exit.oak`) used 2.33 s
 before and 0.026 s after. One valid 4,100-tag scan (`bench/cws-full-scan.oak`)
-used 0.172 s before and 0.188 s after. These are workload-specific measurements,
-not general throughput guarantees.
+used 0.172 s before and 0.188 s after. Five FWS scans of 32 tiny sprites
+(`bench/fws-many-sprites.oak`) used 10.627 s CPU before and 0.035 s after.
+Four valid 10,000-tag FWS scans (`bench/fws-full-budget.oak`) used 1.720 s
+versus 1.749 s CPU. These are workload-specific measurements, not general
+throughput guarantees.
 
 `instruction-boundaries.build(offsets)` snapshots strictly increasing
 instruction-start byte offsets and provides exact offset-to-index lookup.
