@@ -1,0 +1,171 @@
+name: Package daily-23 release
+
+# A one-shot branch-local release job. Ordinary pushes never publish or replace
+# release assets. Publication requires every named CI workflow to pass.
+on:
+  push:
+    branches: [arena/13fb0762-magnolia]
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  prepare:
+    if: "${{ startsWith(github.event.head_commit.message, 'release: daily-23') }}"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify draft and pin its target to this commit
+        run: |
+          gh release view daily-23 --json isDraft --jq '.isDraft' | grep -qx true
+          sed -e "s/__COMMIT__/$GITHUB_SHA/g" -e 's/__CI_STATUS__/pending/g' docs/releases/daily-23.md > "$RUNNER_TEMP/release-notes.md"
+          gh release edit daily-23 --target "$GITHUB_SHA" --notes-file "$RUNNER_TEMP/release-notes.md"
+  runtimes:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {target: linux-amd64, goos: linux, goarch: amd64, label: Linux-x64, ext: '', installer: true}
+          - {target: linux-arm64, goos: linux, goarch: arm64, label: Linux-arm64, ext: '', installer: true}
+          - {target: windows-amd64, goos: windows, goarch: amd64, label: Windows-x64, ext: .exe, installer: true}
+          - {target: windows-arm64, goos: windows, goarch: arm64, label: Windows-arm64, ext: .exe, installer: false}
+          - {target: darwin-amd64, goos: darwin, goarch: amd64, label: macOS-x64, ext: '', installer: true}
+          - {target: darwin-arm64, goos: darwin, goarch: arm64, label: macOS-arm64, ext: '', installer: true}
+          - {target: openbsd-amd64, goos: openbsd, goarch: amd64, label: OpenBSD-x64, ext: '', installer: false}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      GOTOOLCHAIN: local
+      CGO_ENABLED: '0'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Build runtime and supported installers
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          TARGET_OS: ${{ matrix.goos }}
+          TARGET_ARCH: ${{ matrix.goarch }}
+          LABEL: ${{ matrix.label }}
+          EXT: ${{ matrix.ext }}
+          INSTALLER: ${{ matrix.installer }}
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/assets"
+          mkdir -p "$dir"
+          runtime="$dir/Magnolia-Runtime-$LABEL$EXT"
+          GOOS="$TARGET_OS" GOARCH="$TARGET_ARCH" go build -buildvcs=false -trimpath -ldflags='-s -w' -o "$runtime" .
+          if [ "$INSTALLER" = true ]; then
+            python3 tools/package-oak-installer.py --target "$TARGET" --interp "$runtime" --output "$dir/Magnolia-Setup-$LABEL$EXT"
+            python3 tools/package-web-installer.py --target "$TARGET" --runtime "$runtime" --url "https://github.com/$GITHUB_REPOSITORY/releases/download/daily-23/Magnolia-Runtime-$LABEL$EXT" --output "$dir/Magnolia-Setup-Web-$LABEL$EXT"
+          fi
+          if [ "$TARGET" = linux-amd64 ]; then
+            "$dir/Magnolia-Setup-Linux-x64" --install-to "$RUNNER_TEMP/smoke-install"
+            cmp "$runtime" "$RUNNER_TEMP/smoke-install/magnolia"
+            "$RUNNER_TEMP/smoke-install/magnolia" --no-hints test/main.oak build web-syntax std
+            "$RUNNER_TEMP/smoke-install/magnolia" --no-hints -b test/main.oak build web-syntax std
+          fi
+          (cd "$dir" && sha256sum Magnolia-* > "$RUNNER_TEMP/$TARGET.sha256")
+          gh release upload daily-23 "$dir"/Magnolia-* --clobber
+      - uses: actions/upload-artifact@v4
+        with:
+          name: checksums-${{ matrix.target }}
+          path: ${{ runner.temp }}/${{ matrix.target }}.sha256
+          if-no-files-found: error
+  extras:
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Package editor extension and notices
+        shell: bash
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/assets"
+          mkdir -p "$dir"
+          python3 tools/oak-vscode/package.py
+          cp tools/oak-vscode.zip "$dir/Magnolia-VSCode-source.zip"
+          python3 - "$dir/Magnolia-Licenses.txt" <<'PY'
+          from pathlib import Path
+          import sys
+          files = ['LICENSE', 'OAK-LICENSE', 'internal/readline/LICENSE', 'internal/readline/LICENSE-Go', 'internal/readline/unix/LICENSE', 'internal/websocket/LICENSE', 'internal/websocket/LICENSE-Go']
+          Path(sys.argv[1]).write_bytes(b''.join(('===== ' + f + ' =====\n\n').encode() + Path(f).read_bytes() + b'\n\n' for f in files))
+          PY
+          (cd "$dir" && sha256sum Magnolia-* > "$RUNNER_TEMP/extras.sha256")
+          gh release upload daily-23 "$dir"/Magnolia-* --clobber
+      - uses: actions/upload-artifact@v4
+        with:
+          name: checksums-extras
+          path: ${{ runner.temp }}/extras.sha256
+          if-no-files-found: error
+  checksums:
+    needs: [runtimes, extras]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: checksums-*
+          path: ${{ runner.temp }}/checksums
+          merge-multiple: true
+      - name: Upload combined SHA-256 manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat "$RUNNER_TEMP"/checksums/*.sha256 | LC_ALL=C sort -k2 > "$RUNNER_TEMP/SHA256SUMS.txt"
+          test "$(wc -l < "$RUNNER_TEMP/SHA256SUMS.txt")" -eq 19
+          gh release upload daily-23 "$RUNNER_TEMP/SHA256SUMS.txt" --clobber
+          echo 'Draft release assets are ready; waiting for CI before publication.'
+  publish:
+    needs: checksums
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Require successful CI for this exact commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          while :; do
+            runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$GITHUB_SHA&per_page=100")
+            ready=true
+            for workflow in 'CI' 'Installer Windows verification' 'Installer render checks' 'Built-in macros and UI guide'; do
+              status=$(jq -r --arg name "$workflow" '[.workflow_runs[] | select(.name == $name)] | sort_by(.created_at) | last | if . == null then "missing" else .status + ":" + (.conclusion // "pending") end' <<< "$runs")
+              echo "$workflow: $status"
+              case "$status" in
+                completed:success) ;;
+                completed:*) echo 'CI failed; leaving the release as a draft.'; exit 1 ;;
+                *) ready=false ;;
+              esac
+            done
+            if [ "$ready" = true ]; then break; fi
+            sleep 60
+          done
+      - name: Publish the verified release
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh release view daily-23 --json isDraft --jq '.isDraft' | grep -qx true
+          sed -e "s/__COMMIT__/$GITHUB_SHA/g" -e 's/__CI_STATUS__/passed/g' docs/releases/daily-23.md > "$RUNNER_TEMP/release-notes.md"
+          gh release edit daily-23 --draft=false --latest --notes-file "$RUNNER_TEMP/release-notes.md"
