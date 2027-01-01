@@ -331,10 +331,16 @@ JPEG support. The Oak tests include frozen pre-extraction tables, coefficient
 and pixel output, malformed DHT diagnostics, and those applet/MIDlet paths.
 
 `byte-spans.validate` checks an explicit byte range, and `readZero` reads a
-bounded NUL-terminated byte string with caller-supplied byte limits. Neither
-decodes Unicode or interprets file formats. AVM1 uses it under its printable
-ASCII policy, while the ABC pool uses range validation under its separate
-ASCII-only profile. The CWS metadata gate uses the terminator reader for opaque
+bounded NUL-terminated byte string with caller-supplied byte limits. Scanning
+uses a 64-byte first chunk followed by bounded 2,048-byte chunks, avoiding an
+allocation for the entire range and stopping after the first chunk containing
+an invalid byte or terminator. The existing one-megabyte cap and first-error
+diagnostics are unchanged. In a native-interpreter run of
+`bench/byte-spans-early-exit.oak` (100 early exits over 32 KiB inputs), CPU time
+fell from about 35.0 s to 0.11 s; this is an ablation, not a general throughput
+claim. Neither operation decodes Unicode or interprets file formats. AVM1 uses
+it under its printable ASCII policy, while the ABC pool uses range validation
+under its separate ASCII-only profile. The CWS metadata gate uses the terminator reader for opaque
 DoABC name bytes, retaining its bounds and 16/46 version policy. This fixes
 crashes in the former ABC string-pool counter and CWS name-scanning loop; it
 does not add general ABC UTF-8 or AVM2 execution. A separate AVM1 timeline
