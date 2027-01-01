@@ -11,33 +11,52 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
 def _validated_vim_binary(candidate):
+    """Resolve a caller-selected editor; this is not a sandbox for Vim."""
     if not candidate:
         return None
-    if _vim_env in ('vim', 'nvim'):
-        VIM = shutil.which(_vim_env)
-    elif _candidate.is_absolute() and _candidate.name in ('vim', 'nvim') and _candidate.is_file() and os.access(_candidate, os.X_OK):
-        VIM = str(_candidate.resolve())
+    path = Path(candidate)
+    if path.name.lower() not in ('vim', 'nvim', 'vim.exe', 'nvim.exe'):
         return None
-    if not path.is_absolute():
-        return None
-    resolved = path.resolve()
-    if resolved.name not in ('vim', 'nvim'):
+    if not path.is_absolute() and path.parent == Path('.'):
+        found = shutil.which(str(path))
+        if not found:
+            return None
+        path = Path(found)
+    path = path.absolute()
+    try:
+        resolved = path.resolve(strict=True)
+    except (OSError, RuntimeError):
         return None
     if not resolved.is_file() or not os.access(resolved, os.X_OK):
         return None
-    return str(resolved)
+    # Preserve the selected path: system /usr/bin/vim commonly resolves to
+    # vim.basic, whose target basename must not make a valid Vim disappear.
+    return str(path)
 
 
-_vim_env = os.environ.get('VIM_BIN')
-if _vim_env:
-    _candidate = Path(_vim_env)
-    if _candidate.is_absolute():
-        VIM = _validated_vim_binary(_candidate)
-    else:
-        VIM = _validated_vim_binary(shutil.which(_vim_env))
-else:
-    VIM = _validated_vim_binary(shutil.which('vim'))
+VIM = _validated_vim_binary(os.environ.get('VIM_BIN') or 'vim')
+
+
+class VimBinarySelectionTests(unittest.TestCase):
+    def test_missing_and_disallowed_names_are_rejected(self):
+        self.assertIsNone(_validated_vim_binary(None))
+        self.assertIsNone(_validated_vim_binary('/no/such/vim'))
+        self.assertIsNone(_validated_vim_binary('/bin/sh'))
+
+    def test_absolute_vim_symlink_can_target_a_distribution_binary(self):
+        with tempfile.TemporaryDirectory() as directory:
+            real = Path(directory) / 'vim.basic'
+            real.write_text('fixture', encoding='utf-8')
+            real.chmod(0o755)
+            link = Path(directory) / 'vim'
+            try:
+                link.symlink_to(real)
+            except (OSError, NotImplementedError):
+                self.skipTest('symlinks unavailable')
+            self.assertEqual(_validated_vim_binary(link), str(link))
 
 
 @unittest.skipUnless(VIM, 'Vim not installed; set VIM_BIN to run')
