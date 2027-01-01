@@ -199,6 +199,13 @@ repacking. The Oak test suite compares against a frozen, independently checked
 archive and exercises the JAR reader and rewriter. It is not a complete ZIP
 implementation.
 
+The `Virtual-Bytecode.run` and `Virtual.runBytecode` default import resolver
+also checks the host library registry, so programs can import shared primitives
+such as `bounded-ranges` and `instruction-boundaries` without a bespoke
+resolver. Generated bundles only contain modules included by the host build;
+imports hidden inside evaluated strings are not discovered automatically. The
+standalone `Virtual-Bytecode.runChunk` still requires an explicit `importFn`.
+
 `zip-directory.findEnd(raw, maxComment)` locates a ZIP end record whose
 comment reaches the end of the input, within the 64 MiB archive and 65,535-byte
 comment bounds. It only locates a candidate; it does not validate directory

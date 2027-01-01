@@ -47,7 +47,7 @@ Compiles Oak source code to bytecode and executes it. Alias for `runSource`.
 - `source` — Oak source code string
 - `opts` — Optional object:
   - `globals` — Object of global variable bindings available to the program
-  - `importFn` — `fn(name)` called when the program executes `import(name)`. Defaults to a resolver that provides `std`, `str`, `math`, `fmt`, and `syntax`.
+  - `importFn` — `fn(name)` called when the program executes `import(name)`. The default resolver provides its pre-imported modules and, for other names, modules available from the host library registry. In the interpreter this includes the embedded standard library; generated programs can resolve only modules included in their bundle. A dynamic import inside a source string does not itself cause the builder to bundle a module: explicitly import it in the host program or supply an `importFn`. Unknown names return `?`. A custom resolver replaces the default.
 
 **Returns:** The result of the last expression, or an error object `{ type: :error, message: ... }` on parse failure.
 
@@ -99,7 +99,7 @@ Executes a pre-compiled bytecode chunk.
 - `rawChunk` — A bytecode chunk object (from `compileSource`, `compileAst`, or an externally produced chunk)
 - `opts` — Optional object:
   - `globals` — Global variable bindings
-  - `importFn` — Import resolver function
+  - `importFn` — Import resolver function. Unlike `run`, `runChunk` does not install the default resolver; provide `defaultImportFn` or a custom resolver when the chunk needs host modules.
 
 **Returns:** The result of execution, or an error object `{ type: :error, message: ..., pc: ... }` on unknown opcode.
 
