@@ -1,9 +1,11 @@
 const fs = require('node:fs');
 const vm = require('node:vm');
+const projectFile = require('../tools/trusted-project-file.cjs');
 const assert = require('node:assert/strict');
 const bundle = process.argv[2];
 if (!bundle) throw new Error('usage: node test/req-browser.test.cjs bundle.js');
-const code = fs.readFileSync(bundle, 'utf8');
+const resolvedBundle = projectFile(bundle, '.js', 'bundle');
+const code = fs.readFileSync(resolvedBundle, 'utf8');
 function context(fetch) {
  const g = {URL, console, setTimeout, clearTimeout};
  if (fetch !== undefined) g.fetch = fetch;

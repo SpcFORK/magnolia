@@ -4,11 +4,13 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const assert = require('node:assert/strict');
 const { TextEncoder, TextDecoder } = require('node:util');
+const projectFile = require('../tools/trusted-project-file.cjs');
 const bundle = process.argv[2];
 if (!bundle) throw new Error('usage: node --experimental-vm-modules test/browser-voxel.test.cjs bundle.mjs');
+const bundlePath = projectFile(bundle, '.mjs', 'bundle');
 (async () => {
  const context = vm.createContext({TextEncoder, TextDecoder, URL, console, setTimeout, clearTimeout, setInterval, clearInterval});
- const module = new vm.SourceTextModule(fs.readFileSync(bundle, 'utf8'), {context, identifier: bundle});
+ const module = new vm.SourceTextModule(fs.readFileSync(bundlePath, 'utf8'), {context, identifier: bundlePath});
  await module.link(() => {throw new Error('unexpected module import')});
  await module.evaluate({timeout: 30000});
  const b = module.namespace.default.api.createSimulation();
