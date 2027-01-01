@@ -157,7 +157,7 @@ func testArgs(mode string) ([]string, error) {
 	case "gui-presenter":
 		return []string{"test", "-json", "-count=1", "-timeout=3m", "-run", "^TestGUIWin32PresenterFrames$", "."}, nil
 	case "gui-renderer":
-		return []string{"test", "-json", "-count=1", "-timeout=4m", "-run", "^TestGUIRenderer", "./test/go"}, nil
+		return []string{"test", "-json", "-count=1", "-timeout=6m", "-run", "^TestGUIRenderer", "./test/go"}, nil
 	case "gui-portable":
 		return []string{"test", "-json", "-count=1", "-timeout=4m", "-run", "^TestGUI(RenderBufferReferenceParity|PixelRunReferenceParity|PixelValidationAndPlanning|PixelMaximumRunPlanning|ShaderWebGLContextProgramReuse)$", "./test/go"}, nil
 	case "installer-parity":

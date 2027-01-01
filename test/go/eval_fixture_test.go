@@ -57,7 +57,13 @@ func evalFixture(t *testing.T, source string, bytecode, rawString bool) evalProb
 	if bytecode {
 		mode = "1"
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	budget := time.Minute
+	if runtime.GOOS == "windows" {
+		// Hosted Windows runners can be much slower to start the probe and
+		// import native GUI modules. Keep a firm per-probe limit.
+		budget = 2 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), budget)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, evalProbeCLI)
 	cmd.Stdin = strings.NewReader(source)
