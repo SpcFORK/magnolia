@@ -11,7 +11,15 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
-VIM = os.environ.get('VIM_BIN') or shutil.which('vim')
+_vim_env = os.environ.get('VIM_BIN')
+if _vim_env:
+    _candidate = Path(_vim_env)
+    if _candidate.name in ('vim', 'nvim'):
+        VIM = str(_candidate.resolve()) if _candidate.is_absolute() and _candidate.is_file() and os.access(_candidate, os.X_OK) else shutil.which(_vim_env)
+    else:
+        VIM = None
+else:
+    VIM = shutil.which('vim')
 
 
 @unittest.skipUnless(VIM, 'Vim not installed; set VIM_BIN to run')

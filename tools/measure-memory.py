@@ -20,6 +20,16 @@ import time
 
 ROOT = Path(__file__).resolve().parent.parent
 FIXTURES = ROOT / 'tools' / 'memory-fixtures'
+
+
+def fixture_path(name: str) -> Path:
+    base = FIXTURES.resolve(strict=True)
+    candidate = (base / (name + '.oak')).resolve(strict=True)
+    try:
+        candidate.relative_to(base)
+    except ValueError as exc:
+        raise ValueError(f'invalid fixture path for scenario {name!r}') from exc
+    return candidate
 SCENARIOS = ('empty', 'objects', 'classes', 'class_methods', 'gui_import')
 STAT = re.compile(rb'MAGSTAT TotalAlloc=(\d+) Mallocs=(\d+) HeapAlloc=(\d+)')
 
@@ -118,7 +128,11 @@ def main():
         with binary.open('rb') as f:
             for block in iter(lambda: f.read(1024 * 1024), b''):
                 h.update(block)
-        cc = shutil.which(os.environ.get('CC', 'cc'))
+        cc_name = os.environ.get('CC', 'cc')
+        allowed_compilers = {'cc', 'clang', 'gcc'}
+        if cc_name not in allowed_compilers:
+            raise ValueError(f'CC must be one of {sorted(allowed_compilers)}')
+        cc = shutil.which(cc_name)
         if not cc:
             raise RuntimeError('a C compiler is required for the small RSS supervisor (set CC)')
         results = []
@@ -136,7 +150,7 @@ def main():
         report = {'binary_sha256': h.hexdigest(), 'binary_bytes': binary.stat().st_size,
                   'platform': sys.platform, 'gomaxprocs': '1',
                   'go_environment': {k: os.environ.get(k) for k in ('GOGC', 'GOMEMLIMIT', 'GODEBUG')},
-                  'fixture_sha256': {name: hashlib.sha256((FIXTURES / (name + '.oak')).read_bytes()).hexdigest()
+                  'fixture_sha256': {name: hashlib.sha256(fixture_path(name).read_bytes()).hexdigest()
                                      for name in args.scenarios},
                   'samples': results}
         payload = json.dumps(report, indent=2) + '\n'

@@ -36,7 +36,7 @@ class SampleHandler(http.server.SimpleHTTPRequestHandler):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--magnolia', help='path to an already built Magnolia binary (default: go run .)')
+    parser.add_argument('--magnolia', help='path to a trusted built Magnolia binary within the repository (default: go run .)')
     parser.add_argument('--site', type=Path, default=ROOT / 'tmp' / 'text-browser-site', help='directory for the generated site')
     parser.add_argument('--host', default='0.0.0.0', help='listen interface (default: 0.0.0.0)')
     parser.add_argument('--port', type=int, default=4174, help='listen port (default: 4174)')
@@ -51,7 +51,17 @@ def main():
     site.mkdir(parents=True, exist_ok=True)
     # Always compile the Oak entry point: the generated bundle is intentionally
     # not checked in and a stale bundle may be incompatible with the sources.
-    executable = [str(Path(args.magnolia).resolve())] if args.magnolia else ['go', 'run', '.']
+    if args.magnolia:
+        magnolia_path = Path(args.magnolia).resolve()
+        if not magnolia_path.is_file():
+            parser.error('--magnolia must point to an existing file')
+        try:
+            magnolia_path.relative_to(ROOT)
+        except ValueError:
+            parser.error('--magnolia must be located within the repository root')
+        executable = [str(magnolia_path)]
+    else:
+        executable = ['go', 'run', '.']
     fd, temp_name = tempfile.mkstemp(prefix='.browser-web-', suffix='.mjs', dir=site)
     os.close(fd)
     staged = Path(temp_name)

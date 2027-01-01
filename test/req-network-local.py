@@ -20,7 +20,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 if len(sys.argv) != 2:
     raise SystemExit('usage: python3 test/req-network-local.py MAGNOLIA')
-cli = str(pathlib.Path(sys.argv[1]).resolve())
+cli_arg = sys.argv[1]
+if not cli_arg:
+    raise SystemExit('MAGNOLIA path must not be empty')
+cli_path = pathlib.Path(cli_arg).resolve()
+if not cli_path.exists() or not cli_path.is_file():
+    raise SystemExit(f'MAGNOLIA path must be an existing file: {cli_path}')
+cli = str(cli_path)
 server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
 thread = threading.Thread(target=server.serve_forever, daemon=True); thread.start()
 try:

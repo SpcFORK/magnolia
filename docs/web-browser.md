@@ -154,7 +154,7 @@ syscalls, imports and arbitrary execution are rejected. This is not VxC or
 full Voxel support. The default host does not import or enable it.
 
 For an explicitly Voxel-enabled demo, run `python3 tools/browser-demo.py
---voxel` (add `--magnolia PATH` for a built binary). Alternatively build the
+--voxel` (add `--magnolia PATH` for a trusted binary within the repository). Alternatively build the
 optional entry with `magnolia build --web --esm --entry
 samples/browser-voxel-web-lib.oak --output browser-web-lib.mjs` in the demo
 site directory. It exports the same
@@ -181,7 +181,7 @@ and browser execution semantics remain unimplemented.
 ```sh
 # From the repository root; builds the JS bundle and serves the complete site.
 python3 tools/browser-demo.py
-# Open the printed URL. Use --magnolia /path/to/magnolia to reuse a built CLI,
+# Open the printed URL. Use --magnolia tmp/magnolia to reuse a trusted in-repository CLI,
 # --host 127.0.0.1 to restrict access locally, or --port to change the port.
 ```
 

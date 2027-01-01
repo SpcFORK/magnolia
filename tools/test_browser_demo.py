@@ -17,7 +17,8 @@ RUNNER = ROOT / 'tools' / 'browser-demo.py'
 
 class BrowserDemoTests(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        (ROOT / 'tmp').mkdir(exist_ok=True)
+        self.tmp = tempfile.TemporaryDirectory(dir=ROOT / 'tmp')
         self.addCleanup(self.tmp.cleanup)
         self.root = Path(self.tmp.name)
         self.site = self.root / 'site'
@@ -48,6 +49,14 @@ out.write_text('generated library' if entry == 'samples/browser-web-lib.oak' els
         self.assertEqual((self.site / 'browser-web-lib.mjs').read_text(), 'generated library')
         for name in ('index.html', 'browser-demo.js'):
             self.assertEqual((self.site / name).read_bytes(), (ROOT / 'samples' / 'text-browser' / name).read_bytes())
+
+    def test_compiler_outside_repository_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            external = Path(directory) / 'magnolia'
+            external.write_text('not a compiler')
+            result = self.run_demo('--magnolia', external, '--site', self.site, '--prepare-only')
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('within the repository root', result.stderr)
 
     def test_voxel_adapter_is_explicitly_selected(self):
         result = self.run_demo('--magnolia', self.compiler, '--site', self.site, '--prepare-only', '--voxel')

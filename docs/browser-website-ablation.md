@@ -77,7 +77,9 @@ python3 tools/bench-browser-redraw.py BEFORE.mjs AFTER.mjs tmp/browser-study/tod
 ```
 
 Bundles are produced by `python3 tools/browser-demo.py --magnolia BINARY
---site SITE --prepare-only`. The measured before/after binaries embedded
+--site SITE --prepare-only`. The binary and benchmark input files must resolve
+within the repository, and generated bundles must be trusted: Node's VM is not
+a security sandbox. The measured before/after binaries embedded
 working-tree libraries and are local artifacts, not tagged commits; exact
 original bundles are not included. Reproducing the same comparison requires
 retaining or rebuilding binaries from the matching source states. The script
