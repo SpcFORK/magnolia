@@ -30,10 +30,9 @@ REPO = os.path.dirname(os.path.dirname(HERE))
 def _validated_exec_path(value, default):
     if not value:
         return default  # Missing optional tools are reported per backend.
-    candidate = os.path.realpath(value)
-    if not os.path.isabs(candidate):
-        raise RuntimeError(f"executable path must be absolute: {candidate!r}")
-    candidate_real = os.path.realpath(candidate)
+    candidate_real = os.path.realpath(value)
+    if not os.path.isabs(candidate_real):
+        raise RuntimeError(f"executable path must be absolute: {candidate_real!r}")
     allowed_root = os.path.realpath("/tmp/ref")
     try:
         common = os.path.commonpath([allowed_root, candidate_real])
@@ -41,11 +40,16 @@ def _validated_exec_path(value, default):
         common = ""
     if common != allowed_root:
         raise RuntimeError(
-            f"executable path must be under {allowed_root!r}: {candidate!r}"
+            f"executable path must be under {allowed_root!r}: {candidate_real!r}"
         )
-    if not os.path.isfile(candidate_real) or not os.access(candidate_real, os.X_OK):
-        raise RuntimeError(f"executable is missing or not executable: {candidate!r}")
-    return candidate_real
+
+    # Rebuild a trusted path anchored at allowed_root after containment check.
+    rel = os.path.relpath(candidate_real, allowed_root)
+    trusted_exec = os.path.realpath(os.path.join(allowed_root, rel))
+
+    if not os.path.isfile(trusted_exec) or not os.access(trusted_exec, os.X_OK):
+        raise RuntimeError(f"executable is missing or not executable: {candidate_real!r}")
+    return trusted_exec
 
 
 def _validated_exec_cmd(value, default):
