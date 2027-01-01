@@ -118,7 +118,11 @@ def main():
         with binary.open('rb') as f:
             for block in iter(lambda: f.read(1024 * 1024), b''):
                 h.update(block)
-        cc = shutil.which(os.environ.get('CC', 'cc'))
+        cc_name = os.environ.get('CC', 'cc')
+        allowed_compilers = {'cc', 'clang', 'gcc'}
+        if cc_name not in allowed_compilers:
+            raise ValueError(f'CC must be one of {sorted(allowed_compilers)}')
+        cc = shutil.which(cc_name)
         if not cc:
             raise RuntimeError('a C compiler is required for the small RSS supervisor (set CC)')
         results = []
