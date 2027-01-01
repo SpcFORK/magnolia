@@ -23,6 +23,8 @@ FIXTURES = ROOT / 'tools' / 'memory-fixtures'
 
 
 def fixture_path(name: str) -> Path:
+    if not re.fullmatch(r'[A-Za-z0-9_]+', name):
+        raise ValueError(f'invalid fixture name {name!r}')
     base = FIXTURES.resolve(strict=True)
     candidate = (base / (name + '.oak')).resolve(strict=True)
     try:
