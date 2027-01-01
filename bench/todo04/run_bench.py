@@ -35,8 +35,28 @@ from run_m5 import EXPECTED
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
-MAGNOLIA = os.environ.get("MAGNOLIA_BIN", "/tmp/ref/magnolia")
-GOOSE = os.environ.get("GOOSE_BIN", "/tmp/ref/goose/build/goose")
+
+
+def _env_executable(var_name, default_path, expected_basename):
+    value = os.environ.get(var_name)
+    if not value:
+        return default_path
+    resolved = os.path.realpath(value)
+    if not os.path.isabs(resolved):
+        raise SystemExit(f"{var_name} must be an absolute path, got: {value!r}")
+    if os.path.basename(resolved) != expected_basename:
+        raise SystemExit(
+            f"{var_name} must point to '{expected_basename}', got: {resolved!r}"
+        )
+    if not os.path.isfile(resolved):
+        raise SystemExit(f"{var_name} does not exist: {resolved!r}")
+    if not os.access(resolved, os.X_OK):
+        raise SystemExit(f"{var_name} is not executable: {resolved!r}")
+    return resolved
+
+
+MAGNOLIA = _env_executable("MAGNOLIA_BIN", "/tmp/ref/magnolia", "magnolia")
+GOOSE = _env_executable("GOOSE_BIN", "/tmp/ref/goose/build/goose", "goose")
 # M5 ledger knobs (--go column): the Go toolchain used to compile emitted
 # modules. Defaults match the sandbox provisioning recipe.
 GO_CMD = os.environ.get("GO_CMD", "go")
