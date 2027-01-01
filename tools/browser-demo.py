@@ -51,7 +51,17 @@ def main():
     site.mkdir(parents=True, exist_ok=True)
     # Always compile the Oak entry point: the generated bundle is intentionally
     # not checked in and a stale bundle may be incompatible with the sources.
-    executable = [str(Path(args.magnolia).resolve())] if args.magnolia else ['go', 'run', '.']
+    if args.magnolia:
+        magnolia_path = Path(args.magnolia).resolve()
+        if not magnolia_path.is_file():
+            parser.error('--magnolia must point to an existing file')
+        try:
+            magnolia_path.relative_to(ROOT)
+        except ValueError:
+            parser.error('--magnolia must be located within the repository root')
+        executable = [str(magnolia_path)]
+    else:
+        executable = ['go', 'run', '.']
     fd, temp_name = tempfile.mkstemp(prefix='.browser-web-', suffix='.mjs', dir=site)
     os.close(fd)
     staged = Path(temp_name)
