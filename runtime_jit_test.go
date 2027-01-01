@@ -6,18 +6,20 @@ import (
 )
 
 // jitTestCodeXPlusOne is x86-64 machine code implementing fn(x) = x + 1:
-//   48 89 f8     mov %rdi, %rax
-//   48 83 c0 01  add $1, %rax
-//   c3           ret
+//
+//	48 89 f8     mov %rdi, %rax
+//	48 83 c0 01  add $1, %rax
+//	c3           ret
 var jitTestCodeXPlusOne = []byte{0x48, 0x89, 0xF8, 0x48, 0x83, 0xC0, 0x01, 0xC3}
 
 // jitTestCodeConst42 is fn() = 42: mov $42, %eax; ret
 var jitTestCodeConst42 = []byte{0xB8, 0x2A, 0x00, 0x00, 0x00, 0xC3}
 
 // jitTestCodeMul7 is fn(x) = x * 7 using imul: mov %rdi, %rax; imul $7, %rax; ret
-//   48 89 f8        mov %rdi, %rax
-//   48 6b c0 07     imul $7, %rax, %rax
-//   c3              ret
+//
+//	48 89 f8        mov %rdi, %rax
+//	48 6b c0 07     imul $7, %rax, %rax
+//	c3              ret
 var jitTestCodeMul7 = []byte{0x48, 0x89, 0xF8, 0x48, 0x6B, 0xC0, 0x07, 0xC3}
 
 func jitCompileForTest(t *testing.T, ctx *Context, code []byte) int64 {
@@ -53,9 +55,15 @@ func TestRuntimeJITBridge(t *testing.T) {
 	ctx := NewContextWithCwd()
 	ctxPtr := &ctx
 
-	addr := jitCompileForTest(t, ctxPtr, jitTestCodeXPlusOne)
+	plusOne := append([]byte(nil), jitTestCodeXPlusOne...)
+	mul7 := append([]byte(nil), jitTestCodeMul7...)
+	if runtime.GOOS == "windows" {
+		// Win64 passes the first argument in RCX; SysV uses RDI.
+		plusOne[2], mul7[2] = 0xC8, 0xC8
+	}
+	addr := jitCompileForTest(t, ctxPtr, plusOne)
 
-	// call with one argument (SysV: x in %rdi)
+	// Call using the current platform's native ABI.
 	v, rerr := ctxPtr.oakRuntimeJITCall([]Value{IntValue(addr), IntValue(41)})
 	if rerr != nil {
 		t.Fatalf("call runtime error: %v", rerr)
@@ -77,7 +85,7 @@ func TestRuntimeJITBridge(t *testing.T) {
 	}
 
 	// multiplication via imul immediate
-	addr3 := jitCompileForTest(t, ctxPtr, jitTestCodeMul7)
+	addr3 := jitCompileForTest(t, ctxPtr, mul7)
 	v3, _ := ctxPtr.oakRuntimeJITCall([]Value{IntValue(addr3), IntValue(6)})
 	if got, ok := v3.(IntValue); !ok || int64(got) != 42 {
 		t.Fatalf("x*7(6) = %v, want 42", v3)

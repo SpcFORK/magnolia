@@ -123,3 +123,38 @@ func TestVMInteropLargeSharedGraph(t *testing.T) {
 		t.Fatalf("got %v, want 19", got)
 	}
 }
+
+// Callee lookup must precede effectful arguments and recursive names must
+// observe rebinding rather than assuming the current closure is immutable.
+func TestBytecodeNamedCallsUseLiveBindings(t *testing.T) {
+	cases := []struct {
+		src  string
+		want Value
+	}{
+		{`fn run() {
+  fn f(n) if n < 1 {true -> 0, _ -> n + f(n-1)}
+  old := f
+  f <- fn(n) 100
+  old(2)
+}
+run()`, IntValue(102)},
+		{`fn run() {
+  fn f(n) n
+  fn change() { f <- fn(n) 99; 7 }
+  f(change())
+}
+run()`, IntValue(7)},
+		{`fn run() {
+  fn f(n) if n < 1 {true -> 0, _ -> f(n-1)}
+  old := f
+  f <- fn(n) 81
+  old(2)
+}
+run()`, IntValue(81)},
+	}
+	for _, tc := range cases {
+		src := strings.ReplaceAll(tc.src, ";", "\n")
+		expectProgramToReturn(t, src, tc.want)
+		expectProgramToReturnBytecode(t, src, tc.want)
+	}
+}

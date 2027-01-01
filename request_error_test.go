@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -36,6 +37,9 @@ func TestRequestDiagnostics(t *testing.T) {
 	}
 	if got := requestDisplayMethod("BAD secret\n"); got != "<invalid method>" {
 		t.Fatal(got)
+	}
+	if cause, _ := requestTransportCause(fmt.Errorf("dial: %w", syscall.ECONNREFUSED)); cause != "connection refused" {
+		t.Fatal(cause)
 	}
 	if cause, _ := requestTransportCause(&net.DNSError{Err: "no such host", Name: "secret"}); cause != "DNS lookup failed" {
 		t.Fatal(cause)

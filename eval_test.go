@@ -1580,14 +1580,16 @@ func TestAsyncEventBusAsyncEmit(t *testing.T) {
 		scheduled := bus.emitAsync(:evt, 2, fn(dispatched) {
 			doneCount <- dispatched
 		})
-		[scheduled, calls, doneCount]
+		scheduled
 	`))
 	if err != nil {
 		t.Fatalf("Did not expect program to exit with error: %s", err.Error())
 	}
 
-	if val == nil || !val.Eq(MakeList(IntValue(1), IntValue(0), IntValue(-1))) {
-		t.Fatalf("Expected immediate async emit state [1, 0, -1], got %v", val)
+	// The worker may finish before Eval returns; only the scheduled count is
+	// deterministic here. The handler and completion state are checked below.
+	if val == nil || !val.Eq(IntValue(1)) {
+		t.Fatalf("Expected one scheduled handler, got %v", val)
 	}
 
 	ctx.Wait()

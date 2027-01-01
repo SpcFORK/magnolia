@@ -2150,146 +2150,12 @@ func (co *compiler) compileFnCallTail(n fnCallNode, isTail bool) {
 	// Keep opBuiltin execution for existing chunks, but do not emit an
 	// unguarded spelling-based specialization here.
 
-	// TODO-28d: self-recursive call fusion. The callee name is the function
-	// being compiled (pre-declared in the enclosing scope, so it can only
-	// resolve as an upvalue — a shadowing local disables the fusion), the
-	// arity matches exactly, rest args excluded. Args only, no callee.
-	// Checked FIRST: strictly cheaper than the known-callee cache (no
-	// resolution at all).
-	if n.restArg == nil && len(co.fnCtxStack) > 0 {
-		if id, ok := n.fn.(identifierNode); ok {
-			ctx := co.fnCtxStack[len(co.fnCtxStack)-1]
-			if id.payload == ctx.name && ctx.name != "" && len(n.args) == ctx.arity && co.resolveLocal(id.payload) < 0 {
-				// TODO-28d wave 3d: identity-arg elision. When arg i IS the
-				// callee's own param i (bare identifier resolving to local
-				// slot i), a tail frame-reuse call would copy locals[i] onto
-				// itself — pushing it is pure waste. Wave 3g adds one
-				// literal-STEP arg (locals[s] ± imm with s == its own param
-				// index — the recursion counter): computed in the op instead
-				// of pushed. Only sound when every other arg is
-				// side-effect-free (an impure arg evaluated before the frame
-				// copy could observe a rebounded identity/counter local);
-				// arity ≤ 8 for the u8 mask.
-				mask := 0
-				decSlot := -1
-				var decImm int64
-				othersPure := true
-				for ai, arg := range n.args {
-					if aid, okA := arg.(identifierNode); okA {
-						if sl := co.resolveLocal(aid.payload); sl == ai {
-							mask |= 1 << uint(ai)
-							continue
-						}
-					}
-					if bd, okB := arg.(binaryNode); okB && (bd.op == minus || bd.op == plus) && decSlot < 0 {
-						if bid, okI := bd.left.(identifierNode); okI {
-							if sl := co.resolveLocal(bid.payload); sl == ai {
-								if lit, okL := bd.right.(intNode); okL && lit.payload >= math.MinInt32 && lit.payload <= math.MaxInt32 {
-									// arg = locals[ai] - decImm: `a - k` gives
-									// decImm = k; `a + k` gives decImm = -k
-									// (stays inside i32 — see range guards).
-									if bd.op == minus {
-										if lit.payload > math.MinInt32 {
-											decSlot, decImm = ai, lit.payload
-											continue
-										}
-									} else if lit.payload > math.MinInt32 {
-										decSlot, decImm = ai, -lit.payload
-										continue
-									}
-								}
-							}
-						}
-					}
-					if !isPureCompileNode(arg) {
-						othersPure = false
-					}
-				}
-				if len(co.parentLocals) > 0 && len(n.args) <= 8 && (mask != 0 || decSlot >= 0) && othersPure {
-					for ai, arg := range n.args {
-						if mask&(1<<uint(ai)) != 0 || ai == decSlot {
-							continue
-						}
-						co.compileNode(arg)
-					}
-					if isTail {
-						// Frame-reuse variants: elided args are already in the
-						// frame's locals; the copy skips them.
-						if decSlot >= 0 {
-							co.emitOp(opTailCallSelfStep)
-							co.emit(byte(len(n.args) & 0xFF))
-							co.emit(byte(mask))
-							co.emitU16(decSlot)
-							co.emitI32(int(decImm))
-						} else {
-							co.emitOp(opTailCallSelfInplace)
-							co.emit(byte(len(n.args) & 0xFF))
-							co.emit(byte(mask))
-						}
-					} else {
-						// TODO-28d wave 3h: NON-tail self-call with elided
-						// args — the callee's fresh frame needs the values,
-						// so the VM rebuilds the full arg list from the
-						// caller's locals (identity args) and the in-op
-						// counter computation, without LOAD_LOCAL/
-						// ADD_CONST_LOCAL dispatches. Old order is preserved:
-						// all other args proved pure, so nothing could
-						// observe a locals rebound between positions.
-						co.emitOp(opCallSelfElide)
-						co.emit(byte(len(n.args) & 0xFF))
-						co.emit(byte(mask))
-						if decSlot >= 0 {
-							co.emitU16(decSlot)
-							co.emitI32(int(decImm))
-						} else {
-							co.emitU16(0xFFFF)
-							co.emitI32(0)
-						}
-					}
-					return
-				}
-				for _, arg := range n.args {
-					co.compileNode(arg)
-				}
-				if isTail && len(co.parentLocals) > 0 {
-					co.emitOp(opTailCallSelf)
-				} else {
-					co.emitOp(opCallSelf)
-				}
-				co.emit(byte(len(n.args) & 0xFF))
-				return
-			}
-		}
-	}
+	// Recursive names are mutable bindings. Do not infer the callee from the
+	// current frame: it may have been rebound since this closure was created,
+	// including through a later evaluation. Resolve it before evaluating args.
 
-	// TODO-28d wave 2e: known-callee fusion — the callee is a plain
-	// identifier that resolves to the CHUNK TOP LEVEL and is never mutated
-	// anywhere. Only then is the callee closure instance stable for the
-	// whole run, which is what lets the VM memoize it per site and skip
-	// the scope-chain resolution on hits. Inner-fn callees are created
-	// fresh per enclosing call — an armed cache would serve a stale
-	// closure from a previous activation (found by TestBytecodeObjectSpread).
-	if id, ok := n.fn.(identifierNode); ok && n.restArg == nil && id.payload != "" && co.resolveLocal(id.payload) < 0 {
-		if depth, uslot, ok2 := co.resolveUpvalueCoord(id.payload); ok2 && len(co.parentLocals) > 0 && depth == len(co.parentLocals) && !co.mutatedNames[id.payload] {
-			nameIdx := co.addString(id.payload)
-			siteIdx := co.knownSiteCount
-			co.knownSiteCount++
-			for _, arg := range n.args {
-				co.compileNode(arg)
-			}
-			if isTail && len(co.parentLocals) > 0 {
-				co.emitOp(opTailCallKnown)
-			} else {
-				co.emitOp(opCallKnown)
-			}
-			co.emitU16(depth)
-			co.emitU16(uslot)
-			co.emitU16(nameIdx)
-			co.emitU16(siteIdx)
-			co.emit(byte(len(n.args) & 0xFF))
-			return
-		}
-	}
+	// A later evaluation may rebind even a chunk-top-level function, so
+	// do not memoize a callee solely from this chunk's mutation analysis.
 
 	// Generic function call
 	co.compileNode(n.fn)
@@ -2350,15 +2216,7 @@ func compileNodesInto(co *compiler, nodes []astNode) {
 }
 
 func compileToByteCode(nodes []astNode) *bytecodeChunk {
-	// Pass 1 (harvest): a throwaway compile collects mutatedNames/defCount.
-	// The opCallKnown fusion is order-sensitive — a call site compiled
-	// BEFORE a rebinding must still see the mark — so the real pass is
-	// seeded with the full-program set. Marks depend only on the AST, so
-	// both passes harvest identical sets.
-	probe := newCompiler()
-	compileNodesInto(probe, nodes)
 	co := newCompiler()
-	co.mutatedNames = probe.mutatedNames // shared: same traversal, same marks
 	compileNodesInto(co, nodes)
 	co.emitOp(opHalt)
 

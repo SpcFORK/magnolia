@@ -50,7 +50,9 @@ c`
 	for _, row := range report.Rows {
 		if row.File == imported && row.Scope == "compute" && row.Kind == "declaration" && row.Label == "result" {
 			foundDecl = true
-			if row.Calls != 2 || row.Line != 1 || row.TotalNs <= 0 || row.MaxNs <= 0 || row.ParentID == 0 {
+			// Short operations can measure zero on platforms with a coarser
+			// monotonic clock; durations must still be internally consistent.
+			if row.Calls != 2 || row.Line != 1 || row.TotalNs < 0 || row.MaxNs < 0 || row.MaxNs > row.TotalNs || row.ParentID == 0 {
 				t.Fatalf("bad declaration row: %+v", row)
 			}
 		}
