@@ -3552,13 +3552,16 @@ func (ctx *Context) oakSocketListen(args []Value) (Value, *runtimeError) {
 	}()
 
 	closer := func(_ []Value) (Value, *runtimeError) {
-		ctx.eng.Add(1)
-		go func() {
-			defer ctx.eng.Done()
-			if err := listener.Close(); err != nil {
+		// Release the address before returning so an immediate subsequent
+		// listener cannot race an asynchronously scheduled Close.
+		if err := listener.Close(); err != nil {
+			// Keep the existing asynchronous error callback behavior.
+			ctx.eng.Add(1)
+			go func() {
+				defer ctx.eng.Done()
 				sendErr(fmt.Sprintf("Could not close socket listener: %s", err.Error()))
-			}
-		}()
+			}()
+		}
 		return null, nil
 	}
 

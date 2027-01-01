@@ -5,12 +5,11 @@ const vm = require('node:vm');
 const assert = require('node:assert/strict');
 const { TextEncoder, TextDecoder } = require('node:util');
 const projectFile = require('../tools/trusted-project-file.cjs');
-const bundle = process.argv[2];
-if (!bundle) throw new Error('usage: node --experimental-vm-modules test/browser-voxel.test.cjs bundle.mjs');
-if (!/^[A-Za-z0-9._-]+\.mjs$/.test(bundle)) {
- throw new Error('invalid bundle name: expected a .mjs filename with only [A-Za-z0-9._-]');
+// Execute only the known build artifact, never an arbitrary caller-selected file.
+if (process.argv.length > 2 && process.argv[2] !== 'tmp/browser-voxel-web-lib.mjs') {
+  throw new Error('expected trusted build artifact tmp/browser-voxel-web-lib.mjs');
 }
-const bundlePath = projectFile(bundle, '.mjs', 'bundle');
+const bundlePath = projectFile('tmp/browser-voxel-web-lib.mjs', '.mjs', 'bundle');
 (async () => {
  const context = vm.createContext({TextEncoder, TextDecoder, URL, console, setTimeout, clearTimeout, setInterval, clearInterval});
  const module = new vm.SourceTextModule(fs.readFileSync(bundlePath, 'utf8'), {context, identifier: bundlePath});

@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 TRUSTED_VIM_ROOTS = tuple(
@@ -41,10 +42,10 @@ def _validated_vim_binary(candidate):
         resolved = path.resolve(strict=True)
     except (OSError, RuntimeError):
         return None
-    if user_provided_absolute:
-        allowed_roots = [Path('/usr/bin'), Path('/usr/local/bin'), Path('/bin'), Path('/opt/homebrew/bin')]
-        if not any(root == resolved or root in resolved.parents for root in allowed_roots):
-            return None
+    if user_provided_absolute and not any(
+        root == resolved or root in resolved.parents for root in TRUSTED_VIM_ROOTS
+    ):
+        return None
     if not resolved.is_file() or not os.access(resolved, os.X_OK):
         return None
     # Preserve the selected path: system /usr/bin/vim commonly resolves to
@@ -71,7 +72,11 @@ class VimBinarySelectionTests(unittest.TestCase):
                 link.symlink_to(real)
             except (OSError, NotImplementedError):
                 self.skipTest('symlinks unavailable')
-            self.assertEqual(_validated_vim_binary(link), str(link))
+            # Exercise the distribution-symlink case without making arbitrary
+            # temporary executables trusted in production.
+            with mock.patch(__name__ + '.TRUSTED_VIM_ROOTS', (Path(directory),)):
+                self.assertEqual(_validated_vim_binary(link), str(link))
+            self.assertIsNone(_validated_vim_binary(link))
 
 
 @unittest.skipUnless(VIM, 'Vim not installed; set VIM_BIN to run')

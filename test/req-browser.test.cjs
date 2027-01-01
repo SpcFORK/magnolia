@@ -3,9 +3,11 @@ const vm = require('node:vm');
 const path = require('node:path');
 const projectFile = require('../tools/trusted-project-file.cjs');
 const assert = require('node:assert/strict');
-const bundle = process.argv[2];
-if (!bundle) throw new Error('usage: node test/req-browser.test.cjs bundle.js');
-const resolvedBundle = projectFile(bundle, '.js', 'bundle');
+// Execute only the known build artifact, never an arbitrary caller-selected file.
+if (process.argv.length > 2 && process.argv[2] !== 'tmp/req-browser.js') {
+  throw new Error('expected trusted build artifact tmp/req-browser.js');
+}
+const resolvedBundle = projectFile('tmp/req-browser.js', '.js', 'bundle');
 const absoluteBundle = path.resolve(resolvedBundle);
 if (path.extname(absoluteBundle) !== '.js') throw new Error('bundle must be a .js file');
 const stat = fs.statSync(absoluteBundle);
