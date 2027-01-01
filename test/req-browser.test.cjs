@@ -1,9 +1,19 @@
 const fs = require('node:fs');
 const vm = require('node:vm');
+const path = require('node:path');
 const assert = require('node:assert/strict');
 const bundle = process.argv[2];
 if (!bundle) throw new Error('usage: node test/req-browser.test.cjs bundle.js');
-const code = fs.readFileSync(bundle, 'utf8');
+const root = path.resolve(process.cwd());
+const resolvedBundle = path.resolve(root, bundle);
+const rel = path.relative(root, resolvedBundle);
+if (rel.startsWith('..') || path.isAbsolute(rel)) {
+ throw new Error('bundle path must be within project root');
+}
+if (path.extname(resolvedBundle) !== '.js') {
+ throw new Error('bundle must be a .js file');
+}
+const code = fs.readFileSync(resolvedBundle, 'utf8');
 function context(fetch) {
  const g = {URL, console, setTimeout, clearTimeout};
  if (fetch !== undefined) g.fetch = fetch;
