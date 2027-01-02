@@ -45,6 +45,9 @@ async function load(context) {
   assert.equal(encoderFree.snapshot().lines[0], '😀');
   encoderFree.close();
   const b = api.createSimulation();
+  // Do not offer the old iframe path, which executed page HTML outside Magnolia.
+  assert.equal(b.attach, undefined);
+  assert.equal(b.detach, undefined);
   assert.equal(b.route('/a', '<title>Café</title><p>héllo <a href="/b">next</a></p>').type, 'ok');
   b.route('/b', '<p>Second</p>');
   const first = b.navigate('/a'); assert.equal(b.snapshot().status, 'loading'); b.pump();

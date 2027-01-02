@@ -12,14 +12,15 @@ publication. Existing archived URLs remain available for continuity.
 requests and deploys changes to `main`. It builds Magnolia, regenerates the
 library reference and blog from the current source, then runs
 `www/src/pages.oak` to prepare a static copy for the repository's Pages
-subpath. The registered `pages` Oak suite checks links, attribution and the
-static-only notices before upload. The workflow also supports manual dispatch.
+subpath, including a generated JavaScript interpreter for the serverless
+notebook. The registered `pages` Oak suite checks links, attribution and
+notebook assets before upload. The workflow also supports manual dispatch.
 
 Enable **Settings → Pages → Build and deployment → Source → GitHub Actions**
 for the repository. Once the workflow succeeds, GitHub reports the deployed
-URL in the `github-pages` environment. Pages is static: it cannot run the
-server-backed notebook or remote syntax-highlighting proxy. Visitors to those
-pages see an explanation instead of a nonfunctional form.
+URL in the `github-pages` environment. The notebook evaluates in the visitor's
+browser, without a server-side execution endpoint. The remote syntax-highlighting
+proxy still needs the dynamic server; its static page explains that limitation.
 
 To build locally from the repository root with Go 1.26+:
 
@@ -49,18 +50,23 @@ library and post links into file links.
 - `src/gen.oak` generates the reference, the separate blog indexes and article
   pages. `src/pages-lib.oak` and `src/pages.oak` prepare the static deployment.
 
-## Dynamic server
+## Notebook
 
-`www/src/main.oak` serves the site and adds a remote highlighting proxy and a
-server-backed notebook. From a source checkout, build the runtime at the repo
-root, then start the server from `www/`:
+The static build compiles `www/src/notebook-app.oak` for the browser, using
+Magnolia's self-hosted `Virtual` interpreter. One Magnolia program runs on the
+page and in its worker; no handwritten JavaScript is required. Each run gets a new worker;
+Stop and a 15-second timeout terminate it. Cells do not share state. The
+browser bundle supports the included web-compatible libraries, not the full
+native operating-system API, and runs synchronously. Code is not posted to an
+evaluation server, but code can make browser network requests. Only run trusted
+code: a worker is not a security sandbox.
 
-```sh
-go build -o magnolia .
-cd www
-../magnolia src/main.oak
-```
+The generated browser bundle is committed at `www/static/notebook/notebook.js`
+so the checked-out site works without a build. After changing the notebook or
+its dependencies, regenerate it with `magnolia build --web --entry
+www/src/notebook-app.oak --output www/static/notebook/notebook.js` and commit
+the updated bundle. The Pages build regenerates it as well.
 
-The server listens on port 9898. **The notebook executes submitted code and is
-not a sandbox.** Run it only in a trusted environment; do not expose it to
-untrusted users. The dynamic server is not part of the GitHub Pages deployment.
+`www/src/main.oak` also serves the source site and adds a remote highlighting
+proxy; it no longer has a notebook execution endpoint. Static hosting is
+sufficient for the notebook.
