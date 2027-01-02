@@ -5,6 +5,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall"
+	"unsafe"
 )
 
 const (
@@ -73,6 +74,18 @@ func progressWindowProc(hwnd uintptr, message uint32, wParam, lParam uintptr) ui
 	}
 	view := value.(*progressView)
 	switch message {
+	case 0x02e0: // WM_DPICHANGED: apply the OS suggested outer rectangle.
+		r := (*progressRect)(unsafe.Pointer(lParam))
+		progressUser32.NewProc("SetWindowPos").Call(hwnd, 0, uintptr(r.left), uintptr(r.top), uintptr(r.right-r.left), uintptr(r.bottom-r.top), 0x14)
+		return 0
+	case 0x0005: // WM_SIZE: keep the accessible native progress bar aligned.
+		if layout, err := bootstrapUILayout(); err == nil {
+			r := progressClientRect(hwnd)
+			p := layout.Nodes[2].Draw
+			progressUser32.NewProc("MoveWindow").Call(view.bar, uintptr(progressScale(p.X, r.right, layout.Width)), uintptr(progressScale(p.Y, r.bottom, layout.Height)), uintptr(progressScale(p.W, r.right, layout.Width)), uintptr(progressScale(p.H, r.bottom, layout.Height)), 1)
+		}
+		progressUser32.NewProc("InvalidateRect").Call(hwnd, 0, 0)
+		return 0
 	case 0x0014: // WM_ERASEBKGND: WM_PAINT covers the client area.
 		return 1
 	case 0x000f: // WM_PAINT, including synchronous repaint requests.

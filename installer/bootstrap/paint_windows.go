@@ -84,8 +84,8 @@ func renderProgress(hdc uintptr, width, height int32, field *bootstrapAmbient, p
 	}
 	// Only two pen colors are used. Reuse them for all strokes in this paint,
 	// restoring the previous object after each stroke before deleting either.
-	lightPen, _, _ := progressGDI.NewProc("CreatePen").Call(0, 1, progressColor(171, 198, 184))
-	darkPen, _, _ := progressGDI.NewProc("CreatePen").Call(0, 1, progressColor(141, 180, 166))
+	lightPen, _, _ := progressGDI.NewProc("CreatePen").Call(0, 1, progressColor(47, 82, 101))
+	darkPen, _, _ := progressGDI.NewProc("CreatePen").Call(0, 1, progressColor(60, 104, 124))
 	for row := 0; row < 11; row++ {
 		pen := lightPen
 		if row%3 == 0 {

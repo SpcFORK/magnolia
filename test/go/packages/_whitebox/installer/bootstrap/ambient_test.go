@@ -6,38 +6,76 @@ import (
 	"testing"
 )
 
-func TestBootstrapAmbientDeterministicAndBounded(t *testing.T) {
+func TestBootstrapAmbientDeterministicAndLoop(t *testing.T) {
 	a, b := newBootstrapAmbient(), newBootstrapAmbient()
-	first, same := a.background(), b.background()
-	if first != same {
-		t.Fatal("shader is not deterministic")
+	first := a.background()
+	if first != b.background() || first[0] != 29 || first[1] != 18 || first[2] != 14 {
+		t.Fatal("unexpected initial shader")
 	}
-	if first[0] != 246 || first[1] != 249 || first[2] != 249 {
-		t.Fatalf("background %v", first[:4])
+	for i := 0; i < 12; i++ {
+		a.step()
 	}
-	if got := crc32.ChecksumIEEE(first[:]); got != 0xf493b578 {
-		t.Fatalf("initial shader checksum: %08x", got)
+	next := a.background()
+	if got := crc32.ChecksumIEEE(next[:]); got != 0x5010928a {
+		t.Fatalf("12 steps: %08x", got)
 	}
 	for i := 0; i < 100; i++ {
 		a.step()
 	}
-	next := a.background()
-	if got := crc32.ChecksumIEEE(next[:]); got != 0x4aa7c37e {
-		t.Fatalf("later shader checksum: %08x", got)
+	next = a.background()
+	if got := crc32.ChecksumIEEE(next[:]); got != 0x8f79f588 {
+		t.Fatalf("112 steps: %08x", got)
 	}
 	if first == next {
 		t.Fatal("shader did not animate")
 	}
-	for i := 3; i < len(next); i += 4 {
-		if next[i] != 0 {
-			t.Fatal("unexpected DIB padding")
-		}
+	for i := 112; i < ambientLoopFrames; i++ {
+		a.step()
 	}
-	if contourY(5, 550, 1.2) == contourY(5, 550, 2.4) {
-		t.Fatal("contour did not move")
+	if a.background() != first || a.t != 0 {
+		t.Fatal("shader does not loop seamlessly")
+	}
+	if contourY(5, 550, 0) != contourY(5, 550, a.t) {
+		t.Fatal("contours do not loop")
+	}
+	if contourY(5, 550, 0) == contourY(5, 550, 1.2) {
+		t.Fatal("contours did not move")
 	}
 }
 
+// Independent scalar reference across an entire loop, including cache reuse.
+func TestBootstrapBackgroundOptimizedParity(t *testing.T) {
+	a := newBootstrapAmbient()
+	for frame := 0; frame < ambientLoopFrames; frame++ {
+		tphase := float64(frame) * 2 * math.Pi / ambientLoopFrames
+		var expected [ambientWidth * ambientHeight * 4]byte
+		for y := 0; y < ambientHeight; y++ {
+			for x := 0; x < ambientWidth; x++ {
+				dx := float64(x)/ambientWidth - (.70 + .12*math.Sin(tphase))
+				dy := float64(y)/ambientHeight - (.43 + .15*math.Cos(tphase))
+				ex := float64(x)/ambientWidth - (.68 + .15*math.Cos(tphase))
+				ey := float64(y)/ambientHeight - (.65 + .12*math.Sin(tphase))
+				p := math.Max(0, math.Min(1, 1-7*dx*dx-4*dy*dy))
+				p *= p
+				q := math.Max(0, math.Min(1, 1-9*ex*ex-5*ey*ey))
+				q *= q
+				i := (y*ambientWidth + x) * 4
+				expected[i] = byte(29 + int(103*p+92*q))
+				expected[i+1] = byte(18 + int(72*p+22*q))
+				expected[i+2] = byte(14 + int(16*p+64*q))
+			}
+		}
+		actual := a.background()
+		if actual != expected || a.background() != expected {
+			t.Fatalf("frame %d differs", frame)
+		}
+		actual[0] = 0
+		if a.background() != expected {
+			t.Fatal("cache mutated")
+		}
+		a.step()
+	}
+}
 func BenchmarkBootstrapBackground(b *testing.B) {
 	a := newBootstrapAmbient()
 	for i := 0; i < b.N; i++ {
@@ -45,42 +83,9 @@ func BenchmarkBootstrapBackground(b *testing.B) {
 		_ = a.background()
 	}
 }
-
 func BenchmarkBootstrapBackgroundRepaint(b *testing.B) {
 	a := newBootstrapAmbient()
 	for i := 0; i < b.N; i++ {
 		_ = a.background()
-	}
-}
-
-// Compare every pixel with the original equation across many ticks, including
-// the constant/animated boundary and repaints at an unchanged time.
-func TestBootstrapBackgroundOptimizedParity(t *testing.T) {
-	a := newBootstrapAmbient()
-	for frame := 0; frame < 160; frame++ {
-		if frame == 90 {
-			a.t = -7.25
-		}
-		var expected [ambientWidth * ambientHeight * 4]byte
-		for y := 0; y < ambientHeight; y++ {
-			for x := 0; x < ambientWidth; x++ {
-				blend := clampFloat((float64(x*20)-420)/160, 0, 1)
-				wave := (math.Sin(float64(x)*.12+float64(y)*.14+a.t*.45) + 1) * .5
-				i := (y*ambientWidth + x) * 4
-				expected[i] = byte(246 - int(blend*(9+2*wave)))
-				expected[i+1] = byte(249 - int(blend*(7+2*wave)))
-				expected[i+2] = byte(249 - int(blend*(14+2*wave)))
-			}
-		}
-		actual := a.background()
-		if actual != expected || a.background() != expected {
-			t.Fatalf("frame %d differs from reference", frame)
-		}
-		// Callers receive a value, not an alias into the cache.
-		actual[0] = 0
-		if a.background() != expected {
-			t.Fatalf("frame %d cache was mutated", frame)
-		}
-		a.step()
 	}
 }

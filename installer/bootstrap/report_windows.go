@@ -46,10 +46,26 @@ func createProgressWindow() (uintptr, uintptr, error) {
 	if ok == 0 {
 		return 0, 0, errors.New("unable to initialize the download progress control")
 	}
+	// Opt in before the first HWND; otherwise Windows bitmap-scales the UI.
+	if proc := progressUser32.NewProc("SetProcessDpiAwarenessContext"); proc.Find() == nil {
+		proc.Call(^uintptr(3)) // PER_MONITOR_AWARE_V2 (-4)
+	}
+	dpi := uintptr(96)
+	if proc := progressUser32.NewProc("GetDpiForSystem"); proc.Find() == nil {
+		if value, _, _ := proc.Call(); value > 0 {
+			dpi = value
+		}
+	}
+	rc := progressRect{right: int32(720 * dpi / 96), bottom: int32(400 * dpi / 96)}
+	if proc := progressUser32.NewProc("AdjustWindowRectExForDpi"); proc.Find() == nil {
+		proc.Call(uintptr(unsafe.Pointer(&rc)), 0x12c00000, 0, 0, dpi)
+	} else {
+		progressUser32.NewProc("AdjustWindowRectEx").Call(uintptr(unsafe.Pointer(&rc)), 0x12c00000, 0, 0)
+	}
 	class, _ := syscall.UTF16PtrFromString("STATIC")
 	text, _ := syscall.UTF16PtrFromString("Magnolia Setup")
 	hwnd, _, _ := progressCreate.Call(0, uintptr(unsafe.Pointer(class)), uintptr(unsafe.Pointer(text)),
-		0x12c00000, 0x80000000, 0x80000000, 720, 440, 0, 0, 0, 0)
+		0x12c00000, 0x80000000, 0x80000000, uintptr(rc.right-rc.left), uintptr(rc.bottom-rc.top), 0, 0, 0, 0)
 	if hwnd == 0 {
 		return 0, 0, errors.New("unable to open download progress window")
 	}
@@ -99,7 +115,7 @@ func withProgressAnimation(fn func(func(int64, int64)) error, animate bool) erro
 	if animate {
 		go func() {
 			defer close(tickerDone)
-			ticker := time.NewTicker(100 * time.Millisecond)
+			ticker := time.NewTicker(50 * time.Millisecond)
 			defer ticker.Stop()
 			for {
 				select {
