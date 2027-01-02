@@ -150,9 +150,9 @@ allocator/pprof support.
 Save binaries **before** modifying the runtime (do not switch branches):
 
 ```sh
-go test -c -o /tmp/cost-before.test .
+go test -c -o /tmp/cost-before.test ./internal/runtime
 # Make the optimization; run correctness tests; compile a second binary.
-go test -c -o /tmp/cost-after.test .
+go test -c -o /tmp/cost-after.test ./internal/runtime
 python3 bench/cost/alternate.py \
   --before /tmp/cost-before.test --after /tmp/cost-after.test \
   --output /tmp/cost-ab --count 7 --benchtime 250ms
