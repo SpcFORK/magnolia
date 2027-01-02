@@ -28,9 +28,6 @@ func TestOakInstallerPackedIntegration(t *testing.T) {
 	if err != nil {
 		python, err = exec.LookPath("python")
 	}
-	if err != nil {
-		t.Skip("Python unavailable")
-	}
 	dir := t.TempDir()
 	run := func(env []string, name string, args ...string) ([]byte, error) {
 		t.Helper()
@@ -62,11 +59,34 @@ func TestOakInstallerPackedIntegration(t *testing.T) {
 		t.Fatalf("GUI launcher build: %v: %s", err, out)
 	}
 	setup := filepath.Join(dir, "setup.exe")
-	if out, err := run(nil, python, "tools/package-oak-installer.py", "--interp", launcher, "--output", filepath.Join(dir, "gui-payload.exe")); err == nil || !strings.Contains(string(out), "console-subsystem") {
+	if out, err := run(nil, host, "tools/package-oak-installer.oak", "windows-amd64", launcher, filepath.Join(dir, "gui-payload.exe")); err == nil || !strings.Contains(string(out), "console executable") {
 		t.Fatalf("GUI runtime payload should be rejected: %v: %s", err, out)
 	}
-	if out, err := run(nil, python, "tools/package-oak-installer.py", "--interp", target, "--output", setup); err != nil {
+	if out, err := run(nil, host, "tools/package-oak-installer.oak", "windows-amd64", target, setup); err != nil {
 		t.Fatalf("package: %v: %s", err, out)
+	}
+	existing := filepath.Join(dir, "existing-output")
+	if err := os.WriteFile(existing, []byte("do not replace"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := run(nil, host, "tools/package-oak-installer.oak", "windows-amd64", target, existing); err == nil {
+		t.Fatalf("packager accepted existing output: %s", out)
+	}
+	if got, err := os.ReadFile(existing); err != nil || string(got) != "do not replace" {
+		t.Fatalf("packager modified existing output: %q, %v", got, err)
+	}
+	if runtime.GOOS != "windows" {
+		link := filepath.Join(dir, "dangling-output")
+		linkTarget := filepath.Join(dir, "must-not-create")
+		if err := os.Symlink(linkTarget, link); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := run(nil, host, "tools/package-oak-installer.oak", "windows-amd64", target, link); err == nil {
+			t.Fatalf("packager accepted dangling symlink output: %s", out)
+		}
+		if _, err := os.Lstat(linkTarget); !os.IsNotExist(err) {
+			t.Fatalf("packager created dangling symlink target: %v", err)
+		}
 	}
 	f, err := pe.Open(setup)
 	if err != nil {
@@ -107,14 +127,18 @@ func TestOakInstallerPackedIntegration(t *testing.T) {
 	if bytes.Contains(packed[len(targetData):], targetData) {
 		t.Fatal("VFS still embeds the runtime")
 	}
-	if out, err := run(nil, python, "tools/package-oak-installer.py", "--interp", setup, "--output", filepath.Join(dir, "nested.exe")); err == nil || !strings.Contains(string(out), "clean runtime") {
+	if out, err := run(nil, host, "tools/package-oak-installer.oak", "windows-amd64", setup, filepath.Join(dir, "nested.exe")); err == nil || !strings.Contains(string(out), "already packed") {
 		t.Fatalf("nested installer accepted: %v: %s", err, out)
 	}
-	if out, err := run(nil, python, "tools/package-web-installer.py", "--runtime", setup, "--url", "https://example.com/runtime", "--target", "windows-amd64", "--output", filepath.Join(dir, "nested-web.exe")); err == nil || !strings.Contains(string(out), "packed") {
-		t.Fatalf("web packer accepted installer payload: %v: %s", err, out)
-	}
-	if out, err := run(nil, python, "tools/package-web-installer.py", "--runtime", launcher, "--url", "https://example.com/runtime", "--target", "windows-amd64", "--output", filepath.Join(dir, "gui-web.exe")); err == nil || !strings.Contains(string(out), "console executable") {
-		t.Fatalf("web packer accepted GUI runtime: %v: %s", err, out)
+	if python != "" {
+		if out, err := run(nil, python, "tools/package-web-installer.py", "--runtime", setup, "--url", "https://example.com/runtime", "--target", "windows-amd64", "--output", filepath.Join(dir, "nested-web.exe")); err == nil || !strings.Contains(string(out), "packed") {
+			t.Fatalf("web packer accepted installer payload: %v: %s", err, out)
+		}
+		if out, err := run(nil, python, "tools/package-web-installer.py", "--runtime", launcher, "--url", "https://example.com/runtime", "--target", "windows-amd64", "--output", filepath.Join(dir, "gui-web.exe")); err == nil || !strings.Contains(string(out), "console executable") {
+			t.Fatalf("web packer accepted GUI runtime: %v: %s", err, out)
+		}
+	} else {
+		t.Log("Python unavailable; legacy web packer validation not run")
 	}
 	signed := append([]byte(nil), targetData...)
 	binary.LittleEndian.PutUint32(signed[peOffset+24+144:], 1)
@@ -122,7 +146,7 @@ func TestOakInstallerPackedIntegration(t *testing.T) {
 	if err := os.WriteFile(signedPath, signed, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if out, err := run(nil, python, "tools/package-oak-installer.py", "--interp", signedPath, "--output", filepath.Join(dir, "signed-setup.exe")); err == nil || !strings.Contains(string(out), "signed or checksummed") {
+	if out, err := run(nil, host, "tools/package-oak-installer.oak", "windows-amd64", signedPath, filepath.Join(dir, "signed-setup.exe")); err == nil || !strings.Contains(string(out), "signed PE") {
 		t.Fatalf("signed runtime accepted: %v: %s", err, out)
 	}
 	hostPacked := filepath.Join(dir, "host-packed")
@@ -145,8 +169,8 @@ func TestOakInstallerPackedIntegration(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		hostSetup += ".exe"
 	}
-	packageArgs := []string{"tools/package-oak-installer.py", "--interp", host, "--target", platform, "--output", hostSetup}
-	if out, err := run(nil, python, packageArgs...); err != nil {
+	packageArgs := []string{"tools/package-oak-installer.oak", platform, host, hostSetup}
+	if out, err := run(nil, host, packageArgs...); err != nil {
 		t.Fatalf("host package: %v: %s", err, out)
 	}
 	if out, err := run(nil, host, "--installer", "--install-to", filepath.Join(dir, "direct-runtime")); err != nil {
