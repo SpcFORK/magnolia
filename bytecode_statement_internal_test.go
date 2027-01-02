@@ -67,3 +67,34 @@ x.(1)`,
 		}
 	}
 }
+
+func TestBytecodeShakesOnlyDiscardedLiterals(t *testing.T) {
+	source := `'unused-top'
+x := 0
+fn f() { 'unused-inner', x <- x + 1, 'result' }
+r := f()
+[x, r]`
+	ctx := NewContext(t.TempDir())
+	ctx.LoadBuiltins()
+	tok := newTokenizer(source, "test")
+	p := newParser(tok.tokenize())
+	nodes, err := p.parse()
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunk := compileToByteCode(nodes)
+	for _, c := range chunk.constants {
+		if c.kind == constString && (c.str == "unused-top" || c.str == "unused-inner") {
+			t.Fatalf("discarded literal still in constant pool: %q", c.str)
+		}
+	}
+	vm := newVM(chunk, &ctx)
+	v, runErr := vm.run()
+	if runErr != nil || v.String() != "[1, 'result']" {
+		t.Fatalf("bytecode side effects and final result: %v, %v", v, runErr)
+	}
+	if vm.sp != 0 {
+		t.Fatalf("unbalanced stack: %d", vm.sp)
+	}
+	expectProgramToReturnBytecode(t, "'discarded'\n42", IntValue(42))
+}

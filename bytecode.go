@@ -780,6 +780,13 @@ func (co *compiler) resolveUpvalue(name string) bool {
 // assignment that opted into statement mode) so the caller can skip the
 // POP. TODO-28b.
 func (co *compiler) compileStmtExpr(expr astNode) bool {
+	// Literal values in statement position are discarded, cannot fail and
+	// have no side effects. Keep all other expressions, and keep the final
+	// expression in compileNodeTail/compileNodesInto as the result.
+	switch expr.(type) {
+	case intNode, floatNode, boolNode, stringNode, atomNode, nullNode:
+		return true
+	}
 	// Determine the stack effect from the direct statement, not from mutable
 	// compiler state: compiling its RHS can recursively compile more statements
 	// (including function bodies) and must not overwrite this decision.
