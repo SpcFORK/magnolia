@@ -5,6 +5,7 @@ surface := import('ui-surface')
 sdk := import('ui-sdk')
 core := import('ui-core')
 drawlist := import('gui-drawlist')
+winSurface := import('installer-win-surface')
 
 fn opaque(color) color + 4278190080
 fn display(hidden) if hidden { true -> surface.ENUMS.Display.None, _ -> surface.ENUMS.Display.Flex }
@@ -99,7 +100,7 @@ fn _overlay(model) {
 fn present(gui, window, model, descriptors) {
  result := sync(model, descriptors)
  if result.type = :ok {
-  true -> drawlist.presentGUI(gui, window, _overlay(model))
+  true -> presentOverlay(gui, window, _overlay(model), descriptors)
   _ -> result
  }
 }
@@ -111,4 +112,57 @@ fn hit(model, x, y) {
  result := { value: :none }
  model.nodes |> std.each(fn(node) if node.id = id & node.target != ? -> result.value <- node.target)
  result.value
+}
+
+// Composite a translucent rounded control over the already-painted shader.
+// The 1x1 source is stretched under a rounded clipping region; the destination
+// DC is saved/restored so no clipping or selected GDI objects leak to text.
+fn glassRect(window, op, alpha) {
+ windows := import('windows')
+ dst := window.frameHdc
+ src := windows.gdi32('CreateCompatibleDC', dst).r1
+ bmp := if src > 0 { true -> windows.gdi32('CreateCompatibleBitmap', dst, 1, 1).r1, _ -> 0 }
+ brush := windows.gdi32('CreateSolidBrush', op.color % 16777216).r1
+ v := std.default(window._installerViewport, winSurface.viewport(720, 400))
+ left := winSurface.deviceX(v, op.x)
+ top := winSurface.deviceY(v, op.y)
+ right := winSurface.deviceX(v, op.x + op.w)
+ bottom := winSurface.deviceY(v, op.y + op.h)
+ rx := int(op.radius * 2 * v.width / 720)
+ ry := int(op.radius * 2 * v.height / 400)
+ region := windows.gdi32('CreateRoundRectRgn', left, top, right + 1, bottom + 1, rx, ry).r1
+ saved := windows.gdi32('SaveDC', dst).r1
+ ok := false
+ if src > 0 & bmp > 0 & brush > 0 & region > 0 & saved > 0 -> {
+  oldBmp := windows.gdi32('SelectObject', src, bmp).r1
+  oldBrush := windows.gdi32('SelectObject', src, brush).r1
+  windows.gdi32('PatBlt', src, 0, 0, 1, 1, 15728673) // PATCOPY
+  windows.gdi32('ExtSelectClipRgn', dst, region, 1) // RGN_AND
+  windows.loadDll('msimg32.dll')
+  result := windows.callIn('msimg32.dll', 'AlphaBlend', dst, op.x, op.y, op.w, op.h, src, 0, 0, 1, 1, alpha << 16)
+  ok <- windows.callOk?(result) & result.r1 != 0
+  windows.gdi32('SelectObject', src, oldBrush)
+  windows.gdi32('SelectObject', src, oldBmp)
+ }
+ if saved > 0 -> windows.gdi32('RestoreDC', dst, saved)
+ if region > 0 -> windows.gdi32('DeleteObject', region)
+ if brush > 0 -> windows.gdi32('DeleteObject', brush)
+ if bmp > 0 -> windows.gdi32('DeleteObject', bmp)
+ if src > 0 -> windows.gdi32('DeleteDC', src)
+ if ok { true -> { type: :ok }, _ -> { type: :error, error: 'installer glass compositing failed' } }
+}
+
+fn presentOverlay(gui, window, list, descriptors) {
+ result := { type: :ok }
+ list |> std.each(fn(op) if result.type = :ok -> {
+  alpha := { value: 255 }
+  if op.op = surface.DRAW_OP.rect -> descriptors |> std.each(fn(desc) {
+   if desc.alpha != ? & !desc.hidden? & desc.x = op.x & desc.y = op.y & desc.width = op.w & desc.height = op.h -> alpha.value <- desc.alpha
+  })
+  result <- if alpha.value < 255 & window.backend = :windows {
+   true -> glassRect(window, op, alpha.value)
+   _ -> drawlist.presentGUI(gui, window, [op])
+  }
+ })
+ result
 }

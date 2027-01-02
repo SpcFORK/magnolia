@@ -316,7 +316,7 @@ v := import('installer-view')
 ]`
 	for _, bc := range []bool{false, true} {
 		got := evalInstaller(t, src, bc).String()
-		want := "['...9abcdefghij', 'abcdefg...', '...abcdefghijk', '...京abcdefghijk', 356, 160, 102, 42, 48, 252, 166, 48]"
+		want := "['...9abcdefghij', 'abcdefg...', '...abcdefghijk', '...京abcdefghijk', 368, 155, 104, 52, 48, 252, 166, 48]"
 		if got != want {
 			t.Fatalf("bytecode=%v: %s", bc, got)
 		}
@@ -405,8 +405,8 @@ w := import('installer-win-background')
 a := v.createAnimation()
 b := bits(v.backgroundBytes(a))
 n := len(b)
-[ n = v.FIELD_WIDTH * v.FIELD_HEIGHT * 4, b.0 = 246, b.1 = 249, b.2 = 249, b.3 = 0,
- b.(n - 4) < 246, b.(n - 3) < 249, b.(n - 2) < 249, b.(n - 1) = 0,
+[ n = v.FIELD_WIDTH * v.FIELD_HEIGHT * 4, b.0 = 29, b.1 = 18, b.2 = 14, b.3 = 0,
+ b.(n - 4) >= 29, b.(n - 3) >= 18, b.(n - 2) >= 14, b.(n - 1) = 0,
  w.draw(0, v.FIELD_WIDTH, v.FIELD_HEIGHT, v.WIDTH, v.HEIGHT, bits(b)) = false ]`
 	for _, bc := range []bool{false, true} {
 		if got := evalInstaller(t, src, bc).String(); got != "[true, true, true, true, true, true, true, true, true, true]" {
@@ -514,7 +514,7 @@ func TestInstallerAnimationCadence(t *testing.T) {
 	const src = `
 v := import('installer-view')
 [ v.animationDue(0, false, 0), !v.animationDue(100, true, 100),
- !v.animationDue(100, true, 100000099), v.animationDue(100, true, 100000100),
+ !v.animationDue(100, true, 50000099), v.animationDue(100, true, 50000100),
  v.animationDue(100, true, 900000000), !v.animationDue(100, true, 99) ]`
 	for _, bc := range []bool{false, true} {
 		if got := evalInstaller(t, src, bc).String(); got != "[true, true, true, true, true, true]" {
@@ -699,7 +699,7 @@ func TestInstallerShaderMatchesBootstrapReference(t *testing.T) {
 	for _, steps := range []struct {
 		count int
 		want  uint32
-	}{{12, 0xf493b578}, {112, 0x4aa7c37e}} {
+	}{{12, 0x5010928a}, {112, 0x8f79f588}} {
 		source := fmt.Sprintf(`v := import('installer-view')
 s := import('std')
 a := v.createAnimation()
@@ -775,7 +775,7 @@ match := len(ops) = len(dl) & s.every(s.range(len(ops)), fn(i) {
  }
 })
 state.retained <- m
-hits := [v.hitTarget(356, 160, m), v.hitTarget(376, 173, m), v.hitTarget(458, 160, m), v.hitTarget(65, 267, m), v.hitTarget(48 + 166, 252, m)]
+hits := [v.hitTarget(368, 160, m), v.hitTarget(389, 173, m), v.hitTarget(472, 160, m), v.hitTarget(65, 267, m), v.hitTarget(48 + 166, 252, m)]
 press := v.pointerPress(state, 65, 267)
 release := v.pointerRelease(state, 65, 267)
 state.focus <- :browse
@@ -802,7 +802,7 @@ s := import('std')
 state := { hover: :none, pressed: :none, focus: :none, status: :ready }
 desc := v.allControls('C:/old', 'Ready.', state)
 m := u.create(v.WIDTH, v.HEIGHT, desc)
-desc.4.text <- 'C:/new'
+desc.5.text <- 'C:/new'
 changed := u.sync(m, desc)
 text := sdk.frameOverlay(m.app)
 seen := s.some(text, fn(op) op.op = surface.DRAW_OP.glyphRun & op.text = 'C:/new')
@@ -844,7 +844,7 @@ json.serialize(u.spec())`
 			t.Fatal(err)
 		}
 		if !reflect.DeepEqual(actual, expected) {
-			t.Fatalf("bytecode=%v: embedded UI is stale; run python3 tools/installer/generate-bootstrap-ui.py", bc)
+			t.Fatalf("bytecode=%v: embedded UI is stale; run magnolia tools/installer/bootstrap-ui.oak > installer/bootstrap/installer-ui.json", bc)
 		}
 	}
 }

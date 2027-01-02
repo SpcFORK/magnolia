@@ -139,8 +139,8 @@ func TestNativeProgressPaintToMemory(t *testing.T) {
 	renderProgress(hdc, 720, 400, field, 37)
 	progressGDI.NewProc("GdiFlush").Call()
 	pixels := unsafe.Slice((*byte)(unsafe.Pointer(data)), 720*400*4)
-	// The 0,0 cell is the light base, with top-down BGRX byte order.
-	if pixels[0] != 246 || pixels[1] != 249 || pixels[2] != 249 {
+	// The 0,0 cell is the dark base, with top-down BGRX byte order.
+	if pixels[0] != 29 || pixels[1] != 18 || pixels[2] != 14 {
 		t.Fatalf("background pixel = %v", pixels[:4])
 	}
 	// Real GDI output must change with the shader clock, not just its model.
@@ -247,5 +247,62 @@ func TestNativeProgressAnimatedPixels(t *testing.T) {
 	after := field.background()
 	if before == after {
 		t.Fatal("animation did not change the displayed DIB pixels")
+	}
+}
+
+func TestNativeProgressResizeKeepsBarAligned(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	hwnd, bar, err := createProgressWindow()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer progressDestroy.Call(hwnd)
+	view, err := installProgressView(hwnd, bar)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer removeProgressView(view)
+	progressUser32.NewProc("SetWindowPos").Call(hwnd, 0, 0, 0, 1080, 680, 0x16)
+	r := progressClientRect(hwnd)
+	var rect progressRect
+	progressUser32.NewProc("GetWindowRect").Call(bar, uintptr(unsafe.Pointer(&rect)))
+	progressUser32.NewProc("ScreenToClient").Call(hwnd, uintptr(unsafe.Pointer(&rect.left)))
+	progressUser32.NewProc("ScreenToClient").Call(hwnd, uintptr(unsafe.Pointer(&rect.right)))
+	layout, _ := bootstrapUILayout()
+	p := layout.Nodes[2].Draw
+	if rect.left != progressScale(p.X, r.right, layout.Width) || rect.top != progressScale(p.Y, r.bottom, layout.Height) || rect.right-rect.left != progressScale(p.W, r.right, layout.Width) || rect.bottom-rect.top != progressScale(p.H, r.bottom, layout.Height) {
+		t.Fatalf("progress bar out of alignment after resize: client=%+v bar=%+v", r, rect)
+	}
+}
+
+func TestNativeProgressDPIChange(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	hwnd, bar, err := createProgressWindow()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer progressDestroy.Call(hwnd)
+	view, err := installProgressView(hwnd, bar)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer removeProgressView(view)
+	suggested := progressRect{left: 20, top: 20, right: 920, bottom: 520}
+	progressSend.Call(hwnd, 0x02e0, 144|144<<16, uintptr(unsafe.Pointer(&suggested)))
+	var outer, child progressRect
+	progressUser32.NewProc("GetWindowRect").Call(hwnd, uintptr(unsafe.Pointer(&outer)))
+	if outer != suggested {
+		t.Fatalf("DPI suggested rect not applied: got %+v want %+v", outer, suggested)
+	}
+	client := progressClientRect(hwnd)
+	progressUser32.NewProc("GetWindowRect").Call(bar, uintptr(unsafe.Pointer(&child)))
+	progressUser32.NewProc("ScreenToClient").Call(hwnd, uintptr(unsafe.Pointer(&child.left)))
+	progressUser32.NewProc("ScreenToClient").Call(hwnd, uintptr(unsafe.Pointer(&child.right)))
+	layout, _ := bootstrapUILayout()
+	p := layout.Nodes[2].Draw
+	if child.left != progressScale(p.X, client.right, layout.Width) || child.top != progressScale(p.Y, client.bottom, layout.Height) || child.right-child.left != progressScale(p.W, client.right, layout.Width) || child.bottom-child.top != progressScale(p.H, client.bottom, layout.Height) {
+		t.Fatalf("progress bar out of alignment after DPI change: client=%+v bar=%+v", client, child)
 	}
 }

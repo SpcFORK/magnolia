@@ -44,9 +44,9 @@ or installer code were copied into the project.
   Its examples target a browser/WebGL GPU pipeline, not Magnolia's native
   CPU renderer; investigate licensing before reusing any code.
 
-## Particle background
+## Historical particle background
 
-The installer now uses Magnolia's own two-dimensional particle field with
+The older installer used Magnolia's own two-dimensional particle field with
 fading light. The earlier reference implementation remains in Git history
 (`c271564:lib/flurry.oak`) and in the already-published daily-17 prerelease;
 it is not part of the new installer effect. See the

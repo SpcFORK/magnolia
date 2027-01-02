@@ -172,9 +172,10 @@ background shader and contour animation remain host-rendered. Regenerate and
 check the embedded layout after changing the UI:
 
 ```sh
-python3 tools/installer/generate-bootstrap-ui.py
-go test . -run '^TestInstallerWebUILayoutGenerated$'
-go test ./installer/bootstrap
+go build -o magnolia .
+./magnolia tools/installer/bootstrap-ui.oak > installer/bootstrap/installer-ui.json
+go run ./test/go/runtime/cmd -run '^TestInstallerWebUILayoutGenerated$'
+go run ./test/go/packages/cmd installer/bootstrap
 ```
 
 The generated layout is checked against both Oak execution modes in CI. This
@@ -196,14 +197,14 @@ go test ./installer/bootstrap -run '^$' -bench BenchmarkBootstrapBackground -ben
 These timings do not include native drawing or installer startup. The 36×20
 fragment shader is scaled by GDI; contour strokes are rendered separately.
 Matching reference frames test both the Oak and bootstrapper implementations.
-Both implementations skip recalculating the time-independent part of the field.
+Both implementations cache values needed across pixels within a frame.
 The main installer reuses its contours when the animation time is unchanged and
 its retained DrawList until the UI changes; the web bootstrapper reuses its
 bitmap across repaints and its two contour pens within each paint.
 
-The Windows installer targets a frame interval of 100 ms (rather than 250 ms)
+The Windows installer targets a nominal frame interval of 50 ms
 and reuses its bitmap on intervening repaint requests. The shader clock advances at
-most once per 100 ms and does not catch up in a burst if rendering is slow, so
+most once per 50 ms and does not catch up in a burst if rendering is slow, so
 the achieved frame rate and animation speed may be lower on slower machines.
 The main window uses a 36×20 software shader, waits for Windows input instead
 of sleeping through it, and leaves a short dispatch window after slow frames.
@@ -211,8 +212,8 @@ The web bootstrapper handles painting in its actual window procedure and
 coalesces animation ticks until the invalidated window has painted. This also
 allows Windows to request a repaint synchronously during window operations.
 Its default client area is 900×500 logical pixels when the work area permits,
-with smaller sizes on constrained displays; the 720×400 scene continues to
-scale to the client. Both Windows screens query the system client-area animation
+with smaller sizes on constrained displays; the 720×400 scene is mapped to
+a client-sized backbuffer. Both Windows screens query the system client-area animation
 preference at startup and use a pre-warmed still field when animation is off.
 The custom-drawn installer controls are keyboard operable but do not yet expose
 native accessibility elements to screen readers; high-contrast support also
