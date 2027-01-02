@@ -1,5 +1,7 @@
 ---
 title: Macros, comprehensions, and foreign inputs
+origin: magnolia
+author: SpcFORK
 date: 2026-11-26T12:00:00Z
 ---
 

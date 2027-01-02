@@ -1,31 +1,30 @@
 ---
-title: Oak-based Magnolia installer
+title: Installing Magnolia
+origin: magnolia
+author: SpcFORK
 date: 2026-11-26T12:00:00Z
 ---
 
-Magnolia has an experimental installer written in Oak. The Windows x64 package
-uses Magnolia's GUI and Windows libraries; the portable Linux and macOS
-packages currently use a terminal interface. Each package includes the
-interpreter and license notices, so installation requires no Go toolchain or
-network connection.
+[Latest releases](https://github.com/SpcFORK/magnolia/releases/latest) include
+runtime binaries and offline and network installers. The offline installer
+contains the runtime and license notices; no Go toolchain or network connection
+is needed to install it. Network installers download a pinned runtime and check
+its length and SHA-256. Checksums detect corruption, but do not authenticate
+these unsigned, unnotarized releases.
 
-The installer checks the executable format and architecture with `editbinary`
-and does not alter the executable. This check is not signature verification.
-The daily-18 experimental prerelease asks before replacing existing Magnolia
-files in its Windows GUI; the terminal installer requires `--replace`. Previous
-regular files are retained in a backup directory. Recovery is best-effort and
-is not safe against concurrent changes; see the guide before installing.
-Neither installer modifies PATH or the registry or installs system GUI/audio
-dependencies.
-The packages are unsigned; the revised Windows GUI has not been visually
-validated on a native desktop, and macOS execution still needs testing.
+On Windows x64 the offline installer has an animated graphical interface, a
+folder picker, and keyboard-accessible Browse and Install controls. It asks
+before replacing existing files and separately asks before updating the user
+PATH. The download installer shows a native progress window. Linux and macOS
+installers currently use a terminal interface; `--add-to-path` is optional.
+No installer adds graphical or audio dependencies for you.
 
-The Windows installer background uses a newly written Magnolia particle field,
-with moving colored points and fading light across the window. Its small CPU
-framebuffer is scaled for display; it is not a GPU effect. The native bitmap
-path was checked automatically, but the GUI has not been visually or
-interactively validated on a Windows desktop. The earlier daily-17 assets
-remain unchanged.
+The Windows offline background is computed on the CPU, then presented using
+Vulkan, OpenGL, or a fallback where available. The download window uses GDI.
+Automated Windows tests exercise rendering and layout, but real GPU hardware,
+visual quality, and multi-monitor DPI changes still need independent testing.
+The offline GUI controls do not yet expose native screen-reader elements.
 
 See the [installer guide](https://github.com/SpcFORK/magnolia/blob/main/docs/oak-installer.md)
-for usage, packaging instructions, supported targets, and limitations.
+for supported targets, safe replacement and recovery behavior, PATH details,
+and current limitations.
