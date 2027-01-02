@@ -21,14 +21,44 @@ jobs:
           go-version-file: go.mod
           cache: false
       - name: Go tests
-        run: go test -short -json ./...
+        shell: pwsh
+        run: |
+          go test -short -json ./... 2>&1 | Tee-Object -FilePath "$env:RUNNER_TEMP/go-tests.jsonl"
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            $rows = @(Get-Content "$env:RUNNER_TEMP/go-tests.jsonl" | ForEach-Object { try { $_ | ConvertFrom-Json } catch {} })
+            $failures = @($rows | Where-Object { $_.Action -eq 'fail' } | ForEach-Object { if ($_.Test) { "$($_.Package)/$($_.Test)" } else { $_.Package } })
+            foreach ($failure in $failures) { Write-Output "::error::Failed: $failure" }
+            $details = @($rows | Where-Object { $_.Action -eq 'output' -and $_.Output -match '(?i)FAIL|panic:|fatal error:|\.go:[0-9]+:' } | Select-Object -Last 60)
+            foreach ($row in $details) {
+              $message = "$($row.Package): $($row.Output)".Replace('%','%25').Replace("`r",'%0D').Replace("`n",'%0A')
+              Write-Output "::error::$message"
+            }
+            if ($failures.Count -eq 0) {
+              foreach ($line in @(Get-Content "$env:RUNNER_TEMP/go-tests.jsonl" | Select-Object -Last 30)) {
+                $message = "$line".Replace('%','%25').Replace("`r",'%0D').Replace("`n",'%0A')
+                Write-Output "::error::$message"
+              }
+            }
+            exit $code
+          }
       - name: Raw memory range checks (32-bit Linux)
         if: matrix.os == 'ubuntu-latest'
         run: CGO_ENABLED=0 GOARCH=386 go run ./test/go/runtime/cmd -run '^TestRawMemoryRangeValidation$' -count=1
       - name: Build Magnolia
         run: go build -o magnolia .
       - name: Oak tests (tree walker)
-        run: go run . test/main.oak
+        shell: pwsh
+        run: |
+          go run . test/main.oak | Tee-Object -FilePath "$env:RUNNER_TEMP/oak-tree.log"
+          $code = $LASTEXITCODE
+          if ($code -ne 0) {
+            foreach ($line in @(Get-Content "$env:RUNNER_TEMP/oak-tree.log" | Select-Object -Last 60)) {
+              $message = "$line".Replace('%','%25').Replace("`r",'%0D').Replace("`n",'%0A')
+              Write-Output "::error::$message"
+            }
+            exit $code
+          }
       - name: Oak tests (bytecode)
         run: go run . -b test/main.oak
       - name: Vet (unsafe pointer findings tracked separately)
@@ -89,6 +119,7 @@ jobs:
           node-version: '22'
       - name: Numeric and app-core backend smoke
         run: |
+          exec > >(tee "$RUNNER_TEMP/backend-smoke.log") 2>&1
           command -v gcc
           command -v node
           go build -o "$RUNNER_TEMP/magnolia-conformance" .
@@ -239,6 +270,16 @@ jobs:
           cmp "$RUNNER_TEMP/ignored-params.expected" "$RUNNER_TEMP/ignored-params.out"
           "$RUNNER_TEMP/magnolia-conformance" build --web --entry test/app-core-worker.integration.oak --output "$RUNNER_TEMP/app-core-worker.js"
           test "$(node "$RUNNER_TEMP/app-core-worker.js")" = "[:ok, :ok, 1, ['running'], [], :error, 0]"
+      - name: Summarize backend smoke failure
+        if: failure()
+        shell: pwsh
+        run: |
+          if (Test-Path "$env:RUNNER_TEMP/backend-smoke.log") {
+            foreach ($line in @(Get-Content "$env:RUNNER_TEMP/backend-smoke.log" | Select-Object -Last 60)) {
+              $message = "$line".Replace('%','%25').Replace("`r",'%0D').Replace("`n",'%0A')
+              Write-Output "::error::$message"
+            }
+          }
       - name: Go and backend integration tests
         run: go test -json -timeout=35m ./...
       - uses: actions/setup-node@v4
