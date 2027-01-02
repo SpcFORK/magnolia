@@ -9,21 +9,21 @@ import (
 func TestBootstrapAmbientDeterministicAndLoop(t *testing.T) {
 	a, b := newBootstrapAmbient(), newBootstrapAmbient()
 	first := a.background()
-	if first != b.background() || first[0] != 29 || first[1] != 18 || first[2] != 14 {
+	if first != b.background() || first[0] != 253 || first[1] != 250 || first[2] != 248 {
 		t.Fatal("unexpected initial shader")
 	}
 	for i := 0; i < 12; i++ {
 		a.step()
 	}
 	next := a.background()
-	if got := crc32.ChecksumIEEE(next[:]); got != 0x5010928a {
+	if got := crc32.ChecksumIEEE(next[:]); got != 0x976110cb {
 		t.Fatalf("12 steps: %08x", got)
 	}
 	for i := 0; i < 100; i++ {
 		a.step()
 	}
 	next = a.background()
-	if got := crc32.ChecksumIEEE(next[:]); got != 0x8f79f588 {
+	if got := crc32.ChecksumIEEE(next[:]); got != 0x60999743 {
 		t.Fatalf("112 steps: %08x", got)
 	}
 	if first == next {
@@ -60,9 +60,9 @@ func TestBootstrapBackgroundOptimizedParity(t *testing.T) {
 				q := math.Max(0, math.Min(1, 1-9*ex*ex-5*ey*ey))
 				q *= q
 				i := (y*ambientWidth + x) * 4
-				expected[i] = byte(29 + int(103*p+92*q))
-				expected[i+1] = byte(18 + int(72*p+22*q))
-				expected[i+2] = byte(14 + int(16*p+64*q))
+				expected[i] = byte(253 - int(3*p+8*q))
+				expected[i+1] = byte(250 - int(12*p+20*q))
+				expected[i+2] = byte(248 - int(18*p+6*q))
 			}
 		}
 		actual := a.background()

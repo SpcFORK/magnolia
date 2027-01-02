@@ -169,7 +169,7 @@ fn checkWindow() {
    animation := view.createAnimation()
    std.range(12) |> std.each(fn(_) view.advanceAnimation(animation))
    visible := len(view.sceneFrame('C:/Magnolia/bin', 'Ready.', animation)) > 11 & windows.user32('IsWindowVisible', window.hwnd).r1 != 0
-   // Verify the shader's dark base color on the native backbuffer.
+   // Verify the shader's light base color on the native backbuffer.
    retained := view.createRetainedUI('C:/Magnolia/bin', 'Ready.')
    frame := winSurface.begin(gui, window)
    painted := false
@@ -236,8 +236,9 @@ fn runGUI() {
 	windows.setProcessDpiAwarenessContext(windows.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
 	gui := import('GUI')
 	view := import('installer-view')
+	thread := import('thread')
 	dir := setup.defaultDirectory(info.os, variables)
-	state := { dir: std.default(dir, ''), message: 'Ready to install.', ok: true, hover: :none, pressed: :none, focus: :none, status: :ready, keyDown: false, activeKey: 0 }
+	state := { dir: std.default(dir, ''), message: 'Ready to install.', ok: true, hover: :none, pressed: :none, focus: :none, status: :ready, keyDown: false, activeKey: 0, busy: false, future: ? }
 	window := gui.createWindow('Magnolia Setup', view.WIDTH, view.HEIGHT, view.windowOptions())
 	if window.type != :ok {
 		true -> windows.messageBox(0, 'Unable to open installer window: ' + string(window), 'Magnolia Setup', 16)
@@ -253,7 +254,65 @@ fn runGUI() {
 			animate := !windows.callOk?(motionResult) | motionResult.r1 = 0 | windows.readU32(addr(motion)) != 0
 			if !animate -> std.range(12) |> std.each(fn(_) view.advanceAnimation(animation))
 			clock := { last: 0, pixels: ? }
+			// Only the window thread updates UI state or opens dialogs. Existing
+			// CompletableFuture performs file work without blocking frame updates.
+			fn allowClose(allowed) {
+				menu := windows.user32('GetSystemMenu', window.hwnd, 0)
+				if windows.callOk?(menu) & menu.r1 != 0 -> {
+					flags := if allowed {true -> 0, _ -> 1}
+					windows.user32('EnableMenuItem', menu.r1, 61536, flags) // SC_CLOSE
+					windows.user32('DrawMenuBar', window.hwnd)
+				}
+			}
+			fn startInstall(replace) {
+				destination := state.dir
+				state.busy <- true
+				state.status <- :installing
+				state.message <- 'Installing Magnolia...'
+				state.pressed <- :none
+				allowClose(false)
+				state.future <- thread.CompletableFuture(fn() setup.install(payload(), notices(), destination, info.os, info.arch, replace))
+			}
+			fn finishInstall(result) {
+				state.future <- ?
+				state.busy <- false
+				allowClose(true)
+				if result.type = :conflict {
+					true -> {
+						answer := windows.messageBox(window.hwnd, 'Existing Magnolia files were found in:\n' + state.dir + '\n\nReplace them? The old files will be kept in a backup folder.', 'Replace existing files?', 36)
+						if windows.callOk?(answer) & answer.r1 = 6 {true -> startInstall(true), _ -> {state.status <- :ready, state.message <- 'Ready to install.'}}
+					}
+					_ -> {
+						state.ok <- result.type = :ok
+						state.status <- if state.ok { true -> :success, _ -> :error }
+						state.message <- if state.ok { true -> 'Installed. PATH was not changed.', _ -> result.error }
+						if state.ok {
+							true -> {
+								backupNotice := if result.backup != ? { true -> '\n\nPrevious files: ' + result.backup, _ -> '' }
+								answer := windows.messageBox(window.hwnd, 'Magnolia was installed.' + backupNotice + '\n\nAdd this folder to your user PATH?\n' + state.dir, 'Update PATH?', 36)
+								if windows.callOk?(answer) & answer.r1 = 6 -> {
+									pathResult := ___runtime_installer_add_path(state.dir)
+									if pathResult.type = :ok {
+										true -> {
+											state.message <- 'Installed. User PATH updated.'
+											if pathResult.warning != '' -> windows.messageBox(window.hwnd, pathResult.warning, 'Magnolia Setup', 48)
+										}
+										_ -> {
+											state.message <- 'Installed, but PATH update failed.'
+											state.status <- :error
+											windows.messageBox(window.hwnd, 'Magnolia is installed, but PATH was not updated.\n\n' + pathResult.error, 'PATH update failed', 48)
+										}
+									}
+								}
+							}
+							_ -> windows.messageBox(window.hwnd, 'Destination: ' + state.dir + '\n\n' + result.error, 'Installation could not complete', 16)
+						}
+					}
+				}
+			}
+			fn pollInstall() if state.future != ? -> if state.future.isDone() -> finishInstall(state.future.get())
 			fn draw(win) {
+				pollInstall()
 				updateWindowDpi(windows, win, state)
 				frame := winSurface.begin(gui, win)
 				if frame.type = :ok -> {
@@ -271,47 +330,17 @@ fn runGUI() {
 			gui.show(window)
 			windows.user32('SetFocus', window.hwnd)
 			fn activate(target) {
-				if target = :browse -> {
+				if target = :browse & !state.busy -> {
 					picked := gui.pickFolder({ hwnd: window.hwnd, title: 'Select Magnolia installation folder' })
 					if picked.type = :ok -> { state.dir <- picked.path, state.message <- 'Ready to install.', state.status <- :ready }
 					if picked.type = :error -> windows.messageBox(window.hwnd, picked.error, 'Magnolia Setup', 16)
 				}
-				if target = :install -> {
-					result := setup.install(payload(), notices(), state.dir, info.os, info.arch)
-					if result.type = :conflict -> {
-						answer := windows.messageBox(window.hwnd, 'Existing Magnolia files were found in:\n' + state.dir + '\n\nReplace them? The old files will be kept in a backup folder.', 'Replace existing files?', 36)
-						if windows.callOk?(answer) & answer.r1 = 6 -> result <- setup.install(payload(), notices(), state.dir, info.os, info.arch, true)
-					}
-					state.ok <- result.type = :ok
-					state.status <- if state.ok { true -> :success, _ -> :error }
-					state.message <- if state.ok { true -> 'Installed. PATH was not changed.', _ -> result.error }
-					if state.ok {
-						true -> {
-							backupNotice := if result.backup != ? { true -> '\n\nPrevious files: ' + result.backup, _ -> '' }
-							answer := windows.messageBox(window.hwnd, 'Magnolia was installed.' + backupNotice + '\n\nAdd this folder to your user PATH?\n' + state.dir, 'Update PATH?', 36)
-							if windows.callOk?(answer) & answer.r1 = 6 -> {
-								pathResult := ___runtime_installer_add_path(state.dir)
-								if pathResult.type = :ok {
-									true -> {
-										state.message <- 'Installed. User PATH updated.'
-										if pathResult.warning != '' -> windows.messageBox(window.hwnd, pathResult.warning, 'Magnolia Setup', 48)
-									}
-									_ -> {
-										state.message <- 'Installed, but PATH update failed.'
-										state.status <- :error
-										windows.messageBox(window.hwnd, 'Magnolia is installed, but PATH was not updated.\n\n' + pathResult.error, 'PATH update failed', 48)
-									}
-								}
-							}
-						}
-						_ -> if result.type != :conflict -> windows.messageBox(window.hwnd, 'Destination: ' + state.dir + '\n\n' + result.error, 'Installation could not complete', 16)
-					}
-				}
+				if target = :install & !state.busy -> startInstall(false)
 			}
-			gui.onMouseMove(window, fn(x, y) { p := winSurface.logical(window._installerViewport, x, y), state.hover <- view.hitTarget(p.x, p.y, state.retained) })
+			gui.onMouseMove(window, fn(x, y) if !state.busy -> { p := winSurface.logical(window._installerViewport, x, y), state.hover <- view.hitTarget(p.x, p.y, state.retained) })
 			gui.onMouseLeave(window, fn() view.pointerLeave(state))
-			gui.onLButtonDown(window, fn(x, y) { p := winSurface.logical(window._installerViewport, x, y), if view.pointerPress(state, p.x, p.y) -> windows.user32('SetCapture', window.hwnd) })
-			gui.onLButtonUp(window, fn(x, y) {
+			gui.onLButtonDown(window, fn(x, y) if !state.busy -> { p := winSurface.logical(window._installerViewport, x, y), if view.pointerPress(state, p.x, p.y) -> windows.user32('SetCapture', window.hwnd) })
+			gui.onLButtonUp(window, fn(x, y) if !state.busy -> {
 				p := winSurface.logical(window._installerViewport, x, y)
 				target := view.pointerRelease(state, p.x, p.y)
 				windows.user32('ReleaseCapture')
@@ -319,14 +348,16 @@ fn runGUI() {
 			})
 			// Both controls are keyboard reachable. Activation occurs on key-up,
 			// and auto-repeat cannot launch repeated installations or dialogs.
-			gui.onKeyDown(window, fn(key) view.keyPress(state, key))
-			gui.onKeyUp(window, fn(key) {
+			gui.onKeyDown(window, fn(key) if !state.busy -> view.keyPress(state, key))
+			gui.onKeyUp(window, fn(key) if !state.busy -> {
 				target := view.keyRelease(state, key)
 				if target != :none -> activate(target)
 			})
 			gui.onDispatch(window, fn(_) if gui.formMsgType(window) = 8 -> view.blur(state))
 			draw(window)
 			gui.run(window, ?, fn(win) draw(win))
+			// If the OS destroys the window externally, do not interrupt file replacement.
+			if state.future != ? -> state.future.get()
 			gui.close(window)
 		}
 	}
