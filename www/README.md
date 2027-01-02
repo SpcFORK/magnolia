@@ -1,91 +1,66 @@
 # Magnolia website
 
-The Magnolia website hosts documentation, the generated standard-library
-browser, a live notebook, and the blog (much of it from the Oak era Magnolia
-grew out of). It is a partly dynamic web application written entirely in
-Magnolia.
+The Magnolia website is maintained by [SpcFORK](https://github.com/SpcFORK).
+Magnolia is based on [Oak](https://github.com/thesephist/oak), created by
+[Linus Lee](https://thesephist.com/). Magnolia's posts and the historical Oak
+blog are separate: the Oak archive identifies Linus and links to the original
+publication. Existing archived URLs remain available for continuity.
 
-## Architecture
+## Static GitHub Pages site
 
-The site uses a **hybrid static + dynamic** design: a build-time generator produces HTML for library docs and blog posts, while a runtime HTTP server serves those pages alongside a dynamic syntax-highlighting proxy.
+`.github/workflows/pages.yml` builds and checks the site on relevant pull
+requests and deploys changes to `main`. It builds Magnolia, regenerates the
+library reference and blog from the current source, then runs
+`www/src/pages.oak` to prepare a static copy for the repository's Pages
+subpath. The registered `pages` Oak suite checks links, attribution and the
+static-only notices before upload. The workflow also supports manual dispatch.
 
-### Build step (`src/gen.oak`)
+Enable **Settings → Pages → Build and deployment → Source → GitHub Actions**
+for the repository. Once the workflow succeeds, GitHub reports the deployed
+URL in the `github-pages` environment. Pages is static: it cannot run the
+server-backed notebook or remote syntax-highlighting proxy. Visitors to those
+pages see an explanation instead of a nonfunctional form.
 
-The static generator runs at deploy time and produces all pre-rendered HTML:
+To build locally from the repository root with Go 1.26+:
 
-1. **Library pages** — scans `lib/*.oak`, syntax-highlights each file in-process with `lib/syntax-highlight.oak` (the engine behind `magnolia cat --html`), wraps the output in `tpl/lib.html`, and writes it to `static/lib/{name}.html`.
-2. **Blog posts** — reads Markdown files from `content/`, parses YAML frontmatter for metadata, converts Markdown to HTML with `md.parse()`, highlights embedded Oak code blocks, renders through `tpl/post.html`, and writes to `static/posts/{slug}.html`.
-3. **Blog index** — generates a reverse-chronological listing of all posts via `tpl/list.html`.
+```sh
+go build -o magnolia .
+./magnolia www/src/gen.oak
+./magnolia www/src/pages.oak /tmp/magnolia-site /magnolia/
+MAGNOLIA_PAGES_DIR=/tmp/magnolia-site MAGNOLIA_PAGES_BASE=/magnolia/ ./magnolia test/main.oak pages
+```
 
-### Web server (`src/main.oak`)
+The output directory must not already exist. Use the actual project URL path
+as the second argument, including leading and trailing slashes. `gen.oak`
+writes generated HTML under `www/static/`; `pages.oak` only writes the separate
+output directory. The static build converts the dynamic server's extensionless
+library and post links into file links.
 
-A Magnolia HTTP server on port **9898** with the following route layout:
+## Content and attribution
 
-| Route | Behavior |
-|---|---|
-| `/` | Serves `static/index.html` (home / tutorial page) |
-| `/lib/`, `/lib/:name` | Serves pre-generated library docs |
-| `/posts/`, `/posts/:name` | Serves pre-generated blog posts |
-| `/highlight/*url` | Dynamic proxy — fetches a remote `.oak` file, highlights it, and returns HTML (supports `?start=N&end=M` line ranges and `?embed` for bare output) |
-| `/*path` | Static file fallback for CSS, JS, images |
+- `content/` contains Markdown articles. Magnolia articles use frontmatter
+  `origin: magnolia` and `author: SpcFORK`.
+- `src/blog.oak` identifies the historical Oak articles from the original Oak
+  repository; they are not listed as Magnolia updates. Their local copies are
+  marked as archive material and link back to the original Oak posts. Articles
+  without recognized origin are not silently attributed to either author.
+- `tpl/` contains the generator's HTML templates. `static/` contains the home
+  page, styles, assets, and a generated copy of the reference and posts.
+- `src/gen.oak` generates the reference, the separate blog indexes and article
+  pages. `src/pages-lib.oak` and `src/pages.oak` prepare the static deployment.
 
-### Client-side scripts (`src/app.js.oak`, `src/highlight.js.oak`)
+## Dynamic server
 
-Oak source files compiled to JavaScript via `oak build --web` and output to `static/js/`:
+`www/src/main.oak` serves the site and adds a remote highlighting proxy and a
+server-backed notebook. From a source checkout, build the runtime at the repo
+root, then start the server from `www/`:
 
-- **bundle.js** — auto-detects the visitor's OS from `navigator.userAgent` and expands the matching install instructions on the home page.
-- **highlight.js** — powers the GitHub highlight form, converting `github.com/.../blob/...` URLs into `/highlight/` proxy URLs with optional line-range parameters.
+```sh
+go build -o magnolia .
+cd www
+../magnolia src/main.oak
+```
 
-### Templates (`tpl/`)
-
-Five Handlebars-style (`{{ key }}`) HTML templates shared between the generator and the server:
-
-| Template | Used by | Purpose |
-|---|---|---|
-| `lib.html` | gen.oak | Library source page wrapper |
-| `post.html` | gen.oak | Blog post page wrapper |
-| `list.html` | gen.oak | Blog index listing |
-| `highlight.html` | main.oak | Full-page highlighted code view |
-| `highlight-embed.html` | main.oak | Bare highlighted code (embed mode) |
-
-### Styles (`static/css/`)
-
-- **main.css** — responsive layout, typography (IBM Plex Sans / Mono), light/dark theme via `.dark` class.
-- **lib.css** — Oak syntax-highlighting color scheme and table styles for library reference pages.
-
-## Structure
-
-- Index
-	- Examples
-		- HTTP echo server
-		- File I/O
-		- Fibonacci
-	- The project + rationale + history
-	- Download links proxied via dynamic API Backends to `oaklang.org/download`
-- Docs + guides + tooling documentation, following `golang.org`
-	- "How to write Oak programs" `https://golang.org/doc/code`
-- Blog (updates + releases)
-- Playground (powerful but simple online IDE)
-- Source link -> github.com/thesephist/oak
-
-### Magnolia additions
-
-- **Notebook** (`/notebook/`): an in-browser Magnolia notebook styled with the
-  site theme. Cells POST to `/notebook/eval`, which stages the source to a
-  temp file (the engine's stdin reader blocks until EOF, so a piped child
-  would hang on a live connection) and runs the real engine binary with a
-  std prelude — every import works, stdout is captured, errors return as
-  JSON. Responds exactly once per exec event (`:end`).
-- **Genre-grouped library index** (`/lib/`): the generator groups all
-  `lib/*.oak` files by the filename prefix before the first `-`
-  (`ai-data.oak` → `ai`, `syntax-macros.oak` → `syntax`), with undashed
-  files under `core` — 200+ pages sortable by genre instead of one flat list.
-- **Regenerating the static copy**: run the generator from the repo root
-  (`./magnolia www/src/gen.oak`, ~2 minutes for ~290 libs); it re-highlights
-  every library and re-renders all posts. Highlighting runs in-process: the
-  generator used to spawn one engine per library *concurrently* (~285 at
-  once), which got it OOM-killed on small machines and looked like a hang.
-  Restart the server afterwards — it reads `tpl/` at startup. It runs on the current engine, so newly added libs (mir,
-  comptime, audit, editbinary, sugar-hints, wasm, state, runtime, ...) get
-  pages automatically.
-- GitHub links point at SpcFORK/magnolia.
+The server listens on port 9898. **The notebook executes submitted code and is
+not a sandbox.** Run it only in a trusted environment; do not expose it to
+untrusted users. The dynamic server is not part of the GitHub Pages deployment.

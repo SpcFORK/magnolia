@@ -3,9 +3,11 @@
     <em><b>⠀Magnolia</b></em>⠀🌸
 </h1>
 
-**Magnolia** is an expressive, dynamically typed programming language based on [Oak](https://oaklang.org/). It extends Oak with a cross-platform GUI system, audio/DSP processing, full networking stack, concurrency primitives, multi-target compilation (JS, WASM, Lua, TypeScript), GPU interop, AST macros, a self-hosted bytecode VM, and 140+ standard library modules — while keeping the simplicity and elegance of the original language.
+**Magnolia**, by [SpcFORK](https://github.com/SpcFORK), is an experimental, dynamically typed programming language based on [Oak](https://github.com/thesephist/oak), created by [Linus Lee](https://thesephist.com/). Magnolia develops its own runtime, libraries and tools on that foundation. The original [Oak blog](https://oaklang.org/posts/) is Linus's work and is separate from Magnolia's project updates.
 
-> **Highlights:** 3.7x faster bytecode VM · Cross-platform GUI (Win32/X11/WebGL) with Vulkan · CPU shader engine · P2P mesh networking · Thread pools & async event bus · 9 compilation targets · Self-hosted bytecode VM · Mermaid dependency graphs · 67 sample programs
+Magnolia includes an interpreter and bytecode VM, libraries for graphics, networking and data processing, and experimental compilation targets. Support and maturity vary by backend; see [known limitations](#known-limitations).
+
+[Downloads and releases](https://github.com/SpcFORK/magnolia/releases/latest) · [Installer guide](docs/oak-installer.md) · [Documentation](docs/) · [Website source](www/)
 
 <!-- Roadmap: GUI becomes an external library -->
 
@@ -113,8 +115,9 @@ server.start(9999)
 
 ### Install
 
-From a source checkout with [Go](https://go.dev/) 1.26+ installed, run on
-Linux, macOS, or Windows:
+Download a runtime or an offline or network installer from the [latest release](https://github.com/SpcFORK/magnolia/releases/latest). Windows x64 has a graphical installer; Linux and macOS installers use the terminal. Releases are unsigned and unnotarized; see the [installer guide](docs/oak-installer.md) for platform, accessibility and verification limitations.
+
+Alternatively, from a source checkout with [Go](https://go.dev/) 1.26+ installed, run on Linux, macOS, or Windows:
 
 ```sh
 go run ./cmd/install
@@ -131,12 +134,12 @@ To run without installing, use `go run . <file-or-command>`. The legacy
 
 ### Repository layout
 
-The root Go files make up the executable and interpreter package; `lib/`
-contains Oak libraries, `cmd/` the Oak commands, and `test/` the Oak test suite.
-`internal/` holds Go components, including platform calls and installer PATH
-handling; `tools/` contains developer and packaging utilities. Documentation,
-samples and installer sources live in `docs/`, `samples/` and `installer/`.
-Use `go test ./...` to include tests in internal packages as well as the root.
+The root Go entrypoint delegates to `internal/runtime/`. Oak libraries live in
+`lib/`, commands in `cmd/`, registered Oak suites under `test/`, and Go tests
+under `test/go/`. `internal/` also contains platform and installer components;
+`tools/` contains developer and packaging utilities. Documentation, samples,
+installer sources and the website live in `docs/`, `samples/`, `installer/`
+and `www/` respectively. Run `go test ./...` for the Go test wrappers.
 
 ### Quick Start
 
@@ -166,7 +169,7 @@ magnolia help                    # Show CLI help
 | `magnolia help` | Show help text |
 | `magnolia version` | Print version info |
 
-The historical JVM core matrix executes selected **original** Macromedia Flash Java and Fliplay `.class` methods with JDK parity across bounded Oak/Builder targets; third-party class binaries are not committed. During development, an all-frame Fliplay oracle verified the uploaded Moon Clouds FLC: original `load_header → read_loop → load_frame → extract_frame` and chunk decoders ran in native Magnolia on **all 60 frames plus the 16-byte ring header**, with every indexed frame/palette byte matching JDK 11 `-Xverify:all` and every RGB frame matching an independent Pillow FLC decoder (author-reported; the oracle tool has been ablated from this tree). Current static inventories (not runnable-player counts) are Fliplay **18/35 decoded bodies, 26 blockers** and Flash Java **221/277, 91 blockers**. Fliplay's original URL opener, AWT image host, animation thread/controls and full Applet entry remain blocked, as do the Java Flash Applet, Flash-5 SWF and native projector. The uploaded Rapper Rhythm ZIP is an FLA authoring project without an exported SWF/EXE; the separate uploaded Flash-5 SWF has unconfirmed provenance. [Scope and reproduction](docs/applet.md).
+The historical JVM core matrix executes selected **original** Macromedia Flash Java and Fliplay `.class` methods with JDK parity across bounded Oak/Builder targets. The repository includes Flash class files in `internal/flash-player-java`; their independent provenance and redistribution rights have not been established. During development, an all-frame Fliplay oracle verified the uploaded Moon Clouds FLC: original `load_header → read_loop → load_frame → extract_frame` and chunk decoders ran in native Magnolia on **all 60 frames plus the 16-byte ring header**, with every indexed frame/palette byte matching JDK 11 `-Xverify:all` and every RGB frame matching an independent Pillow FLC decoder (author-reported; the oracle tool has been ablated from this tree). Current static inventories (not runnable-player counts) are Fliplay **18/35 decoded bodies, 26 blockers** and Flash Java **221/277, 91 blockers**. Fliplay's original URL opener, AWT image host, animation thread/controls and full Applet entry remain blocked, as do the Java Flash Applet, Flash-5 SWF and native projector. The uploaded Rapper Rhythm ZIP is an FLA authoring project without an exported SWF/EXE; the separate uploaded Flash-5 SWF has unconfirmed provenance. [Scope and reproduction](docs/applet.md).
 
 **Execution mode flags:**
 
@@ -331,7 +334,7 @@ Magnolia extends Oak with a broad set of capabilities spanning GUI, audio, netwo
 
 ### 🖼️ Cross-Platform GUI
 
-A full GUI middleware for Windows (Win32/GDI/OpenGL/Vulkan), Linux (X11), and the web (Canvas/WebGL). Create windows, draw 2D shapes, handle input events, render text with custom fonts, and run CPU shaders — all from Oak.
+Magnolia includes GUI libraries for Windows, Linux/X11 and browser contexts, with backend-specific functionality and limitations. Windows has GDI, OpenGL and Vulkan presenter paths; selecting a GPU presenter does not imply that a shader runs on the GPU. Linux native calls require a suitable cgo-enabled build and host libraries. The released Linux and macOS installers are terminal-only; real hardware and cross-platform desktop behavior need further testing.
 
 ```js
 gui := import('GUI')
@@ -878,7 +881,8 @@ for custom paths and manual installation.
 
 ```
 magnolia/
-├── *.go                  # Interpreter core (tokenizer, parser, evaluator, bytecode VM)
+├── main.go               # Executable entrypoint
+├── internal/runtime/     # Interpreter, parser and bytecode VM
 ├── cmd/                  # Built-in CLI commands (build, fmt, help, pack, shell, etc.)
 ├── lib/                  # Standard library (~144 modules)
 │   ├── GUI.oak           #   GUI entry point
@@ -907,12 +911,11 @@ magnolia/
 
 ## Development
 
-The root Go files form one `main` package; its internal tests use unexported
-runtime symbols, and its embedded Oak directories are relative to that package.
-They cannot be moved into subdirectories independently without restructuring
-the package and its build/test entry points. Generated build binaries and the
-`magnolia hints` edit ledger belong in the ignored `build/` directory. The
-project history and older reports are under `docs/` and `docs/archive/`.
+The executable delegates to `internal/runtime/`; its white-box tests live in
+`test/go/runtime/_whitebox/` and are run in the runtime package with an overlay
+harness. Other package tests use the corresponding `test/go/packages/` harness.
+Generated binaries and the `magnolia hints` edit ledger belong in the ignored
+`build/` directory. Project history and older reports are under `docs/`.
 
 ### Build & Test Commands
 
@@ -1092,6 +1095,10 @@ The [docs/spec/](docs/spec/) directory also contains Mermaid dependency graphs f
 ## Known Limitations
 
 Magnolia is under active development. Some features are experimental or have known limitations:
+
+- **Installers and graphics**: Windows animation is CPU-rendered; GPU presenters, real hardware and multi-monitor transitions need more testing. Linux/macOS installers are terminal-only, and the Windows offline controls do not expose native screen-reader elements.
+- **Releases**: Binaries are unsigned and unnotarized. Builds and checksums do not establish publisher authenticity or prove behavior on every target.
+- **Compatibility and tests**: Some generated backends and import-bundling cases remain incomplete; CI and the ongoing test/tool migration may expose additional failures.
 
 - **Virtual (self-hosting) interpreter**: The Virtual library provides a self-hosted Oak interpreter written in Magnolia itself. Still being stabilized — may not support all language features yet.
 - **Channel operations**: Low-level channel primitives for async communication are under development. Some edge cases in async patterns may not be fully supported.
