@@ -40,7 +40,7 @@ func TestMediaSpecificImplementationsNotRegistered(t *testing.T) {
 			t.Errorf("JVM runtime contains application-specific dependency: %s", member)
 		}
 	}
-	for _, file := range []string{"env.go", "lib/build-analyze.oak", "lib/build-render.oak"} {
+	for _, file := range []string{"internal/runtime/env.go", "lib/build-analyze.oak", "lib/build-render.oak"} {
 		source, err := os.ReadFile(file)
 		if err != nil {
 			t.Fatal(err)

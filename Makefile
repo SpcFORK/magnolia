@@ -15,7 +15,7 @@ f: fmt
 
 # run Go tests
 tests:
-	go test -race . ./internal/userpath ./internal/nativecall
+	go test -race ./internal/runtime ./internal/userpath ./internal/nativecall
 t: tests
 
 # run Oak tests

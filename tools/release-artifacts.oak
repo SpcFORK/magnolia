@@ -1,0 +1,122 @@
+// Build and upload release artifacts from a checked-out tagged source.
+// The caller supplies the tag and expected commit; the tag is verified first.
+std := import('std')
+str := import('str')
+fs := import('fs')
+
+fn fail(message) { print('release: ' + message + '\n'), exit(1) }
+fn run(command, argv) {
+	result := exec(command, argv, '')
+	if result.type != :end | result.status != 0 -> fail(command + ' failed: ' +
+		string(result.stderr) + '\n' + string(result.stdout))
+	result.stdout
+}
+fn read(path) if data := fs.readFile(path) { ? -> fail('cannot read ' + path), _ -> data }
+fn save(path, data) if fs.writeFile(path, data) != true -> fail('cannot write ' + path)
+fn hash(path) {
+	value := str.split(run('sha256sum', [path]), ' ').0
+	if len(value) != 64 -> fail('invalid SHA-256 output for ' + path)
+	value
+}
+
+argv := args()
+host := argv.2
+assets := argv.3
+packer := argv.4
+tag := argv.5
+sha := argv.6
+notesPath := argv.7
+repo := env().GH_REPO
+if host = ? | assets = ? | packer = ? | tag = ? | sha = ? | notesPath = ? | repo = ? ->
+	fail('expected HOST ASSET_DIR PACKAGER TAG COMMIT NOTES and GH_REPO')
+allowed := 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-'
+if len(tag) = 0 | len(tag) > 128 | !(std.range(len(tag)) |> std.every(fn(i) str.contains?(allowed, tag.(i)))) ->
+	fail('invalid release tag')
+hex := '0123456789abcdef'
+if len(sha) != 40 | !(std.range(len(sha)) |> std.every(fn(i) str.contains?(hex, sha.(i)))) ->
+	fail('invalid commit SHA')
+actual := str.trim(run('gh', ['api', 'repos/' + repo + '/git/ref/tags/' + tag, '--jq', '.object.sha']))
+if actual != sha -> fail('release tag does not point to the expected commit')
+
+// All commands run from the checkout of the tagged source commit. The helper
+// itself is checked out separately and is identified in the release notes.
+targets := [
+	{target: 'linux-amd64', label: 'Linux-x64', install: true}
+	{target: 'linux-arm64', label: 'Linux-arm64', install: true}
+	{target: 'windows-amd64', label: 'Windows-x64.exe', install: true}
+	{target: 'windows-arm64', label: 'Windows-arm64.exe', install: false}
+	{target: 'darwin-amd64', label: 'macOS-x64', install: true}
+	{target: 'darwin-arm64', label: 'macOS-arm64', install: true}
+	{target: 'openbsd-amd64', label: 'OpenBSD-x64', install: false}
+]
+names := []
+fn asset(name) assets + '/' + name
+
+targets |> std.each(fn(item) {
+	parts := str.split(item.target, '-')
+	name := 'Magnolia-Runtime-' + item.label
+	print('Building ' + name + '\n')
+	run('env', ['GOOS=' + parts.0, 'GOARCH=' + parts.1, 'CGO_ENABLED=0', 'GOTOOLCHAIN=local',
+		'go', 'build', '-buildvcs=false', '-trimpath', '-ldflags=-s -w', '-o', asset(name), '.'])
+	names << name
+})
+
+targets |> std.each(fn(item) if item.install -> {
+	parts := str.split(item.target, '-')
+	runtimeName := 'Magnolia-Runtime-' + item.label
+	runtimePath := asset(runtimeName)
+	setupName := 'Magnolia-Setup-' + item.label
+	webName := 'Magnolia-Setup-Web-' + item.label
+	print('Packaging installers for ' + item.target + '\n')
+	run(host, [packer, item.target, runtimePath, asset(setupName)])
+	digest := hash(runtimePath)
+	size := string(len(read(runtimePath)))
+	url := 'https://github.com/' + repo + '/releases/download/' + tag + '/' + runtimeName
+	flags := '-s -w -X=main.runtimeURL=' + url + ' -X=main.runtimeSHA256=' + digest +
+		' -X=main.runtimeSize=' + size
+	if item.target = 'windows-amd64' -> flags << ' -H=windowsgui'
+	run('env', ['GOOS=' + parts.0, 'GOARCH=' + parts.1, 'CGO_ENABLED=0', 'GOTOOLCHAIN=local',
+		'go', 'build', '-buildvcs=false', '-trimpath', '-ldflags=' + flags,
+		'-o', asset(webName), './installer/bootstrap'])
+	names << setupName
+	names << webName
+})
+
+licenses := ['LICENSE', 'OAK-LICENSE', 'internal/readline/LICENSE', 'internal/readline/LICENSE-Go',
+	'internal/readline/unix/LICENSE', 'internal/websocket/LICENSE', 'internal/websocket/LICENSE-Go']
+notices := ''
+licenses |> std.each(fn(path) notices << '===== ' + path + ' =====\n\n' + read(path) + '\n\n')
+save(asset('Magnolia-Licenses.txt'), notices)
+names << 'Magnolia-Licenses.txt'
+checksums := ''
+names |> std.each(fn(name) checksums << hash(asset(name)) + '  ' + name + '\n')
+save(asset('SHA256SUMS.txt'), checksums)
+names << 'SHA256SUMS.txt'
+if len(names) != 19 -> fail('unexpected asset count')
+
+// Test the native offline installer and ensure it restores the exact runtime.
+offlineDir := assets + '/offline-smoke'
+run(asset('Magnolia-Setup-Linux-x64'), ['--install-to', offlineDir])
+if hash(offlineDir + '/magnolia') != hash(asset('Magnolia-Runtime-Linux-x64')) ->
+	fail('offline installer did not restore the exact runtime')
+
+print('Uploading ' + string(len(names)) + ' release assets\n')
+upload := ['release', 'upload', tag, '--clobber']
+names |> std.each(fn(name) upload << asset(name))
+run('gh', upload)
+count := str.trim(run('gh', ['release', 'view', tag, '--json', 'assets', '--jq', '.assets | length']))
+if count != '19' -> fail('release asset count is ' + count + ', expected 19')
+
+// The web installer is pinned to the just-uploaded runtime. Exercise the
+// actual HTTPS download before promoting the release.
+webDir := assets + '/web-smoke'
+run('timeout', ['120s', asset('Magnolia-Setup-Web-Linux-x64'), '--install-to', webDir])
+if hash(webDir + '/magnolia') != hash(asset('Magnolia-Runtime-Linux-x64')) ->
+	fail('network installer did not restore the exact runtime')
+
+helper := env().GITHUB_SHA |> std.default('unknown')
+notes := str.replace(str.replace(read(notesPath), '{{SOURCE_COMMIT}}', sha), '{{HELPER_COMMIT}}', helper)
+save(assets + '/release-notes.md', notes)
+run('gh', ['release', 'edit', tag, '--prerelease=false', '--latest', '--title',
+	'Magnolia ' + tag, '--notes-file', assets + '/release-notes.md'])
+print('Published ' + tag + ' with 19 assets.\n')

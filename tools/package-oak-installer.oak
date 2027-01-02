@@ -1,0 +1,82 @@
+// Package a clean Magnolia runtime into the installer VFS format.
+// This release-local Oak packager preserves the target and PE validations.
+fs := import('fs')
+std := import('std')
+str := import('str')
+pack := import('pack-utils')
+
+fn fail(message) { print('installer packaging: ' + message + '\n'), exit(1) }
+fn requireFile(path) if contents := fs.readFile(path) {
+	? -> fail('cannot read ' + path)
+	_ -> contents
+}
+fn byteAt(image, offset) bits(image.(offset)).0
+fn le16(image, offset) byteAt(image, offset) + byteAt(image, offset + 1) * 256
+fn le32(image, offset) le16(image, offset) + le16(image, offset + 2) * 65536
+fn bytesAt(image, start, end) std.slice(image, start, end)
+
+argv := args()
+target := argv.2
+input := argv.3
+output := argv.4
+if target = ? | input = ? | output = ? -> fail('expected TARGET INPUT OUTPUT')
+if fs.statFile(output) != ? -> fail('output already exists')
+image := requireFile(input)
+size := len(image)
+if size < 64 | size > 134217728 -> fail('invalid runtime size')
+last := std.slice(image, size - 10)
+if str.endsWith?(last, 'oak \x19\x98\x10\x15') | str.endsWith?(last, 'vfs \x01\x00\x00\x00') |
+	str.endsWith?(last, 'mgsnap\x01\x00\x00\x00') -> fail('runtime is already packed')
+
+windows? := target = 'windows-amd64'
+linux? := target = 'linux-amd64' | target = 'linux-arm64'
+mac? := target = 'darwin-amd64' | target = 'darwin-arm64'
+if !windows? & !linux? & !mac? -> fail('unsupported target')
+valid := false
+restore := -1
+launcher := image
+if linux? -> {
+	machine := if target = 'linux-amd64' {true -> 62, _ -> 183}
+	valid <- bytesAt(image, 0, 6) = '\x7fELF\x02\x01' & le16(image, 18) = machine
+}
+if mac? -> {
+	machine := if target = 'darwin-amd64' {true -> 16777223, _ -> 16777228}
+	valid <- bytesAt(image, 0, 4) = '\xcf\xfa\xed\xfe' & le32(image, 4) = machine
+}
+if windows? -> {
+	pe := le32(image, 60)
+	if bytesAt(image, 0, 2) != 'MZ' | pe < 64 | pe + 24 > size -> fail('invalid PE header')
+	if bytesAt(image, pe, pe + 4) != 'PE\x00\x00' | le16(image, pe + 4) != 34404 |
+		(le16(image, pe + 22) & 8192) != 0 -> fail('not a Windows x64 executable')
+	optional := pe + 24
+	optsize := le16(image, pe + 20)
+	if optsize < 152 | optional + optsize > size | le16(image, optional) != 523 |
+		le16(image, optional + 68) != 3 -> fail('runtime must be a Windows console executable')
+	dirs := le32(image, optional + 108)
+	if le32(image, optional + 64) != 0 -> fail('checksummed PE is unsupported')
+	if dirs > 4 & (le32(image, optional + 144) != 0 | le32(image, optional + 148) != 0) ->
+		fail('signed PE is unsupported')
+	restore <- optional + 68
+	launcher <- std.slice(image, 0, restore) + '\x02\x00' + std.slice(image, restore + 2)
+	valid <- true
+}
+if !valid -> fail('runtime does not match target')
+hashResult := exec('sha256sum', [input], '')
+if hashResult.type != :end | hashResult.status != 0 -> fail('SHA-256 command failed')
+hash := str.split(hashResult.stdout, ' ').0
+if len(hash) != 64 -> fail('invalid SHA-256 output')
+licenses := ['LICENSE', 'OAK-LICENSE', 'internal/readline/LICENSE', 'internal/readline/LICENSE-Go',
+	'internal/readline/unix/LICENSE', 'internal/websocket/LICENSE', 'internal/websocket/LICENSE-Go']
+notices := ''
+licenses |> std.each(fn(path) notices << '===== ' + path + ' =====\n\n' + requireFile(path) + '\n\n')
+files := {
+	'__oak_entry__': 'installer/main.oak'
+	'installer/main.oak': requireFile('installer/main.oak')
+	'payload/self-image-v1': 'v1\n' + string(size) + '\n' + hash + '\n' + string(restore)
+	'payload/magnolia-licenses.txt': notices
+}
+vfs := pack.serializeVFS(files)
+if len(vfs) > 67108864 -> fail('packed VFS is too large')
+if fs.writeFile(output, pack.packBundleWithVFSData(launcher, '', vfs)) != true -> fail('cannot write output')
+if !___runtime_chmod(output, 493) -> fail('cannot set executable permissions')
+print('Packaged ' + target + ': ' + output + '\n')
