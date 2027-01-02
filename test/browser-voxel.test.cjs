@@ -21,7 +21,7 @@ const bundlePath = projectFile('tmp/browser-voxel-web-lib.mjs', '.mjs', 'bundle'
  assert.equal(b.snapshot().lines[0], 'Hello 世界');
  assert.equal(b.snapshot().scripts.applied, 1);
  const painted = [];
- const canvas = {width: 200, height: 100, getContext: () => ({fillRect(){}, fillText(text) {painted.push(text)}})};
+ const canvas = {width: 200, height: 100, getContext: () => ({save(){}, restore(){}, fillRect(){}, fillText(text) {painted.push(text)}})};
  assert.equal(b.render(canvas).type, 'ok'); assert.ok(painted.includes('Hello 世界'));
  b.route('/unsupported', '<p id="msg">safe</p><script type="text/x-voxel">document.querySelector("#msg").textContent = "wrong"; syscall io_out("not run");</script>');
  nav = b.navigate('/unsupported'); b.pump(); await nav;

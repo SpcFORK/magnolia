@@ -217,9 +217,9 @@ worker or move decoding off the UI thread. Oak values are converted to ordinary 
 Thenables to Promises. `route` registers UTF-8 text; `routeBytes(url, Uint8Array,
 mime)` registers binary fixtures. After simulated navigation call `pump()`;
 resources enqueued by a response need another pump. `render(canvas)` paints
-the Magnolia text and image preview directly to Canvas 2D; the demo does not
-create a page iframe. It needs a Canvas 2D context and an owner document to
-composite decoded images. `onChange(callback)` reports current-document image
+the Magnolia text and image preview directly to Canvas 2D using the Magnolia
+GUI command validator and presenter; the demo does not create a page iframe.
+It needs a Canvas 2D context and an owner document to composite decoded images. `onChange(callback)` reports current-document image
 completion or failure so a host can redraw after asynchronous loads; passing
 null removes the listener. `dom()` exposes a copy of the current bounded tree;
 `response()` exposes the committed source response. CSS, layout and JavaScript

@@ -13,7 +13,11 @@ index=0
 while IFS=$'\t' read -r backends case_name; do
   [[ -z "$backends" || "$backends" == \#* ]] && continue
   if (( index % count == shard )); then
-    "$root/test/conformance/run.sh" -m "$mg" -b "$backends" "$case_name"
+    echo "Conformance shard $shard: $case_name ($backends)"
+    if ! "$root/test/conformance/run.sh" -m "$mg" -b "$backends" "$case_name"; then
+      echo "::error::Conformance shard $shard failed: $case_name ($backends)" >&2
+      exit 1
+    fi
   fi
   index=$((index + 1))
 done < "$root/test/conformance/ci-cases.tsv"
