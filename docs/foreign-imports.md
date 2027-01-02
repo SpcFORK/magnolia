@@ -35,6 +35,8 @@ Filetypes and return values:
 | Type | Adapter |
 | --- | --- |
 | `:text`, `:txt`, `:bytes`, `:bin` | Exact Oak byte string; these names are aliases, with no character-set conversion. `:bytes` can carry any filetype, including formats without a decoder here. |
+| `:oak`, `:magnolia` | Parse Magnolia/Oak source into a list of syntax nodes. Parsing does not expand macros, import dependencies, or execute the file. |
+| `:js`, `:javascript` | Parse the supported JavaScript subset into a `jsBlock` syntax tree, without executing the file. Unsupported or lossy constructs return an error with diagnostics; this is not a complete JavaScript parser. |
 | `:json`, `:csv`, `:ini`, `:toml`, `:yaml`/`:yml`, `:xml`, `:msgpack`/`:mpk` | The corresponding existing `json`, `data-*`, or `msgpack` parser. CSV uses its default options. XML returns its existing node list. |
 | `:jpeg`, `:jpg`, `:image` | Shared bounded JPEG decoder (`:jpeg`, `:jpg`) or signature-selected PNG/JPEG decoder (`:image`). JPEG is limited to baseline grayscale/JFIF; see [prototype extraction](prototype-extraction.md). |
 | `:png` | Portable PNG decoder: noninterlaced indexed (1/2/4/8-bit) or 8-bit grayscale, RGB, grayscale-alpha and RGBA; at most 64 KiB and bounded dimensions. The value contains dimensions and ARGB pixels; unsupported PNG variants return an error. |
@@ -81,6 +83,12 @@ limits beyond those described above, or a security boundary. Image formats' valu
 their decoder result object, as in the table above. For an already-obtained
 result, `import('foreign-files').validate(result, predicate)` exposes the same
 validation operation directly.
+
+For language inputs, `.value` is syntax data, not the result of running the
+program. For example, `foreign(:oak, vfs, 'module.oak').value` returns the
+unexpanded Oak AST. Loading source does not make its definitions callable.
+The `:java`/`:class` and `:native` modes described below have separate,
+explicit callable interfaces and are not covered by this parse-only promise.
 
 The existing parsers define the actual accepted subsets and error behavior;
 this wrapper is **not a strict validation layer**. In particular, JSON can
