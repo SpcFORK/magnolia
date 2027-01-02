@@ -1,19 +1,33 @@
 package main
 
 import (
-	"os"
+	"io/fs"
+	"path/filepath"
 	"strings"
 	"testing"
 )
 
-func TestGoTestsAreNotAtRepositoryRoot(t *testing.T) {
-	entries, err := os.ReadDir(".")
+func TestGoTestsAreInTestDirectory(t *testing.T) {
+	err := filepath.WalkDir(".", func(path string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			if path == "." {
+				return nil
+			}
+			name := entry.Name()
+			if path == "test" || path == "tmp" || path == "build" || name == "node_modules" || strings.HasPrefix(name, ".") || strings.HasPrefix(name, "_") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if strings.HasSuffix(entry.Name(), "_test.go") {
+			t.Errorf("test %s belongs under test/go", path)
+		}
+		return nil
+	})
 	if err != nil {
 		t.Fatal(err)
-	}
-	for _, entry := range entries {
-		if !entry.IsDir() && strings.HasSuffix(entry.Name(), "_test.go") {
-			t.Errorf("root test %s belongs in test/go or the package it tests", entry.Name())
-		}
 	}
 }

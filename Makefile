@@ -15,7 +15,9 @@ f: fmt
 
 # run Go tests
 tests:
-	go test -race ./internal/runtime ./internal/userpath ./internal/nativecall
+	go run ./test/go/runtime/cmd -race
+	go run ./test/go/packages/cmd internal/userpath -race
+	go run ./test/go/packages/cmd internal/nativecall -race
 t: tests
 
 # run Oak tests
@@ -42,7 +44,7 @@ test-js:
 # This does not imply the engine can execute the generated Oak Wasm VM yet.
 .PHONY: test-wasm-engine
 test-wasm-engine:
-	go test -v ./internal/wasm
+	go run ./test/go/packages/cmd internal/wasm -v
 	go test -run '^TestWasmCLI$$' ./test/go
 
 # Default Wasm tests exercise the native engine, not the generated Oak VM.

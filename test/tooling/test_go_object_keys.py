@@ -20,7 +20,7 @@ with tempfile.TemporaryDirectory(prefix='magnolia-go-key-race-') as td:
     subprocess.run([str(cli), 'build', '--go', '--entry',
                     str(HERE / 'go-object-delete.oak'), '--output', str(source)],
                    cwd=ROOT, env=env, check=True, stdout=subprocess.PIPE, text=True, timeout=180)
-    shutil.copyfile(HERE / 'testdata/go_object_key_test.go', d / 'main_test.go')
+    shutil.copyfile(ROOT / 'test/go/testdata/go_object_key_test.go', d / 'main_test.go')
     subprocess.run(['go', 'test', '-race', '-count=1',
                     '-run', '^(TestIntObjectKeysConcurrent|TestSetDeleteNonIntegerKeyTypes)$', '.'],
                    cwd=d, env=env, check=True, timeout=180)

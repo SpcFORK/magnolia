@@ -71,7 +71,7 @@ with tempfile.TemporaryDirectory(prefix='magnolia-go-object-keys-') as td:
         checked(['go', 'build', '-o', executable, generated])
         checked(['go', 'build', '-o', startup, startup_source])
         benchfile = d / 'main_test.go'
-        shutil.copyfile(HERE / 'testdata/go_object_key_test.go', benchfile)
+        shutil.copyfile(ROOT / 'test/go/testdata/go_object_key_test.go', benchfile)
         checked(['go', 'test', '-c', '-o', test, generated, benchfile])
         report['artifacts'][str(i)] = {'workload_source_bytes': generated.stat().st_size,
                                         'workload_executable_bytes': executable.stat().st_size,

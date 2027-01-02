@@ -940,7 +940,7 @@ project history and older reports are under `docs/` and `docs/archive/`.
 If `-race` commands fail due to CGO/toolchain constraints, use non-race alternatives:
 
 ```sh
-go test ./internal/runtime ./test/go
+go test ./test/go/...
 go run . test/main.oak
 ```
 
@@ -950,7 +950,7 @@ go run . test/main.oak
 
 Magnolia has two kinds of tests:
 
-- **Unit tests** — assertion-based tests built on the `libtest` library, plus Go-level tests in `internal/runtime` and `test/go`. Run with `make tests` (Go) and `magnolia test/main.oak` (Magnolia).
+- **Unit tests** — assertion-based tests built on the `libtest` library, plus Go-level tests under `test/go`. Run with `make tests` (Go) and `magnolia test/main.oak` (Magnolia).
 - **Generative / fuzz tests** — procedurally generated inputs validating parsers, date/time algorithms, and other complex behaviors. Located in `test/generative/`.
 
 Both sets run entirely in "userland" without invoking the interpreter separately.
