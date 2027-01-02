@@ -28,6 +28,10 @@ magnolia --no-hints -b samples/std-macros-guide.oak
 | `with_resource(result, name, body, cleanup)` | Cleanup after a body returns normally | [Resource lifetime](builtin-macros.md) |
 | `state_machine(initial, states, transitions)` | Validate a literal transition table | [State machines](builtin-macros.md) |
 | `binary_layout(fields)` | Validate a literal fixed unsigned layout | [Binary layouts](builtin-macros.md) |
+| `target_if(:web, yes, no)` | Select a backend branch at expansion, dropping the other | [Targets and platforms](builtin-macros.md#targets-and-platforms) |
+| `platform_if(:windows, yes, no)` | Select by the running program's OS | [Targets and platforms](builtin-macros.md#targets-and-platforms) |
+| `class_fields(reserved, fields)` | Use the existing class-field lowering explicitly | [Class fields and object chains](builtin-macros.md#explicit-class-fields-and-object-chains) |
+| `object_chain(base, pairs)` | Build arbitrary chained object assignments | [Class fields and object chains](builtin-macros.md#explicit-class-fields-and-object-chains) |
 | `foreign(:json, path)` or `foreign(:json, vfs, path)` | Read and parse an explicitly typed input at runtime | [Foreign inputs and safety](foreign-imports.md) |
 | `mc name(args) body` | Generate one expression from compile-time values or caller syntax | [User-defined syntax macros](syntax-macros.md) |
 

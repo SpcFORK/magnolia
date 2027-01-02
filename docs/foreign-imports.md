@@ -98,6 +98,20 @@ aliases or tags. The byte cap is not a nesting, CPU, output-size or memory
 bound for the parsers. Do not treat `:ok` as proof of standards compliance or
 use these parsers as a security boundary for hostile input.
 
+## CLI arguments and shell source
+
+`foreign(:args)` returns `cli.parse()`; `foreign(:args, argv)` parses the
+provided list with `cli.parseArgv`. These are ordinary runtime calls, not
+compile-time access to the build process's arguments.
+
+`foreign(:shell, vfs, path)` (or `:sh`) reads shell source as text without
+executing it. The supplied VFS may be the filesystem used by `shell.Shell(vfs)`.
+`foreign(:shell, path)` uses a packed VFS if present; otherwise it returns an
+error rather than silently reading the host. Use `foreign(:shell, :host, path)`
+for an explicit bounded host-file read. Reading is not shell parsing or command
+execution; callers choose separately whether to pass source to `shell.exec`.
+The VFS reader is an application-supplied callback and may itself have effects.
+
 ## JVM inputs
 
 ```oak
