@@ -2,6 +2,7 @@
 // own image; the network launcher runs this entry in the downloaded runtime.
 std := import('std')
 setup := import('installer')
+winSurface := import('installer-win-surface')
 info := ___runtime_sys_info()
 variables := env()
 
@@ -42,6 +43,28 @@ fn fitClient(windows, window, view, large?) {
  }
 }
 
+// DefWindowProc receives WM_DPICHANGED synchronously, outside the Oak
+// message queue. Detect the monitor change at the next frame and preserve
+// the client size in logical DPI units without relying on a queued LPARAM.
+fn updateWindowDpi(windows, window, state) {
+ dpi := windows.getDpiForWindow(window.hwnd)
+ if state.dpi != ? & dpi > 0 & state.dpi > 0 & dpi != state.dpi -> {
+  rect := bits([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+  got := windows.user32('GetClientRect', window.hwnd, int(addr(rect)))
+  if windows.callOk?(got) & got.r1 != 0 -> {
+   width := int(windows.readU32(addr(rect) + 8) * dpi / state.dpi)
+   height := int(windows.readU32(addr(rect) + 12) * dpi / state.dpi)
+   style := windows.WS_OVERLAPPEDWINDOW | windows.WS_CLIPSIBLINGS | windows.WS_CLIPCHILDREN
+   bounds := windows.adjustWindowRectExForDpi(0, 0, width, height, style, 0, dpi)
+   if bounds != ? -> {
+    windows.user32('SetWindowPos', window.hwnd, 0, 0, 0, bounds.right - bounds.left, bounds.bottom - bounds.top, 22)
+    window._clientSizeStale <- true
+   }
+  }
+ }
+ state.dpi <- dpi
+}
+
 // Diagnostic: compare two successive shader frames on the real GDI
 // backbuffer. Pick the most changed cell away from the controls, then sample
 // its center after each complete frame.
@@ -66,20 +89,20 @@ fn checkAnimatedBackbuffer(gui, window, view, windows) {
  if best.diff = 0 { true -> false, _ -> {
   px := best.x * view.FIELD_SCALE + int(view.FIELD_SCALE / 2)
   py := best.y * view.FIELD_SCALE + int(view.FIELD_SCALE / 2)
-  f1 := gui.beginFrame(window)
+  f1 := winSurface.begin(gui, window)
   p1 := if f1.type = :ok { true -> {
    view.drawFrame(gui, window, 'C:/Magnolia/bin', 'Ready.', animation, first, ?, retained)
    windows.gdi32('GdiFlush')
    color := windows.gdi32('GetPixel', window.frameHdc, px, py).r1
-   gui.endFrame(window)
+   winSurface.end(gui, window)
    color
   }, _ -> -1 }
-  f2 := gui.beginFrame(window)
+  f2 := winSurface.begin(gui, window)
   p2 := if f2.type = :ok { true -> {
    view.drawFrame(gui, window, 'C:/Magnolia/bin', 'Ready.', animation, second, ?, retained)
    windows.gdi32('GdiFlush')
    color := windows.gdi32('GetPixel', window.frameHdc, px, py).r1
-   gui.endFrame(window)
+   winSurface.end(gui, window)
    color
   }, _ -> -1 }
   p1 >= 0 & p2 >= 0 & p1 != p2
@@ -97,13 +120,13 @@ fn checkInteractionBackbuffer(gui, window, view, windows) {
  lineX := 550
  lineY := view.contourY(4, lineX, animation)
  fn sample() {
-  frame := gui.beginFrame(window)
+  frame := winSurface.begin(gui, window)
   if frame.type = :ok { true -> {
    path := view.drawFrame(gui, window, 'C:/Magnolia/bin', 'Ready.', animation, ?, ui, ui.retained)
    windows.gdi32('GdiFlush')
    button := windows.gdi32('GetPixel', window.frameHdc, view.INSTALL_X + 25, view.INSTALL_Y + 8).r1
    line := windows.gdi32('GetPixel', window.frameHdc, lineX, lineY).r1
-   gui.endFrame(window)
+   winSurface.end(gui, window)
    { path: path, button: button, line: line, uiOK: window._installerUIResult.type = :ok }
   }, _ -> { path: :error, button: -1, line: -1 } }
  }
@@ -127,7 +150,7 @@ fn checkInteractionBackbuffer(gui, window, view, windows) {
 // does not replace an interactive desktop test or validate screenshot pixels.
 fn checkWindow() {
  win := import('windows')
- win.setProcessDpiAwarenessContext(win.DPI_AWARENESS_CONTEXT_SYSTEM_AWARE)
+ win.setProcessDpiAwarenessContext(win.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
  gui := import('GUI')
  view := import('installer-view')
  windows := import('windows')
@@ -143,7 +166,7 @@ fn checkWindow() {
    visible := len(view.sceneFrame('C:/Magnolia/bin', 'Ready.', animation)) > 11 & windows.user32('IsWindowVisible', window.hwnd).r1 != 0
    // Verify the shader's dark base color on the native backbuffer.
    retained := view.createRetainedUI('C:/Magnolia/bin', 'Ready.')
-   frame := gui.beginFrame(window)
+   frame := winSurface.begin(gui, window)
    painted := false
    paintDetail := {}
    packedPainted := false
@@ -154,6 +177,9 @@ fn checkWindow() {
     painted <- path = :native & window._installerUIResult.type = :ok & top.r1 = view.BG
     paintDetail <- { path: path, ui: window._installerUIResult, top: top, expected: view.BG }
     // Exercise the general packed-image path on the actual GDI backbuffer.
+    savedMap := windows.gdi32('SaveDC', window.frameHdc)
+    windows.gdi32('SetMapMode', window.frameHdc, 1)
+    windows.gdi32('SetViewportOrgEx', window.frameHdc, 0, 0, 0)
     packed := gui.drawPackedImageData(window, 0, 0, 2, 2, [4294901760, 4278255360, 4278190335, 4278190080])
     windows.gdi32('GdiFlush')
     red := windows.gdi32('GetPixel', window.frameHdc, 0, 0)
@@ -161,7 +187,8 @@ fn checkWindow() {
     blue := windows.gdi32('GetPixel', window.frameHdc, 0, 1)
     black := windows.gdi32('GetPixel', window.frameHdc, 1, 1)
     packedPainted <- packed.type = :ok & red.r1 = 255 & green.r1 = 65280 & blue.r1 = 16711680 & black.r1 = 0
-    gui.endFrame(window)
+    if savedMap.r1 > 0 -> windows.gdi32('RestoreDC', window.frameHdc, savedMap.r1)
+    winSurface.end(gui, window)
    }
    renderer := gui.rendererInfo(window)
    rect := bits([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
@@ -178,6 +205,20 @@ fn checkWindow() {
    fitClient(windows, window, view, true)
    resized := windows.user32('GetClientRect', window.hwnd, int(addr(rect)))
    valid <- valid & windows.callOk?(resized) & resized.r1 != 0 & readU32(int(addr(rect)) + 8) = int(expected.width * windows.getDpiForWindow(window.hwnd) / 96) & readU32(int(addr(rect)) + 12) = int(expected.height * windows.getDpiForWindow(window.hwnd) / 96)
+   // Render the larger client too: its backbuffer must be physical-sized,
+   // while input and drawing remain in 720x400 logical coordinates.
+   window._clientSizeStale <- true
+   large := winSurface.begin(gui, window)
+   if large.type = :ok { true -> {
+    largePath := view.drawFrame(gui, window, 'C:/Magnolia/bin', 'Ready.', animation, ?, ?, retained)
+    vp := window._installerViewport
+    mapped := winSurface.logical(vp, winSurface.deviceX(vp, view.BROWSE_X + 20), winSurface.deviceY(vp, view.BROWSE_Y + 20))
+    valid <- valid & largePath = :native & window._installerUIResult.type = :ok &
+     large.width = readU32(int(addr(rect)) + 8) & large.height = readU32(int(addr(rect)) + 12) &
+     window.frameWidth = large.width & window.frameHeight = large.height &
+     view.hitTarget(mapped.x, mapped.y, retained) = :browse
+    winSurface.end(gui, window)
+   }, _ -> valid <- false }
    if !valid -> std.println('FAIL installer native frame: ' + string({ visible: visible, painted: painted, paintDetail: paintDetail, packed: packedPainted, animated: animated, interaction: interaction, renderer: renderer, frame: frame, measured: measured.r1, width: readU32(int(addr(rect)) + 8), height: readU32(int(addr(rect)) + 12), expectedWidth: expected.width, expectedHeight: expected.height, dpi: windows.getDpiForWindow(window.hwnd) }))
    gui.close(window)
    valid
@@ -187,7 +228,7 @@ fn checkWindow() {
 
 fn runGUI() {
 	windows := import('windows')
-	windows.setProcessDpiAwarenessContext(windows.DPI_AWARENESS_CONTEXT_SYSTEM_AWARE)
+	windows.setProcessDpiAwarenessContext(windows.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
 	gui := import('GUI')
 	view := import('installer-view')
 	dir := setup.defaultDirectory(info.os, variables)
@@ -197,6 +238,7 @@ fn runGUI() {
 		true -> windows.messageBox(0, 'Unable to open installer window: ' + string(window), 'Magnolia Setup', 16)
 		_ -> {
 			fitClient(windows, window, view, true)
+			state.dpi <- windows.getDpiForWindow(window.hwnd)
 			state.retained <- view.createRetainedUI(state.dir, state.message, state)
 			animation := view.createAnimation()
 			// Honor the system preference; use a pre-warmed still field if motion
@@ -207,7 +249,8 @@ fn runGUI() {
 			if !animate -> std.range(12) |> std.each(fn(_) view.advanceAnimation(animation))
 			clock := { last: 0, pixels: ? }
 			fn draw(win) {
-				frame := gui.beginFrame(win)
+				updateWindowDpi(windows, win, state)
+				frame := winSurface.begin(gui, win)
 				if frame.type = :ok -> {
 					now := nanotime()
 					if clock.pixels = ? | (animate & view.animationDue(clock.last, true, now)) -> {
@@ -217,7 +260,7 @@ fn runGUI() {
 					}
 					view.interactionStep(state, animate)
 					view.drawFrame(gui, win, state.dir, state.message, animation, clock.pixels, state, state.retained)
-					gui.endFrame(win)
+					winSurface.end(gui, win)
 				}
 			}
 			gui.show(window)
@@ -260,11 +303,12 @@ fn runGUI() {
 					}
 				}
 			}
-			gui.onMouseMove(window, fn(x, y) state.hover <- view.hitTarget(x, y, state.retained))
+			gui.onMouseMove(window, fn(x, y) { p := winSurface.logical(window._installerViewport, x, y), state.hover <- view.hitTarget(p.x, p.y, state.retained) })
 			gui.onMouseLeave(window, fn() view.pointerLeave(state))
-			gui.onLButtonDown(window, fn(x, y) if view.pointerPress(state, x, y) -> windows.user32('SetCapture', window.hwnd))
+			gui.onLButtonDown(window, fn(x, y) { p := winSurface.logical(window._installerViewport, x, y), if view.pointerPress(state, p.x, p.y) -> windows.user32('SetCapture', window.hwnd) })
 			gui.onLButtonUp(window, fn(x, y) {
-				target := view.pointerRelease(state, x, y)
+				p := winSurface.logical(window._installerViewport, x, y)
+				target := view.pointerRelease(state, p.x, p.y)
 				windows.user32('ReleaseCapture')
 				if target != :none -> activate(target)
 			})

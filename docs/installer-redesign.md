@@ -7,30 +7,21 @@ preference. The offline screen uses translucent GDI-composited panels, a
 separately spaced folder picker and action button, and keyboard focus states.
 The download window retains a native accessible progress bar.
 
-The shader runs on the CPU and is not a GPU shader. Nominal cadence is not a
-measured native frame rate. The source scenes can be exported as JSON with
-`magnolia tools/installer/preview.oak`; existing PNG and GIF files in
-`docs/images` depict older designs and are **not** current screenshots.
+The offline Windows GUI requests Vulkan presentation first, then OpenGL and
+other available presenters, falling back to GDI when initialization or
+presentation fails. The field is currently computed on the CPU; selecting a
+GPU presenter does not mean the shader executes on the GPU. The standalone
+Windows download screen uses GDI. Linux and macOS installers currently use a
+terminal interface, so they have no graphical GPU presentation path.
 
-The download window opts into per-monitor DPI awareness, scales text to its
-client area, and resizes the progress bar with the window. The offline window
-opts into system DPI awareness and sizes its initial client in DPI-scaled
-units. Its GUI still scales a 720×400 backbuffer, so text can appear soft at
-high DPI and Windows may bitmap-scale it when moved between monitors. Proper
-per-monitor, device-resolution rendering remains work to do.
+The offline window renders into a client-sized backbuffer, mapping the 720×400
+design into device pixels while mapping pointer coordinates back to the same
+logical layout. Both Windows windows request per-monitor DPI awareness; the
+offline loop detects monitor-DPI changes and rescales the client accordingly.
+The download window scales its text and native progress bar to the client.
 
-Automated tests check animation and layout, and Windows CI exercises native
-GDI pixels and a real window. Neither a headless export nor cross-compilation
-proves visual quality, real monitor transitions, or interactive performance;
-manual Windows testing at multiple DPI settings is still needed. Linux and
-macOS installers currently use a terminal interface rather than this GUI.
-
-The offline GUI requests Vulkan presentation first, then OpenGL and other
-available Windows presenters, falling back to GDI when a backend cannot be
-initialized or fails while presenting. The fragment field itself is currently
-computed on the CPU and the controls are painted into a GDI backbuffer before
-presentation; selecting Vulkan/OpenGL is not proof that the shader is running
-on the GPU. The standalone download screen still uses GDI, and the terminal
-installers on Linux/macOS have no GPU presentation path. Native GPU testing is
-needed: library presence and a selected backend alone do not prove successful
-presentation or hardware acceleration.
+Automated tests check animation, layout and native Windows rendering. Actual
+GPU hardware, monitor transitions, typography and interactive performance still
+need manual validation on real Windows systems. Existing PNG and GIF files in
+`docs/images` depict older designs, not current screenshots. The source scenes
+can be exported as JSON with `magnolia tools/installer/preview.oak`.
