@@ -17,6 +17,11 @@ func TestWasmCLI(t *testing.T) {
 	if e := os.WriteFile(path, module, 0600); e != nil {
 		t.Fatal(e)
 	}
+	missingPath := path + "missing"
+	_, missingErr := os.Open(missingPath)
+	if missingErr == nil {
+		t.Fatal("expected a missing-file error")
+	}
 	for _, tc := range []struct {
 		args     []string
 		code     int
@@ -27,7 +32,7 @@ func TestWasmCLI(t *testing.T) {
 		{nil, 2, "", "usage:"},
 		{[]string{path, "missing"}, 1, "", "no exported function"},
 		{[]string{path, "main", "1"}, 1, "", "expects 0 arguments"},
-		{[]string{path + "missing"}, 1, "", "no such file"},
+		{[]string{missingPath}, 1, "", missingErr.Error()},
 	} {
 		var out, err bytes.Buffer
 		code := wasmcli.Run(tc.args, &out, &err)
