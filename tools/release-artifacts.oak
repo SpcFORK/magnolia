@@ -35,7 +35,29 @@ if len(tag) = 0 | len(tag) > 128 | !(std.range(len(tag)) |> std.every(fn(i) str.
 hex := '0123456789abcdef'
 if len(sha) != 40 | !(std.range(len(sha)) |> std.every(fn(i) str.contains?(hex, sha.(i)))) ->
 	fail('invalid commit SHA')
-actual := str.trim(run('gh', ['api', 'repos/' + repo + '/git/ref/tags/' + tag, '--jq', '.object.sha']))
+// Resolve lightweight and annotated tags through the small Git object APIs.
+// The commits endpoint can contain a huge patch, so do not parse it here.
+fn resolveTag(object, remaining) {
+	parts := str.split(object, ':')
+	if len(parts) != 2 -> fail('invalid tag object')
+	kind := parts.0
+	value := parts.1
+	if len(value) != 40 | !(std.range(len(value)) |> std.every(fn(i) str.contains?(hex, value.(i)))) ->
+		fail('invalid tag object SHA')
+	if kind {
+		'commit' -> value
+		'tag' -> {
+			if remaining = 0 -> fail('tag nesting exceeds limit')
+			next := str.trim(run('gh', ['api', 'repos/' + repo + '/git/tags/' + value,
+				'--jq', '.object.type + ":" + .object.sha']))
+			resolveTag(next, remaining - 1)
+		}
+		_ -> fail('tag does not resolve to a commit')
+	}
+}
+object := str.trim(run('gh', ['api', 'repos/' + repo + '/git/ref/tags/' + tag,
+	'--jq', '.object.type + ":" + .object.sha']))
+actual := resolveTag(object, 8)
 if actual != sha -> fail('release tag does not point to the expected commit')
 
 // All commands run from the checkout of the tagged source commit. The helper
@@ -115,7 +137,9 @@ if hash(webDir + '/magnolia') != hash(asset('Magnolia-Runtime-Linux-x64')) ->
 	fail('network installer did not restore the exact runtime')
 
 helper := env().GITHUB_SHA |> std.default('unknown')
-notes := str.replace(str.replace(read(notesPath), '{{SOURCE_COMMIT}}', sha), '{{HELPER_COMMIT}}', helper)
+notes := str.replace(read(notesPath), '{{SOURCE_COMMIT}}', sha)
+notes <- str.replace(notes, '{{HELPER_COMMIT}}', helper)
+notes <- str.replace(notes, '{{RELEASE_TAG}}', tag)
 save(assets + '/release-notes.md', notes)
 run('gh', ['release', 'edit', tag, '--prerelease=false', '--latest', '--title',
 	'Magnolia ' + tag, '--notes-file', assets + '/release-notes.md'])
