@@ -4,7 +4,7 @@
 const assert = require('node:assert/strict');
 const {execFileSync} = require('node:child_process');
 const {chromium} = require('playwright-core');
-const vectors = JSON.parse(execFileSync('python3', ['tools/generate-png-conformance.py', '--oracle-json'], {encoding:'utf8'}));
+const vectors = JSON.parse(execFileSync('python3', ['test/tooling/generate-png-conformance.py', '--oracle-json'], {encoding:'utf8'}));
 (async () => {
   const browser = await chromium.launch({executablePath: process.env.CHROMIUM_PATH || undefined, headless:true, args:['--no-sandbox','--disable-dev-shm-usage']});
   try {

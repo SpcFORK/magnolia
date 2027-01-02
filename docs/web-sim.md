@@ -60,9 +60,13 @@ bounded and inspection is not safe for arbitrary cyclic values. No Canvas,
 DOM, renderer, rasterized fonts, device pixel ratio or GPU is simulated.
 
 `host.event({type: :keydown, ...})` sends an event through
-`gui-web.dispatchEvent`; drain it with `gui-web.pollEvents`. GUI web commands
-and these events share a message queue, and `beginFrame` clears that queue, so
-drain input before beginning a frame. For a callback installed via
+`gui-web.dispatchEvent`; drain it with `gui-web.pollEvents`, or consume one
+through `GUI.poll`. Known input has a separate FIFO from frame commands, so
+`beginFrame` does not discard it. The queue holds at most 1,024 pending events;
+additional input returns an error without dropping existing events. `GUI.run`
+dispatches at most 64 events from its initial batch per call. The simulator
+still requires its caller to drive subsequent turns; it is not an automatic
+browser host. For a callback installed via
 `gui-web.runFrameLoop` or `pipeline.runFrameLoop`, `host.tick(dt)` invokes one
 frame manually, with a delta in seconds between 0 and 86400. There is no wall
 clock, browser event loop, animation-frame scheduler or automatic input delivery.

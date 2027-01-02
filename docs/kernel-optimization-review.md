@@ -16,7 +16,7 @@ for the latest recorded cross-language limitations and oracle-checked ledger.
 | `jit` runtime specialization | `jit.specialize` parses a restricted function, substitutes constants, uses `codegen-native` and calls the executable-memory bridge; `stride_jit` is a consumer. `call_many` batches bridge crossings. | Prototype, not general Oak compilation: unsupported/unbound forms can produce wrong code, and platform/ABI behavior must be qualified. Calls are not a sandbox for untrusted machine code. Existing benchmarks do not prove a general JIT advantage. |
 | JIT mapping lifetime | A Go registry now holds a read lock through `call` and `call_many`; freeing a mapping waits for registered calls and preserves an entry when unmapping reports failure. Two calls can run concurrently. | Freeing any mapping temporarily blocks calls to all mappings. Address reuse can still make an old numeric handle refer to a new mapping; external native calls bypass the registry. This is not cancellation or a complete JIT safety proof. Windows and other native platforms have not been executed in this change. |
 | `mir` and HOF fusion | MIR analysis emits advisory fusion and shape information; the Go generator imports MIR. | VM and C/Go general HOF fast paths remain disabled where identity and mutation are unproven. Descriptor generation is not proof that a pipeline executed as a fused native kernel. |
-| C integer specialization | The integer call-site analysis now visits computed object keys; `c_polymorphic_key` tests that particular missed call across backends. Raw variants remain in use for admitted shapes. | Passing a function indirectly can still bypass the inferred argument types. `test/c-specialization-escape.integration.oak` and `test/conformance/c_imported_default.oak` reproduce incorrect generated-C output; do not treat this optimization as generally sound. The imported-default case reinterprets float fallback bits as integers and also causes the headless C mesh failure. A proof of function-value escape/module dispatch or guarded generic fallback is needed. |
+| C integer specialization | The integer call-site analysis now visits computed object keys; `test/object-key-polymorphic.test.oak` tests that particular missed call across backends. Raw variants remain in use for admitted shapes. | Passing a function indirectly can still bypass the inferred argument types. `test/c-specialization-escape.integration.oak` and `test/conformance/c_imported_default.oak` reproduce incorrect generated-C output; do not treat this optimization as generally sound. The imported-default case reinterprets float fallback bits as integers and also causes the headless C mesh failure. A proof of function-value escape/module dispatch or guarded generic fallback is needed. |
 | Native parser / VM | Native tree and VM use the same Go parse entry point; VM has targeted static-object-key and operand work. | The Oak and Go frontends remain separate. The VM does not meet the ten-workload M5 target in the recorded closeout. |
 
 ## Focused CPU sum measurement
@@ -43,7 +43,7 @@ hashes were `e6270c70145bad426f2920c1ad738c86e23ebb4b1f9621821dd8fb44831457b5`
 (after). They reside in ignored `tmp/` and are not permanent artifacts; the
 before state was an uncommitted worktree, so the exact binaries may not be
 reconstructible later. Run a new comparison with
-`python3 tools/bench-compute-reduce.py --before PATH --after PATH --runs 5`,
+`python3 bench/bench-compute-reduce.py --before PATH --after PATH --runs 5`,
 after building both binaries and stopping competing workloads. Goose was not
 available for this comparison; no new cross-language result is claimed.
 
@@ -75,7 +75,7 @@ Targeted C tail-call fixes avoid writing a missing integer shadow for a boxed
 closure parameter and preserve boolean tags for comparison arguments. Raw
 integer lowering now falls back to boxed operations when a comparison is an
 operand of a binary expression, and boxed `&`/`|` keeps right-side setup
-inside the short-circuit branch. `c_boolean_composition` checks boolean tags,
+inside the short-circuit branch. `test/conformance-c-boolean-composition.test.oak` checks boolean tags,
 nested comparisons, side effects, integer bitwise operations and closure tail
 calls across five backends; `c_tail_closure` covers the earlier direct case.
 For the checked `fib35` input, before/after generated C was byte-identical and
@@ -117,7 +117,7 @@ filtering, and the checksum:
 For this small workload compute was slower, and the samples are noisy. The
 result does not establish relative performance for other input sizes or hosts;
 it does not measure a GPU, model inference, or end-to-end token generation.
-Repeat with `python3 tools/bench-ai-top-p.py --binary PATH --runs 5` after
+Repeat with `python3 bench/bench-ai-top-p.py --binary PATH --runs 5` after
 building the current binary and stopping competing workloads. The benchmark
 compares three entry files under the same binary, not before/after releases.
 
@@ -151,7 +151,7 @@ The short-name ranges overlap; the long-name result is synthetic and does not
 establish end-to-end kernel compilation or GPU speed. The two local binaries
 use the same Go code but differ in the embedded compute library (including the
 worker-facade change, which this workload does not invoke). Repeat with
-`python3 tools/bench-compute-csafe.py --before PATH --after PATH --runs 5` after
+`python3 bench/bench-compute-csafe.py --before PATH --after PATH --runs 5` after
 building both versions and stopping competing work. A first, generic
 range/map/join rewrite was rejected after it measured slower; no speedup is
 claimed for that approach.

@@ -9,13 +9,13 @@ backend and workload before claiming improvement.
 
 ## CPU shader-to-GUI profiling
 
-`tools/bench-gui-shader.oak` measures a deterministic 64×40 CPU shader at
+`bench/bench-gui-shader.oak` measures a deterministic 64×40 CPU shader at
 resolution 4 over five iterations. Build two revisions and interleave runs:
 
 ```sh
-/path/to/baseline --no-hints tools/bench-gui-shader.oak
-/path/to/current --no-hints tools/bench-gui-shader.oak
-/path/to/current profile tools/bench-gui-shader.oak --detail --scope=_fillBufferCell --limit=20
+/path/to/baseline --no-hints bench/bench-gui-shader.oak
+/path/to/current --no-hints bench/bench-gui-shader.oak
+/path/to/current profile bench/bench-gui-shader.oak --detail --scope=_fillBufferCell --limit=20
 ```
 
 On one Linux interpreter host, three paired runs measured shader raster baking
@@ -34,8 +34,8 @@ entry points continue to validate dimensions, viewport and every pixel; callers
 must not mutate the input list concurrently during validation or drawing.
 Native interactive and DPI validation is still needed.
 
-Additional reproducible CPU workloads are `tools/bench-shader-buffer.oak` and
-`tools/bench-shader-noise.oak`. On the same Linux host, three interleaved runs
+Additional reproducible CPU workloads are `bench/bench-shader-buffer.oak` and
+`bench/bench-shader-noise.oak`. On the same Linux host, three interleaved runs
 of five resolution-4 buffer renders were 61–71 ms before vs 30–48 ms after the
 clipped-cell fast path; negative origins retain the old checked path. For 4,000
 noise calls, reusing fractional parts measured 192–237 ms before vs 175–211 ms

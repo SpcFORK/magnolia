@@ -1,7 +1,7 @@
 # Scoped-value call-site trials
 
 The four forms in [builtin macros](builtin-macros.md) were trialled in
-`tools/scoped-value-trials.oak`, not mechanically introduced throughout the
+`bench/scoped-value-trials.oak`, not mechanically introduced throughout the
 library. `test/scoped-value-trials.integration.oak` exercises both sides
 against success, failure and representative invalid data. It checks observable
 values, fallback/parser call counts, and returned input identity where relevant;
@@ -27,7 +27,7 @@ builtin binding suite covers additional laziness, null/empty and scoping cases.
 
 ## Measurements
 
-`tools/bench-scoped-values.oak` warms each helper, interleaves comparison order,
+`bench/bench-scoped-values.oak` warms each helper, interleaves comparison order,
 and prints checksums. These measurements preceded the move of checked CSV
 loading into `data-csv`, so rerun
 before applying the CSV figures to the current call path. Three sequential

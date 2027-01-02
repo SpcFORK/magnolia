@@ -123,11 +123,10 @@ explicit in-memory sources, `import('foreign-java').loadSource('Math.java',
 source, 'twice', '(I)I')` uses the same checked single-class adapter and call
 budgets without filesystem access.
 
-`foreign_java_int_args` exercises forward calls, `(II)I`, `(III)I`, `(II)V`,
+`java-int-args` in `test/main.oak` exercises forward calls, `(II)I`, `(III)I`, `(II)V`,
 16 arguments, class bytes, overflow and invalid inputs on native, bytecode,
-JS and generated Go. `python3 tools/test_java_int_args.py --magnolia BINARY
---backends native bytecode js go` checks 40 deterministic signed-int triples
-against an independent Python wraparound oracle. This is not a reference-JDK
+JS and generated Go. The registered `java-int-oracle` suite checks 40
+deterministic signed-int triples against precomputed Python wraparound values. This is not a reference-JDK
 comparison or proof of general Java semantics; no JDK was available locally.
 
 ## Native machine-word procedure

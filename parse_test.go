@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"math/rand"
+	"os"
 	"reflect"
 	"strconv"
 	"strings"
@@ -461,5 +462,22 @@ func TestStringLiteralDecoderDifferential(t *testing.T) {
 	a.(stringNode).payload[0] = 'X'
 	if string(b.(stringNode).payload) != "same" {
 		t.Fatal("decoded strings unexpectedly share mutable storage")
+	}
+}
+
+// The Go parser must accept the production C code generator as well as
+// focused syntax fixtures. Keep this as an ordinary test, not an env-driven
+// scratch probe that silently skips during CI.
+func TestParseCodegenC(t *testing.T) {
+	const path = "lib/codegen-c.oak"
+	source, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokenizer := newTokenizer(string(source), path)
+	tokens := tokenizer.tokenize()
+	parser := newParser(tokens)
+	if _, err := parser.parse(); err != nil {
+		t.Fatalf("parse %s: %v", path, err)
 	}
 }

@@ -42,7 +42,7 @@ resource.
 
 Generated C now compares closure records by identity, so `off(event, handler)`
 can remove subscriptions for the same handler or its alias. The
-`event_bus_handler_removal` and `event_bus_handler_identity` fixtures cover
+`test/conformance-event-bus-handler-removal.test.oak` and `event_bus_handler_identity` fixtures cover
 repeated subscriptions, a different handler, one-shot subscriptions and event
 isolation across five backends. This is not full function-equality parity:
 separate evaluations of a captureless function literal at the same factory
@@ -63,7 +63,7 @@ caller-owned name after registration could make the original event unreachable,
 and mutating a callback's atom-conversion string could poison later lookups.
 `_eventKey` now converts the current name directly instead of storing it in a
 global map. Existing normalization across strings, atoms, integers, booleans
-and null is covered by `event_name_types`. `event_name_snapshot` covers both
+and null is covered by `conformance-event-name-types`. `conformance-event-name-snapshot` covers both
 mutation cases, and `event_name_churn` covers repeated names and separate buses.
 This removes the unbounded **global conversion cache**, not all runtime memory
 growth: active listeners and backend-specific allocations still exist. A key
@@ -111,9 +111,9 @@ retained-heap measurements or a guarantee of bounded memory. Raw 10,000- and
 Reproduce against binaries with the respective embedded libraries:
 
 ```sh
-python3 tools/bench-library-deletion.py BEFORE AFTER --cases event hot-atom hot-string \
+python3 bench/bench-library-deletion.py BEFORE AFTER --cases event hot-atom hot-string \
   --event-iterations 1000 10000 --hot-iterations 10000 --samples 5
-python3 tools/bench-library-deletion.py BEFORE AFTER --cases event-miss \
+python3 bench/bench-library-deletion.py BEFORE AFTER --cases event-miss \
   --miss-iterations 10000 50000 --samples 5
 ```
 
@@ -167,7 +167,7 @@ in `bench/language-snapshot/`; do not confuse them with the final lazy results.
 To reproduce with binaries built from the respective library versions:
 
 ```sh
-python3 tools/bench-library-deletion.py BEFORE AFTER --samples 5 --output tmp/library-deletion.json
+python3 bench/bench-library-deletion.py BEFORE AFTER --samples 5 --output tmp/library-deletion.json
 ```
 
 The runner verifies results, alternates before/after order, reports fresh
@@ -177,9 +177,9 @@ sources with each binary's embedded libraries.
 
 ## Regression coverage
 
-`library_deletion_index` exercises non-sequential deletion of a larger live
+`conformance-library-deletion-index` exercises non-sequential deletion of a larger live
 index, a missing token before registration, remaining resources and disposal.
-`library_deletion_lifecycle` checks cross-scope token isolation, repeated and
+`conformance-library-deletion-lifecycle` checks cross-scope token isolation, repeated and
 reentrant release, registration during cleanup, listener removal by token,
 reentrant emission and re-registration. Existing limit, disposal, app and event
 bus suites are also run. These tests are focused; they do not replace a full

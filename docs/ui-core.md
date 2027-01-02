@@ -9,7 +9,10 @@ See [ui-surface](ui-surface.md) for operation constants and ID encoding.
 - `createNode(core, kind)`, `insertBefore(core, parent, child, anchor)`,
   `removeChild`, and `destroyNode` manage the tree. IDs contain generation
   information; stale IDs must not be reused as if they still referred to a
-  live node. The SDK tracks a separate mirror when used.
+  live node. `insertBefore` returns `{type: :ok}` or `{type: :error, error: ...}`.
+  It rejects stale nodes, invalid anchors, moving the root, cycles, and moves
+  whose entire subtree would exceed `MAX_TREE_DEPTH`; a rejected move does not
+  change the tree. The SDK tracks a separate mirror when used.
 - `setStyle`, `setProp`, `setText`, `setFocus`, and `setActive` mutate core
   state; style properties are a documented subset in `ui-surface.oak` and
   `style-bake.oak` rather than arbitrary CSS.

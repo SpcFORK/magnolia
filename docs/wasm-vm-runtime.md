@@ -2,14 +2,16 @@
 
 ## Overview
 
-`wasm-vm-runtime` generates a complete, self-contained WebAssembly Text (WAT)
-module that contains a bytecode interpreter for Oak programs. The generated
-module embeds compiled bytecodes, a constant pool, and a function template table
-in linear memory, and implements a stack-based VM that executes them without
-requiring an external Oak interpreter.
+`wasm-vm-runtime` generates experimental WebAssembly Text (WAT) containing
+an intended Oak bytecode interpreter, with bytecode, constants and function
+templates in linear memory. It is incomplete: its `wait` handler is a no-op,
+spread calls do not spread, imports push null, and structural equality is not
+fully implemented.
+Assembly, execution and parity of general generated programs remain unverified.
 
-This is the companion module to `wasm-vm`, which handles bytecode compilation.
-Together they form the `--wasm` VM pipeline.
+This is a companion to the `wasm-vm` bytecode compiler, but it is **not** the
+current `--wasm` CLI path. The latter embeds Oak source and calls a host's
+`oak.run` import. See [wasm.md](wasm.md).
 
 ## Import
 
@@ -46,7 +48,7 @@ per-program):
 
 ### `generateVMWat(bytecodeWAT, bytecodeLen, constpoolWAT, constpoolLen, fntableWAT, fntableLen)`
 
-Produces the complete WAT source string for the VM module. Parameters are
+Produces WAT source for the experimental VM module. Parameters are
 WAT-escaped data strings and their byte lengths for each of the three data
 segments.
 
@@ -58,18 +60,17 @@ The generated module includes:
 - Bump allocator with automatic memory growth
 - Value stack operations (`push_val`, `pop_type`, `pop_val`, `peek_type`, `peek_val`)
 - Call stack operations for function frames
-- `br_table`-based opcode dispatch loop (opcodes 0–51)
+- `br_table`-based opcode dispatch loop (opcodes 0–53; not all implemented faithfully)
 - Built-in function handlers (print, len, type, string conversion, arithmetic)
 - Exported inspection globals: `vstack_base`, `cstack_base`, `bytecode_base`,
   `constpool_base`, `fntable_base`, `heap_start`
 
 ### `generateDispatchTable()`
 
-Builds the WAT `br_table` dispatch block covering all 52 opcodes (0–51). Each
-opcode handler is emitted as a nested block with a `(br $dispatch)` loop-back.
-Opcodes include `HALT`, `NOP`, constants, arithmetic, comparison, string
-operations, object/list manipulation, control flow, function calls (with tail
-call optimization), and scope management.
+Builds the WAT `br_table` dispatch block for opcodes 0–53. The presence of a
+handler is not proof of correct behavior: `TAIL_CALL` currently uses a regular
+call and `CALL_SPREAD` does not expand its final list. Other paths require
+independent execution tests.
 
 ### `generateSetLocalAtHelper()`
 

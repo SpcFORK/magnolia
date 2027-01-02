@@ -13,10 +13,9 @@
 // call/array/argument position and let/const (lowered to jsVar, matching the
 // bridge). Classes, generators, async and ES modules are hard errors with a
 // positioned diagnostic. Error recovery is deliberately absent: the first
-// fatal error aborts the parse and is returned in the errors list, mirroring
-// the plan's "bail with position on first error" rule. Diagnostics that do
-// not affect the tree (labeled statements, with statements, exotic but
-// droppable constructs) are collected as non-fatal warnings instead.
+// fatal error aborts the parse and is returned in the errors list. Constructs
+// that cannot be represented faithfully are rejected: returning a successful
+// AST after dropping or replacing executable code would change the program.
 //
 // Entry point:
 //   parse(src) -> { ast, errors, warnings, ok }
@@ -31,6 +30,7 @@ str := import('str')
 jstok := import('js-tokenize')
 ast := import('ast-js')
 hex := import('hex')
+unicodeUnits := import('unicode-units')
 {
 	default: default
 	len: len
@@ -151,16 +151,42 @@ fn splitTemplatePieces(raw) {
 	result
 }
 
-// cookTemplate decodes the escape sequences of one quasi string. Invalid
-// escapes pass through untouched (mirrors the bridge's fallback to `raw`
-// when acorn produces no cooked value). Non-ASCII \u escapes are emitted
-// clamped to a single byte: Oak strings are byte strings, so astral and
-// multi-byte codepoints cannot be represented exactly here.
+// Reject malformed or unsupported untagged-template escapes rather than
+// returning executable code with a guessed cooked value.
+fn _templateEscapesValid?(raw) {
+	n := len(raw)
+	fn scan(i) if i >= n {
+		true -> true
+		_ -> if raw.(i) != '\\' {
+			true -> scan(i + 1)
+			_ -> if i + 1 >= n {
+				true -> false
+				_ -> {
+					e := raw.(i + 1)
+					if true {
+						e = 'x' -> if i + 3 >= n {true -> false, _ ->
+							if hex.hexDecodeNibble(raw.(i + 2)) = ? | hex.hexDecodeNibble(raw.(i + 3)) = ? {true -> false, _ -> scan(i + 4)}}
+						e = 'u' -> if i + 5 >= n {true -> false, _ ->
+							if hex.hexDecodeNibble(raw.(i + 2)) = ? | hex.hexDecodeNibble(raw.(i + 3)) = ? |
+								hex.hexDecodeNibble(raw.(i + 4)) = ? | hex.hexDecodeNibble(raw.(i + 5)) = ? {true -> false, _ -> scan(i + 6)}}
+						e >= '1' & e <= '9' -> false
+						e = '0' & i + 2 < n & raw.(i + 2) >= '0' & raw.(i + 2) <= '9' -> false
+						_ -> scan(i + 2)
+					}
+				}
+			}
+		}
+	}
+	scan(0)
+}
+
+// cookTemplate decodes one validated quasi. Unicode escapes use the same
+// UTF-8 byte representation and surrogate handling as the JS tokenizer.
 fn cookTemplate(raw) {
 	out := ''
 	i := 0
 	n := len(raw)
-	fn hex(v) hex.hexDecodeNibble(v)
+	fn nibble(v) hex.hexDecodeNibble(v)
 	fn loop() if i < n -> {
 		c := raw.(i)
 		if c != '\\' {
@@ -177,11 +203,11 @@ fn cookTemplate(raw) {
 				if true {
 					e = 'x' -> if i + 3 < n {
 						true -> {
-							hi := hex(raw.(i + 2))
-							lo := hex(raw.(i + 3))
+							hi := nibble(raw.(i + 2))
+							lo := nibble(raw.(i + 3))
 							if hi >= 0 & lo >= 0 {
 								true -> {
-									out <- out + char(hi * 16 + lo)
+									out <- out + bits(unicodeUnits.utf8Bytes(hi * 16 + lo))
 									i <- i + 4
 								}
 								_ -> {
@@ -197,15 +223,29 @@ fn cookTemplate(raw) {
 					}
 					e = 'u' -> if i + 5 < n {
 						true -> {
-							d1 := hex(raw.(i + 2))
-							d2 := hex(raw.(i + 3))
-							d3 := hex(raw.(i + 4))
-							d4 := hex(raw.(i + 5))
+							d1 := nibble(raw.(i + 2))
+							d2 := nibble(raw.(i + 3))
+							d3 := nibble(raw.(i + 4))
+							d4 := nibble(raw.(i + 5))
 							if d1 >= 0 & d2 >= 0 & d3 >= 0 & d4 >= 0 {
 								true -> {
 									cp := d1 * 4096 + d2 * 256 + d3 * 16 + d4
-									out <- out + char(cp)
-									i <- i + 6
+									consumed := 6
+									if cp >= 55296 & cp <= 56319 & i + 11 < n & raw.(i + 6) = '\\' & raw.(i + 7) = 'u' -> {
+										l1 := nibble(raw.(i + 8))
+										l2 := nibble(raw.(i + 9))
+										l3 := nibble(raw.(i + 10))
+										l4 := nibble(raw.(i + 11))
+										if l1 >= 0 & l2 >= 0 & l3 >= 0 & l4 >= 0 -> {
+											low := l1 * 4096 + l2 * 256 + l3 * 16 + l4
+											if low >= 56320 & low <= 57343 -> {
+												cp <- 65536 + (cp - 55296) * 1024 + low - 56320
+												consumed <- 12
+											}
+										}
+									}
+									out <- out + bits(unicodeUnits.utf8Bytes(cp))
+									i <- i + consumed
 								}
 								_ -> {
 									out <- out + '\\' + e
@@ -219,18 +259,15 @@ fn cookTemplate(raw) {
 						}
 					}
 					e = '\n' -> i <- i + 2 // line continuation
+					e = '\r' -> {
+						i <- i + 2
+						if i < n & raw.(i) = '\n' -> i <- i + 1
+					}
 					_ -> {
 						simple := _simpleEscape(e)
-						if len(simple) > 0 {
-							true -> {
-								out <- out + simple
-								i <- i + 2
-							}
-							_ -> {
-								out <- out + '\\' + e
-								i <- i + 2
-							}
-						}
+						// JavaScript identity escapes remove the backslash.
+						out <- out + (if len(simple) > 0 {true -> simple, _ -> e})
+						i <- i + 2
 					}
 				}
 				loop()
@@ -816,9 +853,9 @@ fn _makeParser(tokens) {
 			?
 		}
 		atWord('get') | atWord('set') -> {
-			// `get`/`set` introduce a getter/setter only when not
-			// followed by a colon (a regular property key)
-			if peekAt(1).type = :punct & peekAt(1).value = ':' {
+			// A colon or a property boundary makes get/set an ordinary key,
+			// including the ES2015 shorthand forms {get} and {set}.
+			if peekAt(1).type = :punct & (peekAt(1).value = ':' | peekAt(1).value = ',' | peekAt(1).value = '}') {
 				true -> parseRegularProperty()
 				_ -> {
 					advance() // get or set
@@ -835,12 +872,16 @@ fn _makeParser(tokens) {
 		}
 		atPunct('[') -> {
 			advance() // [
-			parseExpression()
+			key := parseExpression()
 			expectPunct(']')
 			expectPunct(':')
 			value := parseAssignmentExpression()
-			warn('computed property keys are not supported; using placeholder key')
-			ast.jsObjectEntry(ast.jsString('__computed__'), value)
+			// String literals are already valid Oak object keys. Dynamic keys
+			// require runtime property-key coercion and ordered evaluation.
+			if key.type = :jsString {
+				true -> ast.jsObjectEntry(key, value)
+				_ -> {warn('dynamic computed property keys are not supported'), ?}
+			}
 		}
 		_ -> parseRegularProperty()
 	}
@@ -948,9 +989,10 @@ fn _makeParser(tokens) {
 				parts := []
 				quasis := pieces.quasis
 				exprs := pieces.exprs
-				fn walk(i) if i < len(quasis) {
+				fn walk(i) if i < len(quasis) & !st.failed {
 					true -> {
-						parts << ast.jsString(cookTemplate(quasis.(i)))
+						if !_templateEscapesValid?(quasis.(i)) -> perr('invalid or unsupported template escape')
+						if !st.failed -> parts << ast.jsString(cookTemplate(quasis.(i)))
 						if i < len(exprs) {
 							true -> {
 								e := parseSubExpression(exprs.(i))
@@ -976,7 +1018,7 @@ fn _makeParser(tokens) {
 		if res.ok -> {
 			p := _makeParser(res.tokens)
 			e := p.parseExpression()
-			if p.failed?() | !p.eof?() {
+			if p.failed?() | len(p.warnings()) > 0 | !p.eof?() {
 				true -> ?
 				_ -> e
 			}
@@ -1412,9 +1454,9 @@ fn _makeParser(tokens) {
 // ---------------------------------------------------------------------------
 
 // parse(text) -> { ast, errors, warnings, ok }
-// ast is a jsBlock on success (? on failure); ok is true when no fatal
-// errors were recorded. Warnings are non-fatal diagnostics (dropped
-// constructs that do not affect the tree shape).
+// ast is a jsBlock on success (? on failure). Diagnostics for constructs
+// that would change semantics are errors, so callers cannot accidentally
+// execute a silently truncated or rewritten program.
 fn parse(text) {
 	src := default(text, '')
 	res := jstok.tokenize(src)
@@ -1422,12 +1464,16 @@ fn parse(text) {
 		true -> {
 			p := _makeParser(res.tokens)
 			body := p.parseStatementList()
-			if p.failed?() {
+			warnings := p.warnings()
+			if p.failed?() | len(warnings) > 0 {
 				true -> {
+					// Historical warnings represented lossy lowering, not merely
+					// stylistic observations. Make failure visible in `ok`.
+					losses := warnings |> map(fn(w) {error: w.msg, line: w.line, col: w.col})
 					result := {
 						ast: ?
-						errors: p.errors()
-						warnings: p.warnings()
+						errors: flatten([p.errors(), losses])
+						warnings: warnings
 						ok: false
 					}
 					result

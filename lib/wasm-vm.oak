@@ -404,27 +404,33 @@ fn compileNode(c, node) if true {
 		emitU16(c, idx)
 	}
 	node.type == :identifier -> {
-		localIdx := resolveLocal(c, node.val)
+		// Bundled MGB modules resolve the builtin import through the bundle
+		// registry. Lexically bound imports retain their own value; the runtime
+		// preamble is compiled separately so its fallback remains a host import.
+		name := node.val
+		if c.bundleImports? = true & name = 'import' ->
+			if resolveLocal(c, name) < 0 & !resolveUpvalue(c, name) -> name <- '__oak_module_import'
+		localIdx := resolveLocal(c, name)
 		if true {
 			localIdx >= 0 -> {
 				emitByte(c, OP_LOAD_LOCAL)
 				emitU16(c, localIdx)
 			}
-			resolveUpvalue(c, node.val) -> {
-				nameIdx := _compileString(c, node.val)
+			resolveUpvalue(c, name) -> {
+				nameIdx := _compileString(c, name)
 				emitByte(c, OP_LOAD_UPVAL)
 				emitU16(c, nameIdx)
 			}
 			// Inside a function body: unresolved identifiers are treated
 			// as outer variables and loaded dynamically via scope chain.
 			len(c.parentLocals) > 0 -> {
-				nameIdx := _compileString(c, node.val)
+				nameIdx := _compileString(c, name)
 				emitByte(c, OP_LOAD_UPVAL)
 				emitU16(c, nameIdx)
 			}
 			// Top-level: forward reference — declare as local.
 			_ -> {
-				newIdx := declareLocal(c, node.val)
+				newIdx := declareLocal(c, name)
 				emitByte(c, OP_LOAD_LOCAL)
 				emitU16(c, newIdx)
 			}
@@ -777,6 +783,16 @@ fn compileFunction(c, node) {
 	node.args |> each(fn(arg) declareLocal(c, arg))
 	if node.restArg != '' & node.restArg != ? -> declareLocal(c, node.restArg)
 
+	// A module-level import declaration can be captured before its textual
+	// declaration. Start it as the bundle import, then let the declaration
+	// replace the same local slot when execution reaches it.
+	if c.bundleImports? = true & node.bundleImportBinding? = true -> {
+		idx := declareLocal(c, 'import')
+		compileNode(c, {type: :identifier, val: '__oak_module_import'})
+		emitByte(c, OP_STORE_LOCAL)
+		emitU16(c, idx)
+	}
+
 	// Compile body
 	compileNode(c, node.body)
 	emitByte(c, OP_RETURN)
@@ -844,7 +860,7 @@ fn compileGenericCall(c, node) {
 fn compileFnCall(c, node) {
 	// import('literal') and import(expr) are compiled specially.
 	if true {
-		node.function.type = :identifier & node.function.val = 'import' & len(node.args) = 1 &
+		node.function.type = :identifier & node.function.val = 'import' & c.bundleImports? != true & len(node.args) = 1 &
 			(node.restArg = ? | node.restArg = '') -> {
 			arg0 := node.args.(0)
 			if arg0.type = :string {
@@ -859,6 +875,9 @@ fn compileFnCall(c, node) {
 				}
 			}
 		}
+		// Module imports must use compileNode's registry/lexical resolution.
+		node.function.type = :identifier & node.function.val = 'import' & c.bundleImports? = true ->
+			compileGenericCall(c, node)
 		node.function.type = :identifier -> {
 			// A lexical binding (including a captured one) shadows a builtin.
 			// Such calls must read the actual function value, not use OP_BUILTIN.
@@ -890,10 +909,13 @@ fn compileFnCall(c, node) {
 
 // The default remains the original i32 WASM/Virtual target.
 // Pass false as the optional second argument to retain discarded literals.
-fn compileProgram(node, shakeBlocks?) _compileProgram(node, false, shakeBlocks?)
+fn compileProgram(node, shakeBlocks?) _compileProgram(node, false, shakeBlocks?, ?)
 // MGB is executed by the Go VM, which supports constInt64.
-fn compileMGBProgram(node, shakeBlocks?) _compileProgram(node, true, shakeBlocks?)
-fn _compileProgram(node, mgbInt64, shakeBlocks?) {
+fn compileMGBProgram(node, shakeBlocks?) _compileProgram(node, true, shakeBlocks?, ?)
+// The runtime preamble's fallback must retain host import opcodes. Only the
+// bundled module bodies route unshadowed imports through the module registry.
+fn compileMGBBundleProgram(preamble, bundle, shakeBlocks?) _compileProgram(preamble, true, shakeBlocks?, bundle)
+fn _compileProgram(node, mgbInt64, shakeBlocks?, bundle) {
 	c := createCompiler()
 	c.mgbInt64 <- mgbInt64 = true
 	c.shakeBlocks? <- shakeBlocks? != false
@@ -903,6 +925,12 @@ fn _compileProgram(node, mgbInt64, shakeBlocks?) {
 	c._localIntern <- internPool.open(internPool.MAX_ENTRIES, 0)
 	c._localsComplete? <- true
 	compileNode(c, node)
+	if bundle != ? -> {
+		emitByte(c, OP_POP)
+		c.bundleImports? <- true
+		compileNode(c, bundle)
+		c.bundleImports? <- _
+	}
 	emitByte(c, OP_HALT)
 	c._compileIntern <- _
 	c._localIntern <- _

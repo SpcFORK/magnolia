@@ -1982,6 +1982,7 @@ fn renderCBundle(bundleNode) {
 		c12Arr: {}
 		modules: {}
 		moduleOrder: []
+		moduleAliases: {}
 		modOf: {}
 		curModule: ''
 		entryModule: ?
@@ -2728,7 +2729,9 @@ fn renderCBundle(bundleNode) {
 		}
 		:assignment -> if node.left.type {
 			:identifier -> if node.left.val = '__Oak_Import_Aliases' {
-				true -> ?
+				true -> if node.right.type = :object -> node.right.entries |> std.each(fn(ent) {
+					if ent.key.type = :string & ent.val.type = :string -> st.moduleAliases.(ent.key.val) <- ent.val.val
+				})
 				_ -> acc.(len(acc)) <- node
 			}
 			_ -> acc.(len(acc)) <- node
@@ -3850,7 +3853,12 @@ fn renderCBundle(bundleNode) {
 			:string -> if node.args.0.val {
 				_ -> 'mg_module_run(' + cStringLit(node.args.0.val) + ')'
 			}
-			_ -> 'mg_mknull() /* dynamic import: v2 */'
+			_ -> {
+				// Resolve dynamic names through the same bounded, NUL-checked
+				// adapter used by first-class imports from std.
+				name := if cArgc(node) > 0 {true -> cStmt(node.args.0, env, out), _ -> 'mg_mknull()'}
+				'mg_std_ad_import(0, (mg_val_t[]){' + name + '}, 1)'
+			}
 		}
 		_ -> nativeBuiltinCall(name, node, env, out)
 	}
@@ -7873,6 +7881,14 @@ fn renderCBundle(bundleNode) {
 		_ -> acc
 	}
 
+	fn emitAliases(names, i, acc) if i < len(names) {
+		true -> {
+			name := names.(i)
+			emitAliases(names, i + 1, acc + '    {' + cStringLit(name) + ', ' + cStringLit(st.moduleAliases.(name)) + '},\n')
+		}
+		_ -> acc
+	}
+
 	mainOut := []
 	// direct-mode entry locals (module mode keeps locals in thunks)
 	entryLocals := {}
@@ -7927,12 +7943,22 @@ fn renderCBundle(bundleNode) {
 			registry <- registry + 'static mg_module_t __mg_modules[] = {\n'
 			registry <- emitRegistry(0, registry)
 			registry <- registry + '    {0, 0, 0, {0}}\n};\n'
+			registry <- registry + 'static const struct { const char* name; const char* target; } __mg_aliases[] = {\n'
+			registry <- emitAliases(keys(st.moduleAliases), 0, registry)
+			registry <- registry + '    {0, 0}\n};\n'
 			registry <- registry + 'static mg_val_t mg_module_run(const char* name) {\n'
-			registry <- registry + '    for (int i = 0; __mg_modules[i].name; i++) {\n'
-			registry <- registry + '        if (strcmp(__mg_modules[i].name, name) == 0) {\n'
+			registry <- registry + '    const char* target = name;\n'
+			registry <- registry + '    for (int pass = 0; pass < 2 && target; pass++) {\n'
+			registry <- registry + '        for (int i = 0; __mg_modules[i].name; i++) {\n'
+			registry <- registry + '            if (strcmp(__mg_modules[i].name, target) == 0) {\n'
 			registry <- registry +
-				'            if (!__mg_modules[i].run) { __mg_modules[i].run = 1; __mg_modules[i].exports = __mg_modules[i].fn(); }\n'
-			registry <- registry + '            return __mg_modules[i].exports;\n'
+				'                if (!__mg_modules[i].run) { __mg_modules[i].run = 1; __mg_modules[i].exports = __mg_modules[i].fn(); }\n'
+			registry <- registry + '                return __mg_modules[i].exports;\n'
+			registry <- registry + '            }\n'
+			registry <- registry + '        }\n'
+			registry <- registry + '        target = 0;\n'
+			registry <- registry + '        if (pass == 0) for (int i = 0; __mg_aliases[i].name; i++) {\n'
+			registry <- registry + '            if (strcmp(__mg_aliases[i].name, name) == 0) { target = __mg_aliases[i].target; break; }\n'
 			registry <- registry + '        }\n'
 			registry <- registry + '    }\n'
 			registry <- registry + '    return mg_mknull();\n'

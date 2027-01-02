@@ -1,0 +1,125 @@
+// Exercise the real MGB loader, not only compiler bytecode snapshots. The
+// temporary dependency files are removed before execution to prove that the
+// compiled program uses its bundle; the separately supplied fallback remains.
+fs := import('fs')
+std := import('std')
+str := import('str')
+
+fn run(t) {
+	// Generated hosts are not necessarily the Magnolia CLI. Avoid invoking a
+	// generated test executable recursively; only the interpreter exposes Oak
+	// library source text through this runtime API.
+	vmSource := ___runtime_lib('wasm-vm') |> std.default('')
+	if !str.startsWith?(vmSource, '// wasm-vm --') {
+		true -> t.skip('MGB import integration requires the Magnolia CLI host')
+		_ -> {
+			dir := ___runtime_tempdir(___runtime_sys_info().cwd)
+			t.eq('MGB import test creates a private directory', type(dir), :string)
+			if type(dir) = :string -> {
+				entry := dir + '/entry.oak'
+				dep := dir + '/dep.oak'
+				extra := dir + '/extra.oak'
+				late := dir + '/late.oak'
+				fallback := dir + '/fallback.oak'
+				source := [
+					'dep := import(\'./dep\')'
+					'fn lazy() import(\'./dep\')'
+					'lazyValue := lazy().value'
+					'late := import(\'./late\')'
+					'name := \'fixture.extra\''
+					'e1 := import(name)'
+					'fetch := import'
+					'e2 := fetch(name)'
+					'e1.marker <- 73'
+					'fn shadow(import) import(\'abc\')'
+					'fn capture(import) fn(arg) import(arg)'
+					'fn localBinding(arg) { import := fn(x) \'bound:\' + x, import(arg) }'
+					'f := {import: 99}'
+					'external := import(args().2)'
+					'localResult := shadow(fn(x) \'local:\' + x)'
+					'captured := capture(fn(x) \'captured:\' + x)'
+					'captureResult := captured(\'xyz\')'
+					'boundResult := localBinding(\'q\')'
+					'result := [dep.value, lazyValue, e1.value, e1 == e2, e2.marker, f.import, localResult, captureResult, boundResult, late.initial, late.value, external.value]'
+					'print(string(result) + \'\\n\')'
+				] |> str.join('\n')
+				writes := [fs.writeFile(entry, source), fs.writeFile(dep, 'value := \'dep\'\n'),
+					fs.writeFile(extra, 'value := \'extra\'\n'), fs.writeFile(fallback, 'value := \'fallback\'\n'),
+					fs.writeFile(late, 'fn before(arg) import(arg)\nfirst := before(args().2)\ninitial := first.value\nimport := fn(arg) \'late:\' + arg\nvalue := before(\'x\')\n')]
+				t.eq('MGB import fixtures are written', writes, [true, true, true, true, true])
+				exe := args().0
+				// This entry is executed directly under -b: imported test modules
+				// otherwise run through the host's tree evaluator.
+				direct := dir + '/direct.oak'
+				directSource := [
+					's := import(\'str\')'
+					'fn before(arg) import(arg)'
+					'import := fn(arg) \'late:\' + arg'
+					'fn local(import) import(\'literal\')'
+					'localResult := local(fn(arg) \'shadow:\' + arg)'
+					'result := [s.startsWith?(\'abc\', \'a\'), before(\'x\'), localResult]'
+					'print(string(result) + \'\\n\')'
+				] |> str.join('\n')
+				t.eq('direct bytecode fixture is written', fs.writeFile(direct, directSource), true)
+				['tree', 'bytecode'] |> std.each(fn(mode) {
+					argv := if mode = 'bytecode' {true -> ['-b', direct], _ -> [direct]}
+					result := exec(exe, argv, '')
+					t.eq('direct ' + mode + ' import bindings exit cleanly', [result.type, result.status], [:end, 0])
+					t.eq('direct ' + mode + ' import bindings preserve lexical calls', result.stdout,
+						'[true, \'late:x\', \'shadow:literal\']\n')
+					if result.stderr != ? & result.stderr != '' -> print(string(result.stderr) + '\n')
+				})
+				// Source bundles use the Oak renderer as well as the module registry.
+				// Preserve literal field names and chained computed numeric keys.
+				sourceEntry := dir + '/source-entry.oak'
+				sourceDep := dir + '/source-dep.oak'
+				sourceBundle := dir + '/source-bundle.oak'
+				sourceProgram := [
+					'dep := import(\'./source-dep\')'
+					'fn before(arg) import(arg)'
+					'import := fn(arg) \'late:\' + arg'
+					'fn local(import) import(\'literal\')'
+					'values := [[11, 22], [33, 44]]'
+					'item := {import: values}'
+					'result := [dep.value, before(\'x\'), local(fn(arg) \'shadow:\' + arg), item.import.(1).(0)]'
+					'print(string(result) + \'\\n\')'
+				] |> str.join('\n')
+				t.eq('Oak source bundle fixtures are written',
+					[fs.writeFile(sourceEntry, sourceProgram), fs.writeFile(sourceDep, 'value := \'bundled\'\n')], [true, true])
+				sourceBuild := exec(exe, ['build', '--entry', sourceEntry, '--output', sourceBundle], '')
+				t.eq('Oak source bundle builds', [sourceBuild.type, sourceBuild.status], [:end, 0])
+				rm(sourceDep)
+				if sourceBuild.type = :end & sourceBuild.status = 0 -> {
+					sourceResult := exec(exe, [sourceBundle], '')
+					t.eq('Oak source bundle resolves lexical imports and computed keys',
+						[sourceResult.type, sourceResult.status, sourceResult.stdout],
+						[:end, 0, '[\'bundled\', \'late:x\', \'shadow:literal\', 33]\n'])
+					if sourceResult.status != 0 & sourceResult.stderr != ? -> print(sourceResult.stderr)
+				}
+				modes := [{label: 'optimized', flags: []}, {label: 'unoptimized', flags: ['--no-optimize']}]
+				builds := modes |> std.map(fn(mode) {
+					output := dir + '/' + mode.label + '.mgb'
+					argv := std.append(['build', '--bin'], mode.flags)
+					argv <- std.append(argv, ['--entry', entry, '--include', 'fixture.extra:' + extra, '--output', output])
+					result := exec(exe, argv, '')
+					t.eq('MGB ' + mode.label + ' bundle builds', [result.type, result.status], [:end, 0])
+					if result.stderr != ? & result.stderr != '' -> print(string(result.stderr) + '\n')
+					{output: output, ok: result.type = :end & result.status = 0, label: mode.label}
+				})
+				rm(dep)
+				rm(extra)
+				rm(late)
+				t.eq('MGB bundled sources are unavailable at runtime',
+					[fs.readFile(dep), fs.readFile(extra), fs.readFile(late)], [?, ?, ?])
+				builds |> std.each(fn(build) if build.ok -> {
+					result := exec(exe, [build.output, fallback], '')
+					t.eq('MGB ' + build.label + ' import execution exits cleanly', [result.type, result.status], [:end, 0])
+					t.eq('MGB ' + build.label + ' resolves bundled, dynamic, first-class and fallback imports',
+						result.stdout, '[\'dep\', \'dep\', \'extra\', true, 73, 99, \'local:abc\', \'captured:xyz\', \'bound:q\', \'fallback\', \'late:x\', \'fallback\']\n')
+					if result.stderr != ? & result.stderr != '' -> print(string(result.stderr) + '\n')
+				})
+				rm(dir)
+			}
+		}
+	}
+}

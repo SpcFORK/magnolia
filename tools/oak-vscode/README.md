@@ -58,12 +58,12 @@ From the repository root:
 ```sh
 npm ci --ignore-scripts --prefix tools/oak-vscode
 npm test --prefix tools/oak-vscode
-python3 -m unittest discover -s tools -p 'test_editor_vim.py' -v
+python3 -m unittest discover -s test/tooling -p 'test_editor_vim.py' -v
 python3 tools/oak-vscode/package.py --check
 ```
 
 The Vim test skips if `vim` is unavailable; set `VIM_BIN` to an executable to
-select another installation. Run `python -m unittest discover -s tools -p
+select another installation. Run `python -m unittest discover -s test/tooling -p
 'test_editor_install.py' -v` on Windows to test the installer with isolated
 profiles. Rebuild the deterministic source ZIP with `python3
 tools/oak-vscode/package.py`. Tests exercise actual TextMate/Oniguruma

@@ -141,7 +141,7 @@ the binary, since Magnolia embeds `lib/` at build time.
 
 The multibyte `Tést © £10` size, length and character vectors are grounded in
 [Voxel's string fixture](https://github.com/Voxellius/Voxel/blob/4c6a4d074f3839f8a2cb066cf87dbc166ea0a67f/test/strings/expected.log).
-`voxel_unicode` exercises these and supplementary-plane and malformed-byte
+`conformance-voxel-unicode` exercises these and supplementary-plane and malformed-byte
 cases across selected Magnolia backends. Malformed-byte handling is Magnolia's
 defined fallback, not a Voxel compatibility claim. Length and single-index
 lookups scan without allocating a full boundary list; substring currently

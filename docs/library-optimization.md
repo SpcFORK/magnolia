@@ -25,7 +25,7 @@ forms described in [foreign imports](foreign-imports.md).
 
 ## Measurements
 
-`tools/bench-library-optimizations.oak` runs the same workloads on any two
+`bench/bench-library-optimizations.oak` runs the same workloads on any two
 Magnolia binaries; run from the repository root and alternate fresh processes,
 with and without `-b`. The script reports checksums and uses the checked-in
 26-byte JSON fixture. Timings exclude module loading/expansion, not whole
@@ -57,7 +57,7 @@ constructors no longer pay for that generic merge. Some compiler ASTs retain
 hand-built nodes because they carry special `decls`, locality or source-token
 metadata, and a blanket rewrite would risk changing those contracts.
 
-`tools/bench-syntax-constructors.oak` compares the old and new implementation
+`bench/bench-syntax-constructors.oak` compares the old and new implementation
 with fresh processes. In three interleaved pairs on a busy Linux host, creating
 10,000 binary nodes fell from 680–738 ms to 55–63 ms (tree walker), and
 588–656 ms to 25–34 ms (bytecode). By contrast, 1,000 pairs of
@@ -77,7 +77,7 @@ fresh-process pairs on one Linux host, the diagnostic 1,000-pair expansion
 microbenchmark fell from 74–97 ms to 47–61 ms on the tree walker, and from
 70–88 ms to 45–50 ms with bytecode. Expanded source matched byte-for-byte.
 
-The larger `tools/bench-macro-expansion.oak` diagnostic includes parsing,
+The larger `bench/bench-macro-expansion.oak` diagnostic includes parsing,
 macro walking and rendering 100 forms: in four pairs, timings overlapped
 substantially (tree walker 233–287 ms before and 241–264 ms after; bytecode
 240–285 ms before and 246–307 ms after). Thus these measurements show a
@@ -85,7 +85,7 @@ localized win, **not** a demonstrated end-to-end speedup. Run both scripts
 against baseline and changed binaries, in alternating fresh processes and with
 and without `-b`, to measure on your own workload.
 
-`tools/profile-macro-expansion.oak` separates parsing, the macro walk, and
+`bench/profile-macro-expansion.oak` separates parsing, the macro walk, and
 rendering for the same workload. In a small local run parsing dominated; this
 suggests that future whole-pass work should profile tokenization and parsing
 before adding more constructor-specific optimizations. Stage timings vary with
@@ -93,7 +93,7 @@ host load, and the profiler is a diagnostic rather than a statistical test.
 
 ## Tokenization and parsing
 
-`tools/profile-parser.oak` separates `syntax.tokenize` from
+`bench/profile-parser.oak` separates `syntax.tokenize` from
 `syntax.parseTokens` on 100 macro forms and on `lib/collections.oak`. A small
 local profile found tokenization was the larger share for the first input,
 while AST construction was larger for the second. The tokenizer's implicit
@@ -110,10 +110,10 @@ For the full 100-form macro expansion and rendering workload, the tree-walker
 range was 288–350 ms before versus 237–299 ms after; bytecode was 242–269 ms
 versus 205–227 ms. These are noisy local microbenchmarks, not a general speed
 claim; parsing measurements overlapped and startup was excluded. Repeat
-`tools/profile-parser.oak` and `tools/bench-macro-expansion.oak` against
+`bench/profile-parser.oak` and `bench/bench-macro-expansion.oak` against
 alternating baseline and modified binaries, both normally and with `-b`.
 
-`tools/check-tokenizer-differential.py BEFORE AFTER` compares complete token
+`test/tooling/check-tokenizer-differential.py BEFORE AFTER` compares complete token
 streams and parser error details over 217 deterministic edge/random byte inputs
 and eleven libraries in both engines. The regression suite also checks every
 opener/closer pair, explicit and synthetic commas, malformed input, comment
@@ -151,7 +151,7 @@ the measurements establish a localized allocation reduction, not a reliable
 end-to-end speedup.
 
 For whole-process diagnostics, build before/after binaries and run
-`python3 tools/bench-tokenizer-macro-startup.py BEFORE AFTER`. In nine
+`python3 bench/bench-tokenizer-macro-startup.py BEFORE AFTER`. In nine
 alternating pairs, the `gui-color`/`errors` cold-import medians were
 514.6 → 498.6 ms in interpreter and 356.6 → 358.4 ms in bytecode; ranges
 substantially overlapped. A temporary guarded `matScale` comprehension trial
@@ -198,7 +198,7 @@ compiler remains on its previous 32-bit path.
 A trial converted CSV header validation, style-token filtering, the FIR sum and
 AI quantization to the corresponding comprehension forms. The four edits were
 **not retained**: three interleaved baseline/candidate process pairs using
-`tools/bench-macro-migrations.oak` found, for example, the 400 early-invalid
+`bench/bench-macro-migrations.oak` found, for example, the 400 early-invalid
 CSV checks at 47–61 → 58–67 ms in the tree walker and 51–64 → 55–85 ms in
 bytecode; 200 style compilations at 66–70 → 77–99 ms and 63–65 → 72–83 ms.
 The other short samples were noisy or regressed on at least one mode. Both
@@ -224,7 +224,7 @@ reverted; the actual call-site differential fixture remains.
 
 The WAT assembler's two `:find_index` trial rewrites were reverted. In-process
 measurements were inconclusive; whole-process runs of
-`tools/bench-wat-macro-candidate.oak` had medians 155 → 1,737 ms on this host
+`bench/bench-wat-macro-candidate.oak` had medians 155 → 1,737 ms on this host
 (five pairs, including startup), with otherwise different callback implementations
 in bytecode-capable binaries. The folded zero-label `br_table` now returns an
 error rather than entering an unbounded unsigned-LEB loop.
@@ -236,7 +236,7 @@ heap frames. Recursive or concurrent re-entry of the same callback uses a
 separate pooled VM instead of resetting the active one. This fixes a reproduced
 reentrant-result bug; it is not a claim that shared callback state is generally
 thread-safe. In three alternating bytecode process pairs on this host,
-`tools/bench-macro-candidates.oak` measured:
+`bench/bench-macro-candidates.oak` measured:
 
 | Diagnostic workload | Before | After |
 | --- | ---: | ---: |
@@ -277,7 +277,7 @@ reconstruct the callback and dispatch the actual captured callee instead of
 running the old loop; regression tests exercise custom and standard callees,
 all four legacy ops, callback capture, absent serialized ASTs and live mutation.
 This is a **correctness fix with a performance cost**. In three interleaved
-bytecode pairs using `tools/bench-macro-candidates.oak`, direct `std.reduce`
+bytecode pairs using `bench/bench-macro-candidates.oak`, direct `std.reduce`
 (400 folds of 63 items) rose from 2.0–7.5 ms to 49.7–88.9 ms, and direct
 `std.map` (300 maps of 63 items) rose from 6.4–8.1 ms to 54.6–97.2 ms.
 The host was noisy; all checksums matched. In a separate five-pair
@@ -397,8 +397,8 @@ small shared module avoids most of that penalty. Results depend on host load.
 For a reproducible diagnostic, build a local Magnolia CLI and run:
 
 ```sh
-python3 tools/bench-macro-def-compare.py /path/to/magnolia --baseline-ref 523da8d
-python3 tools/bench-macro-def-compare.py /path/to/magnolia --module gui-color --baseline-ref 2cbf8f4
+python3 bench/bench-macro-def-compare.py /path/to/magnolia --baseline-ref 523da8d
+python3 bench/bench-macro-def-compare.py /path/to/magnolia --module gui-color --baseline-ref 2cbf8f4
 ```
 
 The script marker-verifies snapshot overrides, alternates fresh processes,
@@ -445,7 +445,7 @@ the comprehension snapshots list rows whereas the original map reads live.
 Run the marker-verified, alternating snapshot comparison with:
 
 ```sh
-python3 tools/bench-matscale-macro-compare.py /path/to/magnolia --samples 5
+python3 bench/bench-matscale-macro-compare.py /path/to/magnolia --samples 5
 ```
 
 On one Linux run, median baseline/candidate cold import plus one call was
@@ -466,7 +466,7 @@ spellings affected by JS identifier mangling. Callback order, shallow snapshot,
 error behavior and bucket identity remain covered by regression fixtures.
 The fallback preserves existing behavior; it does not solve JS key collisions.
 
-`tools/bench-group-by.oak` contains a reference scan and compares 1,800 distinct
+`bench/bench-group-by.oak` contains a reference scan and compares 1,800 distinct
 keys and 1,800 values in three buckets, timing grouping after imports. The
 following numbers instead compare binaries built immediately before and after
 the change, in an interleaved three-pair Linux run: unique-key medians

@@ -228,10 +228,10 @@ statement stack balance.
 
 ## Wine diagnostics (not native Windows validation)
 
-On a Linux host with Go and Wine installed, `tools/test-wine-installer.sh smoke`
+On a Linux host with Go and Wine installed, `test/installer/wine.sh smoke`
 cross-compiles Windows amd64 tests and exercises installer scene/layout,
 renderer-selection policies, a GDI memory backbuffer, Windows user-path tests,
-and bootstrapper offscreen paint/layout. `tools/test-wine-installer.sh focused`
+and bootstrapper offscreen paint/layout. `test/installer/wine.sh focused`
 runs the same short main-installer and user-path test selection as the Windows
 installer CI job. Both propagate test failures; focused mode deliberately does
 not skip symlink failures. Override `GO`, `WINE`, `WINEPREFIX`, and `LC_ALL` as

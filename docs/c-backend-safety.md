@@ -7,7 +7,7 @@ aliases of the same closure. Generated C now compares the closure-record
 pointers. Aliases remain equal through `=`, `==`, `!=` and nested structural
 equality; distinct captured closure records do not become equal just because
 they share a code trampoline. This fixes the original
-`event_bus_handler_removal` regression, including repeated subscriptions for
+`test/conformance-event-bus-handler-removal.test.oak` regression, including repeated subscriptions for
 one handler. `c_function_identity` and `event_bus_handler_identity` exercise
 aliases, different literal sites, nested equality, one-shot listeners and event
 isolation across native, bytecode, JavaScript, generated Go and C.
@@ -26,7 +26,7 @@ concurrent or address unrelated C memory ownership and NUL-key issues.
 The bytecode VM also formerly compared function-template indices: distinct
 closures from the same site were equal, and `off` could remove both. It now
 compares the existing closure instances instead, matching the native engine for
-the captured and captureless factory cases. `closure_instance_identity` covers
+the captured and captureless factory cases. `test/conformance-closure-instance-identity.test.oak` covers
 aliases, separate closures with equal captured values, nested equality, `!=`,
 match arms and calls; `function_factory_identity` exercises both handler
 removal cases. A Go test also checks returned closures across the `std.map`
@@ -45,7 +45,8 @@ backend parity. GitHub CI has not yet run. Reproduce the cross-backend portion
 with:
 
 ```sh
-tools/conformance.sh -m MAGNOLIA c_function_identity closure_instance_identity event_bus_handler_removal event_bus_handler_identity function_factory_identity
+MAGNOLIA test/main.oak conformance-closure-instance-identity conformance-event-bus-handler-removal
+test/conformance/run.sh -m MAGNOLIA c_function_identity event_bus_handler_identity function_factory_identity
 ```
 
 ## Integer-specialization correctness
@@ -76,12 +77,12 @@ parity or verification of all call, shadow, alias and effect interactions.
 A separate C-only run passed 38 more fixtures spanning core semantics,
 macros, app and simulation code; the full suite was not run.
 Old backend-specific `.c.expected` files are retained as historical data;
-`tools/conformance.sh` uses them **only** when the corresponding entry is in
+`test/conformance/run.sh` uses them **only** when the corresponding entry is in
 `test/conformance/KNOWN`.
 
 There is a measurable cost. On one shared Linux x86-64 Xeon host, GCC 12.2
 `-O2`, seven alternating checked fresh-process samples from
-`python3 tools/bench-c-safety-compare.py BEFORE AFTER --samples 7`:
+`python3 bench/bench-c-safety-compare.py BEFORE AFTER --samples 7`:
 
 | Workload | Before median ms (range) | After median ms (range) |
 |---|---:|---:|
@@ -118,11 +119,11 @@ values or the resulting object. A non-string key conversion now reuses its
 already-owned string rather than copying it a second time. Computed string
 keys are still snapshotted before their values are evaluated.
 
-`c_object_literal_entries` covers duplicate static and computed keys, `_`
+`conformance-c-object-literal-entries` covers duplicate static and computed keys, `_`
 versus deletion, evaluation order, a larger object, returned closures, shared
 values, and atom, integer, float and string keys. It passes all five backends,
 unoptimized C, and an AddressSanitizer run with leak detection disabled.
-`python3 tools/test_c_object_literals.py --magnolia BINARY` additionally
+`python3 test/tooling/test_c_object_literals.py --magnolia BINARY` additionally
 compares 30 deterministic literal/deletion cases against the native engine in
 both optimized and unoptimized C; the earlier C generator fails this oracle.
 A focused set of ten fixtures passed all five backends and nine more C-only
@@ -136,7 +137,7 @@ the object runtime, not just literal construction.
 
 Five alternating checked fresh-process samples on the same class of shared
 Linux x86-64 host, GCC `-O2`, using
-`python3 tools/bench-c-object-memory.py BEFORE AFTER --samples 5`:
+`python3 bench/bench-c-object-memory.py BEFORE AFTER --samples 5`:
 
 | Literal, iterations | Before peak RSS KiB median (range) | After peak RSS KiB median (range) | Before / after wall median |
 |---|---:|---:|---:|
@@ -182,7 +183,7 @@ with leak detection disabled: that checks tested use-after-free/bounds errors,
 not general leak freedom.
 
 A separate five-pair alternating run of
-`python3 tools/bench-c-spread-memory.py BEFORE AFTER --samples 5` reused one
+`python3 bench/bench-c-spread-memory.py BEFORE AFTER --samples 5` reused one
 input list, made one named and one function-value spread call per iteration,
 and checked each result. Both binaries include the integer-safety fix; only
 spread-array handling differs. Whole-process peak RSS in KiB and wall medians:

@@ -58,23 +58,37 @@ func TestAppCoreUnoptimizedBackends(t *testing.T) {
 			for _, fixture := range []string{"app_core", "app_core_events", "static_property_global", "class_value_semantics"} {
 				t.Run(fixture, func(t *testing.T) {
 					entry := filepath.Join("test", "conformance", fixture+".oak")
-					want, err := os.ReadFile(filepath.Join("test", "conformance", fixture+".expected"))
-					if err != nil {
-						t.Fatal(err)
+					var want []byte
+					var args, include []string
+					if fixture == "static_property_global" {
+						// The case now lives in the registered Oak suite. Keep the
+						// unoptimized generated-backend check during migration.
+						entry = filepath.Join("test", "main.oak")
+						include = []string{"--include", "conformance-static-property-global.test:test/conformance-static-property-global.test.oak"}
+						args = []string{"conformance-static-property-global"}
+						want = []byte("All 1 tests passed.\n")
+					} else {
+						var err error
+						want, err = os.ReadFile(filepath.Join("test", "conformance", fixture+".expected"))
+						if err != nil {
+							t.Fatal(err)
+						}
 					}
 					bundle := filepath.Join(dir, fixture+"."+backend)
 					flag := map[string]string{"js": "--web", "go": "--go", "c": "--c"}[backend]
-					run(t, cli, "--no-hints", "build", "--entry", entry, "--output", bundle, flag, "--no-optimize")
+					build := []string{"build", "--entry", entry, "--output", bundle, flag, "--no-optimize"}
+					build = append(build, include...)
+					run(t, cli, build...)
 					var got []byte
 					switch backend {
 					case "js":
-						got = run(t, tool, bundle)
+						got = run(t, tool, append([]string{bundle}, args...)...)
 					case "go":
-						got = run(t, tool, "run", bundle)
+						got = run(t, tool, append([]string{"run", bundle}, args...)...)
 					case "c":
 						executable := filepath.Join(dir, fixture+"-c")
 						run(t, tool, "-w", "-O1", bundle, "-lm", "-o", executable)
-						got = run(t, executable)
+						got = run(t, executable, args...)
 					}
 					if !bytes.Equal(got, want) {
 						t.Fatalf("output mismatch\ngot %q\nwant %q", got, want)

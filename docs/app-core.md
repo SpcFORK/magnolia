@@ -208,7 +208,7 @@ reentrancy, event-name mutation and cleanup. Run:
 ```sh
 magnolia test/main.oak app-core app-core-events app-core-ui app-core-gui app-core-worker
 magnolia -b test/main.oak app-core app-core-events app-core-ui app-core-gui app-core-worker
-tools/conformance.sh -m /path/to/magnolia app_core app_core_events app_core_limit static_property_global app_core_ui app_core_gui
+test/conformance/run.sh -m /path/to/magnolia app_core app_core_events app_core_limit app_core_ui
 go test ./test/go -run '^(TestAppCoreUnoptimizedBackends|TestAppCoreGUIFacadeHeadless)$' -count=1
 ```
 
@@ -234,7 +234,7 @@ Independent generated-C issues remain: a closure can see a stale
 value when an outer local is rebound after the closure is created, and repeated
 unused `_` parameters can generate duplicate C parameter names. A polymorphic
 computed object key's call was omitted from integer-specialization analysis;
-that case is now covered by `test/conformance/c_polymorphic_key`. A separate
+that case is now covered by `test/object-key-polymorphic.test.oak`. A separate
 problem remains: a function called with integer arguments and also passed as a
 value can be incorrectly specialized for an indirect string call in generated C.
 See `test/c-specialization-escape.integration.oak` for a reproducer; it is not

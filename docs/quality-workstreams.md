@@ -55,7 +55,7 @@ correctness fix was also checked with 11 alternating full-process samples of a
 300,000-insert fixture: before median 60.789 ms (57.774–72.240), after 59.500 ms
 (53.324–64.770). Both matched the oracle; overlapping ranges do not establish a
 speedup or absence of costs on other workloads. Reproduce with
-`tools/bench-go-list-push-compare.py` using independently built before/after
+`bench/bench-go-list-push-compare.py` using independently built before/after
 CLIs. This Linux/amd64 run used Go 1.26.0, `GOMAXPROCS=1` and two warmups;
 the temporary before/after CLI SHA-256 hashes were
 `ca6e416bc3e019f4808c7f28d98a5a9a4cdcec4782fce6cf6fa097e6044f006b` and

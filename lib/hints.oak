@@ -414,7 +414,6 @@ fn ruleFlatMap(toks, source, n, i) {
 // pipeCall? set — stdlib iterables whose first argument is the collection;
 // plain-call form f(xs, ...) should expand into the pipe-with sugar.
 PIPE_CALLS := ['map', 'each', 'filter', 'reduce', 'sorted', 'join', 'flatMap', 'take', 'drop', 'some', 'every', 'find']
-ALNUM_CHARS := 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
 
 // R10 — f(xs, R1, ..., Rn) → xs |> with f(R1, ...) Rn   (expand INTO sugar;
 // never fold pipes away — lambda-carrying calls belong in with-form)
@@ -763,60 +762,10 @@ fn rprev(toks, k) if true {
 	_ -> k
 }
 
-// wordy? — identifier-shaped bare word (atoms can't carry hyphens/spaces)
-fn wordy?(s, j) if true {
-	j >= len(s) -> true
-	contains?(ALNUM_CHARS, string(s.(j))) -> wordy?(s, j + 1)
-	_ -> false
-}
-
-// R14 — bare-word strings in comparisons: prefer atoms (`x = 'ok'` -> `x = :ok`)
-fn ruleAtomCmp(toks, source, n, i) {
-	found := ?
-	w := string(toks.(i).val)
-	if len(w) > 0 & wordy?(w, 0) {
-		true -> {
-			nx := rnext(toks, n, i + 1)
-			if nx > 0 & (toks.(nx).type = :eq | toks.(nx).type = :neq) {
-				true -> {
-					other := rnext(toks, n, nx + 1)
-					if other > 0 & (toks.(other).type = :identifier | toks.(other).type = :stringLiteral) & toks.(other).pos.1 = toks.(nx).pos.1 {
-						true -> {
-							opSrc := trim(srcSlice(source, toks.(i).pos.0, toks.(nx).pos.0))
-							rightSrc := trim(srcSlice(source, toks.(nx).pos.0, toks.(other).pos.0))
-							endTok := toks.(other)
-							off := toks.(other).pos.0 + len(string(toks.(other).val))
-							rep := ':' + w + ' ' + opSrc + ' ' + rightSrc
-							h := mkHint('atom-cmp', toks.(i), 'bare-word string in comparison — use an atom to keep key symbols stable', rep)
-							h.start := toks.(i).pos.0
-							h.end := off
-							found <- h
-						}
-					}
-				}
-				_ -> {
-					pv := rprev(toks, i - 1)
-					if pv > 0 & (toks.(pv).type = :eq | toks.(pv).type = :neq) {
-						true -> {
-							other := rprev(toks, pv - 1)
-							if other >= 0 & (toks.(other).type = :identifier | toks.(other).type = :stringLiteral) & toks.(other).pos.1 = toks.(pv).pos.1 {
-								true -> {
-									leftSrc := trim(srcSlice(source, toks.(other).pos.0, toks.(pv).pos.0))
-									opSrc := trim(srcSlice(source, toks.(pv).pos.0, toks.(i).pos.0))
-									h := mkHint('atom-cmp', toks.(i), 'bare-word string in comparison — use an atom to keep key symbols stable', leftSrc + ' ' + opSrc + ' :' + w)
-									h.start := toks.(other).pos.0
-									h.end := toks.(i).pos.0 + len(w) + 2
-									found <- h
-								}
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-	found
-}
+// R14 previously suggested replacing string literals in comparisons with
+// atoms. They are different types, and a token-local rule cannot know that
+// every producer and consumer should change too. Do not suggest a rewrite
+// that changes behavior for string inputs such as environment variables.
 
 // R15 — arms sharing an identical single-line result: chain the heads
 // (`200 -> 'ok', 201 -> 'ok'` -> `200, 201 -> 'ok'`)
@@ -1599,10 +1548,6 @@ fn checkTokens(toks, source, allowRaw, n, walk?) {
 				h9 := ruleIfFold(toks, source, n, i)
 				if h9 != ? -> acc << h9
 			}
-			if t.type = :stringLiteral -> {
-				h6 := ruleAtomCmp(toks, source, n, i)
-				if h6 != ? -> acc << h6
-			}
 			if t.type = :identifier {
 				true -> {
 					h := ruleJoinFold(toks, source, n, i)
@@ -1895,14 +1840,20 @@ fn ruleImportPos(toks, source, n) {
 					}
 				}
 			}
-			// hasRootImport — statement contains a relative-depth-0 import(
-			fn hasRootImport(j, e, d) if j >= e {
+			// Tokenization inserts separator commas before newlines. A complete
+			// import statement may be followed only by those separators.
+			fn onlySeparators(j, e) if j >= e {
+				true -> true
+				_ -> toks.(j).type = :comma & onlySeparators(j + 1, e)
+			}
+			// hasRootImport — statement is a direct, literal import call.
+			fn hasRootImport(j, e, d, start) if j >= e {
 				true -> false
 				_ -> {
 					t := toks.(j)
 					// literal paths only: `m := import(name)` may depend on
 					// statements above it and must never be hoisted
-					if d = 0 & t.type = :identifier & t.val = 'import' & j + 3 < e & toks.(j + 1).type = :leftParen & toks.(j + 2).type = :stringLiteral & (toks.(j + 3).type = :rightParen | (toks.(j + 3).type = :comma & j + 4 < e & toks.(j + 4).type = :rightParen)) {
+					if d = 0 & t.type = :identifier & t.val = 'import' & (j = start | toks.(j - 1).type = :assign) & j + 3 < e & toks.(j + 1).type = :leftParen & toks.(j + 2).type = :stringLiteral & ((toks.(j + 3).type = :rightParen & onlySeparators(j + 4, e)) | (toks.(j + 3).type = :comma & j + 4 < e & toks.(j + 4).type = :rightParen & onlySeparators(j + 5, e))) {
 						true -> true
 						_ -> {
 							d2 := d
@@ -1910,7 +1861,7 @@ fn ruleImportPos(toks, source, n) {
 								t.type = :leftParen | t.type = :leftBrace | t.type = :leftBracket -> d2 <- d + 1
 								t.type = :rightParen | t.type = :rightBrace | t.type = :rightBracket -> d2 <- d - 1
 							}
-							hasRootImport(j + 1, e, d2)
+							hasRootImport(j + 1, e, d2, start)
 						}
 					}
 				}
@@ -1931,6 +1882,19 @@ fn ruleImportPos(toks, source, n) {
 			}
 			firstNonImpTok := ?
 			seenImp := {}
+			// A lexical import binding can turn apparent imports into ordinary
+			// calls. Without binding analysis, never propose moving or deleting
+			// any import in a file that explicitly rebinds the name.
+			fn importRebound?(j) if j >= n {
+				true -> false
+				_ -> if toks.(j).type = :identifier & toks.(j).val = 'import' &
+					((j + 1 < n & (toks.(j + 1).type = :assign | toks.(j + 1).type = :nonlocalAssign)) |
+					(j > 0 & (toks.(j - 1).type = :fnKeyword | toks.(j - 1).type = :csKeyword))) {
+					true -> true
+					_ -> importRebound?(j + 1)
+				}
+			}
+			rebound? := importRebound?(0)
 			// names bound by the statement (identifiers before `import`)
 			fn boundNames(j, e, acc) if j >= e | (toks.(j).type = :identifier & toks.(j).val = 'import') {
 				true -> acc
@@ -1962,7 +1926,7 @@ fn ruleImportPos(toks, source, n) {
 				true -> false
 				_ -> {
 					e := stmtEnd(j, 0)
-					def? := toks.(j).type = :fnKeyword | toks.(j).type = :csKeyword | hasRootImport(j, e, 0)
+					def? := toks.(j).type = :fnKeyword | toks.(j).type = :csKeyword | hasRootImport(j, e, 0, j)
 					if !def? & stmtHasCall?(j, if e < b {
 						true -> e
 						_ -> b
@@ -1982,7 +1946,7 @@ fn ruleImportPos(toks, source, n) {
 				true -> ?
 				_ -> {
 					e := stmtEnd(m, 0)
-					imp := hasRootImport(m, e, 0)
+					imp := hasRootImport(m, e, 0, m)
 					endTok0 := if e > m {
 						true -> e - 1
 						_ -> m
@@ -1995,7 +1959,7 @@ fn ruleImportPos(toks, source, n) {
 					// between the insert point and the original position
 					safe? := imp & (firstNonImpTok = ? | !usedIn?(boundNames(m, e, []), firstNonImpTok, m) & !callBetween?(firstNonImpTok, m))
 					if imp & seenImp.(txt0) = ? -> seenImp.(txt0) <- e
-					if imp & haveNonImport & (dup? | safe?) {
+					if imp & !rebound? & haveNonImport & (dup? | safe?) {
 						true -> {
 							endTok := endTok0
 							txt := txt0

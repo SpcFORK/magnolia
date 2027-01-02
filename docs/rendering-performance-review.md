@@ -48,8 +48,8 @@ API. Optimizing those requires separate semantics and host tests.
 
 ```sh
 go build -o /tmp/magnolia .
-/tmp/magnolia --no-hints tools/bench-gui-render.oak
-/tmp/magnolia --no-hints tools/bench-shader-buffer.oak
+/tmp/magnolia --no-hints bench/bench-gui-render.oak
+/tmp/magnolia --no-hints bench/bench-shader-buffer.oak
 ```
 
 The first benchmark measures Oak command generation and run planning, **not**
@@ -90,7 +90,7 @@ is not guaranteed. Their SHA-256 hashes were
 `cfe87f327d62b79438629e8370a6872e57ae8aac54806938a7d27400bb019724` and
 `78e90a0b446ca16eba250017364190bb2a00d283f5aa446a6b24bfcd2d47e895`.
 For a new comparison build two versions and run
-`python3 tools/bench-gui-composite.py --before PATH --after PATH --runs 5`
+`python3 bench/bench-gui-composite.py --before PATH --after PATH --runs 5`
 on an otherwise idle host.
 
 The broader staged design and qualification gates are in

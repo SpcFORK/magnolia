@@ -26,11 +26,11 @@ not imply immediate collection or that no aliases exist.
 
 ## Verification
 
-- `go_object_key_delete` checks computed-key/value evaluation order, integer
+- `conformance-go-object-key-delete` checks computed-key/value evaluation order, integer
   boundaries, negative keys, string/atom/float keys, deletion, null values and
   surviving aliases. It passed native, bytecode, JS, Go and C, plus unoptimized
   generated Go.
-- `tools/test_go_object_keys.py --magnolia BINARY` generates Go and runs the
+- `test/tooling/test_go_object_keys.py --magnolia BINARY` generates Go and runs the
   Go race detector against cold concurrent cache-block initialization. Each
   goroutine uses its own object; the cache alone is shared. It also checks
   integer boundaries and non-integer set/delete behavior. This tests the cache,
@@ -93,8 +93,8 @@ reliable direction for these library workloads.
 Reproduce with Magnolia binaries built from the respective versions:
 
 ```sh
-python3 tools/bench-go-object-keys.py BEFORE AFTER --samples 5 --output tmp/go-object-results.json
-python3 tools/bench-library-deletion.py BEFORE AFTER --modes go --cases scope event event-miss batch \
+python3 bench/bench-go-object-keys.py BEFORE AFTER --samples 5 --output tmp/go-object-results.json
+python3 bench/bench-library-deletion.py BEFORE AFTER --modes go --cases scope event event-miss batch \
   --scope-iterations 1000 10000 --event-iterations 1000 10000 \
   --miss-iterations 10000 50000 --batch-iterations 100 --samples 5
 ```

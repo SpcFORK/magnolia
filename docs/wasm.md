@@ -9,9 +9,10 @@ Magnolia has two distinct Wasm paths. They are not interchangeable:
 1. **Native binary execution (restricted):** Magnolia's own Go decoder,
    validator and interpreter run a bounded subset of Wasm, with explicit
    function imports through the host API.
-2. **Oak-to-WAT generation:** the build pipeline emits WebAssembly text and can
-   generate an embedded Oak-bytecode interpreter. Its execution by the native
-   engine has not been established by the web-sim tests.
+2. **Oak-to-WAT generation:** `build --wasm` embeds Oak source and imports
+   `oak.run` from a host. A separate library generator can produce WAT with an
+   experimental Oak-bytecode interpreter; it is not the CLI build path, and
+   its execution and language parity have not been established.
 
 ## Run binary Wasm with Magnolia's engine
 

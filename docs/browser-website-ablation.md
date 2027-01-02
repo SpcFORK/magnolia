@@ -73,7 +73,7 @@ mkdir -p tmp/browser-study
 gh api 'repos/tastejs/todomvc-app-template/contents/index.html?ref=dbccc73a9584ed693d206dc0fb8cceabb81aaab8' > tmp/browser-study/source.json
 python3 -c "import base64,json,pathlib; p=pathlib.Path('tmp/browser-study'); (p/'todomvc-index.html').write_bytes(base64.b64decode(json.loads((p/'source.json').read_text())['content']))"
 sha256sum tmp/browser-study/todomvc-index.html
-python3 tools/bench-browser-redraw.py BEFORE.mjs AFTER.mjs tmp/browser-study/todomvc-index.html --samples 5 --iterations 50 --output tmp/browser-study/results.json
+python3 bench/bench-browser-redraw.py BEFORE.mjs AFTER.mjs tmp/browser-study/todomvc-index.html --samples 5 --iterations 50 --output tmp/browser-study/results.json
 ```
 
 Bundles are produced by `python3 tools/browser-demo.py --magnolia BINARY

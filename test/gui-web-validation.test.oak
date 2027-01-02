@@ -1,0 +1,205 @@
+// Shared Canvas validation plus real-browser WebGL tests when a DOM is present.
+web := import('gui-web')
+webRuntime := import('web-runtime')
+
+fn frame(op) [{ type: :frame_begin }, op, { type: :frame_end }]
+fn validationType(op) {
+	ops := frame(op)
+	result := web._browserValidate(ops)
+	result.type
+}
+
+fn validateCanvas(t) {
+	rgbaValues := [255, 0, 0, 255]
+	bytes := bits(rgbaValues)
+	rgba := { type: :image_data, x: 0, y: 0, width: 1, height: 1, data: bytes }
+	pixels := [4294901760]
+	argb := { type: :image_data, format: :argb32, x: 0, y: 0, width: 1, height: 1, data: pixels }
+	unknown := { type: :image_data, format: :unknown, x: 0, y: 0, width: 1, height: 1, data: bytes }
+	shortBytes := bits([1, 2])
+	short := { type: :image_data, x: 0, y: 0, width: 1, height: 1, data: shortBytes }
+	validRgba := validationType(rgba)
+	t.eq('implicit RGBA bytes are valid', validRgba, :ok)
+	validArgb := validationType(argb)
+	t.eq('ARGB pixels are valid', validArgb, :ok)
+	unknownResult := validationType(unknown)
+	t.eq('unknown formats are not guessed', unknownResult, :error)
+	shortResult := validationType(short)
+	t.eq('bad pixel count is rejected', shortResult, :error)
+	clipResult := validationType({ type: :popClip })
+	t.eq('unbalanced clips are rejected', clipResult, :error)
+	unknownOp := validationType({ type: :unknown })
+	t.eq('unknown operation is rejected', unknownOp, :error)
+}
+
+fn validateBuffers(t) {
+	w := web.createWindowState('buffer', 10, 10, 16, false, {})
+	valid := web.webglCreateArrayBuffer(w, [-1, -1, 3, -1, -1, 3])
+	counts := [valid.type, len(w.webgl.buffers), len(valid.buffer.values)]
+	t.eq('recorder keeps vertex buffer data', counts, [:ok, 1, 6])
+	empty := web.webglCreateArrayBuffer(w, [])
+	bad := web.webglCreateArrayBuffer(w, [1, 'bad'])
+	t.eq('empty or invalid vertex buffers fail', [empty.type, bad.type], [:error, :error])
+	attribute := web.webglBindAttribute(w, {}, 'aPos', valid.buffer, 5)
+	t.eq('invalid attribute size fails', attribute.type, :error)
+}
+
+fn pixel(window, x, y) {
+	ctx := window._browser.context
+	image := call(ctx, :getImageData, x, y, 1, 1)
+	call(globalThis.Array, :from, image.data)
+}
+
+fn browserWindow(t, name, version) {
+	window := web.createWindowState(name, 32, 24, 16, false, {})
+	opened := web.browserOpen(window, ?)
+	t.eq(name + ' Canvas opens', opened.type, :ok)
+	if opened.type = :ok -> {
+		options := { alpha: true, preserveDrawingBuffer: true }
+		init := web.initWebGL(window, version, options)
+		t.eq(name + ' context opens', init.type, :ok)
+		if init.type = :error -> window.type <- :error
+	}
+	window
+}
+
+fn webgl2Program(t, window) {
+	vertex := '#version 300 es\nvoid main(){' +
+		'vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);' +
+		'gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0); }'
+	fragment := '#version 300 es\nprecision highp float; out vec4 color;' +
+		'void main(){ color = vec4(0.0, 0.0, 1.0, 1.0); }'
+	bad := web.webglCreateShader(window, :vertex, 'invalid shader')
+	t.eq('invalid GLSL is rejected', bad.type, :error)
+	v := web.webglCreateShader(window, :vertex, vertex)
+	f := web.webglCreateShader(window, :fragment, fragment)
+	t.eq('WebGL 2 shaders compile', [v.type, f.type], [:ok, :ok])
+	if v.type = :ok & f.type = :ok {
+		true -> web.webglCreateProgram(window, v.shader, f.shader)
+		_ -> { type: :error }
+	}
+}
+
+fn checkWebGL2(t) {
+	window := browserWindow(t, 'WebGL 2', 'webgl2')
+	if window.type = :ok -> {
+		program := webgl2Program(t, window)
+		t.eq('WebGL 2 program links', program.type, :ok)
+		if program.type = :ok -> drawWebGL2(t, window, program.program)
+	}
+	if window._browser != ? -> web.browserClose(window)
+}
+
+fn drawWebGL2(t, window, program) {
+	used := web.webglUseProgram(window, program)
+	t.eq('WebGL 2 program activates', used.type, :ok)
+	web.beginFrame(window)
+	web.fillRect(window, 0, 0, 32, 24, 255, ?, ?)
+	color := web.webglClearColor(window, 0.0, 1.0, 0.0, 1.0)
+	clear := web.webglClear(window, 16384, 16384)
+	draw := web.webglDrawArrays(window, 4, 0, 3, 4)
+	flush := web.webglFlush(window)
+	web.fillRect(window, 0, 0, 4, 4, 255, ?, ?)
+	ended := web.endFrame(window)
+	statuses := [color.type, clear.type, draw.type, flush.type, ended.type]
+	t.eq('WebGL 2 submits and presents', statuses, [:ok, :ok, :ok, :ok, :ok])
+	t.eq('Canvas overlay stays above WebGL', pixel(window, 2, 2), [255, 0, 0, 255])
+	t.eq('WebGL triangle is presented', pixel(window, 8, 8), [0, 0, 255, 255])
+	web.webglClear(window, 16384, 16384)
+	outside := web.webglFlush(window)
+	t.eq('flush after a frame presents immediately', outside.type, :ok)
+	t.eq('outside flush updates pixels', pixel(window, 8, 8), [0, 255, 0, 255])
+	reset := web.invalidateWebGLResources(window)
+	stale := web.webglUseProgram(window, program)
+	t.eq('reset rejects old WebGL programs', [reset.type, stale.type], [:ok, :error])
+}
+
+fn checkWebGL1(t) {
+	window := browserWindow(t, 'WebGL 1', 'webgl')
+	if window.type = :ok -> {
+		vertex := 'attribute vec2 aPos; void main(){gl_Position=vec4(aPos,0.0,1.0);}'
+		fragment := 'precision mediump float; void main(){gl_FragColor=vec4(1.0,0.0,1.0,1.0);}'
+		v := web.webglCreateShader(window, :vertex, vertex)
+		f := web.webglCreateShader(window, :fragment, fragment)
+		t.eq('WebGL 1 shaders compile', [v.type, f.type], [:ok, :ok])
+		if v.type = :ok & f.type = :ok -> drawWebGL1(t, window, v.shader, f.shader)
+	}
+	if window._browser != ? -> web.browserClose(window)
+}
+
+fn drawWebGL1(t, window, vertex, fragment) {
+	program := web.webglCreateProgram(window, vertex, fragment)
+	buffer := web.webglCreateArrayBuffer(window, [-1, -1, 3, -1, -1, 3])
+	t.eq('WebGL 1 program and buffer', [program.type, buffer.type], [:ok, :ok])
+	if program.type = :ok & buffer.type = :ok -> {
+		used := web.webglUseProgram(window, program.program)
+		bound := web.webglBindAttribute(window, program.program, 'aPos', buffer.buffer, 2)
+		missing := web.webglBindAttribute(window, program.program, 'missing', buffer.buffer, 2)
+		t.eq('WebGL 1 attribute binding', [used.type, bound.type, missing.type], [:ok, :ok, :error])
+		web.beginFrame(window)
+		draw := web.webglDrawArrays(window, 4, 0, 3, 4)
+		flush := web.webglFlush(window)
+		ended := web.endFrame(window)
+		t.eq('WebGL 1 triangle presents', [draw.type, flush.type, ended.type], [:ok, :ok, :ok])
+		t.eq('WebGL 1 vertex buffer draws pixels', pixel(window, 8, 8), [255, 0, 255, 255])
+	}
+}
+
+// Resource IDs are local to each window, so use matching allocations in both
+// contexts to prove that a coincidentally equal ID is not accepted as a handle.
+fn crossContextResources(t, first, second) {
+	vertex := 'attribute vec2 aPos; void main(){gl_Position=vec4(aPos,0.0,1.0);}'
+	fragment := 'precision mediump float; void main(){gl_FragColor=vec4(1.0);}'
+	v1 := web.webglCreateShader(first, :vertex, vertex)
+	f1 := web.webglCreateShader(first, :fragment, fragment)
+	v2 := web.webglCreateShader(second, :vertex, vertex)
+	f2 := web.webglCreateShader(second, :fragment, fragment)
+	shaderTypes := [v1.type, f1.type, v2.type, f2.type]
+	t.eq('both contexts compile shaders', shaderTypes, [:ok, :ok, :ok, :ok])
+	if v1.type = :ok & f1.type = :ok & v2.type = :ok & f2.type = :ok -> {
+		p1 := web.webglCreateProgram(first, v1.shader, f1.shader)
+		p2 := web.webglCreateProgram(second, v2.shader, f2.shader)
+		b1 := web.webglCreateArrayBuffer(first, [-1, -1, 3, -1, -1, 3])
+		b2 := web.webglCreateArrayBuffer(second, [-1, -1, 3, -1, -1, 3])
+		types := [p1.type, p2.type, b1.type, b2.type]
+		t.eq('both contexts create resources', types, [:ok, :ok, :ok, :ok])
+		crossShader := web.webglCreateProgram(second, v1.shader, f2.shader)
+		t.eq('foreign shader is rejected', crossShader.type, :error)
+		if p1.type = :ok & p2.type = :ok & b1.type = :ok & b2.type = :ok -> {
+			foreignProgram := web.webglUseProgram(second, p1.program)
+			foreignBuffer := web.webglBindAttribute(second, p2.program, 'aPos', b1.buffer, 2)
+			t.eq('foreign program and buffer are rejected'
+				[foreignProgram.type, foreignBuffer.type], [:error, :error])
+			checkBrowserCleanup(t, first, p1.program, b1.buffer)
+		}
+	}
+}
+
+fn checkBrowserCleanup(t, window, program, buffer) {
+	state := window._browser.gl
+	gl := state.context
+	nativeProgram := state.programs.(string(program.id))
+	nativeBuffer := state.buffers.(string(buffer.id))
+	before := [call(gl, :isProgram, nativeProgram), call(gl, :isBuffer, nativeBuffer)]
+	t.eq('native resources are alive before reset', before, [true, true])
+	web.invalidateWebGLResources(window)
+	after := [call(gl, :isProgram, nativeProgram), call(gl, :isBuffer, nativeBuffer)]
+	t.eq('reset deletes browser resources', after, [false, false])
+}
+
+fn checkCrossContext(t) {
+	first := browserWindow(t, 'first WebGL context', 'webgl')
+	second := browserWindow(t, 'second WebGL context', 'webgl')
+	if first.type = :ok & second.type = :ok -> crossContextResources(t, first, second)
+	if first._browser != ? -> web.browserClose(first)
+	if second._browser != ? -> web.browserClose(second)
+}
+
+fn run(t) {
+	validateCanvas(t)
+	validateBuffers(t)
+	if webRuntime.browser?() & type(globalThis.document) = :object {
+		true -> { checkWebGL2(t), checkWebGL1(t), checkCrossContext(t) }
+		_ -> t.skip('real-browser WebGL requires a browser document')
+	}
+}

@@ -51,7 +51,7 @@ correction and cross-engine regression coverage are described in the
 This is a correctness improvement, not a claim of general backend parity.
 
 For a targeted before/after check, build two Magnolia binaries and run
-`python3 tools/bench-go-numeric-compare.py BEFORE AFTER --samples 11` with
+`python3 bench/bench-go-numeric-compare.py BEFORE AFTER --samples 11` with
 Go and, optionally, `g++` on PATH. It builds each generated executable once,
 alternates fresh processes and checks every output. On one Linux x86-64 host,
 11 pairs for the existing 50-repetition arithmetic workload had generated-Go
@@ -96,7 +96,7 @@ timings; several ranges overlap. Repeat with `--bench
 '^BenchmarkEntityCost/(control|int_arithmetic|function_call|field_read)/vm$'`
 and the method documented in [the cost laboratory](../bench/cost/README.md).
 
-For whole-process measurements, `tools/bench-vm-dispatch-compare.py BEFORE
+For whole-process measurements, `bench/bench-vm-dispatch-compare.py BEFORE
 AFTER --cases arith,fib,records,pipe --samples 5` alternates binaries, checks
 all results and fixes `GOMAXPROCS=1`. In one five-pair run, arith medians were
 4,442.0/4,387.1 ms before/after (ranges 4,326.2–4,678.4/4,245.6–4,641.7);

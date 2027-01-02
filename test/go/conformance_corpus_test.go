@@ -15,7 +15,7 @@ import (
 // TestConformanceCorpus checks the recorded output on the tree and bytecode
 // engines through the built CLI. TestEmbeddingPrintHook separately covers the
 // in-process print hook used by embedders. The wider backend runner is
-// tools/conformance.sh.
+// test/conformance/run.sh.
 func TestConformanceCorpus(t *testing.T) {
 	goTool, err := exec.LookPath("go")
 	if err != nil {

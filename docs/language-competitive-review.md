@@ -11,8 +11,8 @@ The Voxel source inspected was commit `4c6a4d074f3839f8a2cb066cf87dbc166ea0a67f`
 
 | Area | Competitor observation | Magnolia evidence and correction | Next gate |
 | --- | --- | --- | --- |
-| Language boundaries | Voxel documents a compiler, runtime, bytecode, tests, eager/short-circuit operators and [different byte and character string operations](https://github.com/Voxellius/Voxel/blob/4c6a4d074f3839f8a2cb066cf87dbc166ea0a67f/docs/en/voxel/strings.md). | `voxel-tokenize`, `voxel-parse`, `ast-voxel` and `voxel-runtime` provide partial translation, **not** a VxC VM. The prior byte-based `length`, indexing and substring did not meet the documented valid-UTF-8 behavior. `voxel_unicode` now checks a small subset; reverse/cut/pad remain byte-oriented and invalid-byte behavior is Magnolia-specific. | Run a pinned upstream source/expected-output corpus, not just AST snapshots. Track float32, aliasing, exception propagation, prototype order, module loading and bytes/buffers separately. |
-| Optimization and side effects | [Voxel describes DCE](https://github.com/Voxellius/Voxel/tree/4c6a4d074f3839f8a2cb066cf87dbc166ea0a67f) that retains observable effects, including possible getter calls. | Magnolia's `ast-optimize` folds and removes some branches; it is not evidence of equivalent whole-program Voxel tree shaking. `c_computed_call` exposed a C emitter failure for computed callable members; a targeted fix now evaluates the base, key, lookup and arguments in order. `c_null_binding` covers a separate identifier-vs-literal defect. | Maintain mutation, getter/callback, shadowing, error and evaluation-order oracles for optimized **and** unoptimized native, bytecode, JS, Go and C paths before broadening any purity assumptions. |
+| Language boundaries | Voxel documents a compiler, runtime, bytecode, tests, eager/short-circuit operators and [different byte and character string operations](https://github.com/Voxellius/Voxel/blob/4c6a4d074f3839f8a2cb066cf87dbc166ea0a67f/docs/en/voxel/strings.md). | `voxel-tokenize`, `voxel-parse`, `ast-voxel` and `voxel-runtime` provide partial translation, **not** a VxC VM. The prior byte-based `length`, indexing and substring did not meet the documented valid-UTF-8 behavior. `conformance-voxel-unicode` now checks a small subset; reverse/cut/pad remain byte-oriented and invalid-byte behavior is Magnolia-specific. | Run a pinned upstream source/expected-output corpus, not just AST snapshots. Track float32, aliasing, exception propagation, prototype order, module loading and bytes/buffers separately. |
+| Optimization and side effects | [Voxel describes DCE](https://github.com/Voxellius/Voxel/tree/4c6a4d074f3839f8a2cb066cf87dbc166ea0a67f) that retains observable effects, including possible getter calls. | Magnolia's `ast-optimize` folds and removes some branches; it is not evidence of equivalent whole-program Voxel tree shaking. `test/conformance-c-computed-call.test.oak` exposed a C emitter failure for computed callable members; a targeted fix now evaluates the base, key, lookup and arguments in order. `conformance-c-null-binding` covers a separate identifier-vs-literal defect. | Maintain mutation, getter/callback, shadowing, error and evaluation-order oracles for optimized **and** unoptimized native, bytecode, JS, Go and C paths before broadening any purity assumptions. |
 | Typed reasoning | [Plum's recursive structural-type article](https://marcelgarus.dev/plum-types) explains equivalence with finite traversal of pairs of type positions, including recursive references. | `mir.oak` has useful finite shape, capped-union and self-reference approximations. Calling those a Plum-equivalent type system would overstate them: no general recursive type-equivalence or soundness proof follows. Named pipeline stages are labels, not proof. | Introduce a bounded, explicit type-graph equivalence corpus, diagnostics and conservative unknowns before using recursive type results to eliminate runtime checks. Avoid assuming string labels prove equivalence. |
 | Macros and generated code | [Rust's macro reference](https://doc.rust-lang.org/reference/macros-by-example.html) specifies syntax matching, fragment kinds and scope behavior. | Magnolia has useful AST construction, `ast`/`fromAst`, control and collection forms, but built-in matching is syntactic and macro expansion is not hygienic. `with_resource` cannot guarantee cleanup on errors/crashes. The prior `match` helper could convert `_` to null through an object field; it now returns the selected value directly and stops scanning. | Add explicit binding identities / fresh-name ownership, expansion provenance, negative capture and evaluation-order tests. Do not label best-effort renaming as hygiene. |
 | Performance and memory | [Goose](https://github.com/aardappel/goose) attributes its reported benchmark results to an integrated static lifetime/data-stack model, inline layouts and destination construction. These claims describe Goose's workloads, not Magnolia's results. | Magnolia's dynamic aliases and runtime representations do not automatically inherit Goose's lifetime proofs or layout guarantees. Historical tables have normalization issues documented in `closeout-performance.md`; M5 remained open in that recorded run. No current Goose/Plum/Voxel head-to-head was run here. | Profile representative code; establish alias, escape, exception and backend proofs; use guarded fast paths with boxed fallback. Benchmark compilation separately, measure allocations/retained memory, and report variance and matched work. |
@@ -47,7 +47,7 @@ an implementation of VxC, Voxel's standard library, or general JavaScript.
 
 ## A measured local dispatch change
 
-`tools/bench-match-dispatch.py BEFORE AFTER --samples 5 --iterations 400`
+`bench/bench-match-dispatch.py BEFORE AFTER --samples 5 --iterations 400`
 alternated two already-built binaries with `GOMAXPROCS=1` on one shared Linux
 x86-64 Intel Xeon host (Go 1.26.6). The fixture builds 64 literal cases once,
 checks every output, and times complete processes including startup, module
@@ -70,7 +70,7 @@ and `64b6d843a1018ec95c32d548ebefef59e14e505c9ea90334486c38cbe0acef65`.
 ### UTF-8 indexing: measured scope and remaining risk
 
 A second same-host bytecode microbenchmark used
-`python3 tools/bench-voxel-utf8.py BEFORE AFTER` (three alternating samples,
+`python3 bench/bench-voxel-utf8.py BEFORE AFTER` (three alternating samples,
 `GOMAXPROCS=1`). It checks ten calls on a 1,001-code-point string, including
 whole-process startup, module loading and input construction. Median ms
 (min–max): first-character index **160.28 (127.12–160.67) before**, **14.94
@@ -84,9 +84,9 @@ The before and after binaries respectively had SHA-256
 `89a49861c5361dc973020a375c9cf3788cd3d20db7073b2a2993cea21d282f50`. The latter embeds changes
 to `unicode-utf8-index` and `voxel-runtime`; binaries embed their libraries.
 
-The Python strict-decoder oracle in `tools/test_unicode_utf8_index.py` checked
-166 deterministic valid and arbitrary-byte vectors for count, offsets and a
-span on native, bytecode, JS, Go and C. `voxel_unicode_long` additionally
+The registered `unicode-utf8-index` Oak suite checks 166 deterministic valid
+and arbitrary-byte vectors for count, offsets and a span on native, bytecode,
+JS, Go and C, using expected values precomputed with a Python strict decoder. `conformance-voxel-unicode-long` additionally
 completed 30,001 code points on those five backends in this environment. Those
 are bounded tests, not a proof of stack safety or a guarantee for larger input;
 scans recurse and substring still allocates a full boundary list. The oracle's

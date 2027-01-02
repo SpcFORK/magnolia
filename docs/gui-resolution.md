@@ -8,12 +8,13 @@ Games and applications often want to render at a fixed **logical resolution**
 (e.g. 320×180 for pixel art) while displaying in a larger window
 (e.g. 1280×720).  `gui-resolution` provides this capability transparently:
 
-1. The back-buffer is allocated at the **design** (logical) dimensions.
-2. All drawing calls operate in the logical coordinate space.
-3. At frame present time, the back-buffer is scaled up to the physical
-   window using `StretchBlt` (GDI backend).
-4. Mouse / input coordinates are automatically mapped from physical to
-   logical so game code doesn't need to convert.
+1. Drawing coordinates are in **design** (logical) units.
+2. The Windows GDI presenter scales its logical back-buffer to the physical
+   window. The browser Canvas 2D presenter applies the same scale and offset
+   while drawing to its physical canvas; it is not a GDI back-buffer.
+3. Supported mouse subscriptions map physical positions to logical coordinates.
+   Raw browser event records remain physical. Other backends and specialized
+   input paths must be verified separately.
 
 ## Quick Start
 
@@ -54,9 +55,10 @@ gui.drawText(window, 10, 10, 'Hello!', gui.rgb(255, 255, 255))
 ## Pixel-Perfect Mode
 
 When `pixelPerfect: true` is set with `'fit'` mode, the scale factor is
-rounded down to the nearest integer (1×, 2×, 3×, …).  This ensures every
-logical pixel maps to exactly N×N physical pixels with no interpolation
-artefacts — ideal for pixel-art games.
+rounded down to an integer when the computed scale is at least 1. When the
+window is smaller than the design, the fractional fit scale is retained.
+Rasterization and interpolation depend on the presenter; the setting alone does
+not guarantee pixel-perfect output on every backend.
 
 ## API Reference
 
@@ -89,12 +91,11 @@ artefacts — ideal for pixel-art games.
 
 ## Mouse Coordinate Mapping
 
-When a design resolution is active, all mouse event handlers
-(`onMouseMove`, `onLButtonDown`, `onLButtonUp`, `onRButtonDown`,
-`onRButtonUp`) and `formEventContext` automatically deliver coordinates
-in the logical space.  No manual conversion is needed in game code.
-
-For raw physical coordinates, access the Win32 message LPARAM directly.
+When a design resolution is active, the mouse move and left, middle and right
+button subscriptions use logical coordinates on supported Win32 and browser
+paths. `formEventContext` is a Win32 message helper. Browser raw input records
+contain physical canvas coordinates; use `physicalToLogical` if consuming
+those directly. Positions outside letterbox bounds may map to negative values.
 
 ## Implementation Notes
 

@@ -4,12 +4,27 @@ This persistent workspace separates the original Flash 2 Java classes from new F
 
 ## Original base
 
-`classes/com/macromedia/flash/` contains the 20 unmodified class files unpacked from `/home/user/Flash-original-materials/FlashApi.ZIP`. `original-manifest.json` records their sizes and SHA-256s. Verify exact equality to the original archive before and after work:
+`classes/com/macromedia/flash/` contains the 20 original class files supplied
+with the project. `original-manifest.json` records the original archive hash
+and each class file's size and SHA-256. These files and the extension sources
+are part of the repository. Their original upstream licensing and redistribution
+terms have not been established here.
+
+A fresh checkout can check its class files against the tracked manifest:
 
 ```sh
-python3 flash-player-java/verify_original.py
-python3 -m unittest discover -s flash-player-java -p 'test_verify_original.py' -v
+python3 internal/flash-player-java/verify_original.py
+python3 -m unittest discover -s internal/flash-player-java -p 'test_verify_original.py' -v
 ```
+
+The manifest lives in the same repository, so this check does not independently
+prove provenance. To compare with the original archive when it is available,
+pass `--archive /path/to/FlashApi.ZIP` to the verifier.
+
+The examples below run from the repository root. Some historical report and
+experiment links refer to artifacts not present in this checkout; their old
+results cannot be reproduced from this directory alone. External SWFs, the
+original archive and reference runtimes are not included here.
 
 Keep this base untouched; make changes in a separate working source/build tree and preserve a way to compare changes. These are original class files, not Java source. `ScriptPlayer` is `final`; the action dispatch method is private in `Flash`. Connecting new behavior requires a deliberate class-level integration strategy rather than claiming subclassing or a free-standing parser has upgraded the player.
 
@@ -18,10 +33,10 @@ Keep this base untouched; make changes in a separate working source/build tree a
 The Java `Avm2SwfFile` and `Avm2AbcFile` classes now read bounded FWS/CWS and ABC 16/46 profiles, extract real method bytes and pools, and pass supported individual bodies to `Avm2RootScopeMethod` and `Avm2IntMethod`. The structural ABC reader accepts `max_stack = 0` (for instance a body containing only `returnvoid`); the narrower scoped execution adapter still refuses such a body. `experiments/jvm/avm2-zero-stack.py` checks structurally mutated versions of both original AS3 ABCs on JDK and the Snake-derived mutation on Magnolia native/Node; these are not evidence of original movie execution. The ABC reader retains class and superclass multiname indices, protected namespace indices, instance/class initializers, multiname and namespace records, defensive ASCII string copies, and the admitted trait records for instances, classes, scripts and method bodies. The [Adobe AVM2 overview](https://www.scribd.com/document/9704440/Actionscript-Virtual-Machine-2-AVM2-Overview-and-Opcodes) specifies that each body references its method signature. ABC method bodies are indexed by that reference rather than requiring file order to match method indices; duplicate references are rejected, and `methodBodyTraitBlock` maps an index to the corresponding file-order trait block. The bounded structural reader permits fewer body records than method signatures, including zero bodies, as described in Adobe's [ABC format](https://github.com/adobe/avmplus/blob/master/doc/avmspec/abcformat.dox), and retains their method-to-trait mapping; `hasBody`/`bodyCount` distinguish absent bodies and `runPrimitive` refuses to execute them. This does not implement native methods or verify that a bodyless signature is valid in its class context. These are structural records, not resolved classes: namespace-set members, object creation and initialization are not implemented. Private namespace identities must not be inferred from matching text. The Java classes are **not wired into the original player lifecycle**. CWS decompression is now in player-side `FlashZlib.class`, not an Oak Flash tool or a JVM zlib host hook. The SWF class accepts up to 16 ordered DoABC blocks, preserving names and lazy flags. On JDK, both actual Snake/Virus movies load as CWS and equivalent FWS; 17 exact no-op methods run with a synthetic opaque root and 92 other bodies refuse. The class, name, namespace, string and trait records and method bytes have an independent Python comparison on both originals on JDK; Snake's extracted ABC is additionally checked on Magnolia native and Node. Reordered copies of the original method-body records from both original ABCs retain their original code, metadata and associated body traits and reject duplicate references on JDK; Snake's reordered original ABC also passes native/Node. A separate structural mutant with a nonempty body trait checks the method-to-trait mapping on JDK. `experiments/jvm/avm2-sparse-bodies.py` removes and reverses bodies from both real ABCs to check sparse and empty tables, bodyless invocation refusal and malformed counts on the JDK; the Snake-derived mutants also pass Magnolia native and Node. These are structural mutants, not proven executable movies. These copies change records, not the original source files, and do not execute game methods. The original SnakeTutorial CWS now passes through the Java decompressor, ABC loader and one synthetic-root void method on JDK, Magnolia native and Node. The larger Virus CWS passes the same loading and bounded method tests on JDK; its full native run has not been established. These tests do **not** establish real AS3 initialization, scope semantics, game execution or playback.
 
 ```sh
-python3 flash-player-java/test_avm2_swf_java.py --cache /home/user/reference-as3
-python3 flash-player-java/test_avm2_swf_native.py --cache /home/user/reference-as3 --magnolia /path/to/magnolia
-python3 flash-player-java/test_flash_zlib.py --magnolia /path/to/magnolia
-python3 flash-player-java/test_avm2_abc_java.py --cache /home/user/reference-as3 --magnolia /path/to/magnolia
+python3 internal/flash-player-java/test_avm2_swf_java.py --cache /path/to/reference-as3
+python3 internal/flash-player-java/test_avm2_swf_native.py --cache /path/to/reference-as3 --magnolia /path/to/magnolia
+python3 internal/flash-player-java/test_flash_zlib.py --magnolia /path/to/magnolia
+python3 internal/flash-player-java/test_avm2_abc_java.py --cache /path/to/reference-as3 --magnolia /path/to/magnolia
 ```
 
 The normal locals-aware root `run` overload supports represented null and undefined values, including bounded primitive equality, truth and integer conversion, with distinct result tags. Legacy overloads remain available. This is not an object model or full AVM2. See [the current progress](../docs/avm2-integer-experiment.md).
@@ -33,19 +48,19 @@ The normal locals-aware root `run` overload supports represented null and undefi
 Owned fixtures exercise the extension and original parser class bytecode, comparing ASCII and a non-ASCII byte against JDK, native Magnolia and a Node bundle:
 
 ```sh
-python3 flash-player-java/test_extension.py --magnolia /path/to/magnolia --output /tmp/flash5-extension-report.json
+python3 internal/flash-player-java/test_extension.py --magnolia /path/to/magnolia --output /tmp/flash5-extension-report.json
 ```
 
 `src/com/macromedia/flash/Flash5PushPayload.java` adds the SWF 4/5 `ActionPush` typed payload, again using the original `SParser` for existing numeric/string reads. It retains float and double bit patterns, register and constant-pool indices, and raw string bytes, and rejects malformed payloads atomically. It is a payload representation, **not** an operand stack, action interpreter or connected playback. The SWF double stores its two 32-bit little-endian words in high-word-first order. See the [ActionPush reference](https://open-flash.github.io/documentation/avm1/actions/push/). The original parser's byte-string path now has bounded Latin-1 support; this does not imply full Unicode or text encoding support.
 
 ```sh
-python3 flash-player-java/test_push_extension.py --magnolia /path/to/magnolia --output /tmp/flash5-push-report.json
+python3 internal/flash-player-java/test_push_extension.py --magnolia /path/to/magnolia --output /tmp/flash5-push-report.json
 ```
 
 `src/com/macromedia/flash/Flash5ActionStack.java` adds a **partial Java execution context** combining those classes for ConstantPool, Push, Pop, PushDuplicate and StackSwap. It resolves valid constant references into raw-byte string snapshots, preserves numeric bits and rejects unsupported operations and out-of-profile input without mutating the visible stack or pool. It deliberately refuses unresolved pool indices and has explicit stack/string budgets. Register support requires an explicitly attached bank, as described below. The edited original Flash class selects this state automatically for SWF4/5. Additional bounded primitive arithmetic, conversion and explicitly declared flat variable subsets are described by the differential reports; functions, general coercion, actual scope chains and display remain unsupported, so this is not a complete AVM1 player.
 
 ```sh
-python3 flash-player-java/test_action_stack.py --magnolia /path/to/magnolia --output /tmp/flash5-action-stack-report.json
+python3 internal/flash-player-java/test_action_stack.py --magnolia /path/to/magnolia --output /tmp/flash5-action-stack-report.json
 ```
 
 ### Bounded experimental register bank
@@ -53,7 +68,7 @@ python3 flash-player-java/test_action_stack.py --magnolia /path/to/magnolia --ou
 `Flash5RegisterBank.java` provides four explicitly shared caller-owned register slots. For SWF 5, the action stack can copy its top value to a slot without popping via `StoreRegister` (0x87), or push an assigned slot via Push type 4. A bank must be explicitly attached with `setRegisterBank`; clear and lifetime are the caller's responsibility. Unassigned, invalid, absent-bank, malformed and over-budget operations fail closed; this is a safety policy, **not** a claim about the real player's undefined or invalid-register behavior. Local Function2 registers, objects and correct automatic sharing/lifetime are not implemented. The separately edited original Flash dispatch now selects a bounded stack and attaches its bank automatically for each movie buffer; exact Flash lifetime semantics remain unverified.
 
 ```sh
-python3 flash-player-java/test_register_bank.py --magnolia /path/to/magnolia --output /tmp/flash5-register-report.json
+python3 internal/flash-player-java/test_register_bank.py --magnolia /path/to/magnolia --output /tmp/flash5-register-report.json
 ```
 
 The fixture has explicit expected outcomes, rather than a differential against a running historical Flash 5 player. The specification describes StoreRegister in [the SWF specification](https://open-flash.github.io/mirrors/swf-spec-19.pdf); Push register operands are documented by the [Open Flash action reference](https://open-flash.github.io/documentation/avm1/actions/push/).
@@ -65,7 +80,7 @@ The Java action stack now implements SWF 5 and later `ActionAnd` (0x10), `Action
 The separately edited original switch routes these actions into the automatically selected state. A headless test-only JDK exercises the actual edited method, including And and Not. The uploaded movie's first `_root.stop()` reaches the original player timeline gate when sound is idle. Root byte queries support a fully loaded, internally consistent FWS snapshot; `getBytesTotal` additionally supports a validated partial FWS loader state, while partial `getBytesLoaded` refuses. The standalone tests include truth tables, negative zero, NaN and infinity on JDK, native and Node; these are explicit expectations, not a historical-player oracle.
 
 ```sh
-python3 flash-player-java/test_logic.py --magnolia /path/to/magnolia --output /tmp/flash5-logic-report.json
+python3 internal/flash-player-java/test_logic.py --magnolia /path/to/magnolia --output /tmp/flash5-logic-report.json
 ```
 
 ### Printable ASCII string actions
@@ -97,7 +112,7 @@ The installed SWF 5 Java stack now handles `Increment` (`0x50`) and `Decrement` 
 The automatically selected Java action stack supports SWF 5 `BitAnd`, `BitOr`, `BitXor`, `BitLShift`, signed `BitRShift` and unsigned `BitURShift` (`0x60`–`0x65`) when both operands are represented Push integers, booleans, null or undefined. These primitive inputs convert to 32-bit values (booleans become zero or one; null and undefined become zero). Shift counts are masked to five bits. Unsigned results are stored as exact IEEE-754 double bits, preserving values up to 4,294,967,295 rather than wrapping to a signed integer. String, floating-point and object coercion refuse; this conservative subset is not a complete implementation of these opcodes. The separately transformed original switch routes these actions to the selected stack. Eighteen integer-input sequences and 16 additional primitive-input sequences agree with independently executed Ruffle 0.7.1, JDK, Magnolia native and Node; [integer report](../reports/flash5-bitwise.json), [primitive report](../reports/flash5-primitive-bitwise.json). Ruffle is not the historical Adobe player. The original movie reaches its first root stop under a headless test; root byte queries accept fully loaded FWS, and `getBytesTotal` also accepts a consistent partial FWS header.
 
 ```sh
-python3 flash-player-java/test_flash5_bitwise.py --magnolia /path/to/magnolia \
+python3 internal/flash-player-java/test_flash5_bitwise.py --magnolia /path/to/magnolia \
   --ruffle /path/to/pinned/ruffle --output /tmp/flash5-bitwise.json
 ```
 
@@ -106,7 +121,7 @@ python3 flash-player-java/test_flash5_bitwise.py --magnolia /path/to/magnolia \
 The pinned original `Sound.class` has six `AudioPlayer.player` reads: five `start(InputStream)` calls and one `stop(InputStream)` call. The Sound transformer checks this exact inventory but does not rewrite the calls yet. `FlashUlawPcm.class` incrementally converts raw G.711 μ-law to signed 16-bit little-endian PCM without retaining buffers. Input/output ranges and overlap are checked before mutation. The [decoder test](test_flash_ulaw_pcm.py) compares all 256 codes against JDK Java Sound and Python and uses 12,000 μ-law samples downmixed and resampled from the uploaded SWF's independently extracted MP3. On JDK the derived samples pass through the original `SoundMixer` before Java decoding; the decoder itself also matches on Magnolia native and Node. This is not MP3 playback, an AudioPlayer implementation, an applet lifecycle, device output, or support for AU/MIDI/other stream formats. A real streaming service and backend remain necessary.
 
 ```sh
-python3 flash-player-java/test_flash_ulaw_pcm.py --swf /home/user/uploads/asdf.swf.txt --magnolia /path/to/magnolia
+python3 internal/flash-player-java/test_flash_ulaw_pcm.py --swf /path/to/movie.swf --magnolia /path/to/magnolia
 ```
 
 ### Isolated Java Sound streaming experiment
@@ -118,7 +133,7 @@ This prototype must not be substituted for the normal runtime: Magnolia does not
 A separate [experimental serialized owner and bounded scheduler](../docs/flash-audio-owner-experiment.md) now exercises fake-sink lifecycle and cancellation, including an isolated path through transformed original `Sound.play()`/`stop()`. Its owner uses the reusable Java `VmLane` guard. A small scheduler class-file fixture matches on JDK, Magnolia native and Node. The [generic JVM lane facility](../docs/jvm-execution-lanes.md) also schedules restricted selected-method continuations on a shared VM, but neither facility yet integrates the normal Magnolia Applet audio lifecycle or plays through a device.
 
 ```sh
-python3 flash-player-java/test_flash_audio_experiment.py --swf /home/user/uploads/asdf.swf.txt
+python3 internal/flash-player-java/test_flash_audio_experiment.py --swf /path/to/movie.swf
 ```
 
 ## Automatic original action-loop extension
@@ -130,12 +145,12 @@ For class loading, put `upgraded-classes`, `extension-classes`, then `classes` o
 `test_dispatch_integration.py` builds the transformer with the JDK 11's internal ASM and checks the persisted class, original-hash/overwrite guards, and selected original-versus-edited Flash 2 behavior. A test-only headless JDK harness uses `Unsafe` to call the **actual edited original action method** without constructing the Applet or replacing audio. It checks synthetic actions including StoreRegister, register Push, And, Not, BitLShift and BitURShift, and the original uploaded SWF's ConstantPool and first Push, then confirms that the next unsupported action is refused. No rendering or live playback is claimed.
 
 ```sh
-python3 flash-player-java/test_dispatch_integration.py --swf /home/user/uploads/asdf.swf.txt --output /tmp/flash5-dispatch-report.json
-python3 flash-player-java/test_flash5_root_lookup.py --swf /home/user/uploads/asdf.swf.txt \
+python3 internal/flash-player-java/test_dispatch_integration.py --swf /path/to/movie.swf --output /tmp/flash5-dispatch-report.json
+python3 internal/flash-player-java/test_flash5_root_lookup.py --swf /path/to/movie.swf \
   --magnolia /path/to/magnolia --ruffle /path/to/pinned/ruffle
-python3 flash-player-java/test_flash5_root_stop.py --swf /home/user/uploads/asdf.swf.txt \\
+python3 internal/flash-player-java/test_flash5_root_stop.py --swf /path/to/movie.swf \\
   --magnolia /path/to/magnolia --ruffle /path/to/pinned/ruffle
-python3 flash-player-java/test_flash5_branches.py --swf /home/user/uploads/asdf.swf.txt \
+python3 internal/flash-player-java/test_flash5_branches.py --swf /path/to/movie.swf \
   --magnolia /path/to/magnolia --ruffle /path/to/pinned/ruffle
 ```
 
@@ -148,8 +163,8 @@ The ordinary original and edited Flash Applets still stop before construction on
 The original loader mutates its counters from a worker thread; serialization and safe publication of the complete snapshot with concurrent reload have not been established. The tests invoke the loader and action serially and do not establish Java-memory-model behavior. The context is bound to the `ScriptPlayer` and movie. Because `StopPlay` also calls `Sound.stop`, this narrow path refuses when the sound object's thread or mixer field is non-null; it does not silently cancel active audio. This field check is not proof of complete audio quiescence. A separate Ruffle two-frame wrapper runs the copied original stop prefix, confirming undefined return and a stopped timeline with the remainder of frame 1 executed. There is no movie playback, general object identity/scope or full MovieClip support. Continue AudioPlayer, active-sound semantics, loading/progress, AWT and SWF5 runtime; validate context lifetime independently.
 
 ```sh
-python3 experiments/tools/flash5-root-bytes-jvm-oracle.py --magnolia /tmp/magnolia-current --swf /home/user/uploads/asdf.swf.txt
-python3 experiments/tools/avm2-reordered-bodies-oracle.py --cache /home/user/reference-as3 --magnolia /tmp/magnolia-current
+python3 experiments/tools/flash5-root-bytes-jvm-oracle.py --magnolia /path/to/magnolia --swf /path/to/movie.swf
+python3 experiments/tools/avm2-reordered-bodies-oracle.py --cache /path/to/reference-as3 --magnolia /path/to/magnolia
 ```
 
 The archived Flash 5 reference at `/home/user/Flash-original-materials/flash5/FlashPla.exe` identifies itself as 5.0 r30 and is an x86 Windows PE executable, not Java bytecode. It has been inspected but not run; it cannot be loaded as a `.class`.

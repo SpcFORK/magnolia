@@ -11,7 +11,7 @@ closure record for some captureless literal sites, and generated Go can reuse
 captureless function values. Two factory results may thus compare equal and
 removing one handler can remove both. Prefer subscription tokens where distinct
 handler instances are important. `function_factory_identity` records these two
-known divergences; `tools/test_function_factory_divergence.py` additionally
+known divergences; `test/tooling/test_function_factory_divergence.py` additionally
 checks their exact current output so a compilation failure is not mistaken for
 the known result. Explicit VM/tree engine-switching identity parity has not
 been established.
@@ -32,8 +32,9 @@ of general function identity or whole-language backend equivalence.
 
 ```sh
 go test -count=1 -run '^TestBytecode(ClosureEqualityUsesInstanceIdentity|BridgedClosureIdentity)$' .
-tools/conformance.sh -m MAGNOLIA c_function_identity closure_instance_identity function_factory_identity event_bus_handler_removal event_bus_handler_identity event_name_snapshot event_name_types event_name_churn
-python3 tools/test_function_factory_divergence.py --magnolia MAGNOLIA
+MAGNOLIA test/main.oak conformance-closure-instance-identity conformance-event-bus-handler-removal conformance-event-name-snapshot conformance-event-name-types
+test/conformance/run.sh -m MAGNOLIA c_function_identity function_factory_identity event_bus_handler_identity event_name_churn
+python3 test/tooling/test_function_factory_divergence.py --magnolia MAGNOLIA
 ```
 
 ## Focused event-name measurement
@@ -60,5 +61,5 @@ parameter names for two unused callback parameters. The change replaces those
 placeholders with distinct names; no before/after C timing is reported.
 
 ```sh
-python3 tools/bench-library-deletion.py BEFORE AFTER --samples 5 --modes tree bytecode js --cases event-miss --miss-iterations 10000 50000 --output event-cache.json
+python3 bench/bench-library-deletion.py BEFORE AFTER --samples 5 --modes tree bytecode js --cases event-miss --miss-iterations 10000 50000 --output event-cache.json
 ```

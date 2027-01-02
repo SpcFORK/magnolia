@@ -69,7 +69,7 @@ exact successful output is accepted as a known difference, while the main
 missing fixtures are rejected. `--record` stages all selected native results
 before replacing the main expectations; it does not update backend-specific
 oracles. This is not an atomic multi-file transaction if a later copy itself
-fails. `tools/test_conformance_runner.py` tests these cases.
+fails. `test/tooling/test_conformance_runner.py` tests these cases.
 
 On one Linux/amd64 host the full 17-case corpus ran on native, bytecode,
 Node.js, generated Go and generated C: 84 exact passes, one exact documented

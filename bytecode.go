@@ -2131,20 +2131,9 @@ func (co *compiler) compileFnCall(n fnCallNode) {
 }
 
 func (co *compiler) compileFnCallTail(n fnCallNode, isTail bool) {
-	// Check for import() calls
-	if ident, ok := n.fn.(identifierNode); ok && ident.payload == "import" && len(n.args) == 1 && n.restArg == nil {
-		if strArg, ok := n.args[0].(stringNode); ok {
-			// import('literal') → opImport with constant index
-			idx := co.addString(string(strArg.payload))
-			co.emitOp(opImport)
-			co.emitU16(idx)
-			return
-		}
-		// import(expr) → evaluate expr, then opImportDyn
-		co.compileNode(n.args[0])
-		co.emitOp(opImportDyn)
-		return
-	}
+	// Resolve import like every other function value. An identifier named
+	// import can be rebound, captured or passed as an argument; emitting an
+	// unconditional import opcode bypasses those lexical bindings.
 
 	// Do not specialize a call solely from a map/filter/each/reduce spelling.
 	// The callee and the standard-library helpers are mutable, and std's

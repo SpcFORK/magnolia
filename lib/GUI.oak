@@ -3,11 +3,12 @@
 // Backends:
 // - Windows: Win32 via lib/windows
 // - Linux: X11 via lib/linux
-// - Web/JS runtimes: logical no-op window state for portability
+// - JavaScript: presentation requires a usable GUI host
 
 _guiImportT0 := nanotime()
 
 std := import('std')
+runtime := import('runtime')
 windows := import('windows')
 linux := import('linux')
 _guiImportT1 := nanotime()
@@ -87,7 +88,7 @@ fn getImportTimings() _importTimings
 // only for the Oak executable; both Node and browsers use GUI's web backend.
 fn backend() if __Is_Oak_Node != ? {
 	true -> :web
-	_ -> if ___runtime_sys_info().os {
+	_ -> if runtime.sysInfo().os {
 		'windows' -> :windows
 		'linux' -> :linux
 		'js', 'web', 'browser', 'wasm' -> :web
@@ -201,7 +202,18 @@ fn _createWindow(title, width, height, options) {
 			updateOnDispatch)
 		:web -> guiWeb.createWindowState(resolvedTitle, resolvedWidth, resolvedHeight, frameMs
 			updateOnDispatch, opts)
-		_ -> _err('Unsupported runtime for GUI window middleware', ___runtime_sys_info())
+		_ -> _err('Unsupported runtime for GUI window middleware', runtime.sysInfo())
+	}
+
+	// The web facade owns its browser surface by default. Headless recording
+	// remains available through gui-web.createWindowState for simulations.
+	if created.type = :ok & created.backend = :web & webRuntime.jsRuntime?() -> {
+		opened := guiWeb.browserOpen(created, fn(failure) {
+			created.lastPresentResult <- failure
+			close(created)
+			_publish(created, :error, failure)
+		})
+		if opened.type = :error -> created <- opened
 	}
 
 	if created.type {
@@ -471,8 +483,9 @@ fn getScreenCenter(window) {
 	size := getPrimaryScreenSize(window)
 	if size.type = :ok {
 		true -> {
-			coords := _screenPositionFor(size, _default(window.width, 0), _default(window.height, 0)
-				:center, 0)
+			w := if window.backend = :web {true -> guiWeb._positionWidth(window), _ -> _default(window.width, 0)}
+			h := if window.backend = :web {true -> guiWeb._positionHeight(window), _ -> _default(window.height, 0)}
+			coords := _screenPositionFor(size, w, h, :center, 0)
 			{ type: :ok, x: coords.x, y: coords.y }
 		}
 		_ -> _err('getScreenCenter failed', size)
@@ -631,6 +644,8 @@ fn webglCreateShader(window, shaderType, source) guiWeb.webglCreateShader(window
 	source)
 fn webglCreateProgram(window, vertexShader, fragmentShader) guiWeb.webglCreateProgram(window
 	vertexShader, fragmentShader)
+fn webglCreateArrayBuffer(window, values) guiWeb.webglCreateArrayBuffer(window, values)
+fn webglBindAttribute(window, program, name, buffer, size) guiWeb.webglBindAttribute(window, program, name, buffer, size)
 fn webglUseProgram(window, program) guiWeb.webglUseProgram(window, program)
 fn webglClearColor(window, r, g, b, a) guiWeb.webglClearColor(window, r, g, b, a)
 fn webglViewport(window, x, y, width, height) guiWeb.webglViewport(window, x, y, width, height)
@@ -667,8 +682,8 @@ fn setTitle(window, title) if window.type {
 		:windows -> guiNativeWin.setTitle(window, title)
 		:linux -> guiNativeLinux.setTitle(window, title)
 		:web -> {
-			window.title <- title
-			window
+			changed := if window._browser != ? {true -> __oak_js_try(fn() window._browser.canvas.title <- guiWeb._browserText(title)), _ -> {type: :ok}}
+			if changed.type = :error {true -> _err('browser GUI could not set title', ?), _ -> {window.title <- title, window}}
 		}
 		_ -> _err('Unknown window backend', window)
 	}
@@ -1863,7 +1878,9 @@ fn _pumpSoundPlayers(window) if !_default(window._soundPumping, false) & window.
 	}
 }
 
-fn poll(window) if window.type {
+fn poll(window) _poll(window, true)
+
+fn _poll(window, takeWebInput) if window.type {
 	:ok -> {
 		if !_default(window._nativeClosed, false) & !_default(window.closed, false) -> _pumpWorkerSources(window)
 		if !_default(window._nativeClosed, false) & !_default(window.closed, false) -> _pumpSoundPlayers(window)
@@ -1872,8 +1889,11 @@ fn poll(window) if window.type {
 			_ -> if window.backend {
 				:windows -> guiNativeWin.poll(window)
 				:linux -> guiNativeLinux.poll(window)
-				:web -> if window.closed {
-					true -> { type: :closed }
+				:web -> if takeWebInput {
+					true -> if event := guiWeb.pollEvent(window) {
+						? -> { type: :idle }
+						_ -> { type: :dispatch, event: event }
+					}
 					_ -> { type: :idle }
 				}
 				_ -> _err('Unknown window backend', window)
@@ -1899,42 +1919,90 @@ fn _maybeRunFrame(window, onFrame, force) guiLoop.maybeRunFrame(window, onFrame,
 
 fn _sleepUntilNextFrame(window) guiLoop.sleepUntilNextFrame(window)
 
-fn run(window, onEvent, onFrame) if window.type {
+// Bound a web turn to the input batch present at entry (at most 64 events).
+// A browser-owned window schedules later turns itself. Headless recording
+// windows remain manually driven; native loops continue until closed.
+fn run(window, onEvent, onFrame) if window.type != :ok {
+	true -> window
+	_ -> if _default(window.closed, false) | _default(window._nativeClosed, false) {
+		true -> 0
+		_ -> if window.backend = :web & window._browser != ? {
+			true -> if window._browser.running {
+				true -> _err('browser GUI loop is already running', ?)
+				_ -> {
+					window._browser.running <- true
+					started := __oak_js_try(fn() _webRunTurn(window, onEvent, onFrame))
+					if started.type = :error {
+						true -> guiWeb._browserFail(window, _err('browser GUI callback failed', ?))
+						_ -> started.ok
+					}
+				}
+			}
+			_ -> {
+				pending := if window.backend = :web { true -> guiWeb.pendingEventCount(window), _ -> 0 }
+				budget := if pending > 64 { true -> 64, _ -> pending }
+				_run(window, onEvent, onFrame, budget)
+			}
+		}
+	}
+}
+
+// Browser turns remain on the window owner and yield through requestAnimationFrame.
+fn _webRunTurn(window, onEvent, onFrame) if !_default(window.closed, false) & window._browser.running -> {
+	pending := guiWeb.pendingEventCount(window)
+	budget := if pending > 64 {true -> 64, _ -> pending}
+	result := _run(window, onEvent, onFrame, budget)
+	if type(result) = :object & result.type = :error {
+		true -> guiWeb._browserFail(window, result)
+		_ -> if !_default(window.closed, false) & window._browser.running ->
+			guiWeb.browserSchedule(window, fn() {_webRunTurn(window, onEvent, onFrame), ?})
+	}
+}
+
+fn _run(window, onEvent, onFrame, webBudget) if window.type {
 	:ok -> {
 		if !_default(window._runStarted, false) -> {
 			window._runStarted <- true
 			_publish(window, :runStart, {
 				type: :runStart
 			})
-			if _default(window.visible, false) {
-				true -> _maybeRunFrame(window, onFrame, true)
-			}
+			if _default(window.visible, false) & !_default(window.closed, false) &
+				!_default(window._nativeClosed, false) -> _maybeRunFrame(window, onFrame, true)
 		}
-		step := poll(window)
+		step := if _default(window.closed, false) | _default(window._nativeClosed, false) {
+			true -> {type: :stop}
+			_ -> _poll(window, window.backend != :web | webBudget > 0)
+		}
 		if step.type {
 			:dispatch -> {
-				guiEvents._cacheDispatchContext(window)
+				if window.backend = :windows -> guiEvents._cacheDispatchContext(window)
 				_markUrgentFrameIfResizeDispatch(window, step)
 				_publish(window, :dispatch, step)
-				if onEvent {
-					? -> ?
-					_ -> onEvent(window, step)
-				}
+				if onEvent != ? & !_default(window.closed, false) & !_default(window._nativeClosed, false) ->
+					onEvent(window, step)
 				guiEvents._clearDispatchContext(window)
 				// Render when frame is due. updateOnDispatch forces a frame on
 				// every dispatch; otherwise only the timer-scheduled frame runs.
-				_maybeRunFrame(window, onFrame, _default(window.updateOnDispatch, false))
-				run(window, onEvent, onFrame)
+				if !_default(window.closed, false) & !_default(window._nativeClosed, false) ->
+					_maybeRunFrame(window, onFrame, _default(window.updateOnDispatch, false))
+				if _default(window.closed, false) | _default(window._nativeClosed, false) |
+					(window.backend = :web & webBudget <= 1) {
+					true -> 0
+					_ -> _run(window, onEvent, onFrame, webBudget - 1)
+				}
 			}
 			:idle -> {
 				if guiEvents.listenerCount(window, :idle) > 0 -> _publish(window, :idle, step)
-				_sleepUntilNextFrame(window)
-				_maybeRunFrame(window, onFrame, false)
-				if window.backend = :web {
+				if !_default(window.closed, false) & !_default(window._nativeClosed, false) -> {
+					_sleepUntilNextFrame(window)
+					_maybeRunFrame(window, onFrame, false)
+				}
+				if window.backend = :web | _default(window.closed, false) | _default(window._nativeClosed, false) {
 					true -> 0
-					_ -> run(window, onEvent, onFrame)
+					_ -> _run(window, onEvent, onFrame, webBudget)
 				}
 			}
+			:stop -> 0
 			:closed -> {
 				if window.backend = :windows {
 					true -> close(window)
@@ -1951,9 +2019,10 @@ fn run(window, onEvent, onFrame) if window.type {
 }
 
 fn close(window) if window.type {
-	:ok -> if _default(window._nativeClosed, false) {
+	:ok -> if _default(window._nativeClosed, false) | _default(window._closing, false) {
 		true -> 0
 		_ -> {
+			window._closing <- true
 			_publish(window, :closing, {
 				type: :closing
 			})
@@ -1970,6 +2039,8 @@ fn close(window) if window.type {
 				:web -> {
 					window.closed <- true
 					window._nativeClosed <- true
+					guiWeb.browserClose(window)
+					guiWeb.pollEvents(window)
 					0
 				}
 				_ -> _err('Unknown window backend', window)
@@ -2400,7 +2471,7 @@ fn soundControl(backend) guiSound.create(backend)
 // Oak sound player: browser audio on web, SDL2 queued audio on native hosts.
 // options.library may specify the SDL2 shared library path.
 fn soundPlayer(options) {
-	backend := if ___runtime_go_version() = 'js' { true -> guiSoundWeb.create(options), _ -> guiSoundSDL.create(options) }
+	backend := if runtime.goVersion() = 'js' { true -> guiSoundWeb.create(options), _ -> guiSoundSDL.create(options) }
 	if backend.type = :error {
 		true -> backend
 		_ -> {

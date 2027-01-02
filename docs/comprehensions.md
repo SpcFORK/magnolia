@@ -360,7 +360,7 @@ are evaluated normally. Low-level forms emit their underlying operations
 without a runtime macro call.
 
 For a quick local measurement, run
-`magnolia --no-hints tools/bench-comprehensions.oak` from the repository root.
+`magnolia --no-hints bench/bench-comprehensions.oak` from the repository root.
 On one Linux run, interleaved measurements of ten macro-free passes over
 `lib/collections.oak` had medians of about 535 ms before and 129 ms after;
 a 10,000-element literal-true array comprehension had medians of about 76 ms

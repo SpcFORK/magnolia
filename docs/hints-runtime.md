@@ -59,14 +59,14 @@ Effectful initializers are not moved because a branch might not match.
 The suggested declaration goes inside an actual branch body. Placing it at the
 start of the `if` braces would make it a match target in Oak, not a prelude.
 A related constant-condition optimizer fix preserves earlier dynamic targets,
-including their side effects; `if_target_order` checks this on five backends.
+including their side effects; `test/if-target-order.test.oak` checks this on five backends.
 Bytecode now continues to the next target when adjacent targets share a body
-and an earlier target fails. `if_multi_target` checks explicit and grouped
+and an earlier target fails. `test/if-multi-target.test.oak` checks explicit and grouped
 arms, booleans, a missing default, target side effects, and an assignment target;
 the last case previously returned `[9, 9]` instead of `[8, 9]` in bytecode.
 The fixture intentionally retains separate identical arms despite its
 `arm-chain` hint, to exercise the compiler's adjacent-body grouping. The
-`c_boolean_composition` fixture retains nested closure tail calls, an `if`
+`test/conformance-c-boolean-composition.test.oak` fixture retains nested closure tail calls, an `if`
 inside a short-circuit operand, and inline comparison expressions despite
 depth hints, because those shapes exercise the C lowering being tested. Before applying even a reported suggestion, review
 dependencies and run behavior tests for the relevant backends.

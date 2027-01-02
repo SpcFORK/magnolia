@@ -43,8 +43,8 @@ For isolated stages, build Magnolia and run the benchmark script with either
 interpreter mode (replace `magnolia` with the built executable):
 
 ```sh
-magnolia --no-hints -n tools/bench-large-parse.oak lib/codegen-c.oak
-magnolia --no-hints -b tools/bench-large-parse.oak lib/codegen-c.oak
+magnolia --no-hints -n bench/bench-large-parse.oak lib/codegen-c.oak
+magnolia --no-hints -b bench/bench-large-parse.oak lib/codegen-c.oak
 ```
 
 The script reads source before timing, then times `syntax.tokenize` and

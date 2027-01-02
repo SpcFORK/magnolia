@@ -258,11 +258,14 @@ const { __Oak_String } = class __Oak_String_Instance {
 		this.__mark_oak_string = true;
 	}
 	assign(i, slice) {
-		if (i === this._s.length) return this._s += slice;
-		return this._s = this._s.substr(0, i) + slice + this._s.substr(i + slice.length);
+		if (i === this._s.length) this._s += slice;
+		else this._s = this._s.substr(0, i) + slice + this._s.substr(i + slice.length);
+		__oak_sync_owned_string(this);
+		return this._s;
 	}
 	push(slice) {
 		this._s += slice;
+		__oak_sync_owned_string(this);
 	}
 	toString() {
 		return this._s;
@@ -357,7 +360,12 @@ function __oak_trampoline(fn, ...args) {
 // env (builtin) functions
 
 // reflection and types
-const __Is_Oak_Node = typeof process === \'object\';
+// Browser bundles often provide a process shim. Require Node identifying
+// fields as well as argv; the existence of a process object alone is not a
+// Node capability check. This is host detection, not a security boundary.
+const __Is_Oak_Node = typeof process === \'object\' && process !== null &&
+	typeof process.versions?.node === \'string\' && process.release?.name === \'node\' &&
+	Array.isArray(process.argv);
 const __Oak_Int_RE = /^[+-]?\\d+$/;
 // Pointers are boxed (native has a distinct PointerValue). They used to be
 // plain numbers tracked in a global Set, so once ptr(5) existed every int 5
@@ -561,7 +569,11 @@ function csof(x, cls) {
 // OS interfaces
 function args() {
 	if (__Is_Oak_Node) return process.argv.map(x => __as_oak_string(__oak_from_host_text(x)));
-	return [__as_oak_string(__oak_from_host_text(window.location.href))];
+	// Workers have location but no window; worklets and embedded JS hosts
+	// may have neither. Do not fabricate an argument in those contexts.
+	const loc = typeof globalThis.location === "object" ? globalThis.location : null;
+	return loc && typeof loc.href === "string"
+		? [__as_oak_string(__oak_from_host_text(loc.href))] : [];
 }
 function env() {
 	if (__Is_Oak_Node) {
@@ -622,8 +634,19 @@ function exit(code) {
 
 let __Oak_NextPtr = 4096;
 const __Oak_MemoryRegions = new Map();
+const __Oak_StringRegions = new WeakMap();
 const __Oak_NameRefs = new Map();
 const __Oak_NamePtrs = new Map();
+function __oak_sync_owned_string(owner) {
+	const region = __Oak_StringRegions.get(owner);
+	if (!region) return;
+	if (region.bytes.length !== owner._s.length) {
+		region.bytes.__oak_owner = null;
+		__Oak_StringRegions.delete(owner);
+		return;
+	}
+	for (let i = 0; i < region.bytes.length; i++) region.bytes[i] = owner._s.charCodeAt(i) & 255;
+}
 function __oak_bytes_from_string(s) {
 	s = __as_oak_string(s);
 	if (!__is_oak_string(s)) return [];
@@ -632,17 +655,32 @@ function __oak_bytes_from_string(s) {
 	for (let i = 0; i < raw.length; i++) out.push(raw.charCodeAt(i) & 0xff);
 	return out;
 }
-function __oak_alloc_region(bytes) {
+function __oak_alloc_region(bytes, owner) {
+	if (owner) {
+		const old = __Oak_StringRegions.get(owner);
+		if (old && old.bytes.length === bytes.length) {
+			for (let i = 0; i < bytes.length; i++) old.bytes[i] = bytes[i];
+			return new __Oak_Pointer(old.base);
+		}
+		// A length change can relocate the native backing store. The old
+		// region is detached and must no longer mutate the current string.
+		if (old) old.bytes.__oak_owner = null;
+	}
 	const base = __Oak_NextPtr;
 	const size = Math.max(1, bytes.length);
 	__Oak_NextPtr += size + 16;
-	__Oak_MemoryRegions.set(base, bytes.slice());
+	const stored = bytes.slice();
+	if (owner) {
+		stored.__oak_owner = owner;
+		__Oak_StringRegions.set(owner, {base, bytes: stored});
+	}
+	__Oak_MemoryRegions.set(base, stored);
 	return new __Oak_Pointer(base);
 }
 function __oak_find_region(addr) {
 	for (const [base, bytes] of __Oak_MemoryRegions.entries()) {
 		if (addr >= base && addr < base + bytes.length) {
-			return { base, bytes };
+			return { base, bytes, owner: bytes.__oak_owner };
 		}
 	}
 	return null;
@@ -675,7 +713,7 @@ function pointer(x) {
 	if (x instanceof __Oak_Pointer) return x;
 	if (__is_oak_string(x)) {
 		if (x.length === 0) return new __Oak_Pointer(0);
-		return __oak_alloc_region(__oak_bytes_from_string(x));
+		return __oak_alloc_region(__oak_bytes_from_string(x), x);
 	}
 	if (typeof x === \'symbol\' && x !== __Oak_Empty) {
 		const atomName = Symbol.keyFor(x);
@@ -693,7 +731,7 @@ function addr(x) {
 	x = __as_oak_string(x);
 	if (!__is_oak_string(x)) throw new Error(\'addr() expects a byte string\');
 	if (x.length === 0) return new __Oak_Pointer(0);
-	return __oak_alloc_region(__oak_bytes_from_string(x));
+	return __oak_alloc_region(__oak_bytes_from_string(x), x);
 }
 function memread(p, n) {
 	const addrValue = int(p);
@@ -759,6 +797,11 @@ function memwrite(p, data) {
 	const start = addrValue - region.base;
 	for (let i = 0; i < bytes.length; i++) {
 		if (start + i < region.bytes.length) region.bytes[start + i] = bytes[i];
+	}
+	if (region.owner) {
+		let updated = \'\';
+		for (const byte of region.bytes) updated += String.fromCharCode(byte);
+		region.owner._s = updated;
 	}
 	return bytes.length;
 }
@@ -1086,6 +1129,138 @@ function exec(path, args = [], stdin = "") {
 	} catch (e) {
 		return __oak_io_error("exec() failed: " + e);
 	}
+}
+
+// Typed X11 calls for Node builds with the built-in FFI. This is deliberately
+// not an untyped arbitrary-address syscall implementation.
+let __Oak_NodeX11;
+function __oak_node_x11(symbol, ...args) {
+  if (!__Is_Oak_Node || process.platform !== \'linux\')
+    return __oak_io_error(\'X11 calls require Node on Linux\');
+  const name = __oak_to_string_value(symbol);
+  // The return and argument types match the Xlib C ABI. Only the listed calls
+  // are available; pointers and buffers are never inferred from numbers.
+  const signatures = {
+    XInitThreads: [\'int32\'],
+    XParseGeometry: [\'int32\', \'pointer\', \'pointer\', \'pointer\', \'pointer\', \'pointer\'],
+    XOpenDisplay: [\'pointer\', \'pointer\'],
+    XCloseDisplay: [\'int32\', \'pointer\'],
+    XDefaultScreen: [\'int32\', \'pointer\'],
+    XRootWindow: [\'uint64\', \'pointer\', \'int32\'],
+    XBlackPixel: [\'uint64\', \'pointer\', \'int32\'],
+    XWhitePixel: [\'uint64\', \'pointer\', \'int32\'],
+    XCreateSimpleWindow: [\'uint64\', \'pointer\', \'uint64\', \'int32\', \'int32\', \'uint32\', \'uint32\', \'uint32\', \'uint64\', \'uint64\'],
+    XDestroyWindow: [\'int32\', \'pointer\', \'uint64\'],
+    XStoreName: [\'int32\', \'pointer\', \'uint64\', \'pointer\'],
+    XSelectInput: [\'int32\', \'pointer\', \'uint64\', \'int64\'],
+    XMapWindow: [\'int32\', \'pointer\', \'uint64\'],
+    XUnmapWindow: [\'int32\', \'pointer\', \'uint64\'],
+    XMoveWindow: [\'int32\', \'pointer\', \'uint64\', \'int32\', \'int32\'],
+    XResizeWindow: [\'int32\', \'pointer\', \'uint64\', \'uint32\', \'uint32\'],
+    XDisplayWidth: [\'int32\', \'pointer\', \'int32\'],
+    XDisplayHeight: [\'int32\', \'pointer\', \'int32\'],
+    XCreateGC: [\'pointer\', \'pointer\', \'uint64\', \'uint64\', \'pointer\'],
+    XFreeGC: [\'int32\', \'pointer\', \'pointer\'],
+    XSetForeground: [\'int32\', \'pointer\', \'pointer\', \'uint64\'],
+    XDrawLine: [\'int32\', \'pointer\', \'uint64\', \'pointer\', \'int32\', \'int32\', \'int32\', \'int32\'],
+    XFillRectangle: [\'int32\', \'pointer\', \'uint64\', \'pointer\', \'int32\', \'int32\', \'uint32\', \'uint32\'],
+    XDrawString: [\'int32\', \'pointer\', \'uint64\', \'pointer\', \'int32\', \'int32\', \'pointer\', \'int32\'],
+    XFlush: [\'int32\', \'pointer\'],
+    XPending: [\'int32\', \'pointer\'],
+    XNextEvent: [\'int32\', \'pointer\', \'pointer\'],
+    XLookupString: [\'int32\', \'pointer\', \'pointer\', \'int32\', \'pointer\', \'pointer\'],
+  };
+  const signature = Object.prototype.hasOwnProperty.call(signatures, name) ? signatures[name] : null;
+  if (!signature) return __oak_io_error(\'Node X11: unsupported typed symbol \' + name);
+  if (args.length !== signature.length - 1) return __oak_io_error(\'Node X11: incorrect argument count for \' + name);
+  if (process.arch !== \'x64\' && process.arch !== \'arm64\') return __oak_io_error(\'Node X11: unsupported architecture\');
+  try {
+    if (!__Oak_NodeX11) {
+      const ffi = require(\'node:ffi\');
+      const opened = ffi.dlopen(\'libX11.so.6\');
+      __Oak_NodeX11 = {lib: opened.lib, functions: new Map()};
+    }
+    let fn = __Oak_NodeX11.functions.get(name);
+    if (!fn) {
+      fn = __Oak_NodeX11.lib.getFunction(name, {return: signature[0], arguments: signature.slice(1)});
+      __Oak_NodeX11.functions.set(name, fn);
+    }
+    const copied = new Map();
+    const converted = args.map((value, i) => {
+      const kind = signature[i + 1];
+      if (kind === \'pointer\') {
+        if (value == null) return null;
+        if (__is_oak_string(value) || typeof value === \'string\') return Buffer.from(__oak_bytes_from_string(value));
+        const address = value instanceof __Oak_Pointer ? value._addr : value;
+        if (!Number.isSafeInteger(address) || address < 0) throw new Error(\'invalid pointer\');
+        const region = __oak_find_region(address);
+        if (region) {
+          let entry = copied.get(region.base);
+          if (!entry) {
+            entry = {region, buffer: Buffer.from(region.bytes)};
+            copied.set(region.base, entry);
+          }
+          return entry.buffer.subarray(address - region.base);
+        }
+        return BigInt(address);
+      }
+      if (!Number.isSafeInteger(value)) throw new Error(\'integer argument is not exact\');
+      if (kind === \'uint64\' && value < 0) throw new Error(\'uint64 out of range\');
+      if (kind === \'uint64\' || kind === \'int64\') return BigInt(value);
+      if (kind === \'uint32\' && (value < 0 || value > 4294967295)) throw new Error(\'uint32 out of range\');
+      if (kind === \'int32\' && (value < -2147483648 || value > 2147483647)) throw new Error(\'int32 out of range\');
+      return value;
+    });
+    // Xlib writes the whole XEvent union and up to buffer_length bytes.
+    const requireRegion = (index, minimum) => {
+      const value = args[index];
+      const address = value instanceof __Oak_Pointer ? value._addr : value;
+      const region = Number.isSafeInteger(address) ? __oak_find_region(address) : null;
+      if (!region || region.bytes.length - (address - region.base) < minimum)
+        throw new Error(\'X11 output buffer is missing or too small\');
+    };
+    const requireCString = (index, nullable) => {
+      const value = args[index];
+      if (nullable && (value == null || value === 0)) return;
+      if (!__is_oak_string(value) && typeof value !== \'string\') throw new Error(\'expected bounded C string\');
+      if (!__oak_bytes_from_string(value).includes(0)) throw new Error(\'C string must be terminated\');
+    };
+    if (name !== \'XInitThreads\' && name !== \'XOpenDisplay\' && name !== \'XParseGeometry\' &&
+        (args[0] == null || args[0] === 0 || (args[0] instanceof __Oak_Pointer && args[0]._addr === 0)))
+      throw new Error(\'required X11 handle is null\');
+    if (name === \'XOpenDisplay\') requireCString(0, true);
+    if (name === \'XStoreName\') requireCString(2, false);
+    if (name === \'XParseGeometry\') {
+      requireCString(0, false);
+      for (let i = 1; i <= 4; i++) requireRegion(i, 4);
+    }
+    if (name === \'XCreateGC\' && args[3] != null && args[3] !== 0)
+      throw new Error(\'XCreateGC values are not supported\');
+    if (name === \'XDrawString\') {
+      if (!Number.isSafeInteger(args[6]) || args[6] < 0) throw new Error(\'invalid text length\');
+      if (__is_oak_string(args[5]) || typeof args[5] === \'string\') {
+        if (__oak_bytes_from_string(args[5]).length < args[6]) throw new Error(\'text buffer too small\');
+      } else requireRegion(5, args[6]);
+    }
+    if (name === \'XNextEvent\') requireRegion(1, 192);
+    if (name === \'XLookupString\') {
+      requireRegion(0, 192);
+      if (args[2] < 0 || args[2] > 1048576) throw new Error(\'invalid text buffer length\');
+      requireRegion(1, args[2]);
+      if (args[3] != null && args[3] !== 0) throw new Error(\'keysym output is not supported\');
+      if (args[4] != null && args[4] !== 0) throw new Error(\'compose status is not supported\');
+    }
+    const result = fn(...converted);
+    for (const {region, buffer} of copied.values()) {
+      for (let i = 0; i < buffer.length; i++) region.bytes[i] = buffer[i];
+      if (region.owner) region.owner._s = buffer.toString(\'latin1\');
+    }
+    const r1 = typeof result === \'bigint\' ? Number(result) : result;
+    if (!Number.isSafeInteger(r1)) throw new Error(\'native result exceeds exact JavaScript integer range\');
+    return {type: Symbol.for(\'success\'), r1, r2: 0, errno: 0};
+  } catch (e) {
+    return __oak_io_error(\'Node X11 call failed: \' + (e && e.message ? e.message : String(e)));
+  }
 }
 
 // Virtual sysproc: resolve procedures from registered Oak modules.
@@ -2555,7 +2730,7 @@ function ___runtime_proc() {
 			pid: int(process.pid) ?? 0,
 			exe: __as_oak_string((process.argv && process.argv[0]) || ""),
 			cwd: __as_oak_string((typeof process.cwd === "function" ? process.cwd() : "")),
-			argv: (process.argv || []).map(__as_oak_string),
+			argv: args(),
 			cpus,
 		};
 	}
@@ -2563,7 +2738,7 @@ function ___runtime_proc() {
 		pid: 0,
 		exe: null,
 		cwd: __as_oak_string("/"),
-		argv: [__as_oak_string((typeof window === "object" && window.location ? window.location.href : ""))],
+		argv: args(),
 		cpus: 1,
 	};
 }
@@ -2585,6 +2760,10 @@ function ___runtime_sys_info() {
 				}
 			} catch (_) {}
 		}
+		// Match the GOOS/GOARCH names exposed by the native runtime.
+		if (platform === "win32") platform = "windows";
+		if (arch === "x64") arch = "amd64";
+		else if (arch === "ia32") arch = "386";
 		return {
 			os: __as_oak_string(platform),
 			arch: __as_oak_string(arch),
@@ -4313,11 +4492,10 @@ var __oak_builtin_wait = wait;
 
 // gui-web browser host: returned as a value for module exports.
 function __oak_gui_web_createBrowser(engine) {
-  const encoder = new TextEncoder();
   const decoder = new TextDecoder();
   function oakText(value) {
     if (typeof value !== \'string\') throw new TypeError(\'Expected a string\');
-    return Array.from(encoder.encode(value), b => String.fromCharCode(b)).join(\'\');
+    return __oak_from_host_text(value);
   }
   function plain(value, depth = 0) {
     if (depth > 24) throw new Error(\'Result nesting limit exceeded\');

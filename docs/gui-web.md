@@ -1,42 +1,46 @@
 # gui-web
 
-Canvas/WebGL middleware helpers for web and JS runtimes. Implements a command queue model that records drawing and WebGL calls into `window.messages`.
+Canvas and WebGL helpers for the GUI facade. Browser windows present Canvas 2D and a bounded WebGL command set; recorder-only windows still record commands in `window.messages` without presenting them.
 
 Key exports
 
 - `createCanvas(window, id?, options?)` — configure canvas metadata
 - `fillRect` and `drawText` — emit the regular web frame commands using GUI-compatible signatures
 - `createBrowserHost(engine)` — return the JavaScript browser API for an explicit module export; `installBrowserHost(engine)` remains available for classic-script hosts that deliberately want a global
-- `initWebGL(window, contextName?, attrs?)` — initialize WebGL middleware
-- `webglCreateShader`, `webglCreateProgram`, `webglUseProgram`, `webglDrawArrays`, `webglFlush` — command-recording shims
+- `initWebGL(window, contextName?, attrs?)` — create a browser WebGL context, or configure a recorder
+- `webglCreateShader`, `webglCreateProgram`, `webglUseProgram` — compile, link and use shaders
+- `webglCreateArrayBuffer(window, values)` and `webglBindAttribute(window, program, name, buffer, size)` — upload up to 65,536 finite floats and bind a float vertex attribute
+- `webglClearColor`, `webglViewport`, `webglClear`, `webglDrawArrays`, `webglFlush` — submit and present
 
 Notes
 
-- The web backend does not call native host APIs directly; it records operations for a host bridge to execute.
+- `GUI` creates a Canvas 2D surface automatically in a browser. WebGL is
+  initialized on first use (or explicitly to choose WebGL 2 or context
+  attributes), in a separate, detached canvas. A flush copies its current
+  output into the Canvas frame at the flush position, so 2D commands before
+  and after it remain ordered. This copy has a performance cost; it is not a
+  direct swapchain presenter. Browser context, compilation, link and GL errors
+  return `:error`. Shader, program and buffer handles belong to their window.
+- This is not a complete WebGL binding: uniforms, textures, indices, arbitrary
+  buffer updates and automatic context-loss recovery are not yet implemented.
+  Native Vulkan/OpenGL and Node presentation are not provided by this path;
+  Node `GUI.createWindow` currently returns an error.
+- The standalone recorder is not a renderer. Successful recorded operations
+  alone do not establish that a host executed or presented them.
 - [web-sim](web-sim.md) provides a deterministic mock host for command, input,
   resource and native Wasm integration tests; it does not render a browser.
 
 ## Explicit local invalidation after context loss
 
-`GUI.invalidateWebGLResources(window)` (also exported by `gui-web`) is an
-opt-in bookkeeping operation for a host that has detected an actual WebGL
-context loss. It discards the window's pending local message/command queues,
-shader/program/buffer records, active program and shader-program cache. It
-returns `{type: :ok, droppedMessages: N}` and keeps the next resource ID
-monotonic, so a later render records new IDs instead of reusing invalidated
-ones. Other windows are unaffected. It returns an error for non-web backends.
-
-This operation intentionally drops **all pending messages**, including canvas
-commands, and does not revoke callbacks already delivered to `webBridge`, clear
-queues held by the host, delete GPU objects or report a restored context. The
-host must stop submissions, discard or fence its own stale work, handle the
-browser context-loss and restoration events, reinitialize the actual context,
-and call for a redraw only after restoration. Old externally held program or
-shader objects are not made safe to use. This is not an automatic browser event
-handler, acknowledgment protocol, GPU resource manager, or a guarantee of
-recovery. `test/conformance/webgl_context_invalidation.oak` checks local
-invalidation and subsequent command regeneration with a mock window; it does
-not create or execute a browser WebGL context.
+`GUI.invalidateWebGLResources(window)` clears local queues, resource records
+and shader caches. For a browser context it also attempts to delete its WebGL
+programs, shaders and buffers and rejects old handles. IDs remain monotonic.
+It drops **all pending messages**, including Canvas commands, and cannot retract
+work already delivered to a bridge. It does not automatically handle browser
+context loss or recreate resources: clients must stop submission and rebuild
+their resources after the context is restored. Operations while the context is
+lost return an error. A recorder remains a deterministic mock; it does not
+exercise a browser context.
 
 ## Browser presentation
 

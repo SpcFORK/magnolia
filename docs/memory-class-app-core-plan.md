@@ -55,7 +55,7 @@ Example:
 go build -o /tmp/magnolia-memory .
 python3 tools/measure-memory.py /tmp/magnolia-memory \
   --count 10000 --runs 3 --output /tmp/magnolia-memory.json
-python3 -m unittest discover -s tools -p 'test_measure_memory.py' -v
+python3 -m unittest discover -s test/tooling -p 'test_measure_memory.py' -v
 ```
 
 The small supervisor forks the measured child *after* it has exec'd; on Linux,

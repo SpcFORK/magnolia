@@ -35,12 +35,24 @@ async function load(context) {
 }
 (async () => {
   const api = await load(context);
+  // Host-to-Oak text conversion is shared with the general runtime and does
+  // not require a browser-demo-specific TextEncoder instance.
+  const noEncoder = vm.createContext({TextDecoder, URL, console, setTimeout, clearTimeout, setInterval, clearInterval});
+  const encoderFree = (await load(noEncoder)).createSimulation();
+  assert.equal(encoderFree.route('/😀', '<p>😀</p>').type, 'ok');
+  const encoderFreePage = encoderFree.navigate('/😀'); encoderFree.pump();
+  assert.equal((await encoderFreePage).type, 'ok');
+  assert.equal(encoderFree.snapshot().lines[0], '😀');
+  encoderFree.close();
   const b = api.createSimulation();
   assert.equal(b.route('/a', '<title>Café</title><p>héllo <a href="/b">next</a></p>').type, 'ok');
   b.route('/b', '<p>Second</p>');
   const first = b.navigate('/a'); assert.equal(b.snapshot().status, 'loading'); b.pump();
   assert.equal((await first).type, 'ok');
   const state = b.snapshot(); assert.equal(state.title, 'Café'); assert.equal(state.lines[0], 'héllo next');
+  b.route('/unicode-😀', '<p>😀 \ud800</p>');
+  const unicode = b.navigate('/unicode-😀'); b.pump(); await unicode;
+  assert.equal(b.snapshot().lines[0], '😀 �');
   b.route('/lang', `<p id="msg">old</p><script type="text/x-magnolia">who := '世界'
 document.querySelector('#msg').textContent <- 'Hello ' + who</script>`);
   const lang = b.navigate('/lang'); b.pump(); await lang;

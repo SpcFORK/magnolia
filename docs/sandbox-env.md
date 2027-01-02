@@ -50,7 +50,7 @@ go build -o /tmp/ref/magnolia .    # grep stderr: go build can exit 0 on errors
 | `magnolia build --go ...` | Go-file backend (`lib/codegen-go.oak`) |
 | `go test ./...` | full test suite |
 | `go test -bench BenchmarkBytecode -benchmem .` | micro-bench, allocs/op |
-| `PROBE_FILE=<path> go test -run TestParseProbe -count=1 .` | parse a probe file |
+| `go test -run '^TestParseCodegenC$' -count=1 .` | parse the C generator with the Go parser |
 
 ## 4. Benchmarks / ledger
 

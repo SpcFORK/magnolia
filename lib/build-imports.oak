@@ -228,15 +228,51 @@ fn addImportsFromSource(path, file, moduleNodes, importAssignmentNode, web?, run
 		node.function.val != 'import', len(node.args) != 1, type(node.args.(0)) != :object -> false
 		_ -> node.args.(0).type = :string
 	}
-	fn collectImportCalls(node, acc) if type(node) {
+	// Binding patterns in a local declaration introduce a name only after
+	// their initializer has been traversed.
+	fn bindsImport?(node) if type(node) != :object {
+		true -> false
+		_ -> if node.type {
+			:identifier -> node.val = 'import'
+			:list -> node.elems |> std.some(bindsImport?)
+			:object -> node.entries |> std.some(fn(entry) bindsImport?(entry.val))
+			_ -> false
+		}
+	}
+	fn declaresImport?(node) if type(node) != :object {
+		true -> false
+		_ -> if node.type {
+			:assignment -> node.local? = true & bindsImport?(node.left)
+			:function, :class -> node.name = 'import'
+			_ -> false
+		}
+	}
+	fn collectSequence(nodes, acc, shadowed?) {
+		state := {shadowed: shadowed?}
+		nodes |> each(fn(node) {
+			collectImportCalls(node, acc, state.shadowed)
+			if declaresImport?(node) -> state.shadowed <- true
+		})
+		acc
+	}
+	fn collectImportCalls(node, acc, shadowed?) if type(node) {
 		:list -> {
-			node |> each(fn(n) collectImportCalls(n, acc))
+			node |> each(fn(n) collectImportCalls(n, acc, shadowed?))
 			acc
 		}
-		:object -> {
-			if importCall?(node) -> acc << node
-			node |> keys() |> each(fn(k) if k != 'tok' -> collectImportCalls(node.(k), acc))
-			acc
+		:object -> if node.type = :block {
+			true -> collectSequence(node.exprs, acc, shadowed?)
+			_ -> {
+				if !shadowed? & importCall?(node) -> acc << node
+				// A parameter named import shadows the builtin throughout the
+				// function body, including nested closures.
+				innerShadowed? := shadowed?
+				if node.type = :function | node.type = :class ->
+					innerShadowed? <- shadowed? | (node.args |> std.contains?('import')) | node.restArg = 'import' | node.name = 'import'
+				node |> keys() |> each(fn(k) if k != 'tok' ->
+					collectImportCalls(node.(k), acc, if k = 'body' {true -> innerShadowed?, _ -> shadowed?}))
+				acc
+			}
 		}
 		_ -> acc
 	}
@@ -270,7 +306,7 @@ fn addImportsFromSource(path, file, moduleNodes, importAssignmentNode, web?, run
 		}
 	}
 
-	cachedParseFn(path, file) |> collectImportCalls([]) |> with each() fn(call) {
+	cachedParseFn(path, file) |> collectSequence([], false) |> with each() fn(call) {
 		importName := canonicalImport(call)
 		if runtimeLibQ(importName) {
 			true -> if moduleNodes.(importName) = ? -> addImportsFromSource(importName
