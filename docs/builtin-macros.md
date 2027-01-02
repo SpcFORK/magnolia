@@ -11,14 +11,76 @@ JavaScript, Go and C, and the user-macro integration exercises dynamic Virtual
 macro bodies in generated JavaScript and Go.
 
 **Compatibility:** `match`, `validate`, `guard`, `with_resource`,
-`state_machine`, `binary_layout`, `let_value`, `if_present`, `tap_value`, and
-`recover_result` are reserved as bare call names in
+`state_machine`, `binary_layout`, `let_value`, `if_present`, `tap_value`,
+`recover_result`, `target_if`, `platform_if`, `class_fields`, and `enum`
+are reserved as bare call names in
 macro-processed source. Matching is syntactic, not scope-aware: a local
 function with one of those names does not suppress the built-in. Rename it or
 call it as a property (for example `obj.match(...)`). An explicitly declared
 `mc` or registered API macro overrides the corresponding built-in in its own
 macro context. Property calls are not expanded. Spread arguments are rejected.
 Expansion and scope limitations also apply; see [syntax macros](syntax-macros.md).
+
+## Targets and platforms
+
+```oak
+present := target_if(:web, webImplementation(), nativeImplementation())
+message := platform_if(:windows, 'Windows', 'another OS')
+```
+
+`target_if` selects one raw branch at macro expansion, before expanding that
+branch or collecting imports; the other branch is removed. Its literal target
+is the builder output (`:oak`, `:web`, `:go`, `:c`, etc.), `:interpreter` for
+ordinary source execution, or `:virtual` for Virtual source evaluation. It
+identifies a **backend**, not a CPU or operating system: in particular a Go
+binary can be cross-compiled after Magnolia emits its source. `:bin` denotes a
+builder output, not an ordinary bytecode-interpreter invocation. Unrecognized
+targets fail expansion. Target selection in a generated standalone Oak bundle
+has already happened when the bundle was built.
+
+`platform_if` instead emits an ordinary lazy conditional that checks the OS
+of the **running program** through `runtime.sysInfo().os`. Both branches remain
+in the program and participate in import collection. Its first argument is a
+literal OS atom such as `:windows`, `:linux`, `:darwin`, or `:js`. Browser
+OS detection uses the existing runtime's user-agent heuristic and is not a
+reliable capability or security check. Neither form detects architecture or
+provides OS-level compile-time pruning for cross-compilation.
+
+## Explicit class fields and enums
+
+The existing class assignment-block lowering is also available as a macro:
+
+```oak
+fn counter(start) class_fields(['start'], {
+    value := start
+    add := fn(n) value <- value + n
+})
+c := counter(4)
+c.add(3) // c.value is 7
+
+e := enum({}, [[1, 'asd'], ['asd', 1], ['other', 9]])
+// e.1 is 'asd', e.asd is 1, e.other is 9
+```
+
+`class_fields` uses the same parser transformation as `cs` field blocks; it
+returns an ordinary object-producing expression, not a class or inheritance
+system. Its first argument is a literal list of names to keep separate from the
+helper's generated self binding (include constructor parameter names); its
+second is a nonempty block of local identifier assignments. Class fields and
+methods follow the existing class-sugar rules. Like other macros it is not
+hygienic; avoid free names beginning with `__oakClassSelf` or list them in the
+reserved names. The underlying transformer is also available as
+`syntax-parse.classBodyFromAssignmentBlock(body, reservedNames)` and returns
+`[ast, success]`.
+
+`enum(base, [[key, value], ...])` expands to the same nested property
+assignments as `((base.(key1) <- value1).(key2) <- value2)`. It can add
+arbitrary one-way or reciprocal enum mappings, with no separate enum-size cap;
+the general macro AST and recursion limits still apply. Its argument pairs
+are syntax, not a dynamically supplied list. As with the underlying chained
+assignment, evaluation order follows the backend's property-assignment rules;
+avoid side effects in the base, keys, or values when their order matters.
+The direct syntax `({}.1 <- 'asd').asd <- 1` already works without a macro.
 
 ## Scoped values, nulls and result recovery
 

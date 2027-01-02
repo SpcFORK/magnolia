@@ -44,7 +44,7 @@ func (a *bootstrapAmbient) background() [ambientWidth * ambientHeight * 4]byte {
 			q := clampFloat(1-ex*ex*9-ey*ey*5, 0, 1)
 			q *= q
 			i := (y*ambientWidth + x) * 4
-			out[i], out[i+1], out[i+2] = byte(29+int(103*p+92*q)), byte(18+int(72*p+22*q)), byte(14+int(16*p+64*q))
+			out[i], out[i+1], out[i+2] = byte(253-int(3*p+8*q)), byte(250-int(12*p+20*q)), byte(248-int(18*p+6*q))
 		}
 	}
 	a.backgroundPixels, a.backgroundTime, a.backgroundValid = out, a.t, true

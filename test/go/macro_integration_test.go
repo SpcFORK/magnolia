@@ -450,3 +450,60 @@ print(string([inline(next()), x, mixed(2, x), !inline(x = 2), discard(next())]))
 		t.Log("Node unavailable; JS macro validation test skipped")
 	}
 }
+
+// Target branches must be removed before import discovery, not merely skipped
+// at runtime. Exercise the exposed field and chain macros on generated targets.
+func TestPlatformAndSugarMacros(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds CLI and generated targets")
+	}
+	goTool, err := exec.LookPath("go")
+	if err != nil {
+		t.Skip("Go toolchain unavailable")
+	}
+	dir := t.TempDir()
+	run := func(name string, args ...string) string {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+		defer cancel()
+		out, err := exec.CommandContext(ctx, name, args...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("%s: %v\n%s", name, err, out)
+		}
+		return string(out)
+	}
+	cli := filepath.Join(dir, "magnolia")
+	if runtime.GOOS == "windows" {
+		cli += ".exe"
+	}
+	run(goTool, "build", "-o", cli, ".")
+	entry := filepath.Join(dir, "platform.oak")
+	source := `target := target_if(:web, 'web', target_if(:go, 'go', target_if(:interpreter, 'interpreter', import('missing-not-selected'))))
+fn counter(n) class_fields(['n'], {value := n, bump := fn(d) value <- value + d})
+c := counter(4)
+c.bump(3)
+e := enum({}, [[1, 'asd'], ['asd', 1]])
+v := {readFile: fn(_) 'echo not executed'}
+shell := foreign(:shell, v, 'demo.sh')
+parsed := foreign(:args, ['program', 'main.oak', 'run', '--name', 'Ada'])
+runtimeMatch := platform_if(:linux, true, false) = (import('runtime').sysInfo().os = 'linux')
+print(string([target, c.value, e.1, e.asd, shell.value, parsed.opts.name, runtimeMatch]))`
+	if err := os.WriteFile(entry, []byte(source), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := run(cli, "--no-hints", entry); got != "['interpreter', 7, 'asd', 1, 'echo not executed', 'Ada', true]" {
+		t.Fatal(got)
+	}
+	goSource := filepath.Join(dir, "program.go")
+	run(cli, "--no-hints", "build", "--go", "--entry", entry, "--output", goSource)
+	if got := run(goTool, "run", goSource); got != "['go', 7, 'asd', 1, 'echo not executed', 'Ada', true]" {
+		t.Fatal(got)
+	}
+	if node, err := exec.LookPath("node"); err == nil {
+		js := filepath.Join(dir, "program.js")
+		run(cli, "--no-hints", "build", "--web", "--entry", entry, "--output", js)
+		if got := run(node, js); got != "['web', 7, 'asd', 1, 'echo not executed', 'Ada', true]" {
+			t.Fatal(got)
+		}
+	}
+}

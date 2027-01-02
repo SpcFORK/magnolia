@@ -33,8 +33,31 @@ hasOakExt? := buildIncludes.hasOakExt?
 // afterwards.
 // Builtin syntactic forms are installed after user/API macros, allowing an
 // explicit mc declaration or registered API macro to override the default.
-fn builtinMacros(syntax, macros) {
+fn builtinMacros(syntax, macros, target) {
 	macros := std.clone(default(macros, {}))
+	target := default(target, 'interpreter')
+	// Target selection happens before descending into either branch, so the
+	// discarded syntax is neither expanded nor included in the import graph.
+	if macros.target_if = ? -> macros.target_if <- syntax.Macro(fn(args, call) if true {
+		call.restArg != ? | len(args) != 3 -> {type: :error, kind: :macro, error: 'target_if expects a literal target and two branches'}
+		args.0.type != :atom -> {type: :error, kind: :macro, error: 'target_if target must be a literal atom'}
+		!std.contains?(['interpreter', 'virtual', 'oak', 'web', 'wasm', 'ast', 'bin', 'doc', 'ts', 'lua', 'java', 'go', 'c', 'cc', 'native', 'graph'], args.0.val) -> {type: :error, kind: :macro, error: 'target_if received an unknown target'}
+		_ -> if args.0.val = target {true -> args.1, _ -> args.2}
+	})
+	// Runtime OS detection is separate from compile-time target selection:
+	// cross-compiled binaries must not assume the build host's OS.
+	if macros.platform_if = ? -> macros.platform_if <- syntax.Macro(fn(args, call) if true {
+		call.restArg != ? | len(args) != 3 -> {type: :error, kind: :macro, error: 'platform_if expects a literal OS and two branches'}
+		args.0.type != :atom -> {type: :error, kind: :macro, error: 'platform_if OS must be a literal atom'}
+		!std.contains?(['windows', 'linux', 'darwin', 'android', 'ios', 'freebsd', 'openbsd', 'netbsd', 'dragonfly', 'solaris', 'aix', 'plan9', 'js', 'unknown'], args.0.val) -> {type: :error, kind: :macro, error: 'platform_if received an unknown OS'}
+		_ -> {
+			vt := import('VirtualToken')
+			info := vt.FnCallNode(vt.ImportMemberNode('runtime', 'sysInfo'), [])
+			os := vt.PropertyAccessNode(info, vt.IdentifierNode('os'))
+			condition := vt.BinaryEq(os, vt.StringNode(args.0.val))
+			import('syntax-templates').ifElse(condition, args.1, args.2)
+		}
+	})
 	if macros.comprehend = ? -> macros.comprehend <- syntax.Macro(fn(args, call) if call.restArg != ? {
 		true -> { type: :error, kind: :macro, error: 'spread arguments are not supported in comprehend calls' }
 		_ -> import('comprehensions').expand(args)
@@ -51,7 +74,7 @@ fn builtinMacros(syntax, macros) {
 		true -> { type: :error, kind: :macro, error: 'spread arguments are not supported in foreign calls' }
 		_ -> import('foreign-macros').expand(args)
 	})
-	['match', 'guard', 'with_resource', 'validate', 'state_machine', 'binary_layout',
+	['class_fields', 'enum', 'match', 'guard', 'with_resource', 'validate', 'state_machine', 'binary_layout',
 	 'let_value', 'if_present', 'tap_value', 'recover_result'] |> std.each(fn(name) if macros.(name) = ? -> {
 		macros.(name) <- syntax.Macro(fn(args, call) if call.restArg != ? {
 			true -> { type: :error, kind: :macro, error: 'spread arguments are not supported in ' + name + ' calls' }
@@ -61,11 +84,11 @@ fn builtinMacros(syntax, macros) {
 	macros
 }
 
-fn expandModuleMacros(path, nodes, log, syntax, format, extraMacros) {
+fn expandModuleMacros(path, nodes, log, syntax, format, extraMacros, target) {
 	mdefs := syntax.macroDefs(nodes)
 	if len(mdefs) = 0 {
 		true -> {
-			macros := builtinMacros(syntax, extraMacros)
+			macros := builtinMacros(syntax, extraMacros, target)
 			if syntax.hasMacroCall(nodes, macros) { true -> syntax.expandMacros(nodes, macros), _ -> nodes }
 		}
 		_ -> {
@@ -86,7 +109,7 @@ fn expandModuleMacros(path, nodes, log, syntax, format, extraMacros) {
 			// only built-ins here, not user macros: their parameters do not
 			// yet have values. A declared/API macro keeps its name as an
 			// ordinary Virtual call inside bodies, preserving overrides.
-			bodyMacros := builtinMacros(syntax, {})
+			bodyMacros := builtinMacros(syntax, {}, target)
 			keys(macroMap) |> with each() fn(name) if macroMap.(name) != ? -> bodyMacros.(name) <- _
 			mdefs |> with each() fn(d) bodyMacros.(d.name) <- _
 			mdefs |> with each() fn(d) {
@@ -192,7 +215,7 @@ fn expandModuleMacros(path, nodes, log, syntax, format, extraMacros) {
 	}
 }
 
-fn cachedParse(path, text, moduleNodes, log, abort, syntax, format) if cached :=
+fn cachedParse(path, text, moduleNodes, log, abort, syntax, format, target) if cached :=
 	moduleNodes.(path) {
 	? -> {
 		log(format('[magnolia build] Parsing {{0}}...', path))
@@ -206,7 +229,7 @@ fn cachedParse(path, text, moduleNodes, log, abort, syntax, format) if cached :=
 					nodes.pos.2, nodes.error))
 			}
 			_ -> {
-				expanded := expandModuleMacros(path, nodes, log, syntax, format)
+				expanded := expandModuleMacros(path, nodes, log, syntax, format, ?, target)
 				if type(expanded) = :object & expanded.type = :error -> abort(format('[macro] {{0}}: {{1}}', path, expanded.error))
 				moduleNodes.(path) <- expanded
 				expanded

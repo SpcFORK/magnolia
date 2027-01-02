@@ -405,8 +405,8 @@ w := import('installer-win-background')
 a := v.createAnimation()
 b := bits(v.backgroundBytes(a))
 n := len(b)
-[ n = v.FIELD_WIDTH * v.FIELD_HEIGHT * 4, b.0 = 29, b.1 = 18, b.2 = 14, b.3 = 0,
- b.(n - 4) >= 29, b.(n - 3) >= 18, b.(n - 2) >= 14, b.(n - 1) = 0,
+[ n = v.FIELD_WIDTH * v.FIELD_HEIGHT * 4, b.0 = 253, b.1 = 250, b.2 = 248, b.3 = 0,
+ b.(n - 4) >= 242, b.(n - 3) >= 218, b.(n - 2) >= 224, b.(n - 1) = 0,
  w.draw(0, v.FIELD_WIDTH, v.FIELD_HEIGHT, v.WIDTH, v.HEIGHT, bits(b)) = false ]`
 	for _, bc := range []bool{false, true} {
 		if got := evalInstaller(t, src, bc).String(); got != "[true, true, true, true, true, true, true, true, true, true]" {
