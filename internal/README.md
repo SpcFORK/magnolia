@@ -16,8 +16,12 @@ mean the repository contains no third-party code or has no host dependencies:
   on `math/rand.Seed`, which recent Go versions ignore by default.
 - Windows dynamic symbol resolution uses the standard library `syscall`
   package rather than x/sys/windows.
+- `flash-player-java/` contains the original supplied Flash class files and
+  project extensions, tests and a size/hash manifest. The original class-file
+  license and redistribution terms have not been established in this checkout;
+  the manifest is an integrity check, not proof of provenance or permission.
 
-Each directory retains its license and applicable Go Authors license; the
+The Go dependencies retain their licenses and applicable Go Authors license; the
 installer places a combined copy next to the executable. Local copies must be
 reviewed and maintained when upstream fixes are released. They are not updated
 automatically. See [the platform dependency review](../docs/platform-dependencies.md)

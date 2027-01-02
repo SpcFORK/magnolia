@@ -1,0 +1,116 @@
+// Shared intern-pool in Magnolia's experimental native IR compiler. These
+// tests check pool indices and exposed-list semantics, not native execution.
+std := import('std')
+debug := import('debug')
+Virtual := import('Virtual')
+codegen := import('codegen-native')
+
+fn refs(c) c.getInstructions() |> std.map(fn(inst) [inst.a.stringIdx, inst.a.atomIdx])
+fn literal(c, kind, value) c.compileNode({type:kind, val:value})
+
+fn run(t) {
+ c := codegen.createIRCompiler()
+ nul := 'a' + char(0) + 'b'
+ values := ['alpha','beta','alpha','','__proto__',nul,nul,'beta',37,37,:x,:x]
+ values |> std.each(fn(v, i) literal(c, if i % 2 = 0 {true -> :string, _ -> :atom}, v))
+ actual := refs(c)
+ expected := [[0,?],[?,1],[0,?],[?,2],[3,?],[?,4],[4,?],[?,1],[5,?],[?,5],[6,?],[?,6]]
+ if string(actual) != string(expected) -> debug.println({actual:actual, expected:expected})
+ 'IR compiler preserves literal and atom pool indices' |> t.eq(actual, expected)
+ pool := c.getStringPool()
+ 'IR pool preserves ordering and fallback values' |> t.eq([
+  pool.0, pool.1, pool.2, pool.3, bits(pool.4), pool.5, pool.6],
+  ['alpha','beta','','__proto__',[97,0,98],37,:x])
+
+ // Reference the old linear-search semantics on a deterministic corpus with
+ // repeated, unique, NUL, empty, and special property names interleaved.
+ many := codegen.createIRCompiler()
+ reference := []
+ expectedIndices := []
+ std.range(512) |> std.each(fn(i) {
+  value := if true {
+   i % 13 = 0 -> 'nul' + char(0) + string(i % 7)
+   i % 17 = 0 -> '__proto__'
+   i % 19 = 0 -> ''
+   _ -> 'key-' + string((i * 37) % 223)
+  }
+  idx := std.indexOf(reference, value)
+  if idx = -1 -> { reference << value, idx <- len(reference) - 1 }
+  expectedIndices << idx
+  literal(many, :string, value)
+ })
+ actualIndices := many.getInstructions() |> std.map(fn(inst) inst.a.stringIdx)
+ if string(actualIndices) != string(expectedIndices) -> debug.println('native IR interning differs from linear reference')
+ 'native IR pool matches linear reference corpus' |> t.eq([actualIndices, many.getStringPool()], [expectedIndices, reference])
+
+ exposed := codegen.createIRCompiler()
+ literal(exposed, :string, 'old')
+ mutable := exposed.getStringPool()
+ mutable.0 <- 'changed'
+ mutable << 'inserted'
+ literal(exposed, :string, 'old')
+ literal(exposed, :atom, 'changed')
+ literal(exposed, :string, 'inserted')
+ 'mutable getter is respected after indexed interning' |> t.eq([
+  mutable, refs(exposed)], [['changed','inserted','old'], [[0,?],[2,?],[?,0],[1,?]]])
+
+ afterCompile := codegen.createIRCompiler()
+ compiled := afterCompile.compile({type: :string, val:'a'})
+ compiled.stringPool.0 <- 'changed'
+ literal(afterCompile, :string, 'a')
+ literal(afterCompile, :string, 'changed')
+ inst := afterCompile.getInstructions()
+ 'compile result exposes the same mutable pool as before' |> t.eq([
+  compiled.stringPool, inst.1.a.stringIdx, inst.3.a.stringIdx, inst.4.a.stringIdx],
+  [['changed','a'],0,1,0])
+
+ // An oversized value bypasses the bounded intern helper without changing
+ // equality or subsequent indices. It is only a private compiler test.
+ long := 'x'
+ std.range(18) |> std.each(fn(_) long <- long + long)
+ huge := codegen.createIRCompiler()
+ literal(huge, :string, long)
+ literal(huge, :string, 'short')
+ literal(huge, :atom, long)
+ literal(huge, :atom, 'short')
+ 'unsupported oversized key retains legacy behavior' |> t.eq(refs(huge), [[0,?],[1,?],[?,0],[?,1]])
+
+ // Function names are first-match, including duplicate declarations. The
+ // exposed pair table remains caller-mutable, including after compile().
+ fn decl(c, name) c.compileNode({type: :function,name:name,args:[],body:{type: :int,val:1}})
+ fn call(c, name) {
+  before := len(c.getInstructions())
+  c.compileNode({type: :fnCall,function:{type: :identifier,val:name},args:[]})
+  c.getInstructions().(before)
+ }
+ fns := codegen.createIRCompiler()
+ decl(fns,'first')
+ decl(fns,'other')
+ decl(fns,'first')
+ firstCall := call(fns,'first')
+ missingCall := call(fns,'missing')
+ table := fns.getFnTable()
+ 'indexed named-function calls keep first-match and missing behavior' |> t.eq([
+  firstCall.op,firstCall.a,missingCall.op,missingCall.a],
+  [:ir_call,table.(0).(1),:ir_const,0])
+ table.(0).(1) <- 'caller_changed'
+ table << ['external','external_label']
+ 'escaped function table mutations are observed' |> t.eq([
+  call(fns,'first').a,call(fns,'external').a],['caller_changed','external_label'])
+ oddFns := codegen.createIRCompiler()
+ decl(oddFns,'nul'+char(0))
+ decl(oddFns,'normal')
+ 'unsupported function name falls back without hiding later names' |> t.eq([
+  call(oddFns,'nul'+char(0)).a,call(oddFns,'normal').a],
+  [oddFns.getFnTable().(0).(1),oddFns.getFnTable().(1).(1)])
+ outFns := codegen.createIRCompiler()
+ out := outFns.compile({type: :function,name:'from_compile',args:[],body:{type: :int,val:1}})
+ out.fnTable.(0).(1) <- 'modified_after_compile'
+ 'compile result function table remains mutable' |> t.eq(call(outFns,'from_compile').a,'modified_after_compile')
+
+ vm := Virtual.createStandardVM()
+ vm.globalScope.codegen <- codegen
+ source := 'c := codegen.createIRCompiler()\nc.compileNode({type: :string, val: \'same\'})\nc.compileNode({type: :atom, val: \'same\'})\n[c.getStringPool(), c.getInstructions().1.a.atomIdx]'
+ 'Virtual tree can use native compiler shared pool' |> t.eq(vm.run(source), [['same'],0])
+ 'Virtual bytecode can use native compiler shared pool' |> t.eq(vm.runBytecode(source, {sync:true}), [['same'],0])
+}

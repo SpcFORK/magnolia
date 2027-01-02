@@ -1,12 +1,13 @@
 # Configuration files
 
-`config-files` is an **opt-in** file-loading layer alongside the existing
-[`data`](data.md) string parsers. It uses [`foreign`](foreign-imports.md),
-[`comprehend`](comprehensions.md), `match`, `guard`, and `validate`; importing
-`data` alone does not change and does not load this layer.
+Configuration loading is part of the [`data`](data.md) facade as
+`data.Config`. The same module can also be imported directly with
+`import('config-files')`. It uses [`foreign`](foreign-imports.md),
+[`comprehend`](comprehensions.md), `guard`, and `validate`; existing string
+parser behavior is unchanged.
 
 ```oak
-config := import('config-files')
+config := import('data').Config
 vfs := { readFile: fn(path) if path = 'settings.json' -> '{"name":"Ada"}' }
 result := config.loadChecked(:json, 'settings.json', {
     name: [:string, :required]
@@ -20,12 +21,21 @@ if result.type = :ok -> print(result.value.name)
   an unsupported format returns `{type: :error, kind: :config, error: ...}`
   without reading. Omit `vfs` (or pass `?`) to use the host filesystem, whose
   relative paths start at the process working directory. An explicit VFS must
-  provide synchronous `readFile(path)` returning a byte string or `?`.
+  provide synchronous `readFile(path)` returning a byte string or `?`, or
+  pass that reader function directly. When calling from Virtual code, pass
+  `vfs.readFile` as a top-level argument: Virtual does not bridge guest
+  closures nested in objects passed to host library functions.
 * `loadMany(format, paths, vfs?)` returns a list of independent results in
   input order. It takes a shallow snapshot of the input list before reading;
   an individual error does not stop later reads. A non-list returns a
   `kind: :comprehension` error **instead of a list**. Repeated paths are read
   repeatedly, without caching.
+* `loadManyUntilError(format, paths, vfs?)` snapshots the list, reads in order,
+  and returns `{type: :ok, value: values}` if all succeed (including an empty
+  list). It returns the first load error unchanged and does not read later
+  paths. Earlier reads and their side effects are not undone. A non-list
+  returns a `:comprehension` error. The result fold uses recursion and may hit
+  backend call-stack limits for very large path lists.
 * `loadChecked(format, path, schema, vfs?)` propagates a read/parse error
   unchanged; otherwise it validates the parsed object using `validate` and
   returns its result. On success `value` is a shallow copy with defaults;
@@ -37,8 +47,7 @@ parser subsets and error shapes are unchanged; a successful parse is **not**
 proof of strict JSON, INI, TOML, or YAML conformance, nor protection against
 untrusted input. Validation is shallow and is not a sandbox or a complete
 schema system. File access follows the underlying host/VFS, including path and
-symlink behavior. These differences are why the existing `data` APIs were not
-silently replaced. See [foreign imports](foreign-imports.md) for details.
+symlink behavior. Existing string-parsing APIs retain their previous behavior. See [foreign imports](foreign-imports.md) for details.
 
 For a headless retained-UI example that loads a title and checks its draw
 command, run `magnolia --no-hints samples/ui-config.oak`. It does not open a

@@ -1,0 +1,158 @@
+// Construct and serialize HTML fragments. Not an HTML parser or sanitizer.
+std := import('std')
+str := import('str')
+css := import('data-css')
+VOID := ['area', 'base', 'basefont', 'bgsound', 'br', 'col', 'embed', 'frame', 'hr', 'img', 'input', 'keygen', 'link', 'meta', 'param', 'source', 'track', 'wbr']
+RAW := ['script', 'style', 'xmp', 'iframe', 'noembed', 'noframes', 'noscript', 'plaintext']
+RCDATA := ['title', 'textarea']
+fn text(value) {type: :text, value: value}
+fn comment(value) {type: :comment, value: value}
+fn element(tag, attrs, children) {type: :element, tag: tag, attrs: std.default(attrs, {}), children: std.default(children, [])}
+fn doctype() {type: :doctype}
+// A bounded stylesheet is rendered specially rather than allowing arbitrary
+// children inside raw-text <style> elements.
+fn stylesheet(rules) {type: :stylesheet, rules: rules}
+// Portable declarative counterparts to DOM tag/attribute helpers. They build
+// Magnolia nodes; they do not create or mutate browser DOM elements.
+fn attribute(name, value) {type: :attribute, name: if type(name) = :atom {true -> string(name), _ -> name}, value: value}
+fn style(declarations) {
+ result := css.serializeDeclarations(declarations)
+ if result.type = :error {true -> result, _ -> attribute('style', result.value)}
+}
+fn classes(names) if type(names) != :list {
+ true -> _error('HTML classes must be a list of strings or atoms')
+ _ -> if len(names) > 256 {true -> _error('HTML class limit exceeded'), _ -> {
+  s := {valid: true, size: 0, tokens: []}
+  names |> std.each(fn(input) {
+   name := if type(input) = :atom {true -> string(input), _ -> input}
+   if type(name) != :string {true -> s.valid <- false, _ -> {
+    s.size <- s.size + len(name) + 1
+    if name = '' | s.size > 65536 | str.contains?(name, ' ') | str.contains?(name, '\t') | str.contains?(name, '\n') | str.contains?(name, '\r') | str.contains?(name, char(12)) {true -> s.valid <- false, _ -> s.tokens << name}
+   }}
+  })
+  if s.valid {true -> attribute('class', str.join(s.tokens, ' ')), _ -> _error('HTML class names must be nonempty tokens within the size limit')}
+ }}
+}
+// Strings become text, attribute records update attributes, and nested lists
+// flatten in order. Everything else must be a node and is checked at serialize.
+fn tag(name, parts...) {
+ s := {attrs: {}, children: [], count: 0, error: ?}
+ fn add(part, depth) if s.error = ? -> if depth > 128 | s.count >= 10000 {
+  true -> s.error <- _error('HTML tag part limit exceeded')
+  _ -> {
+   s.count <- s.count + 1
+   if type(part) {
+    :list -> part |> std.each(fn(child) add(child, depth + 1))
+    :string -> s.children << text(part)
+    :object -> if part.type {
+     :attribute -> if !_name(part.name) | part.name = '__proto__' {true -> s.error <- _error('invalid HTML attribute name'), _ -> s.attrs.(part.name) <- part.value}
+     :error -> s.error <- part
+     _ -> s.children << part
+    }
+    _ -> s.error <- _error('HTML tag parts must be strings, nodes, attributes or lists')
+   }
+  }
+ }
+ add(parts, 0)
+ if s.error = ? {true -> element(if type(name) = :atom {true -> string(name), _ -> name}, s.attrs, s.children), _ -> s.error}
+}
+fn _error(message) {type: :error, kind: :html, error: message}
+fn _nameChar(c) if type(c) != :string | c = '' {true -> false
+ _ -> str.letter?(c) | str.digit?(c) | c = '-' | c = '_' | c = ':' | c = '.' }
+fn _name(name) if type(name) != :string {true -> false
+ _ -> if len(name) = 0 {true -> false, _ -> str.letter?(name.0) & std.every(name, _nameChar)} }
+
+// Returns a result so unsupported nodes and invalid structure are not silently
+// serialized. The node/depth ceilings also bound cyclic or oversized trees.
+fn serialize(root) {
+ s := {parts: [], error: ?, count: 0}
+ fn fail(msg) if s.error = ? -> s.error <- _error(msg)
+ fn write(value) s.parts << value
+ fn visit(node, depth) if s.error = ? {
+  true -> if depth > 128 | s.count >= 10000 {true -> fail('HTML tree limit exceeded'), _ -> {
+   s.count <- s.count + 1
+   if type(node) = :list {
+    true -> node |> std.each(fn(child) visit(child, depth + 1))
+    _ -> if type(node) != :object {true -> fail('HTML node must be an object or list'), _ -> if node.type {
+     :text -> if type(node.value) != :string {true -> fail('HTML text must be a string'), _ -> write(str.htmlEncode(node.value))}
+     :comment -> if type(node.value) != :string {true -> fail('HTML comment must be a string'), _ -> if str.contains?(node.value, '--') | str.endsWith?(node.value, '-') | str.startsWith?(node.value, '>') | str.startsWith?(node.value, '->') {
+      true -> fail('invalid HTML comment content')
+      _ -> write('<!--' + node.value + '-->')
+     }}
+     :doctype -> write('<!doctype html>')
+     :stylesheet -> {
+      result := css.serializeStylesheet(node.rules)
+      if result.type = :error {true -> fail('invalid CSS stylesheet: ' + result.error), _ -> if str.contains?(result.value, '<') {
+       true -> fail('HTML stylesheet cannot contain a less-than character')
+       _ -> write('<style>' + result.value + '</style>')
+      }}
+     }
+     :element -> if !_name(node.tag) | type(node.attrs) != :object | type(node.children) != :list {
+      true -> fail('HTML element requires a valid tag, attributes and child list')
+      _ -> {
+       tag := str.lower(node.tag)
+       if true {
+        std.contains?(RAW, tag) -> fail('raw-text HTML elements are not supported')
+        std.contains?(VOID, tag) & len(node.children) > 0 -> fail('HTML void element cannot have children')
+        std.contains?(RCDATA, tag) & !std.every(node.children, fn(child) type(child) = :object & child.type = :text & type(child.value) = :string) -> fail('HTML title and textarea require text children')
+        _ -> {
+         write('<' + node.tag)
+         keys(node.attrs) |> std.each(fn(key) if s.error = ? -> {
+          value := node.attrs.(key)
+          if !_name(key) | key = '__proto__' {true -> fail('invalid HTML attribute name'), _ -> if value = ? | value = false {
+           true -> ?
+           _ -> if value = true {true -> write(' ' + key), _ -> if type(value) = :string | type(value) = :int | type(value) = :float {
+            true -> write(' ' + key + '="' + str.htmlEncode(string(value)) + '"')
+            _ -> fail('HTML attribute must be a string, number, boolean or null')
+           }}
+          }}
+         })
+         write('>')
+         if !std.contains?(VOID, tag) -> {
+          node.children |> std.each(fn(child) visit(child, depth + 1))
+          write('</' + node.tag + '>')
+         }
+        }
+       }
+      }
+     }
+     _ -> fail('unsupported HTML node type')
+    }}
+   }
+  }}
+ }
+ visit(root, 0)
+ if s.error = ? {true -> {type: :ok, value: str.join(s.parts, '')}, _ -> s.error}
+}
+
+// Convert the existing XML node representation to HTML nodes, escaping XML
+// text/CDATA during subsequent HTML serialization. This is not an HTML parser.
+fn fromXML(root) {
+ s := {count: 0, error: ?}
+ fn convert(node, depth) if s.error = ? {
+  true -> if depth > 128 | s.count >= 10000 {true -> s.error <- _error('XML conversion tree limit exceeded'), _ -> {
+   s.count <- s.count + 1
+   if type(node) = :list {
+    true -> {out := [], node |> std.each(fn(child) out << convert(child, depth + 1)), out}
+    _ -> if type(node) != :object {true -> s.error <- _error('XML node must be an object or list'), _ -> if node.type {
+     :text, :cdata -> text(node.content)
+     :comment -> comment(node.content)
+     :element -> if type(node.attrs) != :object | type(node.children) != :list {
+      true -> s.error <- _error('XML element requires attributes and children')
+      _ -> {
+       attrs := {}
+       keys(node.attrs) |> std.each(fn(key) if !_name(key) | key = '__proto__' {true -> s.error <- _error('invalid HTML attribute name'), _ -> attrs.(key) <- node.attrs.(key)})
+       element(node.tag, attrs, convert(node.children, depth + 1))
+      }
+     }
+     _ -> s.error <- _error('unsupported XML node type')
+    }}
+   }
+  }}
+ }
+ result := convert(root, 0)
+ if s.error != ? {true -> s.error, _ -> {
+  checked := serialize(result)
+  if checked.type = :error {true -> checked, _ -> {type: :ok, value: result}}
+ }}
+}

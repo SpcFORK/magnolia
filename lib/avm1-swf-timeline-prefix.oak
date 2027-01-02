@@ -9,32 +9,47 @@
 std := import('std')
 scan := import('swf-tag-scan')
 actions := import('avm1-preloader')
+ranges := import('bounded-ranges')
+tagHeader := import('swf-tag-header')
 { at: _at, u16: _u16, u32: _u32 } := import('bytes')
 
 fn _error(message) std.error('SWF5 timeline prefix: ' + message)
-fn _tag(raw, cursor, stop) if cursor < 0 | stop - cursor < 2 {
+fn _tagBody(cursor, stop, code, payload, size) {
+	finish := ranges.end(payload, size, stop)
+	if finish = ? {
+		true -> _error('tag crosses enclosing frame/sprite')
+		_ -> { type: :ok, code: code, offset: cursor
+			payload: payload, size: size, next: finish }
+	}
+}
+// Preserve direct callers outside the shared reader's bounded contract.
+fn _tagLegacy(raw, cursor, stop) if cursor < 0 | stop - cursor < 2 {
 	true -> _error('truncated tag header')
 	_ -> {
 		header := _u16(raw, cursor)
 		code := header >> 6
 		size := header & 63
 		payload := cursor + 2
-		if true {
-			size = 63 -> if stop - payload < 4 {
+		if size = 63 {
+			true -> if stop - payload < 4 {
 				true -> _error('truncated extended tag header')
-				_ -> {
-					size <- _u32(raw, payload)
-					payload <- payload + 4
-					if size > stop - payload {
-						true -> _error('tag crosses enclosing frame/sprite')
-						_ -> { type: :ok, code: code, offset: cursor
-							payload: payload, size: size, next: payload + size }
-					}
-				}
+				_ -> _tagBody(cursor, stop, code, payload + 4, _u32(raw, payload))
 			}
-			size > stop - payload -> _error('tag crosses enclosing frame/sprite')
-			_ -> { type: :ok, code: code, offset: cursor
-				payload: payload, size: size, next: payload + size }
+			_ -> _tagBody(cursor, stop, code, payload, size)
+		}
+	}
+}
+fn _tag(raw, cursor, stop) if type(raw) != :string | type(cursor) != :int |
+	type(stop) != :int | stop > len(raw) {
+	true -> _tagLegacy(raw, cursor, stop)
+	_ -> {
+		header := tagHeader.read(raw, cursor, stop)
+		if header.type = :ok {
+			true -> _tagBody(cursor, stop, header.tag, header.payload, header.size)
+			_ -> if header.code = :long {
+				true -> _error('truncated extended tag header')
+				_ -> _error('truncated tag header')
+			}
 		}
 	}
 }
@@ -95,6 +110,31 @@ fn _sprite(raw, definition, expectedFrames) {
 			}
 		}
 	}
+}
+
+// Inspect records already checked by _sprite. Keep these strict to the
+// original first-frame preloader profile; this is not a general SWF parser.
+fn _frame0(raw, records) {
+	problem := ?
+	barPlace := ?
+	originalAction := ?
+	records |> std.each(fn(tag) if problem = ? -> {
+		if tag.code = 12 -> if originalAction != ? | tag.size > 512 {
+			true -> problem <- 'expected one bounded first-frame DoAction'
+			_ -> originalAction <- tag
+		}
+		if tag.code = 26 -> {
+			placed := _placement(raw, tag)
+			if placed.type != :ok {
+				true -> problem <- placed.message
+				_ -> if placed.depth = 3 & placed.characterId = 6 &
+					placed.flags = 38 & tag.size >= 9 &
+					std.slice(raw, tag.next - 4, tag.next) = 'bar' + char(0) ->
+					barPlace <- placed
+			}
+		}
+	})
+	{ problem: problem, barPlace: barPlace, originalAction: originalAction }
 }
 
 fn firstFrame(raw, loaded, total) if type(raw) != :string |
@@ -208,29 +248,12 @@ fn firstFrame(raw, loaded, total) if type(raw) != :string |
 											placed.flags = 6 -> childPlace <- placed
 									}
 								})
-								sprite11.frames.(0) |> std.each(fn() if
-									problem = ? {
-										true -> {
-											if tag.code = 12 {
-												true -> if originalAction != ? | tag.size > 512 {
-													true -> problem <- 'expected one bounded first-frame DoAction'
-													_ -> originalAction <- tag
-												}
-											}
-											if tag.code = 26 -> {
-												placed := _placement(raw, tag)
-												if placed.type != :ok {
-													true -> problem <- placed.message
-													_ -> if placed.depth = 3 &
-														placed.characterId = 6 &
-														placed.flags = 38 &
-														tag.size >= 9 &
-														std.slice(raw, tag.next - 4, tag.next) =
-														'bar' + char(0) -> barPlace <- placed
-												}
-											}
-										}
-								})
+								if problem = ? -> {
+									frame0 := _frame0(raw, sprite11.frames.(0))
+									problem <- frame0.problem
+									barPlace <- frame0.barPlace
+									originalAction <- frame0.originalAction
+								}
 								sprite11.frames.(1) |> std.each(fn(tag) if tag.code = 12 ->
 									frame1Action <- tag)
 								sprite11.frames.(2) |> std.each(fn(tag) if tag.code = 43 &

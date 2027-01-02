@@ -1,0 +1,77 @@
+// EOCD locator and its applet/JAR/MIDlet-facing ZIP reader integrations.
+// The locator only locates a candidate; it does not validate ZIP contents.
+std := import('std')
+debug := import('debug')
+Virtual := import('Virtual')
+directory := import('zip-directory')
+zip := import('zip-store')
+reader := import('applet-zip')
+jar := import('jvm-jar-write')
+compiler := import('jvm-java-subset')
+{ le2: le2 } := import('bytes')
+
+fn withComment(raw, value) std.slice(raw, 0, len(raw) - 2) + le2(len(value)) + value
+
+fn run(t) {
+ class := compiler.compile('Demo.java', 'public class Demo { public static int calc() { return 1; } }').classes.0
+ raw := zip.write([{name: 'Demo.class', bytes: class}, {name: 'asset', bytes: 'hello'}]).value
+ comment := withComment(raw, 'PK\x05\x06bogus')
+ 'locator accepts bounded comments and rejects invalid ranges' |> t.eq([
+  directory.findEnd(raw, 0), directory.findEnd(comment, 65535),
+  directory.findEnd(comment, 0), directory.findEnd('', 65535),
+  directory.findEnd(raw, -1), directory.findEnd(raw, 65536), directory.findEnd(123, 0)],
+  [len(raw) - 22, len(raw) - 22, ?, ?, ?, ?, ?])
+ longComment := 'x'
+ std.range(16) |> std.each(fn(_) longComment <- longComment + longComment)
+ longComment <- std.slice(longComment, 0, 65535)
+ longArchive := withComment(raw, longComment)
+ 'ZIP maximum comment remains bounded and discoverable' |> t.eq([
+  directory.findEnd(longArchive, 65535), directory.findEnd(longArchive, 65534)], [len(raw) - 22, ?])
+
+ // Captured against the pre-extraction applet-zip implementation. The class
+ // readers accept comments; the deliberately narrower resource path does not.
+ good := [:ok, ?, 1, :ok, ?, 'Demo', :ok, ?, 'hello']
+ commented := [:ok, ?, 1, :ok, ?, 'Demo', :error, 'bounded resource JAR index absent or unsupported', ?]
+ missing := [:error, 'ZIP end-of-central-directory record missing', ?, :error, 'ZIP end-of-central-directory record missing', ?, :error, 'bounded resource JAR index absent or unsupported', ?]
+ short := [:error, 'ZIP end-of-central-directory record missing', ?, :error, 'ZIP end-of-central-directory record missing', ?, :error, 'bounded resource requires a local JAR, simple name and <=64 KiB member', ?]
+ cases := [
+  {raw: raw, expected: good}, {raw: withComment(raw, 'hi'), expected: commented},
+  {raw: comment, expected: commented}, {raw: longArchive, expected: commented},
+  {raw: withComment(raw, ''), expected: good},
+  {raw: '', expected: short}, {raw: 'PK\x05\x06', expected: short},
+  {raw: std.slice(raw, 0, len(raw) - 1), expected: missing},
+  {raw: raw + 'x', expected: missing},
+  {raw: std.slice(raw, 0, len(raw) - 22) + 'bad' + std.slice(raw, len(raw) - 19), expected: missing}
+ ]
+ cases |> std.each(fn(c, i) {
+  a := reader.entries(c.raw)
+  b := reader.selectClass(c.raw, 'Demo')
+  r := reader.selectResource(c.raw, 'asset', 1024)
+  actual := [a.type, a.message, a.count, b.type, b.message, b.name, r.type, r.message, r.value]
+  if string(actual) != string(c.expected) -> debug.println({case: i, actual: actual, expected: c.expected})
+  ('ZIP reader baseline case ' + string(i)) |> t.eq(actual, c.expected)
+ })
+ // Frozen before adopting the shared locator in the JAR rewriter: comments
+ // are removed on repack, invalid endings keep the ZIP reader's diagnostic.
+ repackExpected := [[:ok, ?, true], [:ok, ?, true], [:ok, ?, true], [:ok, ?, true],
+  [:error, 'ZIP end-of-central-directory record missing', ?],
+  [:error, 'ZIP end-of-central-directory record missing', ?],
+  [:error, 'ZIP end-of-central-directory record missing', ?]]
+ [raw, withComment(raw, 'hi'), comment, longArchive, raw + 'x', std.slice(raw, 0, len(raw) - 1), ''] |>
+  std.each(fn(data, i) {
+   result := jar.repack(data, [class])
+   actual := [result.type, result.message, if result.type = :ok {true -> result.value = raw, _ -> ?}]
+   if string(actual) != string(repackExpected.(i)) -> debug.println({case:i, actual:actual})
+   ('JAR rewriter footer baseline ' + string(i)) |> t.eq(actual, repackExpected.(i))
+  })
+ 'private rewriter missing footer diagnostic remains' |> t.eq(jar._repack('', {}, {}).message,
+  'original JAR has no ZIP directory')
+ signed := zip.write([{name:'Demo.class',bytes:class}, {name:'META-INF/SIGN.SF',bytes:'a'}]).value
+ 'rewriter still rejects signed JARs' |> t.eq(jar.repack(signed, [class]).message,
+  'edited signed JAR would have invalid signatures: META-INF/SIGN.SF')
+ vm := Virtual.createStandardVM()
+ vm.globalScope.directory <- directory
+ vm.globalScope.sample <- raw
+ 'Virtual tree finds the ZIP footer' |> t.eq(vm.run('directory.findEnd(sample, 0)'), len(raw) - 22)
+ 'Virtual bytecode finds the ZIP footer' |> t.eq(vm.runBytecode('directory.findEnd(sample, 0)', {sync: true}), len(raw) - 22)
+}

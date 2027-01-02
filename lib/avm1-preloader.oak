@@ -5,27 +5,22 @@
 // host is a fixed snapshot (_root, bar, loaded/total) plus recorded events.
 // No sprite scheduler, SWF assets, pixels, sound, input, URL, AVM2 or AS3.
 std := import('std')
+spans := import('byte-spans')
+boundaries := import('instruction-boundaries')
 { at: _at, u16: _u16, u32: _u32 } := import('bytes')
 
 fn _error(message) std.error('AVM1 preloader: ' + message)
 fn _z(raw, start, stop) {
-	end := start
-	found? := false
-	bad? := false
-	std.range(stop - start) |> std.each(fn(i) if !found? -> {
-		byte := _at(raw, start + i)
-		if byte = 0 {
-			true -> { end <- start + i, found? <- true }
-			_ -> if byte < 32 | byte > 126 -> bad? <- true
-		}
-	})
-	if !found? | bad? | end - start > 64 {
-		true -> std.error('truncated/non-ASCII/overlong zero-terminated string')
-		_ -> { type: :ok, value: std.slice(raw, start, end), next: end + 1 }
+	result := spans.readZero(raw, start, stop, 64, 32, 126)
+	if result.type = :ok {
+		true -> result
+		_ -> std.error('truncated/non-ASCII/overlong zero-terminated string')
 	}
 }
 
-fn _scan(raw) {
+fn _scan(raw) _scanIndexed(raw, false)
+
+fn _scanIndexed(raw, includeIndex?) {
 	pos := 0
 	records := []
 	pool := []
@@ -179,13 +174,25 @@ fn _scan(raw) {
 	if problem = ? & (pos != len(raw) | len(records) = 0 |
 		records.(len(records) - 1).op != 0) ->
 		problem <- 'missing End or ActionRecord budget exceeded'
+	index := boundaries.build(records |> std.map(fn(rec) rec.offset))
+	// Direct private callers can supply data outside the shared index caps;
+	// retain the prior linear lookup rather than imposing a new scan limit.
+	fn find(offset) if index.type = :ok {
+		true -> index.find(offset)
+		_ -> {
+			i := records |> std.find(fn(item) item.offset = offset)
+			if i = -1 {true -> ?, _ -> i}
+		}
+	}
 	records |> std.each(fn(rec) if problem = ? &
-		(rec.op = 153 | rec.op = 157) &
-		!(records |> std.some(fn(item) item.offset = rec.target)) ->
+		(rec.op = 153 | rec.op = 157) & find(rec.target) = ? ->
 	problem <- 'branch does not land on an ActionRecord boundary')
 	if problem != ? {
 		true -> _error(problem)
-		_ -> { type: :ok, records: records }
+		_ -> if includeIndex? {
+			true -> { type: :ok, records: records, find: find }
+			_ -> { type: :ok, records: records }
+		}
 	}
 }
 
@@ -206,7 +213,7 @@ fn runButton(raw) if type(raw) != :string | len(raw) < 1 | len(raw) > 512 {
 }
 
 fn _execute(raw, loaded, total, allowRootPlay?) {
-	parsed := _scan(raw)
+	parsed := _scanIndexed(raw, true)
 	if parsed.type != :ok {
 		true -> parsed
 		_ -> {
@@ -250,7 +257,7 @@ fn _execute(raw, loaded, total, allowRootPlay?) {
 				}
 			}
 			fn goto(target) {
-				index := records |> std.find(fn(item) item.offset = target)
+				index := parsed.find(target)
 				if index = ? {
 					true -> problem <- 'unresolved branch target'
 					_ -> pc <- index

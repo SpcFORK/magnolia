@@ -1,0 +1,107 @@
+// A deliberately small resolver for HTTP(S) and absolute fixture paths.
+// This is not the WHATWG URL parser and does not perform percent decoding.
+std := import('std')
+str := import('str')
+path := import('path')
+fn _error(message) {type: :error, kind: :web_url, error: message}
+fn _badChars(text) text |> std.some(fn(c) c = ' ' | c = '\\' | codepoint(c) < 32 | codepoint(c) = 127)
+fn _parts(url) {
+ lower := str.lower(url)
+ prefix := if true {str.startsWith?(lower, 'https://') -> 8, str.startsWith?(lower, 'http://') -> 7, _ -> 0}
+ if prefix > 0 {
+  true -> {
+   tail := std.slice(url, prefix)
+   slash := str.indexOf(tail, '/')
+   question := str.indexOf(tail, '?')
+   end := if slash < 0 {true -> len(tail), _ -> slash}
+   if question >= 0 & question < end -> end <- question
+   host := std.slice(tail, 0, end)
+   if host = '' | str.contains?(host, '@') {
+    true -> _error('HTTP URL requires a host without credentials')
+    _ -> {
+     origin := std.slice(url, 0, prefix + end)
+     rest := std.slice(tail, end)
+     {type: :ok, origin: origin, rest: if rest = '' | str.startsWith?(rest, '?') {true -> '/' + rest, _ -> rest}}
+    }
+   }
+  }
+  _ -> if path.abs?(url) & !str.startsWith?(url, '//') {
+   true -> {type: :ok, origin: '', rest: url}
+   _ -> _error('URL must be HTTP(S) or an absolute fixture path')
+  }
+ }
+}
+fn _normalize(path) {
+ pieces := str.split(path, '/')
+ stack := []
+ // Keep empty segments, except the initial slash, so // in paths is retained.
+ std.slice(pieces, 1) |> std.each(fn(part) if part = '..' {
+  true -> if len(stack) > 0 -> stack <- std.slice(stack, 0, len(stack) - 1)
+  _ -> if part != '.' -> stack << part
+ })
+ if str.endsWith?(path, '/.') | str.endsWith?(path, '/..') -> stack << ''
+ '/' + str.join(stack, '/')
+}
+// Resolves a reference against the last committed URL. Fragments are dropped
+// before transport; unknown schemes, whitespace and credentials are rejected.
+fn _resolve(base, reference) if type(reference) != :string {
+ true -> _error('URL reference must be a string')
+ _ -> if len(reference) > 4096 | _badChars(reference) {
+  true -> _error('invalid or oversized URL reference')
+  _ -> {
+   ref := str.cut(reference, '#').0
+   lower := str.lower(ref)
+   if str.startsWith?(lower, 'http://') | str.startsWith?(lower, 'https://') {
+    true -> {p := _parts(ref), if p.type = :error {true -> p, _ -> {type: :ok, value: p.origin + p.rest}}}
+    _ -> if str.startsWith?(ref, '//') {
+     true -> if type(base) != :string {true -> _error('scheme-relative URL requires an HTTP base'), _ -> {
+      b := _parts(base)
+      if b.type = :error | b.origin = '' {true -> _error('scheme-relative URL requires an HTTP base'), _ -> _resolve(?, str.cut(b.origin, ':').0 + ':' + ref)}
+     }}
+     _ -> {
+      first := str.cut(str.cut(ref, '/').0, '?').0
+      if str.contains?(first, ':') {true -> _error('unsupported URL scheme'), _ -> if path.abs?(ref) {
+       true -> {
+        parsedBase := if base = ? {true -> {type: :ok, origin: ''}, _ -> if type(base) != :string {true -> _error('invalid base URL'), _ -> _parts(base)}}
+        if parsedBase.type = :error {true -> parsedBase, _ -> {
+         r := str.cut(ref, '?')
+         suffix := if str.contains?(ref, '?') {true -> '?' + r.1, _ -> ''}
+         {type: :ok, value: parsedBase.origin + _normalize(r.0) + suffix}
+        }}
+       }
+       _ -> if type(base) != :string {true -> _error('relative URL requires a base'), _ -> {
+        p := _parts(base)
+        if p.type = :error {true -> p, _ -> {
+         current := str.cut(p.rest, '?').0
+         query := if str.contains?(p.rest, '?') {true -> '?' + str.cut(p.rest, '?').1, _ -> ''}
+         if ref = '' {true -> {type: :ok, value: p.origin + current + query}, _ -> if str.startsWith?(ref, '?') {
+          true -> {type: :ok, value: p.origin + current + ref}
+          _ -> {
+           // path.dir removes a trailing slash, which has a different URL
+           // meaning; preserve directory URLs and repeated slashes explicitly.
+           dir := if str.endsWith?(current, '/') {true -> current, _ -> path.dir(current) + '/'}
+           split := str.cut(ref, '?')
+           suffix := if str.contains?(ref, '?') {true -> '?' + split.1, _ -> ''}
+           {type: :ok, value: p.origin + _normalize(dir + split.0) + suffix}
+          }
+         }}
+        }}
+       }}
+      }}
+     }
+    }
+   }
+  }
+ }
+}
+
+// The underlying path library handles directory extraction and classification;
+// URL-specific normalization above retains empty segments and trailing slashes.
+fn resolve(base, reference) if base != ? & (type(base) != :string | len(base) > 4096 | _badChars(base)) {
+ true -> _error('invalid or oversized base URL')
+ _ -> {
+  cleanBase := if type(base) = :string {true -> str.cut(base, '#').0, _ -> base}
+  result := _resolve(cleanBase, reference)
+  if result.type = :ok & len(result.value) > 4096 {true -> _error('resolved URL exceeds 4096 bytes'), _ -> result}
+ }
+}

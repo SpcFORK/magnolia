@@ -648,11 +648,14 @@ cs _transformBoundsQuick(localBounds, transform) {
 		gui3dmath.Vec3(localBounds.cx, localBounds.cy, localBounds.cz)
 		transform
 	)
+	// A reflection changes the center but cannot make the radius negative.
+	scale := _default(_default(transform, {}).scale, 1)
+	magnitude := if scale < 0 { true -> 0 - scale, _ -> scale }
 	{
 		cx: center.x
 		cy: center.y
 		cz: center.z
-		radius: localBounds.radius * _default(_default(transform, {}).scale, 1)
+		radius: localBounds.radius * magnitude
 	}
 }
 
@@ -676,11 +679,21 @@ fn _sphereInFrustum?(bounds, params, farPlane) {
 		// Sphere straddles near plane — keep it
 		cz - r <= 0.05 -> true
 		_ -> {
-			// Project bounding sphere center and radius to screen space
-			sx := params.halfW + (bounds.cx * params.focal) / cz
-			sy := params.halfH - (bounds.cy * params.focal) / cz
-			sr := (r * params.focal) / cz
-			!((sx + sr < 0) | (sx - sr > 2 * params.halfW) | (sy + sr < 0) | (sy - sr > 2 * params.halfH))
+			// Test the sphere against the four perspective side planes.
+			// Projecting its center and r / z underestimates its extent,
+			// especially near a frustum edge, and can cull visible geometry.
+			if params.focal <= 0 | params.halfW <= 0 | params.halfH <= 0 {
+				true -> true // Unknown projection: do not reject geometry.
+				_ -> {
+					x := bounds.cx * params.focal
+					y := bounds.cy * params.focal
+					ax := if x < 0 { true -> 0 - x, _ -> x }
+					ay := if y < 0 { true -> 0 - y, _ -> y }
+					rx := r * pow(params.focal * params.focal + params.halfW * params.halfW, 0.5)
+					ry := r * pow(params.focal * params.focal + params.halfH * params.halfH, 0.5)
+					!((ax - cz * params.halfW > rx) | (ay - cz * params.halfH > ry))
+				}
+			}
 		}
 	}
 }
@@ -769,6 +782,13 @@ fn _shouldCullTriangle?(backfaceCulling, pa, pb, pc, window) {
 		(_triArea2x(pa, pb, pc) < 1)
 }
 
+// Faces may be quads: reject each fan triangle independently. A missing
+// projection is still skipped; this does not perform near-plane clipping.
+fn _acceptTriangle?(window, backfaceCulling, a, b, c) if [a, b, c] {
+ [?, _, _], [_, ?, _], [_, _, ?] -> false
+ _ -> !_shouldCullTriangle?(backfaceCulling, a, b, c, window)
+}
+
 fn _processFace(deps, window, i, faces, faceColors, verts, projected, defaultFaceColor, faceShade
 	backfaceCulling, acc) {
 	f := faces.(i)
@@ -794,33 +814,15 @@ fn _processFace(deps, window, i, faces, faceColors, verts, projected, defaultFac
 
 	depth := _computeDepth(pa3, pb3, pc3, pd3)
 
-	if [pa, pb, pc] {
-		[?, _, _], [_, ?, _], [_, _, ?] -> acc
-		_ -> {
-			if _shouldCullTriangle?(backfaceCulling, pa, pb, pc, window) {
-				true -> acc
-				_ -> {
-					litColor := _shadeColor(deps, faceColor, faceShade(pa3, pb3, pc3))
-					if [pd3, pd] {
-						[?, _] -> {
-							acc << _buildTriangle(pa, pb, pc, depth, litColor)
-						}
-						[_, ?] -> {
-							acc << _buildTriangle(pa, pb, pc, depth, litColor)
-						}
-						_ -> {
-							triA := _buildTriangle(pa, pb, pc, depth, litColor)
-							triB := _buildTriangle(pa, pc, pd, depth, litColor)
-							if _shouldCullTriangle?(backfaceCulling, pa, pc, pd, window) {
-								true -> acc << triA
-								_ -> acc << triA << triB
-							}
-						}
-					}
-				}
-			}
-		}
+	drawA := _acceptTriangle?(window, backfaceCulling, pa, pb, pc)
+	drawB := if pd3 = ? { true -> false, _ -> _acceptTriangle?(window, backfaceCulling, pa, pc, pd) }
+	if drawA | drawB -> {
+		// Preserve the existing per-face shade, depth and fan draw order.
+		litColor := _shadeColor(deps, faceColor, faceShade(pa3, pb3, pc3))
+		if drawA -> acc << _buildTriangle(pa, pb, pc, depth, litColor)
+		if drawB -> acc << _buildTriangle(pa, pc, pd, depth, litColor)
 	}
+	acc
 }
 
 fn _collectFaces(deps, window, faces, faceColors, verts, projected, defaultFaceColor, faceShade
@@ -1022,28 +1024,14 @@ fn _processFaceLit(deps, window, i, faces, faceColors, verts, projected, default
 		_ -> defaultFaceColor
 	}
 	depth := _computeDepth(pa3, pb3, pc3, pd3)
-	if [pa, pb, pc] {
-		[?, _, _], [_, ?, _], [_, _, ?] -> acc
-		_ -> {
-			if _shouldCullTriangle?(backfaceCulling, pa, pb, pc, window) {
-				true -> acc
-				_ -> {
-					litColor := colorFn(deps, faceColor, pa3, pb3, pc3)
-					if [pd3, pd] {
-						[?, _], [_, ?] -> acc << _buildTriangle(pa, pb, pc, depth, litColor)
-						_ -> {
-							triA := _buildTriangle(pa, pb, pc, depth, litColor)
-							triB := _buildTriangle(pa, pc, pd, depth, litColor)
-							if _shouldCullTriangle?(backfaceCulling, pa, pc, pd, window) {
-								true -> acc << triA
-								_ -> acc << triA << triB
-							}
-						}
-					}
-				}
-			}
-		}
+	drawA := _acceptTriangle?(window, backfaceCulling, pa, pb, pc)
+	drawB := if pd3 = ? { true -> false, _ -> _acceptTriangle?(window, backfaceCulling, pa, pc, pd) }
+	if drawA | drawB -> {
+		litColor := colorFn(deps, faceColor, pa3, pb3, pc3)
+		if drawA -> acc << _buildTriangle(pa, pb, pc, depth, litColor)
+		if drawB -> acc << _buildTriangle(pa, pc, pd, depth, litColor)
 	}
+	acc
 }
 
 fn _collectFacesLit(deps, window, faces, faceColors, verts, projected, defaultFaceColor, colorFn

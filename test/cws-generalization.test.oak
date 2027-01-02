@@ -1,0 +1,85 @@
+// Synthetic CWS/AS3 envelope tests. The scanner is metadata-only, not a
+// bytecode verifier, Flash player, ABC parser, or Unicode name decoder.
+std := import('std')
+debug := import('debug')
+Virtual := import('Virtual')
+cws := import('swf-as3-cws')
+fws := import('swf-tag-scan')
+{le2: le2, le4: le4} := import('bytes')
+
+fn tag(payload) le2(82 * 64 + len(payload)) + payload
+fn body(payload) bits([8, 0, 0, 24, 1, 0, 68, 17, 8, 0, 0, 0]) +
+ tag(payload) + bits([64, 0, 0, 0])
+fn scanBody(raw) cws._scanBody(raw, 9, 42, len(raw) + 8)
+fn payload(name) bits([0, 0, 0, 0]) + name + bits([0, 16, 0, 46, 0])
+
+fn run(t) {
+ valid := scanBody(body(payload('')))
+ headers := if valid.type = :ok {true -> valid.topDoABCHeaders, _ -> []}
+ header := if len(headers) > 0 {true -> headers.0, _ -> {}}
+ if valid.type != :ok -> debug.println(valid)
+ 'empty DoABC name is inventoried without crashing' |> t.eq([
+  valid.type, valid.topTags, valid.fileAttributes, header.bytes, header.minor, header.major,
+  valid.ABCParsedOrExecuted, valid.framesRendered], [:ok, 4, [8], 4, 16, 46, false, false])
+ named := scanBody(body(payload('script')))
+ binary := scanBody(body(payload(bits([255, 128]))))
+ 'DoABC name is bounded opaque bytes rather than ASCII policy' |> t.eq([
+  named.type, binary.type, named.topDoABCHeaders.0.bytes, binary.topDoABCHeaders.0.major], [:ok, :ok, 4, 46])
+ missing := scanBody(body(bits([0, 0, 0, 0, 65, 65, 65, 65, 65])))
+ late := scanBody(body(bits([0, 0, 0, 0, 65, 65, 65, 65, 0])))
+ short := scanBody(body(bits([0, 0, 0, 0, 0, 16, 0, 46])))
+ 'missing and truncated DoABC fields fail closed' |> t.eq([
+  missing.type, missing.message, late.type, late.message, short.type, short.message],
+  [:error, 'invalid DoABC name/header', :error, 'invalid DoABC name/header',
+   :error, 'nested/duplicate/truncated DoABC header'])
+ duplicate := scanBody(bits([8, 0, 0, 24, 1, 0, 68, 17, 8, 0, 0, 0]) +
+  tag(payload('')) + tag(payload('')) + bits([64, 0, 0, 0]))
+ wrong := scanBody(body(bits([0, 0, 0, 0, 0, 16, 0, 47, 0])))
+ 'duplicate or unsupported ABC envelopes remain rejected' |> t.eq([
+  duplicate.type, duplicate.message, wrong.type, wrong.message],
+  [:error, 'nested/duplicate/truncated DoABC header', :error, 'not a single AS3 16/46 ABC envelope'])
+ // Pre-extraction diagnostics for non-DoABC malformed/empty timelines.
+ rect := bits([8, 0, 0, 24, 1, 0])
+ endings := bits([64, 0, 0, 0])
+ baseline := [rect + endings, rect + bits([68, 17, 8, 0, 0, 0]) + endings,
+  rect + bits([1]), rect + bits([127, 0, 1, 2]),
+  rect + bits([68, 17, 0, 0, 0, 0]) + endings]
+ expected := ['not a single AS3 16/46 ABC envelope', 'not a single AS3 16/46 ABC envelope',
+  'truncated tag header', 'truncated long tag length', 'not a single AS3 16/46 ABC envelope']
+ baseline |> std.each(fn(raw, i) {
+  r := scanBody(raw)
+  ('pre-extraction CWS diagnostic ' + string(i)) |> t.eq([r.type, r.message], [:error, expected.(i)])
+ })
+ // The same framing feeds both envelope readers; semantic policy and error
+ // prefixes remain caller-specific. Frozen outputs predate shared framing.
+ badTags := [bits([1,0,0,0,0,0,0,0]), bits([16,0,0,0,0,0,0,0]),
+  bits([127,0,8,0,0,0,0,0,0,0,0,0]), bits([127,0,16,0,0,0,0,0,0,0,0,0])]
+ expectedFws := ['FWS tag scan: End tag has payload',
+  'FWS tag scan: tag overflows parent or 10000-tag budget', ?,
+  'FWS tag scan: tag overflows parent or 10000-tag budget']
+ expectedCws := ['End tag has payload','tag overflows parent or 10000-tag budget',
+  'not a single AS3 16/46 ABC envelope','tag overflows parent or 10000-tag budget']
+ badTags |> std.each(fn(tag, i) {
+  frameBody := rect + tag + endings
+  movie := 'FWS' + char(5) + le4(len(frameBody) + 8) + frameBody
+  fr := fws.scan(movie)
+  cr := scanBody(frameBody)
+  ('shared FWS/CWS framing preserves diagnostics ' + string(i)) |> t.eq(
+   [fr.type,fr.message,cr.type,cr.message],
+   [if i = 2 {true -> :ok, _ -> :error},expectedFws.(i),:error,expectedCws.(i)])
+ })
+ // zlib-compressed version of the first body, generated independently.
+ compressed := bits([67, 87, 83, 9, 35, 0, 0, 0, 120, 156, 227, 96, 96, 144, 96, 100,
+  112, 17, 228, 96, 96, 96, 232, 20, 97, 0, 1, 1, 6, 61, 6, 7, 32, 13, 0, 22, 125, 1, 154])
+ result := cws.scan(compressed)
+ corrupt := cws.scan(std.slice(compressed, 0, len(compressed) - 1) + char(0))
+ 'full compressed CWS path inventories AS3 metadata' |> t.eq([
+  result.type, result.version, result.declaredUncompressedBytes, result.topDoABCHeaders.0.major], [:ok, 9, 35, 46])
+ 'CWS checksum failure is not accepted' |> t.eq([corrupt.type, corrupt.message], [:error, 'trailing data or Adler32 differs'])
+ vm := Virtual.createStandardVM()
+ vm.globalScope.cws <- cws
+ vm.globalScope.sample <- body(payload(''))
+ src := 'r := cws._scanBody(sample, 9, 42, 35)\n[r.type, r.topDoABCHeaders.0.major]'
+ 'Virtual tree inventories the bounded envelope' |> t.eq(vm.run(src), [:ok, 46])
+ 'Virtual bytecode inventories the bounded envelope' |> t.eq(vm.runBytecode(src, {sync: true}), [:ok, 46])
+}

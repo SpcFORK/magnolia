@@ -5,6 +5,27 @@ fn run(t) {
 	csv := foreign(:csv, 'test/fixtures/foreign.csv')
 	text := foreign(:text, 'test/fixtures/foreign.csv')
 	'file formats load at runtime' |> t.eq([json.type, json.value.name, json.value.n, csv.value.(1).(0), text.type], [:ok, 'Magnolia', 7, 'alpha', :ok])
+	check := import('foreign-files').validate
+	validations := []
+	fn accept(value) { validations << value.name, value.n = 7 }
+	checked := check(json, accept)
+	'foreign validator accepts parsed value once' |> t.eq([checked, validations], [json, ['Magnolia']])
+	'foreign validator rejects a false predicate' |> t.eq(check(json, fn(_) false).kind, :foreign)
+	'foreign validator requires literal true' |> t.eq(check(json, fn(_) 1).kind, :foreign)
+	checked.marker <- 9
+	'foreign validator preserves success identity' |> t.eq(json.marker, 9)
+	'foreign validator preserves prior error without invoking predicate' |> t.eq([check({type: :error, kind: :original}, fn(_) { validations << 'bad', true }).kind, validations], [:original, ['Magnolia']])
+	'foreign validator rejects malformed input and callback' |> t.eq([check(7, accept).kind, check({type: :ok}, accept).kind, check(json, 4).kind], [:foreign, :foreign, :foreign])
+	orderChecked := []
+	fn checkedVFS() { orderChecked << 'vfs', {readFile: fn(path) { orderChecked << 'read', '{"n":7}' }} }
+	fn checkedPath() { orderChecked << 'path', 'file' }
+	fn checkedPredicate() { orderChecked << 'predicate', fn(value) { orderChecked << 'call', value.n = 7 } }
+	checkedFile := foreign(:checked, :json, checkedVFS(), checkedPath(), checkedPredicate())
+	'checked foreign reads and validates once in order' |> t.eq([checkedFile.value.n, orderChecked], [7, ['vfs', 'path', 'read', 'predicate', 'call']])
+	'missing checked foreign preserves error and skips predicate call' |> t.eq(foreign(:checked, :text, {}, 'missing', fn(_) {orderChecked << 'unexpected', true}).kind, :foreign)
+	'checked foreign rejects unsupported format' |> t.eq(runtime.expandSource('foreign(:checked, :native, nope(), nope())', 'test', []).type, :error)
+	'checked foreign requires a literal format' |> t.eq(runtime.expandSource('foreign(:checked, fmt, nope(), nope())', 'test', []).type, :error)
+	'checked foreign rejects bad arity' |> t.eq(runtime.expandSource('foreign(:checked, :json, nope())', 'test', []).type, :error)
 	'missing file reports error' |> t.eq(foreign(:text, 'test/fixtures/does-not-exist').type, :error)
 	'invalid path reports error' |> t.eq(foreign(:json, '').type, :error)
 	'FFI invalid input reports error' |> t.eq(foreign(:native, '', 'x').type, :error)
@@ -48,6 +69,8 @@ fn run(t) {
 	custom := { readFile: fn(_) { count.n <- count.n + 1, large } }
 	'VFS rejects oversized input after exactly one read' |> t.eq([foreign(:bytes, custom, 'big').type, count.n], [:error, 1])
 	source := 'public class Demo { public static int twice(int n) { return n + n; } }'
+	sourceMethod := import('foreign-java').loadSource('Demo.java', source, 'twice', '(I)I')
+	'in-memory Java source uses the checked VM adapter' |> t.eq([sourceMethod.type, sourceMethod.call(12).value, import('foreign-java').loadSource('Demo.java', 7, 'twice', '(I)I').type], [:ok, 24, :error])
 	compiled := import('jvm-java-subset').compile('Demo.java', source)
 	jvmVFS := Virtual.createVirtualFS({ 'Demo.java': source, 'Demo.class': compiled.classes.(0), 'bad.class': 'bad' })
 	javaVFS := foreign(:java, jvmVFS, 'Demo.java', 'twice', '(I)I')
@@ -58,7 +81,12 @@ fn run(t) {
 	pngVFS := Virtual.createVirtualFS({ 'red.png': import('fs').readFile('test/fixtures/foreign-indexed.png'), 'bad.png': 'bad' })
 	'indexed PNG decodes through the host filesystem' |> t.eq([png.type, png.value.width, png.value.height, png.value.pixels.(0)], [:ok, 1, 1, 4294901760])
 	'indexed PNG decodes through the explicit VFS' |> t.eq(foreign(:png, pngVFS, 'red.png').value.width, 1)
+	jpegVFS := Virtual.createVirtualFS({ 'photo': import('fs').readFile('test/fixtures/browser-baseline.jpg') })
+	'JPEG foreign formats share the bounded decoder' |> t.eq([foreign(:jpeg, jpegVFS, 'photo').value.width, foreign(:jpg, jpegVFS, 'photo').value.height, foreign(:image, jpegVFS, 'photo').value.width], [16, 8, 16])
+	'checked foreign image sees decoded pixels' |> t.eq(foreign(:checked, :image, jpegVFS, 'photo', fn(value) value.width = 16).type, :ok)
 	'invalid PNG reports decoder error' |> t.eq(foreign(:png, pngVFS, 'bad.png').type, :error)
+	rgba := foreign(:png, 'test/fixtures/browser-rgba.png')
+	'RGBA foreign PNG exposes straight pixels and original ARGB bytes' |> t.eq([rgba.type, rgba.value.pixels, bits(rgba.value.argb), rgba.value.transparent], [:ok, [2164195328, 255], [128, 255, 0, 0, 0, 0, 0, 255], 1])
 	'bounded inflate reports consumed bytes for trailing-data checks' |> t.eq(import('applet-zip').inflate(bits([99, 96, 0, 0, 99]), 2, 2).consumed, 4)
 
 
@@ -71,6 +99,21 @@ fn run(t) {
 	virtualVFS := 'v := {readFile: fn(p) if p = \'x\' -> \'{"n":7}\'}\nforeign(:json, v, \'x\').value.n'
 	'Virtual tree walk can pass a guest VFS callback' |> t.eq(vm.run(virtualVFS), 7)
 	'Virtual bytecode can pass a guest VFS callback' |> t.eq(vm.runBytecode(virtualVFS, { sync: true }), 7)
+	virtualChecked := 'f := import(\'foreign-files\')\nv := {readFile: fn(p) \'abc\'}\nf.validate(foreign(:text, v, \'x\'), fn(value) len(value) = 3).type'
+	'Virtual tree walk calls a guest validator' |> t.eq(vm.run(virtualChecked), :ok)
+	'Virtual bytecode calls a guest validator' |> t.eq(vm.runBytecode(virtualChecked, { sync: true }), :ok)
+	virtualCheckedMacro := 'v := {readFile: fn(p) \'abc\'}\nforeign(:checked, :text, v, \'x\', fn(value) len(value) = 3).type'
+	'Virtual tree walk runs checked foreign' |> t.eq(vm.run(virtualCheckedMacro), :ok)
+	'Virtual bytecode runs checked foreign' |> t.eq(vm.runBytecode(virtualCheckedMacro, { sync: true }), :ok)
+	virtualCSV := 'csv := import(\'data-csv\')\nv := {readFile: fn(p) \'name\\nAda\\n\'}\ncsv.loadChecked(\'x\', {name: [:string, :required]}, v.readFile).value.0.value.name'
+	'Virtual tree walk loads checked CSV with guest reader' |> t.eq(vm.run(virtualCSV), 'Ada')
+	'Virtual bytecode loads checked CSV with guest reader' |> t.eq(vm.runBytecode(virtualCSV, { sync: true }), 'Ada')
+	virtualConfig := 'config := import(\'config-files\')\nv := {readFile: fn(p) \'{"n":7}\'}\nconfig.load(:json, \'x\', v.readFile).value.n'
+	'Virtual tree walk loads config with guest reader' |> t.eq(vm.run(virtualConfig), 7)
+	'Virtual bytecode loads config with guest reader' |> t.eq(vm.runBytecode(virtualConfig, { sync: true }), 7)
+	virtualData := 'd := import(\'data\')\nv := {readFile: fn(p) \'{"n":7}\'}\nd.Config.load(:json, \'x\', v.readFile).value.n'
+	'Virtual tree walk exposes data.Config' |> t.eq(vm.run(virtualData), 7)
+	'Virtual bytecode exposes data.Config' |> t.eq(vm.runBytecode(virtualData, { sync: true }), 7)
 	virtualJava := 'v := {readFile: fn(p) \'public class Demo { public static int twice(int n) { return n + n; } }\'}\nf := foreign(:java, v, \'Demo.java\', \'twice\', \'(I)I\')\n[f.type, if f.type = :ok -> f.call(9).value]'
 	'Virtual tree walk runs Java from guest VFS' |> t.eq(vm.run(virtualJava), [:ok, 18])
 	'Virtual bytecode runs Java from guest VFS' |> t.eq(vm.runBytecode(virtualJava, { sync: true }), [:ok, 18])

@@ -7,9 +7,10 @@ std := import('std')
 { error: _error } := import('std')
 str := import('str')
 zip := import('./applet-zip.oak')
+directory := import('zip-directory')
 path := import('path')
 classfile := import('./applet-class.oak')
-{ at: _at, le2: _le2, le4: _le4, u16: _u2, u32: _u4 } := import('bytes')
+{ at: _at, u16: _u2, u32: _u4 } := import('bytes')
 
 fn _safe?(name) path.safeEntryName?(name)
 fn _signature?(name) {
@@ -19,39 +20,17 @@ fn _signature?(name) {
 		str.endsWith?(low, '.dsa') | str.endsWith?(low, '.ec'))
 }
 
+// ZIP container serialization is shared; JAR policy and original-member
+// validation remain in this layer. Preserve the JAR size diagnostics.
 fn _write(entries) {
-	body := ''
-	directory := ''
-	problem := ?
-	entries |> std.each(fn(item) if problem = ? -> {
-		name := item.name
-		data := item.bytes
-		size := len(data)
-		offset := len(body)
-		if len(name) > 65535 | size > 33554432 | offset + size > 67108864 {
-			true -> problem <- 'new JAR entry exceeds ZIP32 size limit'
-			_ -> {
-				crc := zip.crc32(data)
-				body <- body + _le4(67324752) + _le2(20) + _le2(0) +
-					_le2(0) + _le2(0) + _le2(33) + _le4(crc) +
-					_le4(size) + _le4(size) + _le2(len(name)) + _le2(0) +
-					name + data
-				directory <- directory + _le4(33639248) + _le2(20) +
-					_le2(20) + _le2(0) + _le2(0) + _le2(0) + _le2(33) +
-					_le4(crc) + _le4(size) + _le4(size) + _le2(len(name)) +
-					_le2(0) + _le2(0) + _le2(0) + _le2(0) +
-					_le4(0) + _le4(offset) + name
-			}
-		}
-	})
-	if len(entries) > 4096 | len(body) + len(directory) + 22 > 67108864 ->
-		problem <- 'new JAR exceeds 64 MiB/4096 entries limit'
-	if problem != ? {
-		true -> _error(problem)
-		_ -> { type: :ok, value: body + directory + _le4(101010256) +
-				_le2(0) + _le2(0) + _le2(len(entries)) + _le2(len(entries)) +
-			_le4(len(directory)) + _le4(len(body)) + _le2(0) }
-	}
+ result := import('zip-store').write(entries)
+ if result.type != :error { true -> result, _ -> if result.code = :entry_limit {
+  true -> _error('new JAR entry exceeds ZIP32 size limit')
+  _ -> if result.code = :archive_limit {
+   true -> _error('new JAR exceeds 64 MiB/4096 entries limit')
+   _ -> _error(result.message)
+  }
+ } }
 }
 
 // Require exactly the original class names and preserve the original Main-
@@ -93,16 +72,23 @@ fn repack(original, editedClasses) {
 		}
 	}
 }
+// The public rewriter has already enforced the ZIP reader's 64 MiB cap.
+// Keep the prior private-path behavior for inputs outside the shared cap.
+fn _directoryEnd(original) if len(original) <= directory.MAX_ARCHIVE_BYTES {
+	true -> directory.findEnd(original, 65535)
+	_ -> {
+		fn seek(i) if true {
+			i < 0 -> ?
+			_u4(original, i) = 101010256 & i + 22 + _u2(original, i + 20) = len(original) -> i
+			_ -> seek(i - 1)
+		}
+		seek(len(original) - 22)
+	}
+}
 fn _repack(original, replacement, old) {
 	// zip.entries has already verified the central directory and class/manifest
 	// members. Recheck every resource as we copy it, including unused ones.
-	end := len(original) - 22
-	fn seek(i) if true {
-		i < 0 -> ?
-		_u4(original, i) = 101010256 & i + 22 + _u2(original, i + 20) = len(original) -> i
-		_ -> seek(i - 1)
-	}
-	eocd := seek(end)
+	eocd := _directoryEnd(original)
 	if eocd = ? {
 		true -> _error('original JAR has no ZIP directory')
 		_ -> {

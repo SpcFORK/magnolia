@@ -5,7 +5,7 @@
 Measure an in-memory web build of an existing entry with:
 
 ```sh
-magnolia --no-hints tools/bench-build-phases.oak path/to/entry.oak
+magnolia --no-hints bench/bench-build-phases.oak path/to/entry.oak
 ```
 
 The output separates import resolution from combined compilation/rendering, and reports total wall time and emitted bytes. It intentionally exercises the default hint, macro and transpiler pipeline. This is not a statistical benchmark: compare repeated whole-process runs on the same machine and check the generated output and behavior as well as timing.

@@ -284,19 +284,9 @@ func foldBoolBool(n binaryNode, left, right boolNode) astNode {
 }
 
 func foldEquality(n binaryNode) astNode {
-	// Self-comparison: x = x → true, x != x → false (when x is a pure identifier)
-	if isSimpleExpr(n.left) && isPure(n.left) {
-		if leftId, ok := n.left.(identifierNode); ok {
-			if rightId, ok := n.right.(identifierNode); ok {
-				if leftId.payload == rightId.payload {
-					if n.op == neq {
-						return boolNode{payload: false, tok: n.tok}
-					}
-					return boolNode{payload: true, tok: n.tok}
-				}
-			}
-		}
-	}
+	// Identical identifier spellings do not prove equal values. In particular,
+	// NaN is not equal to itself and deep comparisons can have different
+	// behavior from identity comparisons. Leave dynamic comparisons intact.
 
 	if !isConstant(n.left) || !isConstant(n.right) {
 		return n
@@ -398,7 +388,12 @@ func foldIf(n ifExprNode) astNode {
 		allPriorConstant := true
 		for _, branch := range n.branches {
 			if isConstant(branch.target) && constantsEqual(n.cond, branch.target) {
-				return branch.body
+				// Earlier dynamic targets may match or have side effects; they
+				// must be evaluated before this otherwise-certain match.
+				if allPriorConstant {
+					return branch.body
+				}
+				break
 			}
 			// _ (emptyNode) is a wildcard that always matches
 			if _, ok := branch.target.(emptyNode); ok {
@@ -784,45 +779,10 @@ func isBoolFalse(node astNode) bool {
 // simplifyUnary applies simplification rules for unary expressions
 // after the operand has been folded.
 func simplifyUnary(n unaryNode) astNode {
-	// Double negation elimination: !!x → x
-	if n.op == exclam {
-		if inner, ok := n.right.(unaryNode); ok && inner.op == exclam {
-			return inner.right
-		}
-		// Negation of comparison: !(a > b) → a <= b, etc.
-		if inner, ok := n.right.(binaryNode); ok {
-			var invertedOp tokKind
-			switch inner.op {
-			case greater:
-				invertedOp = leq
-			case less:
-				invertedOp = geq
-			case geq:
-				invertedOp = less
-			case leq:
-				invertedOp = greater
-			case eq:
-				invertedOp = neq
-			case neq:
-				invertedOp = eq
-			default:
-				return n
-			}
-			return binaryNode{op: invertedOp, left: inner.left, right: inner.right, tok: inner.tok}
-		}
-	}
-	// Double numeric negation: --x → x
-	if n.op == minus {
-		if inner, ok := n.right.(unaryNode); ok && inner.op == minus {
-			return inner.right
-		}
-	}
-	// Double bitwise NOT: ~~x → x
-	if n.op == tilde {
-		if inner, ok := n.right.(unaryNode); ok && inner.op == tilde {
-			return inner.right
-		}
-	}
+	// Without types, removing paired unary operators can erase runtime type
+	// errors. Inverting an ordered comparison is also unsound for NaN, and
+	// `=` and `!=` use different equality semantics for composite values.
+	// Literal operands have already been folded by foldUnary.
 	return n
 }
 

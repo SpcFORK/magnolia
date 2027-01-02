@@ -1,0 +1,62 @@
+// ABC pool metadata only: this does not verify method tables or AVM2 code.
+t := import('test').new('ABC pool count limits')
+pool := import('swf-as3-abc-pool')
+headers := import('swf-as3-abc-signatures')
+structure := import('swf-as3-abc-structure')
+v := import('unsigned-varint')
+s := import('std')
+str := import('str')
+header := bits([16,0,46,0])
+names := ['int','uint','double','string','namespace','namespace set','multiname']
+fn countAt(index, n) {
+ before := s.range(index) |> s.map(fn(_) 1) |> bits()
+ // Seven remaining bytes ensure the pool input meets its minimum length.
+ header + before + v.write(n,30).value + bits([1,1,1,1,1,1,1])
+}
+fn messages(n, utf8?) s.range(7) |> s.map(fn(i) {
+ raw := countAt(i,n)
+ if utf8? {true -> pool.scanUtf8(raw).message, _ -> pool.scan(raw).message}
+})
+expected := names |> s.map(fn(name) 'ABC16/46 pool: ' + name + ' count exceeds 4096')
+'all seven count fields reject 4097 with their original diagnostics' |> t.eq(messages(4097,false),expected)
+'maximum canonical U30 counts are rejected before iteration in both profiles' |> t.eq(
+ [messages(1073741823,false),messages(1073741823,true)],[expected,expected])
+'layered readers retain preceding pool diagnostic context' |> t.eq([
+ headers.scan(countAt(0,1073741823)).message,
+ structure.scanUtf8(countAt(6,1073741823)).message],
+ ['ABC16/46 signatures: preceding constant-pool gate: ABC16/46 pool: int count exceeds 4096',
+  'ABC16/46 structure: preceding method-signature gate: ABC16/46 signatures: preceding constant-pool gate: ABC16/46 pool: multiname count exceeds 4096'])
+// Count includes reserved index zero, leaving 4095 encoded entries.
+zeros := s.range(4095) |> s.map(fn(_) char(0)) |> str.join('')
+ints := header + v.write(4096,30).value + zeros + bits([1,1,1,1,1,1,0])
+strings := header + bits([1,1,1]) + v.write(4096,30).value + zeros + bits([1,1,1,0])
+i := pool.scan(ints)
+p := pool.scanUtf8(strings)
+'exactly 4096 entries remain valid, including empty strings' |> t.eq([
+ i.type,i.poolCounts.int,i.constantPoolEndOffset,i.postPoolUnverifiedBytes,
+ p.type,p.poolCounts.string,p.utf8StringBytes,p.nonAsciiStringCount,p.postPoolUnverifiedBytes],
+ [:ok,4096,len(ints)-1,1,:ok,4096,0,0,1])
+// The first entry fails and all later declared entries are missing.
+earlyInt := header + v.write(4096,30).value + bits([128,128,128,128,128,0])
+earlyString := header + bits([1,1,1]) + v.write(4096,30).value + bits([2,255,255])
+'first malformed entry retains its diagnostic despite a large declared count' |> t.eq([
+ pool.scan(earlyInt).message,pool.scan(earlyString).message],
+ ['ABC16/46 pool: oversized or unterminated ABC variable integer',
+  'ABC16/46 pool: non-ASCII ABC string outside pool profile'])
+// Failures on the final permitted iteration must not be lost by std.loop.
+validQName := bits([7,1,1])
+qnames := s.range(4094) |> s.map(fn(_) validQName) |> str.join('')
+qprefix := header + bits([1,1,1,2,1,65,2,5,0,1]) + v.write(4096,30).value
+lastQName := qprefix + qnames + bits([7,0,1,0])
+validQNamePool := pool.scan(qprefix + qnames + bits([7,1,1,0]))
+'last multiname entry is accepted or rejected by its index' |> t.eq([
+ validQNamePool.type,validQNamePool.qnameCount,pool.scan(lastQName).message],
+ [:ok,4095,'ABC16/46 pool: invalid QName namespace pool index'])
+members := s.range(255) |> s.map(fn(_) char(1)) |> str.join('')
+setPrefix := header + bits([1,1,1,1,2,5,0,2]) + v.write(256,30).value
+'last namespace set member is validated at its maximum count' |> t.eq([
+ pool.scan(setPrefix + members + bits([1,1,0])).type,
+ pool.scan(setPrefix + members + bits([0,1,0])).message],
+ [:ok,'ABC16/46 pool: invalid namespace set member pool index'])
+t.reportFailed()
+t.exit()

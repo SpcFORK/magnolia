@@ -75,7 +75,7 @@ func writeTempTLSCertFiles(t *testing.T) (string, string) {
 func TestSMTPLibRoundTrip(t *testing.T) {
 	address := freeTCPAddress(t)
 	program := fmt.Sprintf(`
-		smtp := import('smtp')
+		smtp := import('email-smtp')
 		{ wait: wait } := import('std')
 
 		received := ''
@@ -102,6 +102,7 @@ func TestSMTPLibRoundTrip(t *testing.T) {
 	`, address, address)
 
 	expectProgramToReturn(t, program, MakeString("Subject: Test\r\n\r\nhello smtp"))
+	expectProgramToReturnBytecode(t, program, MakeString("Subject: Test\r\n\r\nhello smtp"))
 }
 
 func TestSMTPLibStartTLSRoundTrip(t *testing.T) {
@@ -111,7 +112,7 @@ func TestSMTPLibStartTLSRoundTrip(t *testing.T) {
 	keyPath = strings.ReplaceAll(keyPath, "\\", "/")
 
 	program := fmt.Sprintf(`
-		smtp := import('smtp')
+		smtp := import('email-smtp')
 		{ wait: wait } := import('std')
 
 		receivedTls := false
@@ -146,12 +147,13 @@ func TestSMTPLibStartTLSRoundTrip(t *testing.T) {
 	`, address, certPath, keyPath, address)
 
 	expectProgramToReturn(t, program, oakTrue)
+	expectProgramToReturnBytecode(t, program, oakTrue)
 }
 
 func TestPOPLibRetrieve(t *testing.T) {
 	address := freeTCPAddress(t)
 	program := fmt.Sprintf(`
-		pop := import('pop')
+		pop := import('email-pop')
 		{ wait: wait } := import('std')
 		{ join: join } := import('str')
 
@@ -172,6 +174,7 @@ func TestPOPLibRetrieve(t *testing.T) {
 	`, address, address)
 
 	expectProgramToReturn(t, program, MakeString("Subject: Test\n\nhello pop"))
+	expectProgramToReturnBytecode(t, program, MakeString("Subject: Test\n\nhello pop"))
 }
 
 func TestPOPLibSTLSRetrieve(t *testing.T) {
@@ -181,7 +184,7 @@ func TestPOPLibSTLSRetrieve(t *testing.T) {
 	keyPath = strings.ReplaceAll(keyPath, "\\", "/")
 
 	program := fmt.Sprintf(`
-		pop := import('pop')
+		pop := import('email-pop')
 		{ wait: wait } := import('std')
 		{ join: join } := import('str')
 
@@ -218,12 +221,13 @@ func TestPOPLibSTLSRetrieve(t *testing.T) {
 	`, address, certPath, keyPath, address)
 
 	expectProgramToReturn(t, program, MakeString("Subject: TLS\n\nhello pop tls"))
+	expectProgramToReturnBytecode(t, program, MakeString("Subject: TLS\n\nhello pop tls"))
 }
 
 func TestIMAPLibFetchBody(t *testing.T) {
 	address := freeTCPAddress(t)
 	program := fmt.Sprintf(`
-		imap := import('imap')
+		imap := import('email-imap')
 		{ wait: wait } := import('std')
 
 		closeServer := imap.listen('%s', {
@@ -251,6 +255,7 @@ func TestIMAPLibFetchBody(t *testing.T) {
 	`, address, address)
 
 	expectProgramToReturn(t, program, MakeString("hello imap"))
+	expectProgramToReturnBytecode(t, program, MakeString("hello imap"))
 }
 
 func TestIMAPLibStartTLSFetchBody(t *testing.T) {
@@ -260,7 +265,7 @@ func TestIMAPLibStartTLSFetchBody(t *testing.T) {
 	keyPath = strings.ReplaceAll(keyPath, "\\", "/")
 
 	program := fmt.Sprintf(`
-		imap := import('imap')
+		imap := import('email-imap')
 		{ wait: wait } := import('std')
 
 		closeServer := imap.listen('%s', {
@@ -303,16 +308,47 @@ func TestIMAPLibStartTLSFetchBody(t *testing.T) {
 	`, address, certPath, keyPath, address)
 
 	expectProgramToReturn(t, program, MakeString("hello imap tls"))
+	expectProgramToReturnBytecode(t, program, MakeString("hello imap tls"))
 }
 
 func TestMailLibSourcesLoad(t *testing.T) {
-	for _, name := range []string{"socket", "smtp", "pop", "imap", "email-smtp", "email-pop", "email-imap", "email"} {
+	for _, name := range []string{"socket", "email-smtp", "email-pop", "email-imap", "email"} {
 		src, ok := stdlibSource(name)
 		if !ok {
 			t.Fatalf("Expected stdlib %s to be registered", name)
 		}
 		if strings.TrimSpace(src) == "" {
 			t.Fatalf("Expected stdlib %s source to be non-empty", name)
+		}
+	}
+}
+
+// Default IMAP handlers/options and the facade share the canonical implementation.
+func TestIMAPLibDefaultOptions(t *testing.T) {
+	address := freeTCPAddress(t)
+	program := fmt.Sprintf(`
+        imap := import('email').imap
+        { wait: wait } := import('std')
+        { contains?: contains? } := import('str')
+        closeServer := imap.listen('%s')
+        wait(0.05)
+        client := imap.connect('%s').client
+        caps := client.capability()
+        login := client.login('any', 'password')
+        boxes := client.list()
+        client.logout()
+        closeServer()
+        caps.ok? & contains?(caps.entries.0.line, 'IMAP4rev1') &
+            !contains?(caps.entries.0.line, 'STARTTLS') & login.ok? & boxes.ok?
+    `, address, address)
+	expectProgramToReturn(t, program, oakTrue)
+	expectProgramToReturnBytecode(t, program, oakTrue)
+}
+
+func TestLegacyMailSourcesRemoved(t *testing.T) {
+	for _, name := range []string{"smtp", "pop", "imap"} {
+		if _, ok := stdlibSource(name); ok {
+			t.Errorf("legacy stdlib %s should not be registered", name)
 		}
 	}
 }

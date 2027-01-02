@@ -36,6 +36,8 @@
 // ({type: :error, error: ...} objects) stay stable.
 
 bytes := import('bytes')
+int64 := import('int64')
+longVarint := import('int64-varint')
 
 fn uvarint(n) bytes.uvarint(n)
 
@@ -113,6 +115,55 @@ fn encode(v) {
 	}
 }
 
+// The wrapper is explicit so existing limb-shaped objects remain maps. It
+// borrows the long value, which encodeLongs validates again when used.
+fn Int64(v) if int64.long?(v) {
+	true -> {__state_i64__: true, value: v}
+	_ -> stateErr('Int64: invalid long value')
+}
+fn int64?(v) type(v) = :object & v.__state_i64__ = true
+
+// Same v1 integer tag and zigzag wire format; only the in-memory choice is
+// explicit. Error objects propagate at every nesting level.
+fn encodeLongs(v) if type(v) {
+	:list -> _encLongsAll(v, [6] |> append(uvarint(len(v))))
+	:object -> if int64?(v) {
+		true -> {
+			r := longVarint.writeSigned(v.value)
+			if r.type = :error {
+				true -> stateErr('encodeLongs: invalid long value')
+				_ -> [3] |> append(r.value)
+			}
+		}
+		_ -> {
+			ks := keys(v) |> sorted()
+			fn go(i, acc) if type(acc) = :object | i >= len(ks) {
+				true -> acc
+				_ -> {
+					k := ks.(i)
+					go(i + 1, _encLongsAll([k, v.(k)], acc))
+				}
+			}
+			go(0, [7] |> append(uvarint(len(ks))))
+		}
+	}
+	_ -> encode(v)
+}
+fn _encLongsAll(xs, acc) if len(xs) = 0 | type(acc) = :object {
+	true -> acc
+	_ -> {
+		e := encodeLongs(xs.0)
+		if type(e) = :object {
+			true -> e
+			_ -> _encLongsAll(xs |> slice(1), acc |> append(e))
+		}
+	}
+}
+fn encodeLongsStr(v) {
+	r := encodeLongs(v)
+	if type(r) = :object { true -> r, _ -> byteStr(r) }
+}
+
 // encodeStr — encode to a binary string (what sockets and files want).
 fn encodeStr(v) byteStr(encode(v))
 
@@ -138,7 +189,19 @@ fn decode(s) {
 	}
 }
 
-fn decodeAt(s, off) if off >= len(s) {
+// Decode existing tag-3 integers into exact wrappers. As with decode, this
+// reads one value; it retains the legacy acceptance of overlong varints, but
+// refuses encodings wider than 64 bits.
+fn decodeLongs(s) if type(s) != :string & type(s) != :list {
+	true -> stateErr('decodeLongs: expected bytes')
+	_ -> {
+		s <- if type(s) = :list { true -> byteStr(s), _ -> s }
+		r := decodeAt(s, 0, true)
+		if type(r) = :object { true -> r, _ -> r.0 }
+	}
+}
+
+fn decodeAt(s, off, exactLongs?) if off >= len(s) {
 	true -> stateErr('decode: past end of input')
 	_ -> {
 		tag := codepoint(s.(off))
@@ -149,11 +212,23 @@ fn decodeAt(s, off) if off >= len(s) {
 			8 -> [NaN, off + 1]
 			9 -> [Infinity, off + 1]
 			10 -> [NegInfinity, off + 1]
-			3 -> {
-				ri := readIvarint(s, off + 1)
-				if type(ri) {
-					:object -> ri
-					_ -> [ri.0, ri.1]
+			3 -> if exactLongs? = true {
+				true -> {
+					ri := longVarint.readSigned(s, off + 1, false)
+					if ri.type = :error {
+						true -> stateErr(if ri.code {
+							:truncated -> 'uvarint past end of input'
+							:byte -> 'decodeLongs: invalid byte'
+							_ -> 'decodeLongs: integer exceeds 64 bits' })
+						_ -> [Int64(ri.value), ri.next]
+					}
+				}
+				_ -> {
+					ri := readIvarint(s, off + 1)
+					if type(ri) {
+						:object -> ri
+						_ -> [ri.0, ri.1]
+					}
 				}
 			}
 			4 -> {
@@ -187,14 +262,14 @@ fn decodeAt(s, off) if off >= len(s) {
 				rl := readUvarint(s, off + 1)
 				if type(rl) {
 					:object -> rl
-					_ -> decodeMany(s, rl.1, rl.0, [])
+					_ -> decodeMany(s, rl.1, rl.0, [], exactLongs?)
 				}
 			}
 			7 -> {
 				rl := readUvarint(s, off + 1)
 				if type(rl) {
 					:object -> rl
-					_ -> decodePairs(s, rl.1, rl.0, {})
+					_ -> decodePairs(s, rl.1, rl.0, {}, exactLongs?)
 				}
 			}
 			_ -> stateErr('decode: unknown tag ' + string(tag))
@@ -202,30 +277,30 @@ fn decodeAt(s, off) if off >= len(s) {
 	}
 }
 
-fn decodeMany(s, off, n, acc) if n {
+fn decodeMany(s, off, n, acc, exactLongs?) if n {
 	0 -> [acc, off]
 	_ -> {
-		r := decodeAt(s, off)
+		r := decodeAt(s, off, exactLongs?)
 		if type(r) {
 			:object -> r
-			_ -> decodeMany(s, r.1, n - 1, acc |> append([r.0]))
+			_ -> decodeMany(s, r.1, n - 1, acc |> append([r.0]), exactLongs?)
 		}
 	}
 }
 
-fn decodePairs(s, off, n, acc) if n {
+fn decodePairs(s, off, n, acc, exactLongs?) if n {
 	0 -> [acc, off]
 	_ -> {
-		rk := decodeAt(s, off)
+		rk := decodeAt(s, off, exactLongs?)
 		if type(rk) {
 			:object -> rk
 			_ -> {
-				rv := decodeAt(s, rk.1)
+				rv := decodeAt(s, rk.1, exactLongs?)
 				if type(rv) {
 					:object -> rv
 					_ -> {
 						acc.(rk.0) <- rv.0
-						decodePairs(s, rv.1, n - 1, acc)
+						decodePairs(s, rv.1, n - 1, acc, exactLongs?)
 					}
 				}
 			}
@@ -252,6 +327,11 @@ fn roundtripOk(v) {
 	encode: encode
 	encodeStr: encodeStr
 	decode: decode
+	Int64: Int64
+	int64?: int64?
+	encodeLongs: encodeLongs
+	encodeLongsStr: encodeLongsStr
+	decodeLongs: decodeLongs
 	uvarint: uvarint
 	readUvarint: readUvarint
 	zigzag: zigzag

@@ -4304,7 +4304,6 @@ _Auto-generated from Magnolia source._
 - `LEAK_GR_USEROBJECTS_PEAK` — constant
 ## Module: `async/event-bus`
 
-- `_eventKeyCache` · `{}`
 ### `_eventKey(name)`
 
 ### `cs EventBus()`

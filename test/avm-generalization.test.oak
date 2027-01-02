@@ -1,0 +1,89 @@
+// Tests for bounded unsigned varints shared by the AVM2 ABC preflight gates.
+// This does not claim AVM2 execution or verification of opaque method bodies.
+std := import('std')
+debug := import('debug')
+Virtual := import('Virtual')
+varint := import('unsigned-varint')
+pool := import('swf-as3-abc-pool')
+headers := import('swf-as3-abc-signatures')
+structure := import('swf-as3-abc-structure')
+golden := import('./fixtures/abc-varint-golden.oak')
+
+fn run(t) {
+ vectors := [0, 1, 127, 128, 16384, 268435455, 1073741823, 2147483648, 4294967295]
+ vectors |> std.each(fn(value) {
+  encoded := varint.write(value, 32)
+  decoded := if encoded.type = :ok -> varint.read(encoded.value, 0, 32)
+  ('canonical U32 roundtrip ' + string(value)) |> t.eq([encoded.type, decoded.type, decoded.value, decoded.next], [:ok, :ok, value, len(encoded.value)])
+ })
+ limit := 1
+ std.range(32) |> std.each(fn(i) {
+  limit <- limit * 2
+  width := i + 1
+  max := limit - 1
+  encoded := varint.write(max, width)
+  decoded := if encoded.type = :ok -> varint.read(encoded.value, 0, width)
+  ('width boundary ' + string(width)) |> t.eq([
+   encoded.type, decoded.type, decoded.value, varint.write(limit, width).code],
+   [:ok, :ok, max, :value])
+ })
+ 'canonical U32 examples' |> t.eq([
+  bits(varint.write(127, 32).value), bits(varint.write(128, 32).value),
+  bits(varint.write(4294967295, 32).value)], [[127], [128, 1], [255, 255, 255, 255, 15]])
+ 'width, value and offset validation' |> t.eq([
+  varint.write(-1, 30).code, varint.write(1073741824, 30).code,
+  varint.write(1, 0).code, varint.write('x', 32).code,
+  varint.read('', -1, 30).code, varint.read('', 1, 30).code,
+  varint.read(1, 0, 30).code, varint.read('', 0, 'bad').code,
+  varint.write(0, 'bad').code], [:value, :value, :width, :value, :offset, :offset, :input, :width, :width])
+ 'malformed and truncated encodings report precise cursor' |> t.eq([
+  varint.read(bits([128]), 0, 30).code, varint.read(bits([128]), 0, 30).next,
+  varint.read(bits([128, 0]), 0, 30).code,
+  varint.read(bits([255, 255, 255, 255, 4]), 0, 30).code,
+  varint.read(bits([9, 128, 1, 9]), 1, 30).value,
+  varint.read(bits([9, 128, 1, 9]), 1, 30).next], [:truncated, 1, :noncanonical, :overflow, 128, 3])
+ 'one-bit width and maximum continuations' |> t.eq([
+  varint.write(1, 1).type, varint.write(2, 1).code,
+  varint.read(bits([2]), 0, 1).code,
+  varint.read(bits([128, 128, 128, 128, 128]), 0, 32).code], [:ok, :value, :overflow, :overflow])
+
+ golden.cases() |> std.each(fn(c, i) {
+  raw := bits(c.bytes)
+  a := {raw: raw, pos: 0, problem: ?}
+  v := pool._var(a, 30)
+  b := {raw: raw, pos: 0, problem: ?}
+  w := pool._var(b, 32)
+  d := {raw: raw, pos: 0, problem: ?}
+  x := headers._var(d)
+  e := {raw: raw, pos: 0, problem: ?}
+  y := structure._var(e)
+  actual := string([[v, a.pos, a.problem], [w, b.pos, b.problem], [x, d.pos, d.problem], [y, e.pos, e.problem]])
+  if actual != c.expected -> debug.println({case: i, bytes: c.bytes, actual: actual, expected: c.expected})
+  ('ABC adapter baseline case ' + string(i)) |> t.eq(actual, c.expected)
+ })
+ sticky := {raw: bits([1]), pos: 0, problem: 'prior'}
+ past := {raw: '', pos: 1, problem: ?}
+ pastValue := pool._var(past, 30)
+ 'ABC adapter retains earlier errors and cursor' |> t.eq([pool._var(sticky, 30), sticky.pos, sticky.problem,
+  pastValue, past.pos, past.problem], [0, 0, 'prior', 0, 1, 'truncated pool'])
+
+ raw := bits([16, 0, 46, 0, 1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0])
+ p := pool.scan(raw)
+ h := headers.scan(raw)
+ s := structure.scan(raw)
+ zeros := char(0)
+ std.range(12) |> std.each(fn(_) zeros <- zeros + zeros)
+ largeRaw := bits([16, 0, 46, 0, 128, 32]) + std.slice(zeros, 0, 4095) + bits([1, 1, 1, 1, 1, 1, 0])
+ largePool := pool.scan(largeRaw)
+ 'ABC preflight layers retain bounded behavior' |> t.eq([
+  p.type, p.constantPoolEndOffset, h.type, h.methodSignatureCount,
+  h.signatureTableEndOffset, s.type, s.message,
+  largePool.type, largePool.poolCounts.int, largePool.constantPoolEndOffset],
+  [:ok, 11, :ok, 1, 16, :error, 'ABC16/46 structure: instance/class count outside bounded original profile', :ok, 4096, 4107])
+
+ vm := Virtual.createStandardVM()
+ vm.globalScope.v <- varint
+ source := 'b := v.write(16384, 30).value\nr := v.read(b, 0, 30)\n[r.type, r.value, r.next]'
+ 'Virtual tree uses bounded varints' |> t.eq(vm.run(source), [:ok, 16384, 3])
+ 'Virtual bytecode uses bounded varints' |> t.eq(vm.runBytecode(source, {sync: true}), [:ok, 16384, 3])
+}

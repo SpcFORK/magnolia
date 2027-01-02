@@ -1,0 +1,172 @@
+// FIFO scheduling for the JVM frame gate and applet/MIDlet compiler.
+// The helper preserves every offer; it does not itself verify bytecode.
+std := import('std')
+debug := import('debug')
+Virtual := import('Virtual')
+fifo := import('fifo-worklist')
+indices := import('index-worklist')
+lower := import('applet-bytecode')
+compiler := import('jvm-java-subset')
+applet := import('applet')
+lifecycle := import('./fixtures/owned-lifecycle.oak')
+
+fn run(t) {
+ q := fifo.create()
+ shared := {value:1}
+ q.offer('first'), q.offer(?), q.offer(shared), q.offer(shared), q.offer('last')
+ first := q.take(), missing := q.take()
+ shared.value <- 9
+ second := q.take(), third := q.take(), last := q.take()
+ 'FIFO keeps duplicate, null and borrowed object identity' |> t.eq([
+  first,missing,second.value,third.value,last,q.pending?(),q.size(),q.take()],
+  ['first',?,9,9,'last',false,0,?])
+ ordered := fifo.create()
+ std.range(3000) |> std.each(fn(i) ordered.offer(i))
+ errors := []
+ std.range(1700) |> std.each(fn(i) if ordered.take() != i -> errors << i)
+ std.range(3000,3500) |> std.each(fn(i) ordered.offer(i))
+ std.range(1700,3500) |> std.each(fn(i) if ordered.take() != i -> errors << i)
+ 'FIFO compacts while preserving ordering across offers' |> t.eq([errors,ordered.size(),ordered.pending?()], [[],0,false])
+ once := indices.once(3000)
+ std.range(3000) |> std.each(fn(i) once.offer(i))
+ std.range(2500) |> std.each(fn(_) once.take())
+ 'once-only adapter retains historical membership after compaction' |> t.eq([
+  once.offer(0).added?,once.take(),once.pending?()], [false,2500,true])
+
+ cls := {name:'Flow',super:'java/lang/Object'}
+ fn check(c) {
+  method := {name:c.name,desc:c.desc,flags:8,locals:c.locals,stack:c.stack}
+  optimized := std.range(len(c.code)) |> std.map(fn(i) {pc:i*2})
+  lower._verifyLongFrames(cls,method,c.code,optimized,c.handlers,{})
+ }
+ // Captured before adopting the queue. The switch case schedules a merge
+ // while a visit is pending, and handlers merge pre-instruction locals.
+ cases := [
+  {name:'loop',desc:'(I)I',locals:1,stack:1,code:[[21,0],[153,5],[4],[54,0],[167,0],[21,0],[172]],handlers:[], expected:[:ok,?]},
+  {name:'merge',desc:'()V',locals:0,stack:1,code:[[3],[153,4],[4],[167,5],[1],[87],[177]],handlers:[], expected:[:error,'Flow.merge()V at byte 10: inconsistent value categories at merge']},
+  {name:'duplicate',desc:'()V',locals:0,stack:1,code:[[3],[170,2,[0,4,6]],[1],[167,8],[18,'abc'],[167,8],[1],[167,8],[87],[177]],handlers:[], expected:[:ok,?]},
+  {name:'handler',desc:'()V',locals:1,stack:1,code:[[3],[54,0],[0],[177],[87],[177]],handlers:[{start:0,end:3,target:4,catch:?}],expected:[:ok,?]},
+  {name:'badHandler',desc:'()V',locals:1,stack:1,code:[[3],[54,0],[0],[177],[87],[21,0],[87],[177]],handlers:[{start:0,end:3,target:4,catch:?}],expected:[:error,'Flow.badHandler()V at byte 10: invalid or uninitialized long frame local']},
+  {name:'escape',desc:'()V',locals:0,stack:0,code:[[167,3]],handlers:[],expected:[:error,'Flow.escape()V at byte 0: control flow leaves the method']},
+  {name:'badStore',desc:'()V',locals:1,stack:1,code:[[1],[54,0],[177]],handlers:[],expected:[:error,'Flow.badStore()V at byte 2: wrong value category in long frame analysis: expected I, found A']}
+ ]
+ cases |> std.each(fn(c) {
+  actual := check(c)
+  if string([actual.type,actual.message]) != string(c.expected) -> debug.println({case:c.name,actual:actual,expected:c.expected})
+  ('frozen frame verifier ' + c.name) |> t.eq([actual.type,actual.message],c.expected)
+ })
+ // Shared depth-bounded traversal is used by the actual long-frame gate.
+ // The first path reaches Shared too late; a shorter later path must win.
+ graph := {Root:{super:'Deep',interfaces:['Short']},Deep:{super:'Middle',interfaces:[]},
+  Middle:{super:'Shared',interfaces:[]},Short:{super:'Shared',interfaces:[]},
+  Shared:{super:'Goal',interfaces:[]},Goal:{super:?,interfaces:[]},
+  ArrayBase:{super:'[Ljava/lang/String;',interfaces:[]}}
+ 'frame subtype preserves depth, arrays and alternate paths' |> t.eq([
+  lower._frameSubtype?('Root','Goal',graph,60),lower._frameSubtype?('Root','Goal',graph,61),
+  lower._frameSubtype?('ArrayBase','[Ljava/lang/Object;',graph,0),
+  lower._frameSubtype?('[I','[B',graph,0)],[true,false,true,false])
+ frameClasses := {Child:{super:'java/lang/Object',interfaces:[],flags:33},
+  Target:{super:'java/lang/Object',interfaces:[],flags:33}}
+ frameCls := {name:'Main',pool:[?],fields:[]}
+ frameMethod := {name:'check',desc:'(LChild;)LTarget;',flags:9,code:bits([42,176]),
+  stack:1,locals:1,catches:0,handlers:[]}
+ frameResult := lower.lowerMethod(frameCls,frameMethod,frameClasses,false)
+ 'frame verifier preserves wrong-subtype diagnostic' |> t.eq([frameResult.type,frameResult.message],
+  [:error,'Main.check(LChild;)LTarget; at byte 1: wrong reference subtype in long frame analysis: expected A:Target, found A:Child'])
+ frameClasses.Child.super <- 'Target'
+ 'frame verifier accepts genuine subclass' |> t.eq(lower.lowerMethod(frameCls,frameMethod,frameClasses,false).type,:ok)
+ longCode := []
+ std.range(2400) |> std.each(fn(_) longCode << [0])
+ longCode << [177]
+ longResult := check({name:'long',desc:'()V',locals:0,stack:0,code:longCode,handlers:[]})
+ 'frame verifier handles a long straight-line schedule' |> t.eq([longResult.type,longResult.message],[:ok,?])
+ source := 'public class Demo { public static int calc(int n) { int x = 0; while (n > 0) { x = x + twice(n); n = n - 1; } return x; } public static int twice(int n) { return n + n; } }'
+ java := compiler.compile('Demo.java',source)
+ built := applet.compile(java.classes,{method:'calc',desc:'(I)I',optimize?:false})
+ result := if built.type = :ok {true -> applet.run(built.value,{}, {method:'calc',desc:'(I)I',args:[4]}), _ -> built}
+ 'applet linker and frame verification preserve compiled execution' |> t.eq([
+  java.type,built.type,built.stats.before,built.stats.after,built.stats.folds,built.stats.methods,
+  result.type,result.value,result.steps], [:ok,:ok,24,24,0,3,:ok,20,78])
+ 'applet linker preserves frozen predecoded method' |> t.eq(built.value.classes.Demo.methods.('calc(I)I').code,
+  [[3,0,?],[54,1,?],[21,0,?],[3,0,?],[164,15,?],[21,1,?],[21,0,?],
+   [184,1,['Demo','twice','(I)I']],[96,0,?],[54,1,?],[21,0,?],[4,0,?],
+   [100,0,?],[54,0,?],[167,2,?],[21,1,?],[172,0,?]])
+ // Owned synthetic class runs the applet lifecycle without javac fixtures.
+ tiny := {name:'Tiny',super:'java/applet/Applet',major:49,minor:0,flags:33,pool:[?],fields:[],interfaces:[],methods:[
+  {name:'init',desc:'()V',flags:1,code:bits([177]),stack:0,locals:1,catches:0,handlers:[]},
+  {name:'start',desc:'()V',flags:1,code:bits([177]),stack:0,locals:1,catches:0,handlers:[]} ]}
+ tinyProgram := applet.compile([tiny],{})
+ tinyRun := if tinyProgram.type = :ok {true -> applet.run(tinyProgram.value,{},{}), _ -> tinyProgram}
+ 'applet lifecycle method discovery retains order and output' |> t.eq([
+  tinyProgram.type,tinyProgram.stats.methods,tinyRun.type,tinyRun.output,tinyRun.steps], [:ok,2,:ok,'',2])
+ // Compile actual class bytes in Oak; no external Java compiler is needed.
+ owned := compiler.compile('OwnedApplet.java',lifecycle.appletSource())
+ ownedApplet := applet.compile(owned.classes,{})
+ ownedRun := applet.run(ownedApplet.value,{},{})
+ 'Oak-compiled applet class runs its real lifecycle' |> t.eq([
+  owned.type,ownedApplet.type,ownedApplet.stats.methods,ownedRun.type,ownedRun.output,ownedRun.steps],
+  [:ok,:ok,3,:ok,'applet:init\napplet:start\n',11])
+ callbacks := [{name:'start',desc:'()V'}]
+ linked := applet.compile(owned.classes,{method:'init',desc:'()V',extraMethods:callbacks})
+ initial := applet.run(linked.value,{},{method:'init',desc:'()V',persistentMethod?:true})
+ resumed := applet.dispatchMethod(initial.session,'start','()V',[])
+ 'selected callbacks are prelinked and share a retained object and budget' |> t.eq([
+  linked.type,linked.stats.methods,initial.type,initial.output,resumed.type,resumed.output,resumed.steps,
+  initial.object.refId = resumed.object.refId],
+  [:ok,3,:ok,'applet:init\n',:ok,'applet:init\napplet:start\n',11,true])
+ limited := applet.run(linked.value,{},{method:'init',desc:'()V',persistentMethod?:true,maxSteps:8})
+ overBudget := applet.dispatchMethod(limited.session,'start','()V',[])
+ 'retained callbacks cannot reset the instruction budget' |> t.eq([
+  limited.type,limited.steps,overBudget.type,overBudget.message,overBudget.steps,overBudget.output],
+  [:ok,7,:error,'applet instruction budget exceeded',8,'applet:init\n'])
+ applet.dispatchMethod(initial.session,'start','()V',[])
+ fourth := applet.dispatchMethod(initial.session,'start','()V',[])
+ fifth := applet.dispatchMethod(initial.session,'start','()V',[])
+ 'retained callback count stays bounded across a session' |> t.eq([
+  fourth.type,fifth.type,fifth.message],[:ok,:error,
+  'JVM callback uncompiled, busy or exceeds four-call/int32-void bound'])
+ withoutStart := applet.compile(owned.classes,{method:'init',desc:'()V'})
+ noCallback := applet.run(withoutStart.value,{},{method:'init',desc:'()V',persistentMethod?:true})
+ unlinked := applet.dispatchMethod(noCallback.session,'start','()V',[])
+ 'a callback not present in the linked image cannot execute' |> t.eq([
+  unlinked.type,unlinked.message,noCallback.output],[:error,
+  'JVM callback uncompiled, busy or exceeds four-call/int32-void bound','applet:init\n'])
+ rejected := [
+  {method:'init',extraMethods:1},
+  {method:'init',extraMethods:[1]},
+  {method:'init',extraMethods:[{name:'start',desc:'()I'}]},
+  {method:'init',extraMethods:[{name:'<init>',desc:'()V'}]},
+  {method:'init',extraMethods:[{name:'absent',desc:'()V'}]},
+  {method:'init',extraMethods:[callbacks.0,callbacks.0,callbacks.0,callbacks.0,callbacks.0]},
+  {extraMethods:callbacks}
+ ] |> std.map(fn(config) {r := applet.compile(owned.classes,config), [r.type,r.message]})
+ 'invalid retained callback plans fail before execution' |> t.eq(rejected,[
+  [:error,'extraMethods requires a selected method and list'],
+  [:error,'invalid selected callback descriptor'],[:error,'invalid selected callback descriptor'],
+  [:error,'invalid selected callback descriptor'],[:error,'missing selected method OwnedApplet.absent()V'],
+  [:error,'extraMethods exceeds four callbacks'],[:error,'extraMethods requires a selected method and list']])
+ // No advanced profile may appear to succeed without its special roots.
+ unsupported := [
+  {method:'init',extraMidpPaint?:true},
+  {method:'init',extraMidpDeferredStart?:true},
+  {method:'init',extraMidpDirectPlan:{}},
+  {method:'init',extraMidpPinnedConstructor?:true},
+  {constructorOnly?:true}
+ ] |> std.map(fn(config) {r := applet.compile(owned.classes,config), [r.type,r.message]})
+ 'unsupported linker profiles fail explicitly before execution' |> t.eq(unsupported,
+  std.range(5) |> std.map(fn(_) [:error,
+   'specialized MIDP paint, constructor and deferred profiles are not supported by this linker']))
+ staticClass := compiler.compile('StaticApplet.java',
+  'public class StaticApplet extends java.applet.Applet { public void init() {} public static void other() {} }')
+ staticCallback := applet.compile(staticClass.classes,{method:'init',extraMethods:[{name:'other',desc:'()V'}]})
+ 'retained callback must be a concrete instance method' |> t.eq([staticCallback.type,staticCallback.message],
+  [:error,'selected callback must be a concrete instance method: other()V'])
+ 'retained host entry points reject malformed sessions' |> t.eq([
+  applet.dispatchMethod(?,'start','()V',[]).type,
+  applet.dispatchMidpPaint(?).type,applet.dispatchEvent(?,{}).type],[:error,:error,:error])
+ vm := Virtual.createStandardVM()
+ vm.globalScope.fifo <- fifo
+ program := 'q := fifo.create()\nq.offer(1)\nq.offer(1)\na := q.take()\nq.offer(2)\n[a,q.take(),q.take(),q.pending?()]'
+ 'Virtual tree keeps repeated work' |> t.eq(vm.run(program), [1,1,2,false])
+ 'Virtual bytecode keeps repeated work' |> t.eq(vm.runBytecode(program,{sync:true}), [1,1,2,false])
+}

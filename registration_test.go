@@ -50,7 +50,7 @@ func TestStdlibRegistryCoversLibDirectory(t *testing.T) {
 		if werr != nil || d.IsDir() || !strings.HasSuffix(path, ".oak") {
 			return werr
 		}
-		name := strings.TrimPrefix(strings.TrimSuffix(path, ".oak"), "lib/")
+		name := strings.TrimPrefix(strings.TrimSuffix(filepath.ToSlash(path), ".oak"), "lib/")
 		onDisk[name] = struct{}{}
 		return nil
 	})

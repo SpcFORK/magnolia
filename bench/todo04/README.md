@@ -34,17 +34,21 @@ Differential-oracle benchmark harness comparing, on identical workloads:
 
 ## Protocol
 
-`python3 run_bench.py [--runs N] [--filter wl]` builds all variants (Magnolia
-via `go build`, Goose via `goose build`, C++ via g++), verifies every engine
-prints the **same checksum** (differential oracle — a mismatch aborts trust),
-and reports the **minimum of N wall-clock runs, divided by each program's
-`REPS=` marker**. Discard loops print `acc/REPS` (identical value, no dead
-code for GCC/Goose to eliminate).
+`python3 run_bench.py [--runs N] [--filter wl --output PATH]` builds missing
+variants (Magnolia via `go build`, Goose via `goose build`, C++ via g++),
+checks **every repetition** against a checked-in expected checksum, and exits
+nonzero for mismatches. Filtered runs require a separate output path so they
+cannot accidentally replace the full results ledger. It reports the minimum
+of N wall-clock runs divided by the program's `REPS=` marker; a minimum does
+not describe variability. Existing cached executables may be stale and the
+fixtures do not all normalize work in the same way, so use a fresh, controlled
+experiment before drawing performance conclusions.
 
 ## Known measurement caveats
 
-- Oak numbers include a ~25–30 ms fixed process floor (startup + parse +
-  `import('std')` + compile). Ratios `-n` vs `-b` are unaffected (same floor).
+- Oak numbers include a historical ~25–30 ms fixed process floor (startup +
+  parse + `import('std')` + compile). A shared additive floor can distort
+  ratios, particularly for short workloads; it is not evidence of equal cost.
 - Goose's compiler aggressively eliminates/collects repeated pure work; every
   discard loop here prints its accumulated value (`acc/REPS`) to stay honest.
 - C++ `-O3` constant-folds: workload inputs are made runtime-opaque where

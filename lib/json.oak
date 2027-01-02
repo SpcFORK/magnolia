@@ -14,6 +14,10 @@
 	space?: space?
 	join: join
 } := import('str')
+std := import('std')
+int64 := import('int64')
+unicode := import('unicode-units')
+utf8 := import('unicode-utf8-index')
 
 // string escape '"'
 // Escapes control chars, quotes, backslash, and any byte >= 0x80
@@ -76,8 +80,83 @@ fn serialize(c) if type(c) {
 		join(',')) + '}'
 }
 
+// Explicit wrappers avoid changing the interpretation of existing objects.
+// Values are borrowed and revalidated when serialized.
+fn Int64(value) if int64.long?(value) {
+	true -> {__json_i64__: true, value: value}
+	_ -> :error
+}
+fn int64?(value) type(value) = :object & value.__json_i64__ = true
+
+// Opt-in exact signed integers nested among ordinary JSON values.
+// Return :error for malformed wrappers at any depth.
+fn serializeLongs(c) if type(c) {
+	:list -> {
+		parts := c |> map(serializeLongs)
+		if parts |> std.some(fn(part) part = :error) {
+			true -> :error, _ -> '[' + (parts |> join(',')) + ']'
+		}
+	}
+	:object -> if int64?(c) {
+		true -> if int64.long?(c.value) {
+			true -> int64.toText(c.value), _ -> :error
+		}
+		_ -> {
+			parts := keys(c) |> map(fn(k) {
+				value := serializeLongs(c.(k))
+				if value = :error {
+					true -> :error, _ -> '"' + escape(k) + '":' + value
+				}
+			})
+			if parts |> std.some(fn(part) part = :error) {
+				true -> :error, _ -> '{' + (parts |> join(',')) + '}'
+			}
+		}
+	}
+	_ -> serialize(c)
+}
+
+// Serialize valid Unicode UTF-8 as JSON text, rather than escaping each raw
+// byte as a separate U+00xx unit. The exact-long variant also recognizes the
+// existing explicit integer wrappers. Invalid UTF-8 fails at any depth.
+fn _unicodeQuote(s) if !utf8.valid?(s) {
+	true -> :error
+	_ -> '"' + (s |> map(fn(c) if codepoint(c) >= 128 {
+		true -> c, _ -> esc(c) })) + '"'
+}
+fn _serializeUnicode(v, exactLongs?) if type(v) {
+	:string -> _unicodeQuote(v)
+	:atom -> _unicodeQuote(string(v))
+	:list -> {
+		parts := v |> map(fn(item) _serializeUnicode(item, exactLongs?))
+		if parts |> std.some(fn(part) part = :error) {
+			true -> :error, _ -> '[' + (parts |> join(',')) + ']'
+		}
+	}
+	:object -> if exactLongs? = true & int64?(v) {
+		true -> if int64.long?(v.value) {
+			true -> int64.toText(v.value), _ -> :error
+		}
+		_ -> {
+			parts := keys(v) |> map(fn(k) {
+				key := _unicodeQuote(k)
+				val := _serializeUnicode(v.(k), exactLongs?)
+				if key = :error | val = :error {
+					true -> :error, _ -> key + ':' + val
+				}
+			})
+			if parts |> std.some(fn(part) part = :error) {
+				true -> :error, _ -> '{' + (parts |> join(',')) + '}'
+			}
+		}
+	}
+	_ -> serialize(v)
+}
+fn serializeUnicode(v) _serializeUnicode(v, false)
+fn serializeUnicodeLongs(v) _serializeUnicode(v, true)
+
 // reader implementation with internal state for parsing
-cs Reader(s) {
+cs Reader(s, exactLongs?, unicodeStrings?) {
 	index := 0
 	// has there been a parse error?
 	err? := false
@@ -113,6 +192,8 @@ cs Reader(s) {
 		forward: forward
 		nextWord: nextWord
 		done?: fn() index >= len(s)
+		exactLongs?: exactLongs? = true
+		unicodeStrings?: unicodeStrings? = true
 		err!: fn {
 			err? <- true
 			:error
@@ -126,7 +207,12 @@ fn parseNull(r) if r.nextWord(4) {
 	_ -> r.err!()
 }
 
-fn parseString(r) {
+fn parseString(r) if r.unicodeStrings? = true {
+	true -> _parseUnicodeString(r)
+	_ -> _parseLegacyString(r)
+}
+
+fn _parseLegacyString(r) {
 	next := r.next
 	nextWord := r.nextWord
 
@@ -150,6 +236,82 @@ fn parseString(r) {
 	sub('')
 }
 
+// Decode exactly four hexadecimal digits without the legacy uParse's
+// unchecked indexing. Surrogate pairs are combined before UTF-8 encoding.
+fn _unicodeHex4(r) {
+	raw := r.nextWord(4)
+	if type(raw) != :string {
+		true -> { r.err!(), 0 }
+		_ -> {
+			value := 0
+			raw |> std.each(fn(c) {
+				p := codepoint(c)
+				digit := if true {
+					p >= 48 & p <= 57 -> p - 48
+					p >= 65 & p <= 70 -> p - 55
+					p >= 97 & p <= 102 -> p - 87
+					_ -> -1
+				}
+				if digit < 0 { true -> r.err!(), _ -> value <- value * 16 + digit }
+			})
+			value
+		}
+	}
+}
+fn _parseUnicodeString(r) {
+	parts := []
+	closed? := false
+	if r.next() != '"' -> r.err!()
+	fn pushScalar(cp) {
+		encoded := unicode.utf8ScalarBytes(cp)
+		if encoded = :error { true -> r.err!(), _ -> parts << bits(encoded) }
+	}
+	fn escape() {
+		c := r.next()
+		if c {
+			'"', '\\', '/' -> parts << c
+			'b' -> parts << char(8)
+			'f' -> parts << char(12)
+			'n' -> parts << '\n'
+			'r' -> parts << '\r'
+			't' -> parts << '\t'
+			'u' -> {
+				unit := _unicodeHex4(r)
+				if !r.err?() -> if true {
+					unit >= 55296 & unit <= 56319 -> {
+						if r.nextWord(2) != '\\u' -> r.err!()
+						if !r.err?() -> {
+							low := _unicodeHex4(r)
+							if !r.err?() -> if low >= 56320 & low <= 57343 {
+								true -> pushScalar(65536 + (unit - 55296) * 1024 + low - 56320)
+								_ -> r.err!()
+							}
+						}
+					}
+					unit >= 56320 & unit <= 57343 -> r.err!()
+					_ -> pushScalar(unit)
+				}
+			}
+			_ -> r.err!()
+		}
+	}
+	fn scan() if !r.err?() & !closed? -> {
+		c := r.next()
+		if true {
+			c = '' -> r.err!()
+			c = '"' -> closed? <- true
+			c = '\\' -> escape()
+			codepoint(c) < 32 -> r.err!()
+			_ -> parts << c
+		}
+		scan()
+	}
+	scan()
+	result := parts |> join('')
+	if !r.err?() & !utf8.valid?(result) -> r.err!()
+	if r.err?() { true -> :error, _ -> result }
+}
+
 // _pow10 builds 10.0^n (n >= 0) for float exponent parsing
 fn _pow10(n) if n {
 	0 -> 1.0
@@ -169,22 +331,31 @@ fn parseNumber(r) {
 		_ -> false
 	}
 
+	// Cap scanner work in exact mode before accumulating an unbounded token.
+	// The legacy reader keeps its historical behavior.
 	fn digits(acc) if peek() {
 		'0', '1', '2', '3', '4'
-		'5', '6', '7', '8', '9' -> digits(acc << next())
+		'5', '6', '7', '8', '9' -> if r.exactLongs? & len(acc) >= 4096 {
+			true -> { r.err!(), acc }, _ -> digits(acc << next())
+		}
 		_ -> acc
 	}
 
 	fn sub(acc) if peek() {
 		'.' -> if decimal? {
 			true -> r.err!()
-			_ -> {
-				decimal? <- true
-				sub(acc << next())
+			_ -> if r.exactLongs? & len(acc) >= 4096 {
+				true -> { r.err!(), acc }
+				_ -> {
+					decimal? <- true
+					sub(acc << next())
+				}
 			}
 		}
 		'0', '1', '2', '3', '4'
-		'5', '6', '7', '8', '9' -> sub(acc << next())
+		'5', '6', '7', '8', '9' -> if r.exactLongs? & len(acc) >= 4096 {
+			true -> { r.err!(), acc }, _ -> sub(acc << next())
+		}
 		_ -> acc
 	}
 	result := sub('')
@@ -223,21 +394,37 @@ fn parseNumber(r) {
 		_ -> int(expDigits)
 	}
 
-	mantissa := if decimal? | expPart? {
-		true -> float(result)
-		_ -> int(result)
-	}
-	if scaled := if expPart? {
-		true -> if expNeg? {
-			true -> mantissa / _pow10(expScale)
-			_ -> mantissa * _pow10(expScale)
+	if r.exactLongs? & !decimal? & !expPart? {
+		true -> {
+			// Integer tokens use JSON's decimal grammar, not Oak's host int.
+			// Check the leading zero before calling the bounded limb parser.
+			if result = '' | (len(result) > 1 & result.(0) = '0') {
+				true -> r.err!()
+				_ -> {
+					text := if negate? { true -> '-' + result, _ -> result }
+					parsed := int64.parse(text, 10, false)
+					if parsed.type = :error { true -> r.err!(), _ -> Int64(parsed.value) }
+				}
+			}
 		}
-		_ -> mantissa
-	} {
-		? -> :error
-		_ -> if negate? {
-			true -> -scaled
-			_ -> scaled
+		_ -> {
+			mantissa := if decimal? | expPart? {
+				true -> float(result)
+				_ -> int(result)
+			}
+			if scaled := if expPart? {
+				true -> if expNeg? {
+					true -> mantissa / _pow10(expScale)
+					_ -> mantissa * _pow10(expScale)
+				}
+				_ -> mantissa
+			} {
+				? -> :error
+				_ -> if negate? {
+					true -> -scaled
+					_ -> scaled
+				}
+			}
 		}
 	}
 }
@@ -351,5 +538,32 @@ fn _parseReader(r) {
 //   // => [1, 2, 3]
 //   parse('invalid')
 //   // => :error
-fn parse(s) Reader(s) |> _parseReader()
+fn parse(s) Reader(s, false) |> _parseReader()
+
+// Opt-in parser: every integer token is an Int64 wrapper. Decimal and
+// exponent forms remain ordinary Oak floats; other reader semantics are the
+// same as parse. Unlike parse, this entry point requires complete input.
+fn parseLongs(s) if type(s) != :string {
+	true -> :error
+	_ -> {
+		r := Reader(s, true)
+		result := _parseReader(r)
+		r.forward()
+		if r.err?() | !r.done?() { true -> :error, _ -> result }
+	}
+}
+
+// These modes require valid UTF-8 strings and well-formed JSON string escapes,
+// while retaining the existing reader's other (permissive) grammar rules.
+fn _parseUnicodeDocument(s, exactLongs?) if type(s) != :string {
+	true -> :error
+	_ -> {
+		r := Reader(s, exactLongs?, true)
+		result := _parseReader(r)
+		r.forward()
+		if r.err?() | !r.done?() { true -> :error, _ -> result }
+	}
+}
+fn parseUnicode(s) _parseUnicodeDocument(s, false)
+fn parseUnicodeLongs(s) _parseUnicodeDocument(s, true)
 

@@ -2,8 +2,9 @@
 // Oak values.
 //
 // Encoding (serializeSafe / serialize / serializePacket): null, bool, int
-// (signed 32-bit / unsigned 32-bit), float (float32 + float64), string, atom,
-// list (array), object (map with string keys), and Binary(...).
+// (signed 32-bit / unsigned 32-bit), explicitly wrapped exact 64-bit integers,
+// float (float32 + float64), string, atom, list (array), object (map with
+// string keys), and Binary(...).
 //
 // Decoding (parse / parsePacket): all format families above, returning `:error`
 // for malformed or truncated streams.
@@ -25,6 +26,9 @@
 } := import('thread')
 
 _bytes := import('bytes')
+ieee := import('ieee754')
+int64 := import('int64')
+longBytes := import('int64-bytes')
 { _u16BE: _u16be, _u32BE: _u32be, _u8: _u8 } := import('bytes')
 
 // Byte-list -> binary-string conversion is shared in lib/bytes.oak.
@@ -42,6 +46,48 @@ cs Binary(data) {
 }
 
 fn binary?(value) type(value) = :object & value.__msgpack_bin__ = true
+
+// Exact 64-bit MessagePack numbers are explicit wrappers around the shared
+// JVM-compatible two-limb representation. Signed and unsigned wrappers retain
+// the wire type, including small values and the unsigned high bit. Raw
+// int64.long objects remain ordinary MessagePack maps for compatibility.
+// The wrapper borrows its value; serializeSafe validates it again on use.
+fn Int64(value) if int64.long?(value) {
+	true -> {__msgpack_i64__: true, value: value}
+	_ -> :error
+}
+fn UInt64(value) if int64.long?(value) {
+	true -> {__msgpack_u64__: true, value: value}
+	_ -> :error
+}
+fn int64?(value) type(value) = :object & value.__msgpack_i64__ = true
+fn uint64?(value) type(value) = :object & value.__msgpack_u64__ = true
+
+// Opt-in raw IEEE values. The ordinary serializer still treats these
+// objects as maps; only serializeFloatBits interprets the explicit markers.
+// Values are borrowed and validated again when encoded.
+fn Float32Bits(value) if ieee.float?(value) {
+	true -> {__msgpack_f32__: true, value: value}
+	_ -> :error
+}
+fn Float64Bits(value) if ieee.double?(value) {
+	true -> {__msgpack_f64__: true, value: value}
+	_ -> :error
+}
+fn float32Bits?(value) type(value) = :object & value.__msgpack_f32__ = true
+fn float64Bits?(value) type(value) = :object & value.__msgpack_f64__ = true
+fn _encodeF32Bits(value) if ieee.float?(value) {
+	true -> [0xCA] |> append(_u32be(value.bits))
+	_ -> :error
+}
+fn _encodeF64Bits(value) if ieee.double?(value) {
+	true -> [0xCB] |> append(_u32be(value.hi)) |> append(_u32be(value.lo))
+	_ -> :error
+}
+fn _encode64(value, tag) {
+	encoded := longBytes.write(value, :big)
+	if encoded.type = :error { true -> :error, _ -> [tag] |> append(encoded.value) }
+}
 
 // Word encoders are abstracted into lib/bytes.oak; the bounds-checked
 // list decoders below stay local to this codec.
@@ -89,7 +135,7 @@ fn _encodeInt(n) if true {
 	_ -> :error
 }
 
-fn _encodeList(xs) {
+fn _encodeList(xs, floatBits?) {
 	n := len(xs)
 	header := if true {
 		n <= 15 -> [0x90 + n]
@@ -102,7 +148,7 @@ fn _encodeList(xs) {
 		_ -> {
 			fn sub(i, acc) if i {
 				n -> acc
-				_ -> if encoded := _encodeToPacket(xs.(i)) {
+				_ -> if encoded := _encodeToPacket(xs.(i), floatBits?) {
 					:error -> :error
 					_ -> sub(i + 1, acc |> append(encoded))
 				}
@@ -112,7 +158,7 @@ fn _encodeList(xs) {
 	}
 }
 
-fn _encodeObject(obj) {
+fn _encodeObject(obj, floatBits?) {
 	ks := keys(obj)
 	n := len(ks)
 	header := if true {
@@ -129,7 +175,7 @@ fn _encodeObject(obj) {
 				_ -> {
 					k := ks.(i)
 					keyBytes := _encodeString(k)
-					valBytes := _encodeToPacket(obj.(k))
+					valBytes := _encodeToPacket(obj.(k), floatBits?)
 					if keyBytes = :error | valBytes = :error {
 						true -> :error
 						_ -> sub(i + 1, acc |> append(keyBytes) |> append(valBytes))
@@ -141,109 +187,36 @@ fn _encodeObject(obj) {
 	}
 }
 
-fn _encodeToPacket(value) if binary?(value) {
-	true -> _encodeBinary(value.data)
-	_ -> if type(value) {
-		:null -> [0xC0]
-		:bool -> if value { true -> [0xC3], _ -> [0xC2] }
-		:int -> _encodeInt(value)
-		:float -> _f64ToPacket(value)
-		:string -> _encodeString(value)
-		:atom -> _encodeString(string(value))
-		:list -> _encodeList(value)
-		:object -> _encodeObject(value)
-		_ -> :error
+fn _encodeToPacket(value, floatBits?) if type(value) {
+	:null -> [0xC0]
+	:bool -> if value { true -> [0xC3], _ -> [0xC2] }
+	:int -> _encodeInt(value)
+	:float -> _f64ToPacket(value)
+	:string -> _encodeString(value)
+	:atom -> _encodeString(string(value))
+	:list -> _encodeList(value, floatBits?)
+	:object -> if true {
+		value.__msgpack_bin__ = true -> _encodeBinary(value.data)
+		value.__msgpack_i64__ = true -> _encode64(value.value, 0xD3)
+		value.__msgpack_u64__ = true -> _encode64(value.value, 0xCF)
+		floatBits? = true & value.__msgpack_f32__ = true -> _encodeF32Bits(value.value)
+		floatBits? = true & value.__msgpack_f64__ = true -> _encodeF64Bits(value.value)
+		_ -> _encodeObject(value, floatBits?)
 	}
+	_ -> :error
 }
 
 // ---- float encoding -------------------------------------------------------
-//
-// IEEE 754 helpers implemented in pure Oak integer arithmetic.
-// float32 / float64 are both supported; encode always emits float64 (0xCB)
-// for full precision.  encodeFloat32 is provided for explicit 32-bit output.
-
+// MessagePack uses big-endian IEEE payloads. Reuse the bit-preserving IEEE
+// implementation extracted from the JVM rather than normalizing each value
+// with a separate, incomplete exponent/fraction loop.
 fn _f64ToPacket(f) {
-	sign := if f < 0 { true -> 1, _ -> 0 }
-	absF := if f < 0 { true -> -f, _ -> f }
-	if absF = 0 {
-		true -> [0xCB, 0, 0, 0, 0, 0, 0, 0, 0]
-		_ -> {
-			exp := 0
-			m := absF
-			fn goUp {
-				if m < 1 -> { m <- m * 2, exp <- exp - 1, goUp() }
-			}
-			fn goDown {
-				if m >= 2 -> { m <- m / 2, exp <- exp + 1, goDown() }
-			}
-			goUp()
-			goDown()
-			biasedExp := exp + 1023
-			frac := m - 1
-			fn fracBitsF64(bits, n) if n {
-				0 -> bits
-				_ -> {
-					frac <- frac * 2
-					bit := if frac >= 1 {
-						true -> {
-							frac <- frac - 1
-							1
-						}
-						_ -> 0
-					}
-					fracBitsF64(bits |> append([bit]), n - 1)
-				}
-			}
-			fb := fracBitsF64([], 52)
-			b0 := (sign << 7) | ((biasedExp >> 4) & 0x7F)
-			b1 := ((biasedExp & 0xF) << 4) + default(fb.0, 0) * 8 + default(fb.1, 0) * 4 + default(fb.2, 0) *
-				2 + default(fb.3, 0)
-			fn fracByteF64(s) range(8) |> reduce(0, fn(acc, i)(acc << 1) | default(fb.(s + i), 0))
-			[0xCB, b0, b1, fracByteF64(4), fracByteF64(12), fracByteF64(20), fracByteF64(28)
-				fracByteF64(36), fracByteF64(44)]
-		}
-	}
+ value := ieee.fromNumber(float(f), true, false)
+ [0xCB] |> append(_u32be(value.hi)) |> append(_u32be(value.lo))
 }
-
 fn _f32ToPacket(f) {
-	sign := if f < 0 { true -> 1, _ -> 0 }
-	absF := if f < 0 { true -> -f, _ -> f }
-	if absF = 0 {
-		true -> [0xCA, 0, 0, 0, 0]
-		_ -> {
-			exp := 0
-			m := absF
-			fn goUp32 {
-				if m < 1 -> { m <- m * 2, exp <- exp - 1, goUp32() }
-			}
-			fn goDown32 {
-				if m >= 2 -> { m <- m / 2, exp <- exp + 1, goDown32() }
-			}
-			goUp32()
-			goDown32()
-			biasedExp := exp + 127
-			frac := m - 1
-			fn fracBitsF32(bits, n) if n {
-				0 -> bits
-				_ -> {
-					frac <- frac * 2
-					bit := if frac >= 1 {
-						true -> {
-							frac <- frac - 1
-							1
-						}
-						_ -> 0
-					}
-					fracBitsF32(bits |> append([bit]), n - 1)
-				}
-			}
-			fb := fracBitsF32([], 23)
-			b0 := (sign << 7) | ((biasedExp >> 1) & 0x7F)
-			b1 := ((biasedExp & 1) << 7) + (range(7) |> reduce(0, fn(acc, i) acc * 2 + default(fb.(i), 0)))
-			fn fracByteF32(s) range(8) |> reduce(0, fn(acc, i)(acc << 1) | default(fb.(s + i), 0))
-			[0xCA, b0, b1, fracByteF32(7), fracByteF32(15)]
-		}
-	}
+ value := ieee.fromNumber(float(f), false, false)
+ [0xCA] |> append(_u32be(value.bits))
 }
 
 // _encodeFloat64 encodes a float value to msgpack float64 packet bytes.
@@ -293,66 +266,56 @@ fn _readBits64(pkt, i) if i + 7 < len(pkt) {
 	_ -> :error
 }
 
-fn _ieee754f64(bs) {
-	sign := (bs.0 >> 7) & 1
-	biasedExp := ((bs.0 & 0x7F) << 4) | ((bs.1 >> 4) & 0xF)
-	// top 20 bits of the 52-bit mantissa fraction (bits 0-19)
-	fracHi := ((bs.1 & 0xF) << 16) | (bs.2 << 8) | bs.3
-	// next 24 bits (bits 20-43); last 8 bits (bs.7) discarded for simplicity
-	fracLo := (bs.4 << 16) | (bs.5 << 8) | bs.6
-	// Use direct value matching on biasedExp to avoid boolean-operator edge cases
-	if biasedExp {
-		0 -> 0.0
-		0x7FF -> if fracHi | fracLo {
-			0 -> if sign = 1 { true -> -1 / 0, _ -> 1 / 0 }
-			_ -> 0 / 0
-		}
-		_ -> {
-			exp := biasedExp - 1023
-			// fracHi / 2^20 + fracLo / 2^44
-			mantissa := 1.0 + float(fracHi) / 1048576.0 + float(fracLo) / 17592186044416.0
-			p := 1.0
-			fn mpow(n) if n { 0 -> ?, _ -> { p <- p * 2, mpow(n - 1) } }
-			if exp >= 0 { true -> mpow(exp), _ -> mpow(-exp) }
-			result := if exp >= 0 { true -> mantissa * p, _ -> mantissa / p }
-			if sign = 1 { true -> -result, _ -> result }
-		}
+// Decode all mantissa bits and subnormals using the shared JVM-derived IEEE
+// representation. Public MessagePack values remain ordinary Oak floats.
+fn _wordBE(bs, offset) bs.(offset) * 16777216 + bs.(offset + 1) * 65536 +
+ bs.(offset + 2) * 256 + bs.(offset + 3)
+fn _hostFloat(value) if ieee.kind(value) {
+ :nan -> _bytes.NaN
+ :infinity -> if ieee.sign(value) = 1 {true -> _bytes.NegInfinity, _ -> _bytes.Infinity}
+ :zero -> if ieee.sign(value) = 1 {true -> 0.0 * -1.0, _ -> 0.0}
+ _ -> ieee.numeric(value)
+}
+fn _ieee754f64(bs) _hostFloat(ieee.f64(_wordBE(bs,0),_wordBE(bs,4)))
+fn _ieee754f32(bs) _hostFloat(ieee.f32(_wordBE(bs,0)))
+
+fn _decode64(pkt, i, signed?) {
+	decoded := longBytes.read(pkt, i, :big)
+	if decoded.type = :error {
+		true -> :error
+		_ -> [if signed? {true -> Int64(decoded.value), _ -> UInt64(decoded.value)}, decoded.next]
 	}
 }
 
-fn _ieee754f32(bs) {
-	sign := (bs.0 >> 7) & 1
-	biasedExp := ((bs.0 & 0x7F) << 1) | ((bs.1 >> 7) & 1)
-	// 23-bit mantissa fraction: low 7 bits of bs.1 + bs.2 + bs.3
-	frac := ((bs.1 & 0x7F) << 16) | (bs.2 << 8) | bs.3
-	if biasedExp {
-		0 -> 0.0
-		0xFF -> if frac {
-			0 -> if sign = 1 { true -> -1 / 0, _ -> 1 / 0 }
-			_ -> 0 / 0
-		}
-		_ -> {
-			exp := biasedExp - 127
-			mantissa := 1.0 + float(frac) / 8388608.0
-			p := 1.0
-			fn mpow(n) if n { 0 -> ?, _ -> { p <- p * 2, mpow(n - 1) } }
-			if exp >= 0 { true -> mpow(exp), _ -> mpow(-exp) }
-			result := if exp >= 0 { true -> mantissa * p, _ -> mantissa / p }
-			if sign = 1 { true -> -result, _ -> result }
-		}
-	}
+// The opt-in IEEE reader validates all float payload bytes before creating
+// tagged values. Other format families retain the existing parser's policy.
+fn _decodeFloatBits(pkt, i, wide?) {
+	n := if wide? {true -> 8, _ -> 4}
+	if i + n > len(pkt) {true -> :error, _ -> {
+		fn valid(j) if j = n {true -> true, _ -> {
+			b := pkt.(i+j)
+			if type(b) != :int {true -> false, _ -> b >= 0 & b <= 255 & valid(j+1)}
+		}}
+		if !valid(0) {true -> :error, _ -> {
+			value := if wide? {
+				true -> Float64Bits(ieee.f64(_wordBE(pkt,i),_wordBE(pkt,i+4)))
+				_ -> Float32Bits(ieee.f32(_wordBE(pkt,i)))
+			}
+			[value,i+n]
+		}}
+	}}
 }
 
 // _decode returns [value, nextIndex] or :error
-fn _decode(pkt, i) if b := _readU8(pkt, i) {
+fn _decode(pkt, i, floatBits?) if b := _readU8(pkt, i) {
 	:error -> :error
 	_ -> if true {
 		// positive fixint 0x00-0x7F
 		b <= 0x7F -> [b, i + 1]
 		// fixmap 0x80-0x8F
-		b >= 0x80 & b <= 0x8F -> _decodeMap(pkt, i + 1, b & 0x0F)
+		b >= 0x80 & b <= 0x8F -> _decodeMap(pkt, i + 1, b & 0x0F, floatBits?)
 		// fixarray 0x90-0x9F
-		b >= 0x90 & b <= 0x9F -> _decodeArray(pkt, i + 1, b & 0x0F)
+		b >= 0x90 & b <= 0x9F -> _decodeArray(pkt, i + 1, b & 0x0F, floatBits?)
 		// fixstr 0xA0-0xBF
 		b >= 0xA0 & b <= 0xBF -> _decodeStr(pkt, i + 1, b & 0x1F)
 		// negative fixint 0xE0-0xFF
@@ -366,33 +329,41 @@ fn _decode(pkt, i) if b := _readU8(pkt, i) {
 		b == 0xC5 -> if n := _readU16(pkt, i + 1) { :error -> :error, _ -> _decodeBin(pkt, i + 3, n) }
 		b == 0xC6 -> if n := _readU32(pkt, i + 1) { :error -> :error, _ -> _decodeBin(pkt, i + 5, n) }
 		// float32 (4 payload bytes)
-		b == 0xCA -> if i + 4 < len(pkt) {
-			true -> [_ieee754f32([pkt.(i + 1), pkt.(i + 2), pkt.(i + 3), pkt.(i + 4)]), i + 5]
-			_ -> :error
+		b == 0xCA -> if floatBits? = true {
+			true -> _decodeFloatBits(pkt, i + 1, false)
+			_ -> if i + 4 < len(pkt) {
+				true -> [_ieee754f32([pkt.(i + 1), pkt.(i + 2), pkt.(i + 3), pkt.(i + 4)]), i + 5]
+				_ -> :error
+			}
 		}
 		// float64 (8 payload bytes)
-		b == 0xCB -> if i + 8 < len(pkt) {
-			true -> [_ieee754f64(range(8) |> map(fn(j) pkt.(i + 1 + j))), i + 9]
-			_ -> :error
+		b == 0xCB -> if floatBits? = true {
+			true -> _decodeFloatBits(pkt, i + 1, true)
+			_ -> if i + 8 < len(pkt) {
+				true -> [_ieee754f64(range(8) |> map(fn(j) pkt.(i + 1 + j))), i + 9]
+				_ -> :error
+			}
 		}
 		// uint8/16/32
 		b == 0xCC -> if n := _readU8(pkt, i + 1) { :error -> :error, _ -> [n, i + 2] }
 		b == 0xCD -> if n := _readU16(pkt, i + 1) { :error -> :error, _ -> [n, i + 3] }
 		b == 0xCE -> if n := _readU32(pkt, i + 1) { :error -> :error, _ -> [n, i + 5] }
-		// int8/16/32
+		b == 0xCF -> _decode64(pkt, i + 1, false)
+		// int8/16/32/64
 		b == 0xD0 -> if n := _readI8(pkt, i + 1) { :error -> :error, _ -> [n, i + 2] }
 		b == 0xD1 -> if n := _readI16(pkt, i + 1) { :error -> :error, _ -> [n, i + 3] }
 		b == 0xD2 -> if n := _readI32(pkt, i + 1) { :error -> :error, _ -> [n, i + 5] }
+		b == 0xD3 -> _decode64(pkt, i + 1, true)
 		// str8/16/32
 		b == 0xD9 -> if n := _readU8(pkt, i + 1) { :error -> :error, _ -> _decodeStr(pkt, i + 2, n) }
 		b == 0xDA -> if n := _readU16(pkt, i + 1) { :error -> :error, _ -> _decodeStr(pkt, i + 3, n) }
 		b == 0xDB -> if n := _readU32(pkt, i + 1) { :error -> :error, _ -> _decodeStr(pkt, i + 5, n) }
 		// array16/32
-		b == 0xDC -> if n := _readU16(pkt, i + 1) { :error -> :error, _ -> _decodeArray(pkt, i + 3, n) }
-		b == 0xDD -> if n := _readU32(pkt, i + 1) { :error -> :error, _ -> _decodeArray(pkt, i + 5, n) }
+		b == 0xDC -> if n := _readU16(pkt, i + 1) { :error -> :error, _ -> _decodeArray(pkt, i + 3, n, floatBits?) }
+		b == 0xDD -> if n := _readU32(pkt, i + 1) { :error -> :error, _ -> _decodeArray(pkt, i + 5, n, floatBits?) }
 		// map16/32
-		b == 0xDE -> if n := _readU16(pkt, i + 1) { :error -> :error, _ -> _decodeMap(pkt, i + 3, n) }
-		b == 0xDF -> if n := _readU32(pkt, i + 1) { :error -> :error, _ -> _decodeMap(pkt, i + 5, n) }
+		b == 0xDE -> if n := _readU16(pkt, i + 1) { :error -> :error, _ -> _decodeMap(pkt, i + 3, n, floatBits?) }
+		b == 0xDF -> if n := _readU32(pkt, i + 1) { :error -> :error, _ -> _decodeMap(pkt, i + 5, n, floatBits?) }
 		_ -> :error
 	}
 }
@@ -407,10 +378,10 @@ fn _decodeBin(pkt, i, n) if i + n > len(pkt) {
 	_ -> [Binary(pkt |> slice(i, i + n) |> map(fn(b) char(b)) |> join('')), i + n]
 }
 
-fn _decodeArray(pkt, i, n) {
+fn _decodeArray(pkt, i, n, floatBits?) {
 	fn sub(j, count, acc) if count {
 		0 -> [acc, j]
-		_ -> if result := _decode(pkt, j) {
+		_ -> if result := _decode(pkt, j, floatBits?) {
 			:error -> :error
 			_ -> sub(result.1, count - 1, acc << result.0)
 		}
@@ -418,12 +389,13 @@ fn _decodeArray(pkt, i, n) {
 	sub(i, n, [])
 }
 
-fn _decodeMap(pkt, i, n) {
+fn _decodeMap(pkt, i, n, floatBits?) {
 	fn sub(j, count, acc) if count {
 		0 -> [acc, j]
+		// Map keys retain the legacy stringification policy, including floats.
 		_ -> if kResult := _decode(pkt, j) {
 			:error -> :error
-			_ -> if vResult := _decode(pkt, kResult.1) {
+			_ -> if vResult := _decode(pkt, kResult.1, floatBits?) {
 				:error -> :error
 				_ -> sub(vResult.1, count - 1, acc.(string(kResult.0)) <- vResult.0)
 			}
@@ -469,6 +441,23 @@ fn serialize(value) if out := serializeSafe(value) {
 fn serializePacket(value) if encoded := _encodeToPacket(value) {
 	:error -> :error
 	_ -> encoded
+}
+
+// The exact-float profile composes with existing exact integer wrappers. It
+// applies recursively to values, while retaining the legacy map-key policy.
+// As with parse/parsePacket, this decodes one value and permits trailing bytes.
+fn parsePacketFloatBits(pkt) if type(pkt) != :list {
+	true -> :error
+	_ -> if result := _decode(pkt, 0, true) { :error -> :error, _ -> result.0 }
+}
+fn parseFloatBits(data) if type(data) != :string {
+	true -> :error
+	_ -> parsePacketFloatBits(packet(data))
+}
+fn serializePacketFloatBits(value) _encodeToPacket(value, true)
+fn serializeFloatBits(value) if encoded := serializePacketFloatBits(value) {
+	:error -> :error
+	_ -> fromPacket(encoded)
 }
 
 // pbatchSerialize serializes a list of values into MessagePack byte strings

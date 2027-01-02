@@ -1,0 +1,77 @@
+// Shared byte scanning and its bounded AVM1/ABC adapters. This does not
+// imply complete SWF/AVM execution, ABC verification or Unicode decoding.
+std := import('std')
+debug := import('debug')
+Virtual := import('Virtual')
+spans := import('byte-spans')
+avm1 := import('avm1-preloader')
+pool := import('swf-as3-abc-pool')
+golden := import('./fixtures/avm1-string-golden.oak')
+
+fn run(t) {
+ raw := bits([99, 65, 66, 0, 255])
+ found := spans.readZero(raw, 1, 5, 2, 32, 126)
+ 'byte span reads a bounded terminated string' |> t.eq([found.type, found.value, found.next], [:ok, 'AB', 4])
+ 'empty and high-byte zero strings' |> t.eq([
+  spans.readZero(bits([0]), 0, 1, 0, 32, 126).value,
+  bits(spans.readZero(bits([255, 0]), 0, 2, 1, 0, 255).value)], ['', [255]])
+ 'zero-string limits and byte validation' |> t.eq([
+  spans.readZero(bits([65, 66]), 0, 2, 2, 32, 126).code,
+  spans.readZero(bits([65, 66, 0]), 0, 3, 1, 32, 126).code,
+  spans.readZero(bits([65, 31, 0]), 0, 3, 3, 32, 126).code,
+  spans.readZero('', -1, 0, 1, 32, 126).code,
+  spans.readZero('', 0, 0, 1048577, 32, 126).code], [:truncated, :limit, :byte, :bounds, :limit])
+ 'fixed byte spans validate without Unicode coercion' |> t.eq([
+  spans.validate(bits([0, 127]), 0, 2, 0, 127).type,
+  spans.validate(bits([0, 128]), 0, 2, 0, 127).at,
+  spans.validate('x', 0, 2, 0, 127).code,
+  spans.validate('x', 0, 1, 200, 100).code], [:ok, 1, :bounds, :range])
+
+ golden.cases() |> std.each(fn(c, i) {
+  r := avm1._z(bits(c.bytes), c.start, c.stop)
+  actual := string([r.type, r.value, r.next, r.message])
+  if actual != c.expected -> debug.println({case: i, bytes: c.bytes, actual: actual, expected: c.expected})
+  ('AVM1 string baseline case ' + string(i)) |> t.eq(actual, c.expected)
+ })
+ good := avm1._scan(bits([140, 7, 0, 108, 111, 97, 100, 101, 100, 0, 0]))
+ bad := avm1._scan(bits([140, 2, 0, 255, 0, 0]))
+ action := bits([150, 12, 0, 7, 0, 0, 0, 0, 0, 95, 114, 111, 111, 116, 0,
+  28, 150, 6, 0, 0, 112, 108, 97, 121, 0, 82, 23, 0])
+ restricted := avm1.run(action, 1, 1)
+ button := avm1.runButton(action)
+ event := if button.type = :ok { true -> if len(button.events) > 0 {true -> button.events.0, _ -> {}}, _ -> {} }
+ 'AVM1 ActionRecord label validation stays in its layer' |> t.eq([
+  good.type, len(good.records), good.records.0.label, bad.type, bad.message,
+  restricted.type, button.type, event.target, event.name],
+  [:ok, 2, 'loaded', :error, 'AVM1 preloader: only loaded GotoLabel admitted',
+   :error, :ok, '_root', 'play'])
+
+ // Previously the local byte counter shadowed the bytes module and crashed
+ // on any nonempty ABC string; both valid and rejected strings are exercised.
+ a := {raw: bits([3, 65, 66, 67, 0]), pos: 0, problem: ?}
+ count := pool._strings(a, 3)
+ b := {raw: bits([1, 255]), pos: 0, problem: ?}
+ badCount := pool._strings(b, 2)
+ c := {raw: bits([2, 65]), pos: 0, problem: ?}
+ truncatedCount := pool._strings(c, 2)
+ 'ABC string pool reads ASCII and rejects malformed strings' |> t.eq([
+  count, a.pos, a.problem, badCount, b.pos, b.problem,
+  truncatedCount, c.pos, c.problem],
+  [3, 5, ?, 0, 1, 'non-ASCII ABC string outside pool profile',
+   0, 1, 'string length/budget overflows ABC pool'])
+ abc := bits([16, 0, 46, 0, 1, 1, 1, 2, 3, 65, 66, 67, 1, 1, 1, 1])
+ parsed := pool.scan(abc)
+ 'ABC pool gate accepts its bounded nonempty ASCII profile' |> t.eq([
+  parsed.type, parsed.asciiStringBytes, parsed.poolCounts.string, parsed.constantPoolEndOffset], [:ok, 3, 2, 15])
+ invalid := bits([16, 0, 46, 0, 1, 1, 1, 2, 1, 255, 1, 1, 1, 1])
+ rejected := pool.scan(invalid)
+ 'ABC pool gate rejects non-ASCII without crashing' |> t.eq([rejected.type, rejected.message],
+  [:error, 'ABC16/46 pool: non-ASCII ABC string outside pool profile'])
+
+ vm := Virtual.createStandardVM()
+ vm.globalScope.scanner <- spans
+ vm.globalScope.sample <- raw
+ source := 'r := scanner.readZero(sample, 1, 5, 2, 32, 126)\n[r.type, r.value, r.next]'
+ 'Virtual tree calls byte span scanner' |> t.eq(vm.run(source), [:ok, 'AB', 4])
+ 'Virtual bytecode calls byte span scanner' |> t.eq(vm.runBytecode(source, {sync: true}), [:ok, 'AB', 4])
+}

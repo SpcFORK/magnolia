@@ -1,10 +1,15 @@
 # WASM VM — Bytecode Virtual Machine for Oak
 
-The WASM VM compiles Oak programs to bytecodes and generates a
-self-contained WebAssembly module with an embedded bytecode interpreter.
-Unlike the previous `--wasm` target (which embeds Oak source text and
-delegates to a host-provided `oak.run` import), the VM approach executes
-Oak programs **directly in WASM** — no external Oak interpreter required.
+`wasm-vm` compiles Oak ASTs to bytecode. A separate experimental WAT
+generator attempts to embed an interpreter for that bytecode, but general
+execution and semantic parity have not been established. For example, its
+`wait` handler currently returns immediately, `CALL_SPREAD` does not spread,
+imports push null, and deep equality uses the shallower value comparison. It
+must not be treated as a complete Oak runtime.
+
+The current `build --wasm` path instead embeds Oak source and imports
+`oak.run` from its host. It does **not** use `renderWasmVMBundle`; Magnolia's
+Wasm CLI does not provide that host import. See [wasm.md](wasm.md).
 
 ## Architecture
 
@@ -33,7 +38,8 @@ Oak AST  ──(wasm-vm.oak)──►  Bytecodes + Constants + Function Table
 
 ## Usage
 
-The VM target is available via `renderWasmVMBundle` in `runtime-codegen`:
+The experimental generator can be called directly via `renderWasmVMBundle`
+in `runtime-codegen`; this is not the CLI `--wasm` path:
 
 ```oak
 runtimeCodegen := import('runtime-codegen')
@@ -49,7 +55,10 @@ The generated WAT requires only two host imports:
 
 ## Bytecode Format
 
-### Opcodes (0–51, contiguous for `br_table` dispatch)
+### Opcode assignments (0–53)
+
+This is the compiler's opcode vocabulary, not a guarantee that the
+experimental generated VM implements each opcode correctly.
 
 | Code | Name | Operands | Description |
 |------|------|----------|-------------|
@@ -67,8 +76,8 @@ The generated WAT requires only two host imports:
 | 11 | `DUP` | — | Duplicate top of stack |
 | 12 | `LOAD_LOCAL` | u16 | Push local variable |
 | 13 | `STORE_LOCAL` | u16 | Pop into local variable |
-| 14 | `LOAD_UPVAL` | u16, u16 | Load from enclosing scope (depth, index) |
-| 15 | `STORE_UPVAL` | u16, u16 | Store to enclosing scope |
+| 14 | `LOAD_UPVAL` | u16 | Load from enclosing scope by name constant index |
+| 15 | `STORE_UPVAL` | u16 | Store to enclosing scope by name constant index |
 | 16–21 | Arithmetic | — | `ADD SUB MUL DIV MOD POW` |
 | 22 | `NEG` | — | Unary negate |
 | 23–26 | Bitwise | — | `BAND BOR BXOR BRSHIFT` |
@@ -84,14 +93,16 @@ The generated WAT requires only two host imports:
 | 41 | `CLOSURE` | u16 | Create closure from function template |
 | 42 | `CALL` | u8 | Call function with N arguments |
 | 43 | `RETURN` | — | Return from function |
-| 44 | `TAIL_CALL` | u8 | Tail call optimization |
+| 44 | `TAIL_CALL` | u8 | Tail call; generated VM currently treats this as a regular call |
 | 45 | `BUILTIN` | u16, u8 | Call built-in function |
-| 46 | `IMPORT` | — | Module import (bundled modules resolve at compile time) |
-| 47 | `DEEP_EQ` | — | Deep structural equality |
-| 48 | `SWAP` | — | Swap top two stack entries |
-| 49 | `MATCH_JUMP` | i32 | Pattern match: pop target, compare with TOS, jump if no match |
-| 50 | `SCOPE_PUSH` | — | Push scope level (reserved) |
-| 51 | `SCOPE_POP` | — | Pop scope level (reserved) |
+| 46 | `IMPORT` | u16 | Import using module-name constant index; generated VM currently pushes null |
+| 47 | `IMPORT_DYN` | — | Import using a string popped from the stack; generated VM currently pushes null |
+| 48 | `DEEP_EQ` | — | Deep structural equality; generated VM uses shallow value comparison |
+| 49 | `SWAP` | — | Swap top two stack entries |
+| 50 | `MATCH_JUMP` | i32 | Pattern match: pop target, compare with TOS, jump if no match |
+| 51 | `SCOPE_PUSH` | — | Push scope level (reserved) |
+| 52 | `SCOPE_POP` | — | Pop scope level (reserved) |
+| 53 | `CALL_SPREAD` | u8 | Call with a final spread list; generated VM does not implement spreading |
 
 ### Value Representation
 
@@ -144,7 +155,7 @@ Each value on the stack is 8 bytes: `[type:i32][payload:i32]`
 | 9 | `values` | Object values |
 | 10 | `slice` | Slice string/list |
 | 11 | `append` | Append to list |
-| 12 | `wait` | Sleep/pause |
+| 12 | `wait` | Generated VM currently returns immediately; it does not sleep or schedule a callback |
 | 13 | `exit` | Terminate program |
 
 ## Debugging
@@ -164,3 +175,10 @@ The `disassemble` function in `wasm-vm` produces human-readable bytecode listing
 - [lib/wasm-vm.oak](../lib/wasm-vm.oak) — Bytecode compiler (AST → opcodes)
 - [lib/wasm-vm-runtime.oak](../lib/wasm-vm-runtime.oak) — WAT VM runtime generator
 - [lib/runtime-codegen.oak](../lib/runtime-codegen.oak) — Integration (`renderWasmVMBundle`)
+
+Whole-program compilation uses a temporary intern index for local names in each
+function scope. Nested functions restore their parent's index, and the index is
+discarded before mutable compiler state is returned. Unsupported names or an
+incomplete index fall back to the original linear search. Public incremental
+compilation retains its existing mutable-state behavior; the optimization does
+not change bytecode or add Wasm VM execution support.

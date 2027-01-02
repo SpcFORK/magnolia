@@ -12,8 +12,8 @@ output parity. Remaining libraries still need individual semantic review.
 
 | Reviewed area | Finding and decision |
 | --- | --- |
-| `data.oak`, `data-ini.oak`, `data-toml.oak`, `data-yaml.oak`, `json.oak` | Existing public parsers accept in-memory data and have their own result contracts. Replacing them with `foreign` would add I/O, a cap, and wrappers. Added the separate `config-files` opt-in adapter instead. |
-| `config-files.oak` | `match` selects one explicit format, `foreign` reads it, `comprehend` handles a snapshot batch, and `guard` + `validate` compose the optional validation path. Documented and tested independently. |
+| `data.oak`, `data-ini.oak`, `data-toml.oak`, `data-yaml.oak`, `json.oak` | Existing public parsers accept in-memory data and have their own result contracts. Replacing them with `foreign` would add I/O, a cap, and wrappers. The bounded loader is now available as `data.Config` and `config-files`. |
+| `config-files.oak` | Ordinary branching selects one explicit format, `foreign` reads it, `comprehend` handles a snapshot batch, and `guard` + `validate` compose the optional validation path. Documented and tested independently. |
 | `web-pipeline.oak` | `fetchJson` parses an HTTP response inside a Thenable and returns its established value/error shape. A synchronous filesystem/VFS `foreign` read is not equivalent to a URL fetch. |
 | `ui-sim.oak` | The two timer filters run before callbacks, in a frame-critical ordered pipeline. Avoid a rewrite without tests for scheduled/cancelled timers, mutation and timing benchmarks. |
 | `ui-sdk.oak` | Child removal and subtree destruction mutate mirror/core state. Replacing filtering with snapshots may change mutation behavior; preserve ordering and benchmark before changing it. |
@@ -35,12 +35,12 @@ existing loops or maps.
 
 | Area and functions inspected | Finding and decision |
 | --- | --- |
-| `data-csv.parse`/`parseWithHeader` | Added the opt-in `csv-files.loadChecked` composition: bounded foreign read, header checks, per-row object comprehension and validation. Existing parser/serializer APIs, configurable options and permissive syntax remain unchanged. The adapter uses default CSV options, rejects duplicate/unsafe headers and reports row-width errors independently. |
-| `image-png.decode`, `gui-image.draw`, `gui-pixels.check`, `GUI.drawPackedImageData` | The PNG decoder returns ARGB pixels and permits alpha, whereas the GUI presenter accepts only opaque pixels within its viewport. Added the opt-in `gui-assets` bridge, propagating errors and leaving presenter validation intact. It does not change existing GUI imports. |
+| `data-csv.parse`/`parseWithHeader` | Added `data-csv.loadChecked` (also exposed as `data.CSV.loadChecked`): bounded foreign read, header checks, per-row object comprehension and validation. Existing parser/serializer APIs, configurable options and permissive syntax remain unchanged. The adapter uses default CSV options, rejects duplicate/unsafe headers and reports row-width errors independently. |
+| `image-png.decode`, `gui-image.draw`, `gui-pixels.check`, `GUI.drawPackedImageData` | The PNG decoder returns ARGB pixels and permits alpha, whereas the GUI presenter accepts only opaque pixels within its viewport. The `GUI` facade now exposes the `gui-assets` bridge, propagating errors and leaving presenter validation intact. |
 | `image-bmp.bmp`, `image-ico.ico`, `image-tga._writePixel`, `image-qoi.qoi` | Encoders accept multiple pixel representations, write headers/padding or update a QOI index and run state in order. A list comprehension or the indexed-only foreign PNG decoder is not a drop-in replacement. |
 | `audio-wav.wav`, `audio-aiff._aiffDataChunk`, `audio-au._auDataChunk`, `audio-raw.rawEncode` | These functions encode existing sample arrays into format-specific binary strings; `foreign` is a reader, and its limits and return shape do not preserve these APIs. |
 | `audio-dsp.applyWindow`/`pconvolve`, `audio-fft._fftButterflyApply`, `audio-ulaw.pcm16le` | Indexed sample pairing, in-place butterfly updates, bounded parallel scheduling and byte-string validation are different from snapshot list projection. Keep ordering and numerical/byte output unchanged absent benchmarks and parity tests. |
-| `ai-text.tokenizeSimple`/`nGrams`, `ai-data.trainTestSplit`, `ai-linalg.matScale`/`outerProduct` | Some loops look like comprehensions, but token slicing, indexed data/label pairing, supported iterable shapes and allocation costs need differential tests. No public behavior changed. |
+| `ai-text.tokenizeSimple`/`nGrams`, `ai-data.trainTestSplit`, `ai-linalg.matScale`/`outerProduct` | Token slicing, indexed data/label pairing, iterable shapes and allocation costs matter. A guarded `matScale` row-comprehension trial passed selected parity cases but regressed startup and both measured workloads; it was discarded. See [library optimization](library-optimization.md). No public behavior changed. |
 | `ai-ml.knn`, `ai-decode.topPFilter`, `ai-optim.sgdStep` | These depend on indices, ordering, or aligned vectors. Indexed list comprehensions now supply an index, but use snapshots and accept only lists. Do not rewrite without preserving the full input contract and measuring numerical workloads. |
 | `async-event-bus.EventBus` | Synchronous listeners use a live bucket while removal replaces it; asynchronous dispatch explicitly snapshots and schedules callbacks serially. A blanket comprehension would change dispatch/mutation timing. |
 | `gui-graph.graphRange`/`drawGraphAxes`, `gui-form.formHitRectKey`, `gui-events.emitThreadSafe` | These perform indexed reductions, short-circuit hit testing, batched ordered draw calls or thread-queued dispatch. Macro conversion is not an equivalent performance optimization. |
@@ -65,7 +65,7 @@ observe live mutation or have different empty/error behavior.
 
 | Rank | Specific site and candidate | Compatibility and validation gate |
 | --- | --- | --- |
-| 1 | [`csv-files._checkHeaders`](../lib/csv-files.oak): trialed `:some` to find the first bad header. | Both a single seen list and a length-bucketed version were reverted after measured regressions; see [measurements](library-optimization.md). The actual-call-site differential fixture covers malformed, duplicate, 256/257-item, identity and backend cases. |
+| 1 | [`data-csv._checkHeaders`](../lib/data-csv.oak): trialed `:some` to find the first bad header. | Both a single seen list and a length-bucketed version were reverted after measured regressions; see [measurements](library-optimization.md). The actual-call-site differential fixture covers malformed, duplicate, 256/257-item, identity and backend cases. |
 | 2 | [`style-bake.compileClassString`](../lib/style-bake.oak): replace only `split(raw, ' ') |> filter(...)` with `comprehend(:array, p, split(raw, ' '), trim(p) != '', p)`. | `split` produces a fresh list and the predicate is a token test; retain the original untrimmed selected tokens. Keep unknown-token first failure, duplicates, tabs and whitespace behavior. `style-bake` is imported by UI SDK/core and the transpiler, so measure macro/import startup and headless frame performance before changing it. |
 | 3 | [`audio-dsp.lowPassFIR`](../lib/audio-dsp.oak): consider `comprehend(:reduce, acc, x, raw, 0, acc + x)` for the sum of the locally produced `raw` list. | Keep the same seed and left-to-right arithmetic; do not alter the sinc or later windowing order. Cover empty/edge sizes, floating-point tolerances and numeric target differences. The snapshot and helper can cost more than the existing reduction, so benchmark audio workloads first. |
 | 4 | [`ai-data.quantize`](../lib/ai-data.oak): the map over `scaled.data` could use `:array` with the existing rounding and clamp expression. | Inspect `ai-vec.minMaxScale` output and preserve empty, constant-range, invalid-input and `numLevels` behavior, plus backend numeric behavior. `scaled.data` is produced before this map; still verify no alias or mutation dependence and benchmark the allocation/startup cost. This is primarily syntax, not a new capability. |
@@ -137,3 +137,10 @@ validated title into the existing retained-UI SDK; no existing caller is
 changed and no speedup is claimed. Follow-up work should review other modules
 by behavior, add differential tests for each proposed change, and measure
 startup and frame workloads before altering GUI paths.
+
+For the later scoped-value trials, including side-effect checks and measured
+costs for all four forms, see [scoped-value trials](scoped-value-trials.md).
+Those measurements did not justify a production migration of the tested sites.
+The `data.Config.loadManyUntilError` operation instead uses the result-aware
+`:try_reduce` form to stop reading at the first error; the existing `loadMany`
+continues to return independent results for every path.

@@ -13,6 +13,8 @@ std := import('std')
 str := import('str')
 fmt := import('fmt')
 bytes := import('bytes')
+internPool := import('intern-pool')
+buildShake := import('build-shake')
 map := std.map
 each := std.each
 reduce := std.reduce
@@ -241,6 +243,34 @@ fn addFloat(c, v) {
 	find(0)
 }
 
+// During whole-program compilation, private strings and atoms can share the
+// bounded index. Values store actual constant-pool slots, because floats and
+// MGB int64s also occupy slots. Public addString/addAtom retain their original
+// linear behavior for caller-owned mutable compiler states.
+fn _compileString(c, value) _compileText(c, value, :string)
+fn _compileAtom(c, value) _compileText(c, value, :atom)
+fn _compileText(c, value, kind) {
+ fn linear() if kind = :string {true -> addString(c, value), _ -> addAtom(c, value)}
+ pool := c._compileIntern
+ if type(pool) != :object | type(value) != :string {
+  true -> linear()
+  _ -> if type(pool.intern) != :function | type(pool.get) != :function {
+   true -> linear()
+   _ -> {
+    prefix := if kind = :string {true -> 's:', _ -> 'a:'}
+    entry := pool.intern(prefix + value, len(c.constants))
+    if entry.type = :error {
+     true -> linear()
+     _ -> if entry.added? {
+      true -> addConstant(c, {type:kind, value:value})
+      _ -> pool.get(entry.index).value
+     }
+    }
+   }
+  }
+ }
+}
+
 // MGB/Go VM supports signed 64-bit integer constants; WASM does not.
 fn addInt64(c, v) {
 	fn find(i) if i < len(c.constants) {
@@ -257,7 +287,7 @@ fn addInt64(c, v) {
 // Local variable management
 // ---------------------------------------------------------------------------
 
-fn resolveLocal(c, name) {
+fn _resolveLocalLinear(c, name) {
 	fn find(i) if i >= 0 {
 		true -> if c.locals.(i) = name {
 			true -> i
@@ -268,12 +298,31 @@ fn resolveLocal(c, name) {
 	find(len(c.locals) - 1)
 }
 
+// Whole-program compilation owns its scopes, so a temporary intern index can
+// resolve names without scanning every local. Direct mutable compiler states
+// have no index; unsupported names and a full pool retain the linear path.
+fn resolveLocal(c, name) {
+	pool := c._localIntern
+	if type(pool) != :object | type(pool.lookup) != :function {
+		true -> _resolveLocalLinear(c, name)
+		_ -> {
+			entry := pool.lookup(name)
+			if entry.type = :ok {true -> entry.value, _ -> if entry.type = :missing & c._localsComplete? = true {
+				true -> ~1
+				_ -> _resolveLocalLinear(c, name)
+			}}
+		}
+	}
+}
+
 fn declareLocal(c, name) {
 	idx := resolveLocal(c, name)
 	if idx < 0 {
 		true -> {
 			idx <- len(c.locals)
 			c.locals <- c.locals |> append([name])
+			if type(c._localIntern) = :object & c._localsComplete? = true ->
+				if c._localIntern.intern(name, idx).type != :ok -> c._localsComplete? <- false
 			idx
 		}
 		_ -> idx
@@ -345,37 +394,43 @@ fn compileNode(c, node) if true {
 		emitU16(c, idx)
 	}
 	node.type == :string -> {
-		idx := addString(c, node.val)
+		idx := _compileString(c, node.val)
 		emitByte(c, OP_CONST_STRING)
 		emitU16(c, idx)
 	}
 	node.type == :atom -> {
-		idx := addAtom(c, node.val)
+		idx := _compileAtom(c, node.val)
 		emitByte(c, OP_CONST_ATOM)
 		emitU16(c, idx)
 	}
 	node.type == :identifier -> {
-		localIdx := resolveLocal(c, node.val)
+		// Bundled MGB modules resolve the builtin import through the bundle
+		// registry. Lexically bound imports retain their own value; the runtime
+		// preamble is compiled separately so its fallback remains a host import.
+		name := node.val
+		if c.bundleImports? = true & name = 'import' ->
+			if resolveLocal(c, name) < 0 & !resolveUpvalue(c, name) -> name <- '__oak_module_import'
+		localIdx := resolveLocal(c, name)
 		if true {
 			localIdx >= 0 -> {
 				emitByte(c, OP_LOAD_LOCAL)
 				emitU16(c, localIdx)
 			}
-			resolveUpvalue(c, node.val) -> {
-				nameIdx := addString(c, node.val)
+			resolveUpvalue(c, name) -> {
+				nameIdx := _compileString(c, name)
 				emitByte(c, OP_LOAD_UPVAL)
 				emitU16(c, nameIdx)
 			}
 			// Inside a function body: unresolved identifiers are treated
 			// as outer variables and loaded dynamically via scope chain.
 			len(c.parentLocals) > 0 -> {
-				nameIdx := addString(c, node.val)
+				nameIdx := _compileString(c, name)
 				emitByte(c, OP_LOAD_UPVAL)
 				emitU16(c, nameIdx)
 			}
 			// Top-level: forward reference — declare as local.
 			_ -> {
-				newIdx := declareLocal(c, node.val)
+				newIdx := declareLocal(c, name)
 				emitByte(c, OP_LOAD_LOCAL)
 				emitU16(c, newIdx)
 			}
@@ -453,7 +508,7 @@ fn compileNode(c, node) if true {
 		compileNode(c, node.left)
 		if node.right.type {
 			:identifier -> {
-				idx := addString(c, node.right.val)
+				idx := _compileString(c, node.right.val)
 				emitByte(c, OP_CONST_STRING)
 				emitU16(c, idx)
 			}
@@ -472,7 +527,7 @@ fn compileNode(c, node) if true {
 			// not variable references. Matches Go tree-walker behavior.
 			if entry.key.type = :identifier {
 				true -> {
-					idx := addString(c, entry.key.val)
+					idx := _compileString(c, entry.key.val)
 					emitByte(c, OP_CONST_STRING)
 					emitU16(c, idx)
 				}
@@ -484,11 +539,14 @@ fn compileNode(c, node) if true {
 		emitU16(c, len(node.entries))
 	}
 	node.type == :block -> {
-		if len(node.exprs) {
+		// The public AST-to-bytecode APIs can be called independently of
+		// build.oak. Use the same safe block shaker in both VM formats.
+		exprs := if c.shakeBlocks? = false {true -> node.exprs, _ -> buildShake.block(node).exprs}
+		if len(exprs) {
 			0 -> emitByte(c, OP_CONST_NULL)
-			_ -> node.exprs |> each(fn(expr, i) {
+			_ -> exprs |> each(fn(expr, i) {
 				compileNode(c, expr)
-				if i < len(node.exprs) - 1 -> emitByte(c, OP_POP)
+				if i < len(exprs) - 1 -> emitByte(c, OP_POP)
 			})
 		}
 	}
@@ -525,36 +583,31 @@ fn compileNode(c, node) if true {
 // Compile assignment expressions
 // ---------------------------------------------------------------------------
 
+// Consume one value and store it using the assignment's binding mode.
+// Destructuring leaves its original source below each extracted value.
+fn emitNameStore(c, name, local) {
+ idx := if local = true {true -> declareLocal(c, name), _ -> resolveLocal(c, name)}
+ if idx >= 0 {
+  true -> { emitByte(c, OP_STORE_LOCAL), emitU16(c, idx) }
+  _ -> if resolveUpvalue(c, name) {
+   true -> { emitByte(c, OP_STORE_UPVAL), emitU16(c, _compileString(c, name)) }
+   _ -> { emitByte(c, OP_STORE_LOCAL), emitU16(c, declareLocal(c, name)) }
+  }
+ }
+}
+
 fn compileAssignment(c, node) if node.left.type {
 	:identifier -> {
 		compileNode(c, node.right)
-		localIdx := resolveLocal(c, node.left.val)
-		if true {
-			localIdx >= 0 -> {
-				emitByte(c, OP_DUP)
-				emitByte(c, OP_STORE_LOCAL)
-				emitU16(c, localIdx)
-			}
-			resolveUpvalue(c, node.left.val) -> {
-				nameIdx := addString(c, node.left.val)
-				emitByte(c, OP_DUP)
-				emitByte(c, OP_STORE_UPVAL)
-				emitU16(c, nameIdx)
-			}
-			_ -> {
-				newIdx := declareLocal(c, node.left.val)
-				emitByte(c, OP_DUP)
-				emitByte(c, OP_STORE_LOCAL)
-				emitU16(c, newIdx)
-			}
-		}
+		emitByte(c, OP_DUP)
+		emitNameStore(c, node.left.val, node.local?)
 	}
 	:propertyAccess -> {
 		// obj.key <- value  →  push obj, push key, push value, SET_PROP
 		compileNode(c, node.left.left)
 		if node.left.right.type {
 			:identifier -> {
-				idx := addString(c, node.left.right.val)
+				idx := _compileString(c, node.left.right.val)
 				emitByte(c, OP_CONST_STRING)
 				emitU16(c, idx)
 			}
@@ -572,9 +625,7 @@ fn compileAssignment(c, node) if node.left.type {
 			emitByte(c, OP_CONST_INT)
 			emitI32(c, i)
 			emitByte(c, OP_GET_PROP)
-			idx := declareLocal(c, elem.val)
-			emitByte(c, OP_STORE_LOCAL)
-			emitU16(c, idx)
+			emitNameStore(c, elem.val, node.local?)
 		})
 	}
 	:object -> {
@@ -584,7 +635,7 @@ fn compileAssignment(c, node) if node.left.type {
 			emitByte(c, OP_DUP)
 			if entry.key.type = :identifier {
 				true -> {
-					idx := addString(c, entry.key.val)
+					idx := _compileString(c, entry.key.val)
 					emitByte(c, OP_CONST_STRING)
 					emitU16(c, idx)
 				}
@@ -593,9 +644,7 @@ fn compileAssignment(c, node) if node.left.type {
 			emitByte(c, OP_GET_PROP)
 			if entry.val.type = :identifier {
 				true -> {
-					idx := declareLocal(c, entry.val.val)
-					emitByte(c, OP_STORE_LOCAL)
-					emitU16(c, idx)
+					emitNameStore(c, entry.val.val, node.local?)
 				}
 				_ -> emitByte(c, OP_POP)
 			}
@@ -634,7 +683,7 @@ fn compileShortBinary(c, node) {
 	emitU16(c, BUILTIN_TYPE)
 	emitByte(c, 1)
 	emitByte(c, OP_CONST_ATOM)
-	emitU16(c, addAtom(c, 'bool'))
+	emitU16(c, _compileAtom(c, 'bool'))
 	emitByte(c, OP_EQ)
 	emitByte(c, OP_JUMP_FALSE)
 	nonBool := currentOffset(c)
@@ -714,6 +763,8 @@ fn compileFunction(c, node) {
 	if node.name != '' & node.name != ? -> nameSlot <- declareLocal(c, node.name)
 
 	savedLocals := clone(c.locals)
+	savedLocalIntern := c._localIntern
+	savedLocalsComplete := c._localsComplete?
 	c.parentLocals <- c.parentLocals |> append([savedLocals])
 
 	// Jump over the inline function body in the bytecode stream
@@ -723,10 +774,24 @@ fn compileFunction(c, node) {
 
 	fnBodyStart := currentOffset(c)
 
-	// Start fresh locals for the function body
+	// Start fresh locals and a separate private index for the function body.
 	c.locals <- []
+	if type(savedLocalIntern) = :object -> {
+		c._localIntern <- internPool.open(internPool.MAX_ENTRIES, 0)
+		c._localsComplete? <- true
+	}
 	node.args |> each(fn(arg) declareLocal(c, arg))
 	if node.restArg != '' & node.restArg != ? -> declareLocal(c, node.restArg)
+
+	// A module-level import declaration can be captured before its textual
+	// declaration. Start it as the bundle import, then let the declaration
+	// replace the same local slot when execution reaches it.
+	if c.bundleImports? = true & node.bundleImportBinding? = true -> {
+		idx := declareLocal(c, 'import')
+		compileNode(c, {type: :identifier, val: '__oak_module_import'})
+		emitByte(c, OP_STORE_LOCAL)
+		emitU16(c, idx)
+	}
 
 	// Compile body
 	compileNode(c, node.body)
@@ -739,8 +804,12 @@ fn compileFunction(c, node) {
 	// Pop parent locals stack
 	c.parentLocals <- c.parentLocals |> slice(0, len(c.parentLocals) - 1)
 
-	// Restore outer locals
+	// Restore the exact outer scope, including its private index if present.
 	c.locals <- savedLocals
+	if type(savedLocalIntern) = :object -> {
+		c._localIntern <- savedLocalIntern
+		c._localsComplete? <- savedLocalsComplete
+	}
 
 	// Patch the jump-over
 	patchI32(c, jumpOverOffset, fnBodyEnd)
@@ -791,12 +860,12 @@ fn compileGenericCall(c, node) {
 fn compileFnCall(c, node) {
 	// import('literal') and import(expr) are compiled specially.
 	if true {
-		node.function.type = :identifier & node.function.val = 'import' & len(node.args) = 1 &
+		node.function.type = :identifier & node.function.val = 'import' & c.bundleImports? != true & len(node.args) = 1 &
 			(node.restArg = ? | node.restArg = '') -> {
 			arg0 := node.args.(0)
 			if arg0.type = :string {
 				true -> {
-					idx := addString(c, arg0.val)
+					idx := _compileString(c, arg0.val)
 					emitByte(c, OP_IMPORT)
 					emitU16(c, idx)
 				}
@@ -806,9 +875,15 @@ fn compileFnCall(c, node) {
 				}
 			}
 		}
+		// Module imports must use compileNode's registry/lexical resolution.
+		node.function.type = :identifier & node.function.val = 'import' & c.bundleImports? = true ->
+			compileGenericCall(c, node)
 		node.function.type = :identifier -> {
+			// A lexical binding (including a captured one) shadows a builtin.
+			// Such calls must read the actual function value, not use OP_BUILTIN.
 			builtinIdx := resolveBuiltin(node.function.val)
-			if builtinIdx >= 0 {
+			shadowed := resolveLocal(c, node.function.val) >= 0 | resolveUpvalue(c, node.function.val)
+			if builtinIdx >= 0 & !shadowed {
 				true -> {
 					// Emit args then BUILTIN
 					node.args |> each(fn(arg) compileNode(c, arg))
@@ -833,14 +908,34 @@ fn compileFnCall(c, node) {
 // ---------------------------------------------------------------------------
 
 // The default remains the original i32 WASM/Virtual target.
-fn compileProgram(node) _compileProgram(node, false)
+// Pass false as the optional second argument to retain discarded literals.
+fn compileProgram(node, shakeBlocks?) _compileProgram(node, false, shakeBlocks?, ?)
 // MGB is executed by the Go VM, which supports constInt64.
-fn compileMGBProgram(node) _compileProgram(node, true)
-fn _compileProgram(node, mgbInt64) {
+fn compileMGBProgram(node, shakeBlocks?) _compileProgram(node, true, shakeBlocks?, ?)
+// The runtime preamble's fallback must retain host import opcodes. Only the
+// bundled module bodies route unshadowed imports through the module registry.
+fn compileMGBBundleProgram(preamble, bundle, shakeBlocks?) _compileProgram(preamble, true, shakeBlocks?, bundle)
+fn _compileProgram(node, mgbInt64, shakeBlocks?, bundle) {
 	c := createCompiler()
 	c.mgbInt64 <- mgbInt64 = true
+	c.shakeBlocks? <- shakeBlocks? != false
+	// No outside code can mutate c while this whole-program pass runs. Drop
+	// the index before returning the existing mutable compiler state.
+	c._compileIntern <- internPool.open(internPool.MAX_ENTRIES, 0)
+	c._localIntern <- internPool.open(internPool.MAX_ENTRIES, 0)
+	c._localsComplete? <- true
 	compileNode(c, node)
+	if bundle != ? -> {
+		emitByte(c, OP_POP)
+		c.bundleImports? <- true
+		compileNode(c, bundle)
+		c.bundleImports? <- _
+	}
 	emitByte(c, OP_HALT)
+	c._compileIntern <- _
+	c._localIntern <- _
+	c._localsComplete? <- _
+	c.shakeBlocks? <- _
 	c
 }
 

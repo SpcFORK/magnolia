@@ -16,11 +16,14 @@ import (
 
 const PackFileMagicBytes = "oak \x19\x98\x10\x15"
 
-// runHintsEnabled gates the hints pass that surfaces smart-syntax findings
-// (every hint carries its direct replacement) before a .oak file runs.
+// runHintsEnabled gates the best-effort diagnostic pass before a source file
+// runs. Some findings are guidance rather than safe automatic replacements.
 // Disabled globally with --no-hints.
 var runHintsEnabled = true
 
+// Full token diagnostics and repeated-pattern analysis can be very expensive
+// on large files. The explicit hints command remains available for those.
+const maxAutomaticHintsBytes int64 = 64 * 1024
 
 // Command sources are the FILESYSTEM, not this file: cmd/*.oak is embedded
 // wholesale and the cliCommands map is derived at init by walking it (the
@@ -194,30 +197,35 @@ func runPackFile() bool {
 }
 
 // printRunHints evaluates the embedded hints engine against a .oak file and
-// prints each finding with its direct replacement. Best-effort: any engine
-// error is swallowed so the real run is never blocked by the hint pass.
+// prints findings and suggested replacements or guidance. Best-effort: any
+// engine error is swallowed so the real run is never blocked by the hint pass.
 func printRunHints(absFilePath string) {
 	if !runHintsEnabled {
+		return
+	}
+	if info, err := os.Stat(absFilePath); err == nil && info.Size() > maxAutomaticHintsBytes {
+		fmt.Fprintf(os.Stderr, "[hints] %s: automatic scan skipped (file exceeds %d bytes); use magnolia hints for a full scan\n", absFilePath, maxAutomaticHintsBytes)
 		return
 	}
 	ctx := NewContext(filepath.Dir(absFilePath))
 	defer ctx.Wait()
 	ctx.LoadBuiltins()
-	// Hints are diagnostics: route them to stderr so program stdout stays
-	// byte-exact (codegen conformance tests compare stdout verbatim).
-	savedStdout := os.Stdout
-	os.Stdout = os.Stderr
-	defer func() { os.Stdout = savedStdout }()
+	// Route this context's diagnostics to stderr without changing the
+	// process-wide stdout handle used by other contexts or goroutines.
+	ctx.SetPrintHook(func(b []byte) int {
+		n, _ := os.Stderr.Write(b)
+		return n
+	})
 	// Oak string literal: backslashes first, then quotes.
 	lit := strings.ReplaceAll(absFilePath, "\\", "\\\\")
 	lit = strings.ReplaceAll(lit, "'", "\\'")
 	snippet := "h := import('hints')\n" +
 		"{\n\teach: each\n\tlen: len\n} := import('std')\n" +
 		"{\n\tsplit: split\n} := import('str')\n" +
-		"r := h.checkFile('" + lit + "', false)\n" +
+		"r := h.checkFile('" + lit + "', false, true)\n" +
 		"if r.ok {\n\ttrue -> if len(r.hints) > 0 {\n\t\ttrue -> r.hints |> with each() fn(x) {\n" +
 		"\t\t\trep := split(x.replacement, '\\n')\n" +
-		"\t\t\tprint('[hints] " + lit + ":' + string(x.line) + ':' + string(x.col) + ' [' + x.rule + '] ' + x.message + '\\n    => ' + rep.0)\n" +
+		"\t\t\tprint('[hints] " + lit + ":' + string(x.line) + ':' + string(x.col) + ' [' + x.rule + '] ' + x.message + '\\n    => ' + rep.0 + '\\n')\n" +
 		"\t\t}\n\t}\n\t_ -> ?\n}\n"
 	_, _ = ctx.Eval(strings.NewReader(snippet))
 }
@@ -301,6 +309,7 @@ func runFileWithMode(filePath string, bytecodeMode bool) {
 	ctx.LoadBuiltins()
 	defer ctx.eng.markEntryDone()
 
+	printRunHints(absFilePath)
 	if bytecodeMode {
 		_, err = ctx.EvalBytecode(file)
 		ctx.eng.markEntryDone()
@@ -309,7 +318,6 @@ func runFileWithMode(filePath string, bytecodeMode bool) {
 			os.Exit(1)
 		}
 	} else {
-		printRunHints(absFilePath)
 		_, err = ctx.Eval(file)
 		ctx.eng.markEntryDone()
 		if err != nil {

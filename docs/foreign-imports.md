@@ -4,7 +4,10 @@
 filetype** (or `:native` for a machine-word procedure); no `mc` declaration or
 import preamble is needed. The macro checks its mode and arity and emits calls
 to existing Magnolia libraries. It does not open files, load shared libraries,
-compile Java, or evaluate path expressions during expansion.
+compile Java, or evaluate path expressions during expansion. However, if a
+`foreign` form is inside a user `mc` body, the emitted call executes when that
+body runs during expansion and can read files or invoke native code. Macro
+execution is not a sandbox; use only trusted macro definitions.
 
 ```oak
 config := foreign(:json, 'config/settings.json')
@@ -33,7 +36,8 @@ Filetypes and return values:
 | --- | --- |
 | `:text`, `:txt`, `:bytes`, `:bin` | Exact Oak byte string; these names are aliases, with no character-set conversion. `:bytes` can carry any filetype, including formats without a decoder here. |
 | `:json`, `:csv`, `:ini`, `:toml`, `:yaml`/`:yml`, `:xml`, `:msgpack`/`:mpk` | The corresponding existing `json`, `data-*`, or `msgpack` parser. CSV uses its default options. XML returns its existing node list. |
-| `:png` | Existing indexed-color PNG decoder: non-interlaced palette PNG only, at most 64 KiB and bounded dimensions. The value contains dimensions and ARGB pixels; unsupported PNG variants return an error. |
+| `:jpeg`, `:jpg`, `:image` | Shared bounded JPEG decoder (`:jpeg`, `:jpg`) or signature-selected PNG/JPEG decoder (`:image`). JPEG is limited to baseline grayscale/JFIF; see [prototype extraction](prototype-extraction.md). |
+| `:png` | Portable PNG decoder: noninterlaced indexed (1/2/4/8-bit) or 8-bit grayscale, RGB, grayscale-alpha and RGBA; at most 64 KiB and bounded dimensions. The value contains dimensions and ARGB pixels; unsupported PNG variants return an error. |
 
 Success is `{type: :ok, value: ...}`; file and explicit-VFS failures return
 `{type: :error, kind: :foreign, error: ..., message: ...}`. Errors from existing decoders and
@@ -49,8 +53,34 @@ must enforce its own allocation limits. Paths are not confined to a directory,
 and symlinks, permissions, concurrent writes and path normalization follow
 the underlying filesystem/VFS. This feature is not a sandbox.
 
-For an opt-in CSV header/record and per-row validation composition, see
-[`csv-files`](csv-files.md).
+For CSV header/record and per-row validation, see
+[checked CSV files](csv-files.md).
+
+### Checked file reads
+
+Use `foreign(:checked, :filetype, path, predicate)` or
+`foreign(:checked, :filetype, vfs, path, predicate)` to read and check a file
+in one expression. The filetype must be one of the file formats above; native
+and JVM modes are not supported by this form:
+
+```oak
+loaded := foreign(:checked, :json, 'config.json',
+    fn(config) type(config) = :object & type(config.port) = :int)
+```
+
+The path (and VFS, if provided) is evaluated and the read/decode runs first;
+the predicate expression is then evaluated once, even if the read failed.
+A prior `:error` is returned unchanged without calling the predicate. For an
+`:ok` object with a `value` field, the predicate is called once; only `true`
+accepts it and returns the original result object. Rejection, a malformed
+result or a non-function predicate yields a `:foreign` error. A prior error
+wins even if the predicate is invalid. Predicate exceptions propagate, and its
+side effects are not undone. This checks the decoded value, **not** whether
+the input was parsed strictly; it does not add path confinement, resource
+limits beyond those described above, or a security boundary. Image formats' value is
+their decoder result object, as in the table above. For an already-obtained
+result, `import('foreign-files').validate(result, predicate)` exposes the same
+validation operation directly.
 
 The existing parsers define the actual accepted subsets and error behavior;
 this wrapper is **not a strict validation layer**. In particular, JSON can
@@ -75,8 +105,12 @@ g := foreign(:class, vfs, 'Math.class', 'twice', '(I)I')
 `javac` or a JVM. `:class` reads one `.class` file. Both use Magnolia's existing
 bounded class reader, reachable-code linker and JVM-subset interpreter, not
 arbitrary Java translation or a full JVM. Supported exported method descriptors
-are only `()I`, `(I)I` and `()V`; the selected method must be static. The int
-argument is checked as signed 32-bit. A successful import returns an object
+are restricted to zero through sixteen `int` parameters and either `int` or
+`void` return, for example `()I`, `(II)I` or `(II)V`; the selected method
+must be static. Every argument is checked as a signed 32-bit integer. The
+Oak-only source subset can declare these signatures and call same-class
+`int`-returning methods with zero to sixteen integer arguments. It is not a
+general Java compiler. A successful import returns an object
 with `call(args...)`; calls return the existing VM result, including `.value`
 and possible output/errors. Each call creates a fresh VM state with the
 existing 100,000-step, 64-depth and 65,536-array-cell defaults. The existing VM
@@ -84,7 +118,16 @@ may run initialization/constructors; do not regard those limits as isolation
 from all resource or host effects. Only one class is supplied; missing helper
 classes or unsupported reachable code are errors. JARs, multi-file Java and
 arbitrary Java APIs are not supported by these macro forms. See
-[the applet/JVM documentation](applet.md) for the broader Builder workflow.
+[the applet/JVM documentation](applet.md) for the broader Builder workflow. For
+explicit in-memory sources, `import('foreign-java').loadSource('Math.java',
+source, 'twice', '(I)I')` uses the same checked single-class adapter and call
+budgets without filesystem access.
+
+`java-int-args` in `test/main.oak` exercises forward calls, `(II)I`, `(III)I`, `(II)V`,
+16 arguments, class bytes, overflow and invalid inputs on native, bytecode,
+JS and generated Go. The registered `java-int-oracle` suite checks 40
+deterministic signed-int triples against precomputed Python wraparound values. This is not a reference-JDK
+comparison or proof of general Java semantics; no JDK was available locally.
 
 ## Native machine-word procedure
 

@@ -1,10 +1,10 @@
 # Oak library inventory
 
-This index lists the **318 top-level `.oak` modules** present when generated. It links existing same-name documentation where available; a link does not certify that the documentation is complete or current. Source modules may be internal, experimental, platform-specific or unsafe. This is a filename/documentation inventory, not a semantic audit of every library. Nested libraries are not included.
+This index lists the **325 top-level `.oak` modules** present when generated. It links existing same-name documentation or selected related guides where available; a link does not certify that the documentation is complete or current. Source modules may be internal, experimental, platform-specific or unsafe. This is a filename/documentation inventory, not a semantic audit of every library. Nested libraries are not included.
 
-See the [in-progress macro review](library-macro-review.md), [scoped macro candidates](macro-territory.md), [configuration loader](config-files.md), and [CSV file adapter](csv-files.md).
+See the [in-progress macro review](library-macro-review.md), [scoped macro candidates](macro-territory.md), [configuration loader](config-files.md), [checked CSV files](csv-files.md), and [HTML/XML/CSS source support](web-languages.md).
 
-Start with [GUI and retained UI guide](gui-ui-guide.md), [built-in macros](builtin-macros.md), or the [main README](../README.md).
+Start with the [GUI and retained UI guide](gui-ui-guide.md), [standard macros guide](std-macros-guide.md), or the [main README](../README.md).
 
 | Library | Existing same-name documentation |
 | --- | --- |
@@ -18,6 +18,7 @@ Start with [GUI and retained UI guide](gui-ui-guide.md), [built-in macros](built
 | [`ai-vec.oak`](../lib/ai-vec.oak) | Not indexed by matching name |
 | [`ai.oak`](../lib/ai.oak) | [ai.md](ai.md) |
 | [`ambient-flow.oak`](../lib/ambient-flow.oak) | Not indexed by matching name |
+| [`animation.oak`](../lib/animation.oak) | [animation and retained UI](gui-ui-guide.md#updating-hit-testing-and-animating-a-tree) |
 | [`applet-api.oak`](../lib/applet-api.oak) | Not indexed by matching name |
 | [`applet-bytecode.oak`](../lib/applet-bytecode.oak) | Not indexed by matching name |
 | [`applet-class.oak`](../lib/applet-class.oak) | Not indexed by matching name |
@@ -50,6 +51,7 @@ Start with [GUI and retained UI guide](gui-ui-guide.md), [built-in macros](built
 | [`audio-dsp.oak`](../lib/audio-dsp.oak) | [audio-dsp.md](audio-dsp.md) |
 | [`audio-fft.oak`](../lib/audio-fft.oak) | [audio-fft.md](audio-fft.md) |
 | [`audio-ogg.oak`](../lib/audio-ogg.oak) | [audio-ogg.md](audio-ogg.md) |
+| [`audio-pcm-checked.oak`](../lib/audio-pcm-checked.oak) | [audio-pcm-checked.md](audio-pcm-checked.md) |
 | [`audio-raw.oak`](../lib/audio-raw.oak) | [audio-raw.md](audio-raw.md) |
 | [`audio-ulaw.oak`](../lib/audio-ulaw.oak) | [audio-ulaw.md](audio-ulaw.md) |
 | [`audio-wav.oak`](../lib/audio-wav.oak) | [audio-wav.md](audio-wav.md) |
@@ -70,6 +72,7 @@ Start with [GUI and retained UI guide](gui-ui-guide.md), [built-in macros](built
 | [`build-imports.oak`](../lib/build-imports.oak) | [build-imports.md](build-imports.md) |
 | [`build-includes.oak`](../lib/build-includes.oak) | [build-includes.md](build-includes.md) |
 | [`build-jsshake.oak`](../lib/build-jsshake.oak) | Not indexed by matching name |
+| [`build-path.oak`](../lib/build-path.oak) | [builder](build.md) |
 | [`build-render-node.oak`](../lib/build-render-node.oak) | [build-render-node.md](build-render-node.md) |
 | [`build-render.oak`](../lib/build-render.oak) | [build-render.md](build-render.md) |
 | [`build.oak`](../lib/build.oak) | [build.md](build.md) |
@@ -78,6 +81,7 @@ Start with [GUI and retained UI guide](gui-ui-guide.md), [built-in macros](built
 | [`bundle-ast.oak`](../lib/bundle-ast.oak) | [bundle-ast.md](bundle-ast.md) |
 | [`bundle-utils.oak`](../lib/bundle-utils.oak) | [bundle-utils.md](bundle-utils.md) |
 | [`bytes.oak`](../lib/bytes.oak) | [bytes.md](bytes.md) |
+| [`chunk-spans.oak`](../lib/chunk-spans.oak) | [chunk-spans.md](chunk-spans.md) |
 | [`cli-help.oak`](../lib/cli-help.oak) | Not indexed by matching name |
 | [`cli.oak`](../lib/cli.oak) | [cli.md](cli.md) |
 | [`codecols.oak`](../lib/codecols.oak) | [codecols.md](codecols.md) |
@@ -87,7 +91,6 @@ Start with [GUI and retained UI guide](gui-ui-guide.md), [built-in macros](built
 | [`codegen-native.oak`](../lib/codegen-native.oak) | Not indexed by matching name |
 | [`collections.oak`](../lib/collections.oak) | Not indexed by matching name |
 | [`comprehensions.oak`](../lib/comprehensions.oak) | [comprehensions.md](comprehensions.md) |
-| [`config-files.oak`](../lib/config-files.oak) | [config-files.md](config-files.md) |
 | [`compression-ans.oak`](../lib/compression-ans.oak) | [compression-ans.md](compression-ans.md) |
 | [`compression-huffman.oak`](../lib/compression-huffman.oak) | [compression-huffman.md](compression-huffman.md) |
 | [`compression-lzw.oak`](../lib/compression-lzw.oak) | [compression-lzw.md](compression-lzw.md) |
@@ -95,8 +98,8 @@ Start with [GUI and retained UI guide](gui-ui-guide.md), [built-in macros](built
 | [`compression.oak`](../lib/compression.oak) | [compression.md](compression.md) |
 | [`comptime.oak`](../lib/comptime.oak) | Not indexed by matching name |
 | [`compute.oak`](../lib/compute.oak) | Not indexed by matching name |
+| [`config-files.oak`](../lib/config-files.oak) | [config-files.md](config-files.md) |
 | [`crypto.oak`](../lib/crypto.oak) | [crypto.md](crypto.md) |
-| [`csv-files.oak`](../lib/csv-files.oak) | [csv-files.md](csv-files.md) |
 | [`data-csv.oak`](../lib/data-csv.oak) | [data-csv.md](data-csv.md) |
 | [`data-ini.oak`](../lib/data-ini.oak) | [data-ini.md](data-ini.md) |
 | [`data-toml.oak`](../lib/data-toml.oak) | [data-toml.md](data-toml.md) |
@@ -179,6 +182,7 @@ Start with [GUI and retained UI guide](gui-ui-guide.md), [built-in macros](built
 | [`gui-shader-color.oak`](../lib/gui-shader-color.oak) | [gui-shader-color.md](gui-shader-color.md) |
 | [`gui-shader-math.oak`](../lib/gui-shader-math.oak) | [gui-shader-math.md](gui-shader-math.md) |
 | [`gui-shader-noise.oak`](../lib/gui-shader-noise.oak) | [gui-shader-noise.md](gui-shader-noise.md) |
+| [`gui-shader-projected.oak`](../lib/gui-shader-projected.oak) | [projected images](projected-image.md#shader-coordinates) |
 | [`gui-shader-raster.oak`](../lib/gui-shader-raster.oak) | Not indexed by matching name |
 | [`gui-shader-sdf.oak`](../lib/gui-shader-sdf.oak) | [gui-shader-sdf.md](gui-shader-sdf.md) |
 | [`gui-shader.oak`](../lib/gui-shader.oak) | [gui-shader.md](gui-shader.md) |
@@ -189,6 +193,7 @@ Start with [GUI and retained UI guide](gui-ui-guide.md), [built-in macros](built
 | [`gui-test.oak`](../lib/gui-test.oak) | [gui-test.md](gui-test.md) |
 | [`gui-theme.oak`](../lib/gui-theme.oak) | [gui-theme.md](gui-theme.md) |
 | [`gui-thread.oak`](../lib/gui-thread.oak) | [gui-thread.md](gui-thread.md) |
+| [`gui-video-render.oak`](../lib/gui-video-render.oak) | [GUI video](gui-video.md) |
 | [`gui-video.oak`](../lib/gui-video.oak) | [gui-video.md](gui-video.md) |
 | [`gui-web.oak`](../lib/gui-web.oak) | [gui-web.md](gui-web.md) |
 | [`gui-window-nest.oak`](../lib/gui-window-nest.oak) | [gui-window-nest.md](gui-window-nest.md) |
@@ -199,12 +204,13 @@ Start with [GUI and retained UI guide](gui-ui-guide.md), [built-in macros](built
 | [`ieee754.oak`](../lib/ieee754.oak) | [ieee754.md](ieee754.md) |
 | [`image-bmp.oak`](../lib/image-bmp.oak) | [image-bmp.md](image-bmp.md) |
 | [`image-ico.oak`](../lib/image-ico.oak) | [image-ico.md](image-ico.md) |
+| [`image-plane.oak`](../lib/image-plane.oak) | [projected images](projected-image.md) |
 | [`image-png.oak`](../lib/image-png.oak) | Not indexed by matching name |
 | [`image-ppm.oak`](../lib/image-ppm.oak) | [image-ppm.md](image-ppm.md) |
+| [`image-projected.oak`](../lib/image-projected.oak) | [projected images](projected-image.md) |
 | [`image-qoi.oak`](../lib/image-qoi.oak) | [image-qoi.md](image-qoi.md) |
 | [`image-tga.oak`](../lib/image-tga.oak) | [image-tga.md](image-tga.md) |
 | [`image.oak`](../lib/image.oak) | [image.md](image.md) |
-| [`imap.oak`](../lib/imap.oak) | [imap.md](imap.md) |
 | [`installer-path.oak`](../lib/installer-path.oak) | Not indexed by matching name |
 | [`installer-ui.oak`](../lib/installer-ui.oak) | Not indexed by matching name |
 | [`installer-view.oak`](../lib/installer-view.oak) | Not indexed by matching name |
@@ -218,7 +224,6 @@ Start with [GUI and retained UI guide](gui-ui-guide.md), [built-in macros](built
 | [`js-tokenize.oak`](../lib/js-tokenize.oak) | Not indexed by matching name |
 | [`json.oak`](../lib/json.oak) | [json.md](json.md) |
 | [`jvm-bridge.oak`](../lib/jvm-bridge.oak) | Not indexed by matching name |
-| [`jvm-fp.oak`](../lib/jvm-fp.oak) | Not indexed by matching name |
 | [`jvm-graphics-font-metrics.oak`](../lib/jvm-graphics-font-metrics.oak) | Not indexed by matching name |
 | [`jvm-jar-manifest.oak`](../lib/jvm-jar-manifest.oak) | Not indexed by matching name |
 | [`jvm-jar-write.oak`](../lib/jvm-jar-write.oak) | Not indexed by matching name |
@@ -246,7 +251,7 @@ Start with [GUI and retained UI guide](gui-ui-guide.md), [built-in macros](built
 | [`midlet.oak`](../lib/midlet.oak) | Not indexed by matching name |
 | [`mir.oak`](../lib/mir.oak) | Not indexed by matching name |
 | [`msgpack.oak`](../lib/msgpack.oak) | [msgpack.md](msgpack.md) |
-| [`nio.oak`](../lib/nio.oak) | Not indexed by matching name |
+| [`nio.oak`](../lib/nio.oak) | [NIO-style exact long buffers](nio.md) |
 | [`obj.oak`](../lib/obj.oak) | Not indexed by matching name |
 | [`orig-flc-control.oak`](../lib/orig-flc-control.oak) | Not indexed by matching name |
 | [`orig-pinned.oak`](../lib/orig-pinned.oak) | Not indexed by matching name |
@@ -254,7 +259,6 @@ Start with [GUI and retained UI guide](gui-ui-guide.md), [built-in macros](built
 | [`pack-utils.oak`](../lib/pack-utils.oak) | [pack-utils.md](pack-utils.md) |
 | [`pack.oak`](../lib/pack.oak) | [pack.md](pack.md) |
 | [`path.oak`](../lib/path.oak) | [path.md](path.md) |
-| [`pop.oak`](../lib/pop.oak) | [pop.md](pop.md) |
 | [`random.oak`](../lib/random.oak) | [random.md](random.md) |
 | [`rmqr.oak`](../lib/rmqr.oak) | [rmqr.md](rmqr.md) |
 | [`runtime-codegen.oak`](../lib/runtime-codegen.oak) | [runtime-codegen.md](runtime-codegen.md) |
@@ -264,7 +268,6 @@ Start with [GUI and retained UI guide](gui-ui-guide.md), [built-in macros](built
 | [`sample.oak`](../lib/sample.oak) | [sample.md](sample.md) |
 | [`selfupdate.oak`](../lib/selfupdate.oak) | Not indexed by matching name |
 | [`shell.oak`](../lib/shell.oak) | [shell.md](shell.md) |
-| [`smtp.oak`](../lib/smtp.oak) | [smtp.md](smtp.md) |
 | [`socket.oak`](../lib/socket.oak) | [socket.md](socket.md) |
 | [`sort.oak`](../lib/sort.oak) | [sort.md](sort.md) |
 | [`state.oak`](../lib/state.oak) | Not indexed by matching name |
@@ -291,6 +294,7 @@ Start with [GUI and retained UI guide](gui-ui-guide.md), [built-in macros](built
 | [`transpile-ui.oak`](../lib/transpile-ui.oak) | Not indexed by matching name |
 | [`transpile.oak`](../lib/transpile.oak) | [transpile.md](transpile.md) |
 | [`ui-core.oak`](../lib/ui-core.oak) | [ui-core.md](ui-core.md) |
+| [`ui-image.oak`](../lib/ui-image.oak) | [projected images](projected-image.md#gui-and-retained-ui-composition) |
 | [`ui-sdk.oak`](../lib/ui-sdk.oak) | [ui-sdk.md](ui-sdk.md) |
 | [`ui-sim.oak`](../lib/ui-sim.oak) | [ui-sim.md](ui-sim.md) |
 | [`ui-surface.oak`](../lib/ui-surface.oak) | [ui-surface.md](ui-surface.md) |

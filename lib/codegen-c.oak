@@ -21,6 +21,7 @@
 std := import('std')
 str := import('str')
 synx := import('syntax')
+internPool := import('intern-pool')
 
 // ---------------------------------------------------------------------------
 // C runtime preamble (verbatim; no single-quote char literals inside)
@@ -64,8 +65,8 @@ static mg_val_t mg_mkfloat(double v) { mg_val_t r; r.tag = MG_FLOAT; r.u.d = v; 
 static mg_val_t mg_mkbool(int v) { mg_val_t r; r.tag = MG_BOOL; r.u.b = v; return r; }
 static mg_val_t mg_mkatom(uint32_t v) { mg_val_t r; r.tag = MG_ATOM; r.u.a = v; return r; }
 static mg_val_t mg_mknull(void) { mg_val_t r; r.tag = MG_NULLV; r.u.i = 0; return r; }
-/* the runtime _ value: equal to everything; storing it into an object key
-   deletes the key (engine parity: o.k := _) */
+/* The runtime _ value equals everything. Assigning it to an existing object
+   key deletes the key; a literal entry can contain it as a value. */
 static mg_val_t mg_mkempty(void) { mg_val_t r; r.tag = MG_EMPTY; r.u.i = 0; return r; }
 static mg_val_t mg_mkstr(char* p, int64_t n) { mg_val_t r; r.tag = MG_STR; r.u.s.p = p; r.u.s.n = n; return r; }
 static mg_val_t mg_mkstrc(const char* s) { return mg_mkstr(strdup(s), (int64_t)strlen(s)); }
@@ -143,7 +144,9 @@ static mg_val_t mg_obj_get(mg_obj_t* o, const char* k) {
     if (i >= 0) return o->vals[i];
     return mg_mknull();
 }
-static void mg_obj_set(mg_obj_t* o, const char* k, mg_val_t v) {
+/* Literal construction stores MG_EMPTY as a value; assigning it later
+   deletes a key. Both paths otherwise share insertion and hash maintenance. */
+static void mg_obj_put(mg_obj_t* o, const char* k, mg_val_t v, int literal) {
     if (o->packed) {
         /* wave C6: literal-built objects pack keys+vals into one malloc;
            unpack to the generic layout before any mutation */
@@ -153,7 +156,7 @@ static void mg_obj_set(mg_obj_t* o, const char* k, mg_val_t v) {
         o->keys = nk; o->vals = nv; o->packed = 0;
     }
     int64_t i = mg_obj_idx(o, k);
-    if (v.tag == MG_EMPTY) {
+    if (v.tag == MG_EMPTY && !literal) {
         /* delete in O(1): swap the last entry into slot i. Object order is
            not semantic (printing sorts keys; inline caches revalidate by
            key compare). The hash index drops the slot of i with backward-shift
@@ -200,6 +203,9 @@ static void mg_obj_set(mg_obj_t* o, const char* k, mg_val_t v) {
         o->hidx[j] = (uint64_t)o->len;
     }
 }
+static void mg_obj_set(mg_obj_t* o, const char* k, mg_val_t v) {
+    mg_obj_put(o, k, v, 0);
+}
 static mg_val_t mg_mkobj(mg_obj_t* o) { mg_val_t r; r.tag = MG_OBJ; r.u.o = o; return r; }
 /* wave C6: all-literal-key object construction — keys are static string
    literals (program lifetime, safe to store directly), the key/value
@@ -208,6 +214,7 @@ static mg_val_t mg_mkobj(mg_obj_t* o) { mg_val_t r; r.tag = MG_OBJ; r.u.o = o; r
 static mg_val_t mg_obj_litk(int np, const char** ks, mg_val_t* vs) {
     int cap = np > 8 ? np : 8;
     mg_obj_t* o = (mg_obj_t*)malloc(sizeof(mg_obj_t) + (size_t)cap * (sizeof(char*) + sizeof(mg_val_t)));
+    /* The emitter deduplicates literal keys after evaluating every value. */
     o->len = np; o->cap = cap; o->hidx = 0; o->hmask = 0; o->packed = 1;
     o->keys = (char**)((char*)o + sizeof(mg_obj_t));
     o->vals = (mg_val_t*)(o->keys + cap);
@@ -418,6 +425,9 @@ static int mg_val_eq(mg_val_t a, mg_val_t b) {
     case MG_BOOL: return a.u.b == b.u.b;
     case MG_ATOM: return a.u.a == b.u.a;
     case MG_NULLV: return 1;
+    /* Aliases share a closure record; distinct captured environments must not
+       compare equal merely because they use the same trampoline. */
+    case MG_CLOSURE: return a.u.c == b.u.c;
     case MG_STR: return a.u.s.n == b.u.s.n && memcmp(a.u.s.p, b.u.s.p, (size_t)a.u.s.n) == 0;
     case MG_LIST: {
         if (a.u.l->len != b.u.l->len) return 0;
@@ -565,6 +575,21 @@ static mg_val_t mg_join(mg_val_t l, mg_val_t sep) {
     return out;
 }
 static mg_val_t mg_std_ad_join(void* e, mg_val_t* a, int n) { (void)e; (void)n; return mg_join(MG_ARG(0), MG_ARG(1)); }
+/* Dynamic imports can resolve only modules included in the generated bundle. */
+static mg_val_t (*mg_module_run_hook)(const char* name) = 0;
+static mg_val_t mg_std_ad_import(void* e, mg_val_t* a, int n) {
+    (void)e;
+    if (n < 1 || a[0].tag != MG_STR || !mg_module_run_hook) return mg_mknull();
+    size_t len = (size_t)a[0].u.s.n;
+    if (memchr(a[0].u.s.p, 0, len)) return mg_mknull();
+    char* name = (char*)malloc(len + 1);
+    if (!name) mg_fail("Out of memory");
+    memcpy(name, a[0].u.s.p, len);
+    name[len] = 0;
+    mg_val_t result = mg_module_run_hook(name);
+    free(name);
+    return result;
+}
 static mg_val_t mg_std_object(void) {
     static mg_val_t s; static int init = 0;
     if (init) return s;
@@ -582,6 +607,7 @@ static mg_val_t mg_std_object(void) {
     static mg_closure_t cc = { mg_std_ad_clone, 0 };
     static mg_closure_t cl2 = { mg_std_ad_len, 0 };
     static mg_closure_t cj = { mg_std_ad_join, 0 };
+    static mg_closure_t ci = { mg_std_ad_import, 0 };
     static mg_closure_t cmc = { mg_std_ad_makechan, 0 };
     static mg_closure_t csd = { mg_std_ad_chansend, 0 };
     static mg_closure_t crv = { mg_std_ad_chanrecv, 0 };
@@ -605,6 +631,7 @@ static mg_val_t mg_std_object(void) {
     mg_obj_set(o, "clone", mg_mkclo(&cc));
     mg_obj_set(o, "len", mg_mkclo(&cl2));
     mg_obj_set(o, "join", mg_mkclo(&cj));
+    mg_obj_set(o, "import", mg_mkclo(&ci));
     mg_obj_set(o, "make_chan", mg_mkclo(&cmc));
     mg_obj_set(o, "chan_send", mg_mkclo(&csd));
     mg_obj_set(o, "chan_recv", mg_mkclo(&crv));
@@ -621,7 +648,6 @@ static mg_val_t mg_std_object(void) {
 /* destructured std/str aliases: the native subset object first (fast C
    impls), then the compiled module export for names the subset lacks
    (identity, ...). The module registry installs the hook when present. */
-static mg_val_t (*mg_module_run_hook)(const char* name) = 0;
 /* defined with the module registry; any function body may import() */
 static mg_val_t mg_module_run(const char* name);
 static mg_val_t mg_std_alias(const char* mod, const char* key) {
@@ -905,6 +931,14 @@ static mg_val_t mg_callguard(mg_val_t f, mg_val_t* a, int n) {
     { mg_val_t s = mg_string_of(f); char m[160]; snprintf(m, sizeof m, "%.*s is not a function and cannot be called", (int)(s.u.s.n > 80 ? 80 : s.u.s.n), s.u.s.p); mg_fail(m); }
     return mg_mknull();
 }
+/* mg_spread_from owns only its temporary array, not the Oak values in it.
+   Callees receive borrowed argument slots (ordinary calls use stack arrays),
+   so release the array after the call, preserving returned/captured values. */
+static mg_val_t mg_callguard_owned_args(mg_val_t f, mg_val_t* a, int n) {
+    mg_val_t result = mg_callguard(f, a, n);
+    free(a);
+    return result;
+}
 static mg_val_t mg_std_fn(const char* name) {
     mg_val_t f = mg_obj_get(mg_std_object().u.o, name);
     if (f.tag == MG_CLOSURE) return f;
@@ -1051,6 +1085,13 @@ static mg_val_t mg_slice(mg_val_t l, int64_t lo, int64_t hi) {
     return mg_mklist(out);
 }
 static mg_val_t mg_keys(mg_val_t o) {
+    if (o.tag == MG_STR || o.tag == MG_LIST) {
+        int64_t n = mg_len(o);
+        mg_list_t* out = mg_list_new(n);
+        for (int64_t i = 0; i < n; i++) mg_list_push(out, mg_mkint(i));
+        return mg_mklist(out);
+    }
+    if (o.tag != MG_OBJ) return mg_mklist(mg_list_new(0));
     mg_list_t* out = mg_list_new(o.u.o->len);
     for (int64_t i = 0; i < o.u.o->len; i++) {
         mg_val_t s = mg_mkstr(strdup(o.u.o->keys[i]), (int64_t)strlen(o.u.o->keys[i]));
@@ -1656,16 +1697,27 @@ static int mg_fmt_float(char* out, size_t cap, double d) {
 
 static mg_val_t mg_boxed_int(mg_val_t v) { return mg_bi_int(0, &v, 1); }
 static mg_val_t mg_boxed_float(mg_val_t v) { return mg_bi_float(0, &v, 1); }
+/* Evaluate and snapshot a computed literal key before evaluating its value. */
+static mg_val_t mg_obj_key(mg_val_t key) {
+    if (key.tag != MG_STR && key.tag != MG_ATOM && key.tag != MG_INT && key.tag != MG_FLOAT)
+        mg_fail("Expected a string, atom, or number as object key");
+    mg_val_t text = mg_string_of(key);
+    /* Non-string conversion produces a fresh terminated buffer already. */
+    if (key.tag != MG_STR) return text;
+    char* copy = (char*)malloc((size_t)text.u.s.n + 1);
+    memcpy(copy, text.u.s.p, (size_t)text.u.s.n);
+    copy[text.u.s.n] = 0;
+    return mg_mkstr(copy, text.u.s.n);
+}
+/* Takes ownership of the temporary kv array and each key snapshot. Values
+   are borrowed: the resulting object or an alias may still refer to them. */
 static mg_val_t mg_obj_lit(int n, mg_val_t* kv) {
     mg_obj_t* o = mg_obj_new();
     for (int i = 0; i < n; i += 2) {
-        char buf[256];
-        int64_t m = kv[i].u.s.n;
-        if (m > 255) m = 255;
-        memcpy(buf, kv[i].u.s.p, (size_t)m);
-        buf[m] = 0;
-        mg_obj_set(o, buf, kv[i + 1]);
+        mg_obj_put(o, kv[i].u.s.p, kv[i + 1], 1);
+        free(kv[i].u.s.p);
     }
+    free(kv);
     return mg_mkobj(o);
 }
 '
@@ -1920,6 +1972,7 @@ fn renderCBundle(bundleNode) {
 		wrappers: []
 		wrapCount: 0
 		atomNames: []
+		atomIndexLive?: true
 		tmpCount: 0
 		chainDepth: 0
 		kvN: 0
@@ -1929,6 +1982,7 @@ fn renderCBundle(bundleNode) {
 		c12Arr: {}
 		modules: {}
 		moduleOrder: []
+		moduleAliases: {}
 		modOf: {}
 		curModule: ''
 		entryModule: ?
@@ -1942,8 +1996,38 @@ fn renderCBundle(bundleNode) {
 		hoisted: []
 		globals: {}
 		globalDecls: []
+		moduleGlobals: {}
+		globalOwners: {}
+		mangledGlobalOwners: {}
+		mangledGlobalCollisions: {}
+		moduleGlobalSymbols: {}
+		moduleGlobalSeeds: []
 		soaBinds: {}
 		soaAcc: ?
+	}
+	// Names declared by several modules, or which share a C spelling with
+	// another name, get separate cells. Other names keep their old spelling.
+	// A prefixed map key avoids special object-property names on JS builds.
+	fn globalSymbol(name) {
+		byModule := st.moduleGlobalSymbols.(st.curModule)
+		if type(byModule) = :object {
+			true -> if symbol := byModule.('@' + name) {
+				? -> '__mg_g_' + cIdent(name)
+				_ -> symbol
+			}
+			_ -> '__mg_g_' + cIdent(name)
+		}
+	}
+	fn globalSplit?(name) {
+		n := st.globalOwners.('@' + name)
+		st.mangledGlobalCollisions.('@' + name) = true | if n = ? {true -> false, _ -> n > 1}
+	}
+	fn hasModuleGlobal?(name) {
+		owned := st.moduleGlobals.(st.curModule)
+		if owned = ? {
+			true -> st.curModule = '' & st.globals.(name) != ?
+			_ -> owned.('@' + name) != ?
+		}
 	}
 	// depth-1 mutation helpers: captured-var writes from 2+ fn scopes are
 	// unreliable in the host VM, so all st mutations from deep scopes route
@@ -2004,6 +2088,14 @@ fn renderCBundle(bundleNode) {
 			? -> acc
 			_ -> localEntL(l2.entries, 0, acc)
 		}
+		:list -> if l2.elems {
+			? -> acc
+			_ -> localListL(l2.elems, 0, acc)
+		}
+		_ -> acc
+	}
+	fn localListL(elems, i, acc) if i < len(elems) {
+		true -> localListL(elems, i + 1, localLeft(elems.(i), acc))
 		_ -> acc
 	}
 	fn localEntL(ents, i, acc) if i < len(ents) {
@@ -2172,14 +2264,25 @@ fn renderCBundle(bundleNode) {
 	// Method dispatch remains dynamic: the name `specialize` alone does
 	// not identify jit.specialize or prove the receiver is unchanged.
 	fn emitMethodCall(node, env, out) {
+		// Snapshot the base before a computed key can rebind its source.
 		objX := cStmt(node.function.left, env, out)
-		kf := tmp(out, 'char*')
-		kx := cStringLit(node.function.right.val)
-		if node.function.right.type = :identifier = ? -> kx <- cStmt(node.function.right, env, out)
-		out.(len(out)) <- kf + ' = strdup(' + kx + ');'
+		obj := tmp(out, 'mg_val_t')
+		out.(len(out)) <- obj + ' = ' + objX + ';'
+		key := if node.function.right.type = :identifier {
+			true -> {
+				kf := tmp(out, 'char*')
+				out.(len(out)) <- kf + ' = strdup(' + cStringLit(node.function.right.val) + ');'
+				'mg_mkstr(' + kf + ', (int64_t)strlen(' + kf + '))'
+			}
+			_ -> {
+				kx := cStmt(node.function.right, env, out)
+				kt := tmp(out, 'mg_val_t')
+				out.(len(out)) <- kt + ' = ' + kx + ';'
+				kt
+			}
+		}
 		ftmp := tmp(out, 'mg_val_t')
-		out.(len(out)) <- ftmp + ' = mg_at(' + objX + ', mg_mkstr(' + kf + ', (int64_t)strlen(' + kf +
-			')));'
+		out.(len(out)) <- ftmp + ' = mg_at(' + obj + ', ' + key + ');'
 		emitDynCall(ftmp, node, env, out)
 	}
 	// emitDynCall builds a guarded dynamic call to the fn VALUE in fexpr
@@ -2214,7 +2317,7 @@ fn renderCBundle(bundleNode) {
 				out.(len(out)) <- 'mg_val_t ' + spN + ' = ' + lstX + ';'
 				out.(len(out)) <- 'mg_val_t* ' + saN + '; int ' + snN + ' = mg_spread_from(&' + saN + ', ' +
 					arrT + ', ' + string(nargs) + ', ' + spN + ');'
-				'mg_callguard(' + fexpr + ', ' + saN + ', ' + snN + ')'
+				'mg_callguard_owned_args(' + fexpr + ', ' + saN + ', ' + snN + ')'
 			}
 		}
 	}
@@ -2317,6 +2420,8 @@ fn renderCBundle(bundleNode) {
 					true -> {
 						out.(len(out)) <- 'mg_val_t ' + taN + '[' + string(nparams + 1) + ']; (void)mg_adapt(' + taN +
 							', ' + saN + ', ' + snN + ', ' + string(nparams) + ');'
+						// mg_adapt copies fixed values and creates the rest list.
+						out.(len(out)) <- 'free(' + saN + ');'
 						ta := []
 						fn tb(i) if i < nparams + 1 -> {
 							ta << taN + '[' + string(i) + ']'
@@ -2325,7 +2430,7 @@ fn renderCBundle(bundleNode) {
 						tb(0)
 						'__mg_' + cIdent(key) + '_bx(' + (ta |> str.join(', ')) + ')'
 					}
-					_ -> 'mg_callguard(' + fnValueExpr(name) + ', ' + saN + ', ' + snN + ')'
+					_ -> 'mg_callguard_owned_args(' + fnValueExpr(name) + ', ' + saN + ', ' + snN + ')'
 				}
 			}
 		}
@@ -2338,8 +2443,8 @@ fn renderCBundle(bundleNode) {
 	fn emitNamedCall(node, env, out) {
 		name := calleeName(node)
 		// locals shadow builtins: an env-bound callee is a dynamic call
-		b2 := if env.(name) {
-			? -> builtinCall(name, node, env, out)
+		b2 := if env.(name) = ? & !hasModuleGlobal?(name) & st.fns.(boxedKey(name)) = ? {
+			true -> builtinCall(name, node, env, out)
 		}
 		if b2 {
 			? -> emitResolvedCall(name, node, env, out)
@@ -2354,9 +2459,9 @@ fn renderCBundle(bundleNode) {
 		? -> emitResolvedGlobals(name, node, env, out)
 		_ -> emitBoxedCall(name, node, env, out)
 	}
-	fn emitResolvedGlobals(name, node, env, out) if st.globals.(name) {
-		? -> emitDynCall('mg_std_fn(' + cStringLit(name) + ')', node, env, out)
-		_ -> emitDynCall('__mg_g_' + cIdent(name), node, env, out)
+	fn emitResolvedGlobals(name, node, env, out) if hasModuleGlobal?(name) {
+		false -> emitDynCall('mg_std_fn(' + cStringLit(name) + ')', node, env, out)
+		_ -> emitDynCall(globalSymbol(name), node, env, out)
 	}
 	// emitFnLiteral: fn literal in VALUE position. Capture-free literals
 	// become static wrapper closures; capturing literals become REAL
@@ -2392,21 +2497,26 @@ fn renderCBundle(bundleNode) {
 		// temp (or its module global) so the self-capture resolves, and
 		// evaluate to the fn value like every other backend
 		target := if env.(node.name) {
-			? -> if st.globals.(node.name) {
-				? -> {
+			? -> if hasModuleGlobal?(node.name) {
+				false -> {
 					tmp := '__mgnf' + string(allocWrapCid())
 					out.(len(out)) <- 'mg_val_t ' + tmp + ' = mg_mknull();'
 					env.(node.name) <- tmp
 					tmp
 				}
-				_ -> '__mg_g_' + cIdent(node.name)
+				_ -> globalSymbol(node.name)
 			}
-			_ -> '__mg_v_' + cIdent(node.name)
+			_ -> if env.('@cell|' + node.name) {
+				? -> '__mg_v_' + cIdent(node.name)
+				_ -> env.(node.name)
+			}
 		}
-		// a module global needs no self capture: the body reads the global
+		// A module global needs no capture. A shared cell already supplies
+		// the recursive binding, so it must not be overwritten by the direct
+		// self-closure patch used for ordinary non-cell local declarations.
 		selfNm := if env.(node.name) {
 			? -> ''
-			_ -> node.name
+			_ -> if env.('@cell|' + node.name) { ? -> node.name, _ -> '' }
 		}
 		cv := emitCaptureClosure(node.args, lrs, node.body, selfNm, env, out)
 		out.(len(out)) <- target + ' = ' + cv + ';'
@@ -2619,7 +2729,9 @@ fn renderCBundle(bundleNode) {
 		}
 		:assignment -> if node.left.type {
 			:identifier -> if node.left.val = '__Oak_Import_Aliases' {
-				true -> ?
+				true -> if node.right.type = :object -> node.right.entries |> std.each(fn(ent) {
+					if ent.key.type = :string & ent.val.type = :string -> st.moduleAliases.(ent.key.val) <- ent.val.val
+				})
 				_ -> acc.(len(acc)) <- node
 			}
 			_ -> acc.(len(acc)) <- node
@@ -2730,11 +2842,11 @@ fn renderCBundle(bundleNode) {
 		_ -> st.hoisted << line
 	}
 
-	// atomId interns an atom name and returns its 1-based id (the count of
-	// known atoms after interning). Previously referenced but never defined
-	// — any program with :atom nodes (e.g. compute.oak stage tags) crashed
-	// the C backend with '? is not a function'.
-	fn atomId(name) {
+	// The atom table is private to this render. Keep actual table IDs as
+	// values because unsupported keys fall back to the historical scan and
+	// may occupy slots without entering the bounded index.
+	atomIndex := internPool.open(internPool.MAX_ENTRIES, 1)
+	fn atomIdLinear(name) {
 		fn find(i) if i < len(st.atomNames) {
 			true -> if st.atomNames.(i) = name {
 				true -> i + 1
@@ -2751,18 +2863,38 @@ fn renderCBundle(bundleNode) {
 			}
 		}
 	}
+	fn atomId(name) if type(name) != :string {
+		// Legacy malformed ASTs can introduce ? entries that atomEmit later
+		// normalizes. A previous index would then be stale: stop using it.
+		true -> {st.atomIndexLive? <- false, atomIdLinear(name)}
+		_ -> if !st.atomIndexLive? {
+			true -> atomIdLinear(name)
+			_ -> {
+				entry := atomIndex.intern(name, len(st.atomNames) + 1)
+				if entry.type != :ok {
+					true -> atomIdLinear(name)
+					_ -> if entry.added? {
+						true -> {st.atomNames.(len(st.atomNames)) <- name, len(st.atomNames)}
+						_ -> atomIndex.get(entry.index).value
+					}
+				}
+			}
+		}
+	}
 
 	fn atomEmit(name) {
 		id := atomId(name)
-		fn fill(i) if i < id -> {
-			if st.atomNames.(i) {
-				? -> st.atomNames.(i) <- ''
+		// Normal string-only insertion never creates a hole. Preserve the
+		// old normalization for non-string/malformed input, where it matters.
+		if !st.atomIndexLive? -> {
+			fn fill(i) if i < id -> {
+				if st.atomNames.(i) {
+					? -> st.atomNames.(i) <- ''
+				}
+				fill(i + 1)
 			}
-			fill(i + 1)
-		}
-		fill(0)
-		if st.atomNames.(id - 1) = '' {
-			true -> st.atomNames.(id - 1) <- name
+			fill(0)
+			if st.atomNames.(id - 1) = '' -> st.atomNames.(id - 1) <- name
 		}
 		'mg_mkatom(' + string(id - 1) + ')'
 	}
@@ -3494,9 +3626,9 @@ fn renderCBundle(bundleNode) {
 		out.(len(out)) <- '}'
 		out.(len(out)) <- sp + '->len = ' + lnv + ';'
 		tgt := if env.(node.left.val) {
-			? -> if st.globals.(node.left.val) {
-				? -> '__mg_v_' + cIdent(node.left.val)
-				_ -> '__mg_g_' + cIdent(node.left.val)
+			? -> if hasModuleGlobal?(node.left.val) {
+				false -> '__mg_v_' + cIdent(node.left.val)
+				_ -> globalSymbol(node.left.val)
 			}
 			_ -> env.(node.left.val)
 		}
@@ -3602,17 +3734,37 @@ fn renderCBundle(bundleNode) {
 	// loses nested upval member stores).
 	fn regGlobals2(stx, gnames, i) if i < len(gnames) {
 		true -> {
-			if stx.globals.(gnames.(i)) {
+			name := gnames.(i)
+			if stx.globals.(name) {
 				? -> {
-					stx.globals.(gnames.(i)) <- true
-					stx.globalDecls.(len(stx.globalDecls)) <- 'static mg_val_t __mg_g_' + cIdent(gnames.(i)) +
-						' = { MG_NULLV, { 0 } };'
+					stx.globals.(name) <- true
+					cname := cIdent(name)
+					priorName := stx.mangledGlobalOwners.('@' + cname)
+					if priorName = ? {
+						true -> {
+							stx.mangledGlobalOwners.('@' + cname) <- name
+							stx.globalDecls.(len(stx.globalDecls)) <- 'static mg_val_t __mg_g_' + cname +
+								' = { MG_NULLV, { 0 } };'
+						}
+						_ -> {
+							stx.mangledGlobalCollisions.('@' + priorName) <- true
+							stx.mangledGlobalCollisions.('@' + name) <- true
+						}
+					}
 				}
+			}
+			owned := stx.moduleGlobals.(stx.curModule)
+			key := '@' + name
+			if owned.(key) = ? -> {
+				owned.(key) <- true
+				prior := stx.globalOwners.(key)
+				stx.globalOwners.(key) <- if prior = ? {true -> 1, _ -> prior + 1}
 			}
 			regGlobals2(stx, gnames, i + 1)
 		}
 	}
 	fn registerGlobals(modFn) {
+		if st.moduleGlobals.(st.curModule) = ? -> st.moduleGlobals.(st.curModule) <- {}
 		locs2 := {}
 		collectLocals(modFn.body, locs2)
 		regGlobals2(st, keys(locs2), 0)
@@ -3701,7 +3853,12 @@ fn renderCBundle(bundleNode) {
 			:string -> if node.args.0.val {
 				_ -> 'mg_module_run(' + cStringLit(node.args.0.val) + ')'
 			}
-			_ -> 'mg_mknull() /* dynamic import: v2 */'
+			_ -> {
+				// Resolve dynamic names through the same bounded, NUL-checked
+				// adapter used by first-class imports from std.
+				name := if cArgc(node) > 0 {true -> cStmt(node.args.0, env, out), _ -> 'mg_mknull()'}
+				'mg_std_ad_import(0, (mg_val_t[]){' + name + '}, 1)'
+			}
 		}
 		_ -> nativeBuiltinCall(name, node, env, out)
 	}
@@ -3709,7 +3866,7 @@ fn renderCBundle(bundleNode) {
 	// (mg_bi_*, closure ABI) — direct call with left-to-right argument
 	// temps. Program fns and globals of the same name win (? = miss).
 	fn nativeBuiltinCall(name, node, env, out) if CNativeBuiltins.(name) != ? &
-		st.fns.(boxedKey(name)) = ? & st.globals.(name) = ? {
+		st.fns.(boxedKey(name)) = ? & !hasModuleGlobal?(name) {
 		true -> {
 			na := cArgc(node)
 			argT := []
@@ -3760,7 +3917,18 @@ fn renderCBundle(bundleNode) {
 			}
 			_ -> l0
 		}
-		r := cStmt(node.right, env, out)
+		// The right operand may emit statements before yielding an expression.
+		// Keep those statements inside the conditional expression as well, or
+		// they would execute even when a boolean left operand short-circuits.
+		rightLines := []
+		r0 := if node.op = :and | node.op = :or {
+			true -> cStmt(node.right, env, rightLines)
+			_ -> cStmt(node.right, env, out)
+		}
+		r := if len(rightLines) > 0 {
+			true -> '({\n' + str.join(rightLines, '\n') + '\n' + r0 + '; })'
+			_ -> r0
+		}
 		if node.op {
 			:plus -> 'mg_add(' + l + ', ' + r + ')'
 			:minus -> 'mg_sub(' + l + ', ' + r + ')'
@@ -3826,7 +3994,9 @@ fn renderCBundle(bundleNode) {
 		:int -> 'mg_mkint(' + string(node.val) + ')'
 		:float -> {
 			f := string(node.val)
-			'mg_mkfloat(' + if f = '+Inf' { true -> 'INFINITY', _ -> if f = '-Inf' { true -> '-INFINITY', _ -> if f = 'NaN' { true -> 'NAN', _ -> f } } } + ')'
+			// C's integer constant -0 converts to positive double zero.
+			// Emit a floating constant so its sign survives the conversion.
+			'mg_mkfloat(' + if f = '+Inf' { true -> 'INFINITY', _ -> if f = '-Inf' { true -> '-INFINITY', _ -> if f = 'NaN' { true -> 'NAN', _ -> if f = '-0' { true -> '-0.0', _ -> f } } } } + ')'
 		}
 		:bool -> if node.val {
 			true -> 'mg_mkbool(1)'
@@ -3842,22 +4012,21 @@ fn renderCBundle(bundleNode) {
 		// the runtime _ value (deletes object keys on assignment)
 		:empty -> 'mg_mkempty()'
 		:identifier -> if true {
-			// the null literal keyword
-			node.val = 'null' -> 'mg_mknull()'
 			// a module's OWN named fn wins over a same-named global from
 			// another module (flat C global namespace): math-base's export
 			// table read the importer's `sqrt` global (?) instead of its fn
 			(env.(node.val)) == ? -> if true {
 				st.curModule != '' & st.fns.(boxedKey(node.val)) != ? -> fnValueExpr(node.val)
-				(st.globals.(node.val)) == ? -> if st.fns.(boxedKey(node.val)) {
+				!hasModuleGlobal?(node.val) -> if st.fns.(boxedKey(node.val)) {
 					? -> if true {
 						// std-builtin referenced as a VALUE (e.g. the implicit
 						// exports object binds them) — resolve through the
 						// runtime std object
 						node.val = 'map' | node.val = 'filter' | node.val = 'each' | node.val = 'reduce' | node.val =
 							'default' | node.val = 'append' | node.val = 'keys' | node.val = 'slice' | node.val =
-							'range' | node.val = 'clone' | node.val = 'every' | node.val = 'buf' | node.val = 'buflen' |
-							node.val = 'bufget' | node.val = 'bufset' -> 'mg_obj_get(mg_std_object().u.o, ' +
+							'range' | node.val = 'clone' | node.val = 'every' | node.val = 'len' |
+							node.val = 'buf' | node.val = 'buflen' | node.val = 'bufget' | node.val = 'bufset' |
+							node.val = 'go' | node.val = 'make_chan' | node.val = 'chan_send' | node.val = 'chan_recv' | node.val = 'import' -> 'mg_obj_get(mg_std_object().u.o, ' +
 							cStringLit(node.val) + ')'
 						// bound nowhere (no local, global or fn): host-only
 						// builtins such as the native ___s_* string fast paths
@@ -3868,7 +4037,7 @@ fn renderCBundle(bundleNode) {
 					}
 					_ -> fnValueExpr(node.val)
 				}
-				_ -> '__mg_g_' + cIdent(node.val)
+				_ -> globalSymbol(node.val)
 			}
 			_ -> env.(node.val)
 		}
@@ -3924,7 +4093,9 @@ fn renderCBundle(bundleNode) {
 						// struct-by-value copies dominate list-hot loops like sieve)
 						kr := cIntIv(node.right, env)
 						if true {
-							kr != '' -> if (node.right.type != :identifier) & !str.contains?(l, '(') {
+							// Bare identifiers after a dot are literal property names,
+							// even if an integer variable with that name exists.
+							kr != '' & node.right.type != :identifier -> if !str.contains?(l, '(') {
 								true -> {
 									kT := tmp(out, 'int64_t')
 									out.(len(out)) <- kT + ' = ' + kr + ';'
@@ -4049,7 +4220,7 @@ fn renderCBundle(bundleNode) {
 				if name = '' {
 					true -> emitDynCall(cStmt(node.function, env, out), node, env, out)
 					// a local binding shadows the std HOF of the same name
-					_ -> if isHofName(name) & env.(name) = ? {
+					_ -> if isHofName(name) & env.(name) = ? & !hasModuleGlobal?(name) & st.fns.(boxedKey(name)) = ? {
 						true -> {
 							// fused chain when the callback is a literal fn and
 							// the arity matches the stdlib HOF shape
@@ -4134,8 +4305,8 @@ fn renderCBundle(bundleNode) {
 				// Shift on an int produces a value, but never assigns the
 				// operand. String/list pushes update their root binding.
 				nm := node.left.val
-				tgt := if env.(nm) { ? -> if st.globals.(nm) {
-					? -> '__mg_v_' + cIdent(nm), _ -> '__mg_g_' + cIdent(nm) }
+				tgt := if env.(nm) { ? -> if hasModuleGlobal?(nm) {
+					false -> '__mg_v_' + cIdent(nm), _ -> globalSymbol(nm) }
 					_ -> env.(nm) }
 				old := tmp(out, 'mg_val_t')
 				out.(len(out)) <- old + ' = ' + tgt + ';'
@@ -4169,9 +4340,9 @@ fn renderCBundle(bundleNode) {
 						// the LOCAL the closures actually capture — otherwise the
 						// write/read split leaves the captured cell null
 						tgt := if env.(node.left.val) {
-							? -> if st.globals.(node.left.val) {
-								? -> '__mg_v_' + cIdent(node.left.val)
-								_ -> '__mg_g_' + cIdent(node.left.val)
+							? -> if hasModuleGlobal?(node.left.val) {
+								false -> '__mg_v_' + cIdent(node.left.val)
+								_ -> globalSymbol(node.left.val)
 							}
 							_ -> env.(node.left.val)
 						}
@@ -4235,7 +4406,9 @@ fn renderCBundle(bundleNode) {
 						// keeps object/string-key semantics bit-for-bit
 						kr := cIntIv(node.left.right, env)
 						if true {
-							kr != '' -> if (node.left.right.type != :identifier) & !str.contains?(o, '(') {
+								// Static identifiers are literal property names, never
+								// integer index expressions, even if a global shares the name.
+								kr != '' & node.left.right.type != :identifier -> if !str.contains?(o, '(') {
 								true -> {
 									vT := tmp(out, 'mg_val_t')
 									out.(len(out)) <- vT + ' = ' + rhs + ';'
@@ -4321,9 +4494,13 @@ fn renderCBundle(bundleNode) {
 							}
 							_ -> false
 						}
-						fn aliasTarget(name) if st.globals.(name) {
-							? -> '__mg_v_' + cIdent(name)
-							_ -> '__mg_g_' + cIdent(name)
+						// Captures and local slots take precedence over globals.
+						fn aliasTarget(name) if env.(name) {
+							? -> if hasModuleGlobal?(name) {
+								false -> '__mg_v_' + cIdent(name)
+								_ -> globalSymbol(name)
+							}
+							_ -> env.(name)
 						}
 						// data destructuring: {k: a} := expr / [a, b] := expr. Evaluate
 						// the value once; bind each identifier from it (missing -> ?).
@@ -4373,10 +4550,7 @@ fn renderCBundle(bundleNode) {
 										key := if ent.key.type {
 											:identifier, _ -> ent.key.val
 										}
-										tgt2 := if st.globals.(ent.val.val) {
-											? -> '__mg_v_' + cIdent(ent.val.val)
-											_ -> '__mg_g_' + cIdent(ent.val.val)
-										}
+									tgt2 := aliasTarget(ent.val.val)
 										out.(len(out)) <- if modName = 'std' | modName = 'str' {
 											true -> tgt2 + ' = mg_std_alias(' + cStringLit(modName) + ', ' + cStringLit(key) + ');'
 											_ -> tgt2 + ' = mg_obj_get(' + exportsExpr + ', ' + cStringLit(key) + ');'
@@ -4420,19 +4594,33 @@ fn renderCBundle(bundleNode) {
 				? -> 0
 				_ -> len(node.entries)
 			}
-			// hoist value exprs first (they may need statements)
+			// Evaluate each key and value in source order, snapshotting both
+			// before later expressions can mutate the values they refer to.
 			valExprs := []
 			keys := []
+			keyExprs := []
 			allLit := [true]
 			fn ev(i) if i < n -> {
 				kn := node.entries.(i).key
-				if kn.type != :identifier & kn.type != :string -> allLit.(0) <- false
-				kt := if kn.type {
-					:identifier, :string -> kn.val
-					_ -> string(kn.val)
+				if kn.type = :identifier | kn.type = :string {
+					true -> {
+						literal := cStringLit(kn.val)
+						keys << literal
+						keyExprs << ('mg_mkstrc(' + literal + ')')
+					}
+					_ -> {
+						allLit.(0) <- false
+						key := cStmt(kn, env, out)
+						keyTemp := tmp(out, 'mg_val_t')
+						out << (keyTemp + ' = mg_obj_key(' + key + ');')
+						keys << ''
+						keyExprs << keyTemp
+					}
 				}
-				keys.(len(keys)) <- cStringLit(kt)
-				valExprs.(len(valExprs)) <- cStmt(node.entries.(i).val, env, out)
+				value := cStmt(node.entries.(i).val, env, out)
+				valueTemp := tmp(out, 'mg_val_t')
+				out << (valueTemp + ' = ' + value + ';')
+				valExprs << valueTemp
 				ev(i + 1)
 			}
 			ev(0)
@@ -4442,18 +4630,38 @@ fn renderCBundle(bundleNode) {
 					// stack vals + one packed malloc (mg_obj_litk); no kv
 					// temp malloc, no per-key mg_mkstrc/strdup/hash insert
 					true -> {
+						// All values have already been evaluated and snapshotted in
+						// source order. Collapse duplicate static keys at compile time,
+						// retaining their last value, before the packed constructor.
+						uniqueKeys := []
+						uniqueVals := []
+						keyIndex := {}
+						fn dedup(i) if i < n -> {
+							k := keys.(i)
+							if keyIndex.(k) {
+								? -> {
+									keyIndex.(k) <- len(uniqueKeys) + 1
+									uniqueKeys << k
+									uniqueVals << valExprs.(i)
+								}
+								_ -> uniqueVals.(keyIndex.(k) - 1) <- valExprs.(i)
+							}
+							dedup(i + 1)
+						}
+						dedup(0)
+						nk := len(uniqueKeys)
 						st.kvN <- st.kvN + 1
 						kn2 := '__mg_kv' + string(st.kvN)
 						kk := '__mg_k' + string(st.kvN)
-						out.(len(out)) <- 'mg_val_t ' + kn2 + '[' + string(n) + '];'
-						fn fillk(i) if i < n -> {
-							out.(len(out)) <- kn2 + '[' + string(i) + '] = ' + valExprs.(i) + ';'
+						out.(len(out)) <- 'mg_val_t ' + kn2 + '[' + string(nk) + '];'
+						fn fillk(i) if i < nk -> {
+							out.(len(out)) <- kn2 + '[' + string(i) + '] = ' + uniqueVals.(i) + ';'
 							fillk(i + 1)
 						}
 						fillk(0)
-						out.(len(out)) <- 'static const char* ' + kk + '[' + string(n) + '] = { ' + cJoinStr(keys, 0
+						out.(len(out)) <- 'static const char* ' + kk + '[' + string(nk) + '] = { ' + cJoinStr(uniqueKeys, 0
 							'') + ' };'
-						'mg_obj_litk(' + string(n) + ', ' + kk + ', ' + kn2 + ')'
+						'mg_obj_litk(' + string(nk) + ', ' + kk + ', ' + kn2 + ')'
 					}
 					_ -> {
 						arr := tmp(out, 'mg_val_t*')
@@ -4462,7 +4670,7 @@ fn renderCBundle(bundleNode) {
 							_ -> n * 2
 						}) + ' * sizeof(mg_val_t));'
 						fn fill(i) if i < n -> {
-							out.(len(out)) <- arr + '[' + string(i * 2) + '] = mg_mkstrc(' + keys.(i) + ');'
+							out.(len(out)) <- arr + '[' + string(i * 2) + '] = ' + keyExprs.(i) + ';'
 							out.(len(out)) <- arr + '[' + string(i * 2 + 1) + '] = ' + valExprs.(i) + ';'
 							fill(i + 1)
 						}
@@ -4686,7 +4894,13 @@ fn renderCBundle(bundleNode) {
 									// direct tag+union store, shadow in sync
 									out.(len(out)) <- '__mg_v_' + cIdent(params.(i)) + '.tag = MG_INT; __mg_v_' +
 										cIdent(params.(i)) + '.u.i = ' + rawTemps.(i) + ';'
-									out.(len(out)) <- '__mgi_' + cIdent(params.(i)) + ' = ' + rawTemps.(i) + ';'
+									// A raw argument does not prove its destination
+									// parameter has a declared integer shadow (closures
+									// may have no typed parameters at all).
+									if true {
+										(env.('@intvars')) == ?, (env.('@intvars').(params.(i))) == ? -> ?
+										_ -> out.(len(out)) <- '__mgi_' + cIdent(params.(i)) + ' = ' + rawTemps.(i) + ';'
+									}
 								}
 							}
 							asg(i + 1)
@@ -4751,7 +4965,9 @@ fn renderCBundle(bundleNode) {
 
 	// depth-1 env writers for cBoxedBody (see bindParam/bindLocals)
 	fn bindParam1(envx, nm) {
+		// A parameter shadows any captured binding, including its cell.
 		envx.(nm) <- '__mg_v_' + cIdent(nm)
+		envx.('@cell|' + nm) <- _
 		0
 	}
 	fn bindParam(envx, ps, i) if i < len(ps) {
@@ -4783,10 +4999,14 @@ fn renderCBundle(bundleNode) {
 		}
 		_ -> ld
 	}
-	// cwScan collects identifiers assigned with `<-` inside fn nodes nested
-	// in a body (inFn true below the first fn boundary). Such a binding is
-	// shared between the enclosing fn and its closures, so it lives in a
-	// heap cell instead of a C local copied into each closure env.
+	// Collect candidate writes and declarations. A separate nested-reference
+	// scan below restricts cells to names that can be observed by a closure.
+	// Declarations matter too: a closure can precede a later `x := value`.
+	fn cwPattern(n, acc) if type(n) = :object -> if n.type {
+		:identifier -> acc.(n.val) <- true
+		:list -> n.elems |> std.each(fn(e) cwPattern(e, acc))
+		:object -> n.entries |> std.each(fn(e) cwPattern(e.val, acc))
+	}
 	fn cwScan(n2, inFn, acc) if type(n2) {
 		:list -> {
 			n2 |> std.each(fn(c) cwScan(c, inFn, acc))
@@ -4795,9 +5015,12 @@ fn renderCBundle(bundleNode) {
 		// typeless objects (rebuilt if-branches) are descended, not skipped:
 		// skipping them hid `x <- v` in closures and left x uncelled
 		:object -> if n2.type {
-			:function -> cwScan(n2.body, true, acc)
+			:function -> {
+				if !inFn & n2.name != '' -> acc.(n2.name) <- true
+				cwScan(n2.body, true, acc)
+			}
 			:assignment -> {
-				if inFn & n2.left.type = :identifier & n2.local? != true -> acc.(n2.left.val) <- true
+				if n2.local? != true | !inFn -> cwPattern(n2.left, acc)
 				cwScan(n2.left, inFn, acc)
 				cwScan(n2.right, inFn, acc)
 			}
@@ -4805,6 +5028,47 @@ fn renderCBundle(bundleNode) {
 				keys(n2) |> std.each(fn(k) if k {
 					'tok', 'type' -> ?
 					_ -> cwScan(n2.(k), inFn, acc)
+				})
+				acc
+			}
+		}
+		_ -> acc
+	}
+	// Track reassignments separately: an otherwise recursive named closure
+	// must use a cell when its binding can change, but ordinary self-recursion
+	// should keep the existing tail-call lowering.
+	fn reassignedScan(n2, acc) if type(n2) {
+		:list -> { n2 |> std.each(fn(c) reassignedScan(c, acc)), acc }
+		:object -> {
+			if n2.type = :assignment & n2.local? != true -> cwPattern(n2.left, acc)
+			keys(n2) |> std.each(fn(k) if k {
+				'tok', 'type' -> ?
+				_ -> reassignedScan(n2.(k), acc)
+			})
+			acc
+		}
+		_ -> acc
+	}
+	// Conservative nested-name scan: false positives only allocate a cell.
+	// Exclude an unchanged named function's own recursive references, so
+	// its direct self slot and tail-call optimization are preserved.
+	fn capturedScan(n2, inFn, blocked, writes, acc) if type(n2) {
+		:list -> { n2 |> std.each(fn(c) capturedScan(c, inFn, blocked, writes, acc)), acc }
+		:object -> if n2.type {
+			:identifier -> if inFn &
+				(!str.contains?(blocked, '|' + n2.val + '|') | writes.(n2.val) != ?) {
+				true -> {acc.(n2.val) <- true, acc}, _ -> acc
+			}
+			:function -> {
+				next := if type(n2.name) = :string & n2.name != '' {
+					true -> blocked + '|' + n2.name + '|', _ -> blocked
+				}
+				capturedScan(n2.body, true, next, writes, acc)
+			}
+			_ -> {
+				keys(n2) |> std.each(fn(k) if k {
+					'tok', 'type' -> ?
+					_ -> capturedScan(n2.(k), inFn, blocked, writes, acc)
 				})
 				acc
 			}
@@ -4848,9 +5112,9 @@ fn renderCBundle(bundleNode) {
 		// arrow-writes to members from helpers nested >=2 deep are dropped
 		// by the host VM (same class as the captured-write bug)
 		bindParam(env, params, 0)
-		// wave C1: int typing for this fn (params flagged by the module
-		// fixpoint + locals proven by assignments); closures (fnName not in
-		// st.fns) stay untyped
+		// Local integer proofs remain available. Parameter flags are currently
+		// conservative (boxed): direct call sites do not cover escaped entries.
+		// Closures (fnName not in st.fns) stay untyped.
 		fnode0 := st.fns.(fnName)
 		ivx2 := if true {
 			fnode0 == ?, st.intPT == ? -> {}
@@ -4879,10 +5143,13 @@ fn renderCBundle(bundleNode) {
 			}
 			_ -> ?
 		}
-		// closure-shared bindings: own params/locals written by nested fns
+		// Closure-shared bindings include writes from either side of the
+		// closure boundary, and self-referential object initializers.
 		cw0 := cwScan(body, false, {})
-		cellNames := keys(cw0) |>
-			std.filter(fn(nm) locs.(nm) != ? | giInList(params, nm, 0) | nm = restName)
+		writes0 := reassignedScan(body, {})
+		captured0 := capturedScan(body, false, '', writes0, {})
+		cellNames := keys(cw0) |> std.filter(fn(nm) captured0.(nm) != ? &
+			(locs.(nm) != ? | giInList(params, nm, 0) | nm = restName))
 		cellNames |> std.each(fn(nm) ivx2.(nm) <- _)
 		env.('@intvars') <- ivx2
 		// wave C2: cInt call rendering context — the lexical module scope
@@ -5026,31 +5293,38 @@ fn renderCBundle(bundleNode) {
 			true -> cInt(node.exprs.0, iv, env, out, false)
 			_ -> ''
 		}
-		:binary -> {
-			l := cInt(node.left, iv, env, out, false)
-			if l = '' {
-				true -> ''
-				_ -> {
-					r := cInt(node.right, iv, env, out, false)
-					if true {
-						r = '' -> ''
-						node.op == :plus -> '((' + l + ') + (' + r + '))'
-						node.op == :minus -> '((' + l + ') - (' + r + '))'
-						node.op == :times -> '((' + l + ') * (' + r + '))'
-						// int / int is a float unless exact: no raw C division
-						node.op == :divide -> ''
-						node.op == :modulus -> '((' + l + ') % (' + r + '))'
-						node.op == :eq -> '((' + l + ') == (' + r + '))'
-						node.op == :neq -> '((' + l + ') != (' + r + '))'
-						node.op == :less -> '((' + l + ') < (' + r + '))'
-						node.op == :greater -> '((' + l + ') > (' + r + '))'
-						node.op == :leq -> '((' + l + ') <= (' + r + '))'
-						node.op == :geq -> '((' + l + ') >= (' + r + '))'
-						node.op == :and -> '((' + l + ') & (' + r + '))'
-						node.op == :or -> '((' + l + ') | (' + r + '))'
-						node.op == :xor -> '((' + l + ') ^ (' + r + '))'
-						node.op == :rshift -> '((' + l + ') >> (' + r + '))'
-						_ -> ''
+		:binary -> if true {
+			// A comparison's raw C result is 0/1, but its Oak value is a
+			// boolean. Using it as an integer operand loses that tag and can
+			// also defeat boolean short-circuiting. Let the boxed path handle
+			// composition; plain integer bit operations remain eligible.
+			cIsCmp(node.left), cIsCmp(node.right) -> ''
+			_ -> {
+				l := cInt(node.left, iv, env, out, false)
+				if l = '' {
+					true -> ''
+					_ -> {
+						r := cInt(node.right, iv, env, out, false)
+						if true {
+							r = '' -> ''
+							node.op == :plus -> '((' + l + ') + (' + r + '))'
+							node.op == :minus -> '((' + l + ') - (' + r + '))'
+							node.op == :times -> '((' + l + ') * (' + r + '))'
+							// int / int is a float unless exact: no raw C division
+							node.op == :divide -> ''
+							node.op == :modulus -> '((' + l + ') % (' + r + '))'
+							node.op == :eq -> '((' + l + ') == (' + r + '))'
+							node.op == :neq -> '((' + l + ') != (' + r + '))'
+							node.op == :less -> '((' + l + ') < (' + r + '))'
+							node.op == :greater -> '((' + l + ') > (' + r + '))'
+							node.op == :leq -> '((' + l + ') <= (' + r + '))'
+							node.op == :geq -> '((' + l + ') >= (' + r + '))'
+							node.op == :and -> '((' + l + ') & (' + r + '))'
+							node.op == :or -> '((' + l + ') | (' + r + '))'
+							node.op == :xor -> '((' + l + ') ^ (' + r + '))'
+							node.op == :rshift -> '((' + l + ') >> (' + r + '))'
+							_ -> ''
+						}
 					}
 				}
 			}
@@ -5409,7 +5683,8 @@ fn renderCBundle(bundleNode) {
 		node.type == :unary -> cInnerCaptures(node.right, nm)
 		node.type == :assignment, node.type == :propertyAccess -> cInnerCaptures(node.left, nm) |
 			cInnerCaptures(node.right, nm)
-		node.type == :fnCall -> cInnerCaptures(node.function, nm) | cInnerCapturesArgs1(node, nm)
+		node.type == :fnCall -> cInnerCaptures(node.function, nm) | cInnerCapturesArgs1(node, nm) |
+			cInnerCaptures(node.restArg, nm)
 		node.type == :ifExpr -> cInnerCaptures(node.cond, nm) | cInnerCapturesBr1(node, nm)
 		node.type == :block -> cInnerCapturesBlk1(node, nm)
 		node.type == :list -> cInnerCapturesList1(node, nm)
@@ -5820,8 +6095,11 @@ fn renderCBundle(bundleNode) {
 	// the arg must go through the boxed temp path
 	fn cTailRawArg(node, iv, env, out, i) if true {
 		iv == ? -> ''
-		i < len(node.args) -> cInt(node.args.(i), iv, env, out, false)
-		_ -> ''
+		i >= len(node.args) -> ''
+		// Comparisons produce Oak booleans, even though their C expression
+		// is integer-shaped. The boxed path preserves the value's type.
+		cIsCmp(node.args.(i)) -> ''
+		_ -> cInt(node.args.(i), iv, env, out, false)
 	}
 	fn cCopyLines(src, dst, i) if i < len(src) {
 		true -> {
@@ -5842,8 +6120,11 @@ fn renderCBundle(bundleNode) {
 		}
 	}
 
-	// module fixpoint: param-int flags + returns-int per user fn. Call
-	// sites are keyed by RESOLVED callee key and record the caller (full
+	// Module fixpoint: returns-int analysis and dormant parameter-inference
+	// machinery. Parameter inference is disabled below because direct sites
+	// do not cover escaped function values. The retained call-site machinery
+	// is not a proof until indirect entries are handled. Sites are keyed by
+	// RESOLVED callee key and record the caller (full
 	// key), the caller's module scope and raw args, so arg int-ness is
 	// judged in the caller's own typing context. All helpers are direct
 	// children (host VM drops arrow-writes from fns nested >= 2 deep).
@@ -5942,6 +6223,9 @@ fn renderCBundle(bundleNode) {
 		}
 		fn collectSitesObj(node, ck, cm, i) if i < len(node.entries) {
 			true -> {
+				// Computed keys execute just like values; omitting their calls
+				// makes the integer-parameter proof unsound.
+				collectSites(node.entries.(i).key, ck, cm)
 				collectSites(node.entries.(i).val, ck, cm)
 				collectSitesObj(node, ck, cm, i + 1)
 			}
@@ -6122,7 +6406,9 @@ fn renderCBundle(bundleNode) {
 						pt.(k5) <- lst5
 					}
 				}
-				pfSites(pt, rt, sites, ch, k5, params, civs, 0)
+				// A named function may also escape through a value, export or
+				// callback. Direct call sites do not prove its parameter types.
+				// Keep parameters boxed until indirect entries are guarded.
 				rtCheck(pt, rt, ch, k5, params)
 			}
 		}
@@ -6202,6 +6488,8 @@ fn renderCBundle(bundleNode) {
 	}
 	fn giScanObj(node, g, iv, ok, i) if i < len(node.entries) {
 		true -> {
+			// Computed keys can write globals just like object values.
+			giScan(node.entries.(i).key, g, iv, ok)
 			giScan(node.entries.(i).val, g, iv, ok)
 			giScanObj(node, g, iv, ok, i + 1)
 		}
@@ -7117,9 +7405,7 @@ fn renderCBundle(bundleNode) {
 		fn c12ip(i) if i < len(gk) {
 			true -> {
 				g := gk.(i)
-				if st.fns.(g) {
-					? -> c12One(g, entryExprs)
-				}
+				if st.fns.(g) = ? & !globalSplit?(g) -> c12One(g, entryExprs)
 				c12ip(i + 1)
 			}
 		}
@@ -7136,7 +7422,7 @@ fn renderCBundle(bundleNode) {
 					? -> true
 					_ -> false
 				}
-				if isFn -> {
+				if isFn & !globalSplit?(g) -> {
 					cilOne9(g, entryExprs)
 					mk9 := if st.intListGlobals.(g) {
 						? -> 0
@@ -7184,7 +7470,9 @@ fn renderCBundle(bundleNode) {
 			}
 		}
 		fnDecl <- fnDecl + ') {'
-		[fnDecl, cBoxedBody(key, params, node.body, {}, '', rsig), '}'] |> str.join('\n')
+		body := cBoxedBody(key, params, node.body, {}, '', rsig)
+		st.curModule <- prevMod
+		[fnDecl, body, '}'] |> str.join('\n')
 	}
 
 	// wave C3: raw-signature variant — int64 params / int64 return for fns
@@ -7276,14 +7564,45 @@ fn renderCBundle(bundleNode) {
 		}
 	}
 	preReg(0)
+	// Allocate cells only for names owned by more than one module. Use
+	// numeric module/name positions rather than identifier sanitization, so
+	// distinct module paths or names cannot collapse to the same C symbol.
+	fn splitModuleNames(moduleIndex, names, i, symbols) if i < len(names) {
+		true -> {
+			key := names.(i)
+			name := std.slice(key, 1)
+			if globalSplit?(name) -> {
+				symbol := '__mg_gq_' + string(moduleIndex) + '_' + string(i)
+				symbols.(key) <- symbol
+				st.globalDecls << 'static mg_val_t ' + symbol + ' = { MG_NULLV, { 0 } };'
+				if CNativeBuiltins.(name) != ? | name = 'keys' | name = 'len' ->
+					st.moduleGlobalSeeds << symbol + ' = mg_std_fn(' + cStringLit(name) + ');'
+			}
+			splitModuleNames(moduleIndex, names, i + 1, symbols)
+		}
+	}
+	fn splitModuleGlobals(i) if i < len(st.moduleOrder) {
+		true -> {
+			module := st.moduleOrder.(i)
+			symbols := {}
+			st.moduleGlobalSymbols.(module) <- symbols
+			splitModuleNames(i, keys(st.moduleGlobals.(module)), 0, symbols)
+			splitModuleGlobals(i + 1)
+		}
+	}
+	splitModuleGlobals(0)
 	// wave C1: int-typing fixpoint over every registered user fn — must run
 	// after registration (st.fns complete) and before ANY body emission
 	// (entry, thunks, boxed fns, closures)
 	cTypeFixpoint()
-	// wave C8: global int-shadow proof — must run before ANY body emission
-	cGlobalIntProof(entryExprs)
+	// Global integer shadows rely on whole-program write proofs. Computed
+	// keys, closure writes and indirect calls can invalidate those proofs;
+	// use boxed globals until all such writes are conservatively analyzed.
+	st.intGlobals <- {}
 	// wave C9: int-list global marking (consumed by emitChain)
-	cIntListProof(entryExprs, out)
+	// This pass does not use its second parameter. Passing an unbound `out`
+	// happened to yield ? in the native interpreter but threw in JS builds.
+	cIntListProof(entryExprs, ?)
 	// wave C12: unboxed array mirrors for typed list globals
 	c12ListProof(entryExprs)
 	// register SoA bindings for every module + the entry BEFORE any C
@@ -7562,6 +7881,14 @@ fn renderCBundle(bundleNode) {
 		_ -> acc
 	}
 
+	fn emitAliases(names, i, acc) if i < len(names) {
+		true -> {
+			name := names.(i)
+			emitAliases(names, i + 1, acc + '    {' + cStringLit(name) + ', ' + cStringLit(st.moduleAliases.(name)) + '},\n')
+		}
+		_ -> acc
+	}
+
 	mainOut := []
 	// direct-mode entry locals (module mode keeps locals in thunks)
 	entryLocals := {}
@@ -7616,12 +7943,22 @@ fn renderCBundle(bundleNode) {
 			registry <- registry + 'static mg_module_t __mg_modules[] = {\n'
 			registry <- emitRegistry(0, registry)
 			registry <- registry + '    {0, 0, 0, {0}}\n};\n'
+			registry <- registry + 'static const struct { const char* name; const char* target; } __mg_aliases[] = {\n'
+			registry <- emitAliases(keys(st.moduleAliases), 0, registry)
+			registry <- registry + '    {0, 0}\n};\n'
 			registry <- registry + 'static mg_val_t mg_module_run(const char* name) {\n'
-			registry <- registry + '    for (int i = 0; __mg_modules[i].name; i++) {\n'
-			registry <- registry + '        if (strcmp(__mg_modules[i].name, name) == 0) {\n'
+			registry <- registry + '    const char* target = name;\n'
+			registry <- registry + '    for (int pass = 0; pass < 2 && target; pass++) {\n'
+			registry <- registry + '        for (int i = 0; __mg_modules[i].name; i++) {\n'
+			registry <- registry + '            if (strcmp(__mg_modules[i].name, target) == 0) {\n'
 			registry <- registry +
-				'            if (!__mg_modules[i].run) { __mg_modules[i].run = 1; __mg_modules[i].exports = __mg_modules[i].fn(); }\n'
-			registry <- registry + '            return __mg_modules[i].exports;\n'
+				'                if (!__mg_modules[i].run) { __mg_modules[i].run = 1; __mg_modules[i].exports = __mg_modules[i].fn(); }\n'
+			registry <- registry + '                return __mg_modules[i].exports;\n'
+			registry <- registry + '            }\n'
+			registry <- registry + '        }\n'
+			registry <- registry + '        target = 0;\n'
+			registry <- registry + '        if (pass == 0) for (int i = 0; __mg_aliases[i].name; i++) {\n'
+			registry <- registry + '            if (strcmp(__mg_aliases[i].name, name) == 0) { target = __mg_aliases[i].target; break; }\n'
 			registry <- registry + '        }\n'
 			registry <- registry + '    }\n'
 			registry <- registry + '    return mg_mknull();\n'
@@ -7672,8 +8009,11 @@ fn renderCBundle(bundleNode) {
 	// module globals sharing an engine builtin's name start out AS that
 	// builtin (flat C namespace): std's `__std_builtin_codepoint :=
 	// codepoint` re-export read the not-yet-assigned global as ?
-	builtinSeeds := keys(st.globals) |> std.filter(fn(g) CNativeBuiltins.(g) != ?) |>
+	// keys and len use direct-call intrinsics, but their first-class values
+	// live in the same runtime adapter object as the native builtins.
+	builtinSeeds := keys(st.globals) |> std.filter(fn(g) CNativeBuiltins.(g) != ? | g == 'keys' | g == 'len') |>
 		std.map(fn(g) '__mg_g_' + cIdent(g) + ' = mg_std_fn(' + cStringLit(g) + ');') |> str.join('\n')
+	builtinSeeds <- builtinSeeds + '\n' + (st.moduleGlobalSeeds |> str.join('\n'))
 	mainCode := ['int main(int argc, char** argv) {', 'mg_argc_g = argc; mg_argv_g = argv;'
 		'mg_atom_names = (char**)__mg_atoms;', 'mg_atom_count = __MG_ATOM_COUNT__;', builtinSeeds
 		mainBody, 'return 0;', '}'] |> str.join('\n')

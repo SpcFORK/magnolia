@@ -65,7 +65,7 @@ All of them were real bugs, and all are fixed:
 
 ## 2. "Less proven" backends: now held to one oracle
 
-`tools/conformance.sh` runs each program in `test/conformance/` on all five
+`test/conformance/run.sh` runs each program in `test/conformance/` on all five
 backends (native tree-walk, bytecode VM, JS, Go, C) and diffs each output
 against the native engine's recorded output. `go test -run
 TestConformanceCorpus` runs the same corpus in CI.
@@ -185,8 +185,8 @@ The fair parts of the assessment:
 # the same suite compiled to JS (~14 min build; needs node)
 make test-js
 # cross-backend conformance (needs node, go, gcc for those columns)
-tools/conformance.sh
-go test -count=1 -run TestConformanceCorpus .
+test/conformance/run.sh
+go test -count=1 -run TestConformanceCorpus ./test/go
 # static audit
 ./magnolia --no-hints tools/unbound.oak lib/*.oak
 # benchmarks (Lua via lupa, optional)

@@ -4,17 +4,66 @@ These forms complement [`comprehend`](comprehensions.md). They are syntax
 rewrites, not ordinary functions: write a **bare call**, with no import or `mc`
 declaration. Run `magnolia --no-hints samples/builtin-macros.oak` for an
 executable example. Interpreter, bytecode, and selected builder/Virtual paths
-are covered by `builtin_control_test.go`; backend coverage is not a guarantee
-for every target or host.
+are covered by `builtin_control_internal_test.go` and
+`test/builtin-bindings.test.oak`; backend coverage is not a guarantee for
+every target or host. The binding-form fixture passes tree, bytecode, generated
+JavaScript, Go and C, and the user-macro integration exercises dynamic Virtual
+macro bodies in generated JavaScript and Go.
 
 **Compatibility:** `match`, `validate`, `guard`, `with_resource`,
-`state_machine`, and `binary_layout` are now reserved as bare call names in
+`state_machine`, `binary_layout`, `let_value`, `if_present`, `tap_value`, and
+`recover_result` are reserved as bare call names in
 macro-processed source. Matching is syntactic, not scope-aware: a local
 function with one of those names does not suppress the built-in. Rename it or
 call it as a property (for example `obj.match(...)`). An explicitly declared
 `mc` or registered API macro overrides the corresponding built-in in its own
 macro context. Property calls are not expanded. Spread arguments are rejected.
 Expansion and scope limitations also apply; see [syntax macros](syntax-macros.md).
+
+## Scoped values, nulls and result recovery
+
+These forms accept an identifier other than `_` as their binder. The input is
+always evaluated exactly once, before the generated body closure. The binder
+shadows the same name only inside its body. They are expressions, not implicit
+returns or exception handlers. The same forms may be used in an `mc` body:
+see `samples/macro-bindings.oak` for both AST construction and runtime use.
+
+- `let_value(value, name, body)` evaluates the body once with `name` bound to
+  the value and returns the body's result. It is useful for naming an expensive
+  or side-effecting expression without leaking the binding into surrounding
+  scope. It does not copy mutable objects.
+- `if_present(value, name, present, missing)` tests the **type** of the value:
+  only null (`?`) selects `missing`. False, zero, empty strings and the empty
+  value (`_`) select `present`. Only the chosen expression executes; the
+  binder exists only in `present`.
+- `tap_value(value, name, body)` evaluates `body` once, discards its result,
+  and returns the original value. A mutable value can be changed by the body;
+  this is not a snapshot or rollback mechanism.
+- `recover_result(result, name, body)` accepts `{type: :ok, ...}` or
+  `{type: :error, ...}`. It returns an `:ok` result unchanged, or binds the
+  entire error object to `name` and returns `body` as-is for `:error`. Other
+  values return a validation error. It does not catch runtime exceptions.
+
+```oak
+value := let_value(readValue(), item, item * 2)
+label := if_present(value, n, string(n), 'missing')
+logged := tap_value(label, text, log << text)
+result := recover_result({type: :error, message: 'bad'}, err, err.message)
+```
+
+A macro author can use the same scoped helper to name a caller AST without
+re-evaluating or duplicating the caller's expression:
+
+```oak
+mc plusOne(_) let_value(__macroArgAst(0), node,
+    import('VirtualToken').BinaryNode(:plus, node, import('VirtualToken').IntNode(1)))
+```
+
+The input AST above is inserted exactly once; built-ins do not make user macros
+hygienic or safe to run on untrusted source. As with other Virtual calls, a
+standalone Virtual-bytecode evaluation whose final result is `_` may be
+returned as null at the outer API boundary; tests of empty values inside the
+program are distinct from that boundary behavior.
 
 ## `match(value, cases, default)`
 

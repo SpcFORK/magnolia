@@ -9,6 +9,8 @@ Data := import('data')
 
 // CSV
 rows := Data.CSV.parse('a,b\n1,2')
+checkedRows := Data.CSV.loadChecked('people.csv', {name: [:string, :required]})
+settings := Data.Config.loadChecked(:json, 'settings.json', {port: [:int, :required]})
 text := Data.CSV.serialize([[1, 2], [3, 4]])
 
 // JSON
@@ -37,7 +39,10 @@ raw := Data.MessagePack.serialize({ key: 'value' })
 
 | Property | Underlying Module | Formats |
 |----------|-------------------|---------|
-| `CSV` | `data-csv` | RFC 4180 CSV |
+| `CSV` | `data-csv` | CSV string parsing and checked file loading |
+| `CSS` | `data-css` | Declaration lists and restricted stylesheet construction |
+| `HTML` | `data-html` | HTML fragment construction |
+| `Config` | `config-files` | Bounded JSON, INI, TOML and YAML file loading |
 | `JSON` | `json` | JSON |
 | `TOML` | `data-toml` | TOML v1.0 |
 | `XML` | `data-xml` | XML |
@@ -46,9 +51,22 @@ raw := Data.MessagePack.serialize({ key: 'value' })
 | `Markdown` | `md` | Markdown |
 | `MessagePack` | `msgpack` | MessagePack |
 
+`data.CSV` is the same module as `import('data-csv')`; existing parsing APIs
+are unchanged. Checked loading uses the existing permissive parsers, not strict
+validation of the source syntax. `data.Config` provides single, batch,
+fail-fast and schema-checked reads. The facade now imports the file-loading and
+macro dependencies along with the format modules, which can increase startup
+cost; direct per-format imports remain supported. See the linked pages for
+reader limits, errors and Virtual callback details.
+
 ## See Also
 
 - [data-csv](data-csv.md)
+- [HTML fragments](data-html.md)
+- [CSS declaration lists](data-css.md)
+- [HTML/XML/CSS source highlighting](web-languages.md)
+- [checked CSV files](csv-files.md)
+- [configuration files](config-files.md)
 - [data-ini](data-ini.md)
 - [data-toml](data-toml.md)
 - [data-xml](data-xml.md)

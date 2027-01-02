@@ -1,0 +1,188 @@
+// Bounded JVM instruction assembler with labels. It emits bytecode only;
+// callers must still verify stack frames, descriptors and class-file metadata.
+// Extracted from the applet prototype and generalized for class-file tooling.
+std := import('std')
+len := std.len
+str := import('str')
+instructionLayout := import('instruction-layout')
+
+fn fail(message) {type: :error, message: message}
+
+// -- encoding ----------------------------------------------------------------
+
+fn _byte(n) char(n & 255)
+fn _u2(n) char((n >> 8) & 255) + char(n & 255)
+fn _s2(n) if n < 0 {true -> _u2(n + 65536), _ -> _u2(n)}
+
+// -- builder -----------------------------------------------------------------
+
+// A plain record rather than a closure, so a gate can inspect what was built.
+// `ops` is a list of {op: bytes} or {label: name}; `branches` records which item
+// slot holds a branch awaiting its target. The fields avoid the names `items`,
+// `keys`, `values` and `entries`: a record field with one of those names shadows
+// that builtin for the whole module, which turns the next `items << x` into a ?
+// operation far from the record that caused it.
+// builder() starts an empty instruction list. It is not called `new` because
+// the JVM `new` opcode helper below already owns that name; two `fn new`
+// declarations of different arity silently collapse into one, and the failure
+// surfaces as a missing operand many lines away.
+fn builder() {
+    built := {ops: [], error: ?}
+    built.branches <- []
+    built
+}
+
+fn _fail(a, message) {if a.error = ? -> a.error <- message, a}
+fn _emit(a, bytes) if a.error != ? {true -> a, _ -> {
+    a.ops << {op: bytes}
+    a
+}}
+// Constrain label spelling for predictable cross-backend object keys.
+fn _labelName?(name) if type(name) != :string {true -> false, _ -> if len(name) = 0 | len(name) > 64 |
+    name = '__proto__' | name = 'constructor' | name = 'prototype' {
+    true -> false
+    _ -> std.every(name, fn(c) str.contains?('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_', c))
+}}
+fn label(a, name) if !_labelName?(name) {true -> _fail(a, 'invalid label'), _ -> {
+    a.ops << {label: name}
+    a
+}}
+fn op(a, parts) if type(parts) != :list {true -> _fail(a, 'op requires a byte list'), _ -> {
+    valid := parts |> std.every(fn(p) if type(p) {
+        :int -> p >= 0 & p <= 255
+        :string -> std.every(p, fn(c) codepoint(c) <= 255)
+        _ -> false
+    })
+    if !valid {true -> _fail(a, 'invalid opcode bytes'), _ -> {
+        joined := parts |> std.reduce('', fn(acc, p) acc + if type(p) = :int {true -> _byte(p), _ -> p})
+        _emit(a, joined)
+    }}
+}}
+fn _local(a, n, compact, wide) if type(n) != :int | n < 0 | n > 255 {
+    true -> _fail(a, 'local index outside 0..255')
+    _ -> if n < 4 {true -> _emit(a, _byte(compact + n)), _ -> _emit(a, _byte(wide) + _byte(n))}
+}
+fn _pool(a, opcode, index) if type(index) != :int | index < 1 | index > 65535 {
+    true -> _fail(a, 'constant pool index outside 1..65535')
+    _ -> _emit(a, _byte(opcode) + _u2(index))
+}
+// -- local variables ---------------------------------------------------------
+
+fn aload(a, n) _local(a, n, 42, 25)
+fn iload(a, n) _local(a, n, 26, 21)
+fn istore(a, n) _local(a, n, 59, 54)
+fn astore(a, n) _local(a, n, 75, 58)
+fn iconst(a, v) if type(v) != :int | v < -32768 | v > 32767 {
+    true -> _fail(a, 'integer outside signed 16-bit range')
+    _ -> if v >= -1 & v <= 5 {true -> _emit(a, _byte(3 + v)), _ -> if v >= -128 & v <= 127 {
+        true -> bipush(a, v), _ -> sipush(a, v)
+    }}
+}
+fn bipush(a, v) if type(v) != :int | v < -128 | v > 127 {true -> _fail(a, 'bipush outside signed 8-bit range'), _ -> _emit(a, _byte(16) + _byte(v))}
+fn sipush(a, v) if type(v) != :int | v < -32768 | v > 32767 {true -> _fail(a, 'sipush outside signed 16-bit range'), _ -> _emit(a, _byte(17) + _s2(v))}
+fn getfield(a, index) _pool(a, 180, index)
+fn putfield(a, index) _pool(a, 181, index)
+fn invokevirtual(a, index) _pool(a, 182, index)
+fn invokespecial(a, index) _pool(a, 183, index)
+fn invokestatic(a, index) _pool(a, 184, index)
+fn new(a, index) _pool(a, 187, index)
+fn checkcast(a, index) _pool(a, 192, index)
+fn anewarray(a, index) _pool(a, 189, index)
+fn ldc(a, index) if type(index) != :int | index < 1 | index > 65535 {
+    true -> _fail(a, 'constant pool index outside 1..65535')
+    _ -> if index < 256 {true -> _emit(a, _byte(18) + _byte(index)), _ -> _emit(a, _byte(19) + _u2(index))}
+}
+
+// -- returns -----------------------------------------------------------------
+
+fn ireturn(a) _emit(a, _byte(172))
+fn areturn(a) _emit(a, _byte(176))
+fn return(a) _emit(a, _byte(177))
+
+// -- branches ----------------------------------------------------------------
+
+// A branch reserves a two-byte gap and records which label fills it; the gap is
+// patched in assemble(), once every instruction has a position.
+fn _branch(a, opcode, name) if !_labelName?(name) {true -> _fail(a, 'invalid branch label'), _ -> {
+    a.ops << {op: _byte(opcode) + char(0) + char(0)}
+    a.branches << {slot: len(a.ops) - 1, name: name}
+    a
+}}
+
+fn goto(a, name) _branch(a, 167, name)
+fn ifnull(a, name) _branch(a, 198, name)
+fn ifnonnull(a, name) _branch(a, 199, name)
+fn ifeq(a, name) _branch(a, 153, name)
+fn ifne(a, name) _branch(a, 154, name)
+fn if_acmpne(a, name) _branch(a, 166, name)
+fn if_icmpeq(a, name) _branch(a, 159, name)
+
+// -- layout ------------------------------------------------------------------
+
+// _layout walks the items once, recording each label's offset and the total
+// instruction length. Branches are already two bytes wide here, so a forward
+// and a backward reference are measured identically and no second pass over
+// the instruction sizes is needed.
+fn _layout(list) {
+    fn step(state, item) if item.label != ? {
+        true -> {
+            if state.labels.(item.label) != ? {true -> state.duplicate <- true, _ -> state.labels.(item.label) <- state.pos}
+            state
+        }
+        _ -> {
+            state.pos <- state.pos + len(item.op)
+            state
+        }
+    }
+    final := std.reduce(list, {pos: 0, labels: {}, duplicate: false}, step)
+    {pos: final.pos, labels: final.labels, duplicate: final.duplicate}
+}
+
+fn _slotPositions(list) {
+    // Labels and explicit empty chunks have zero width. Preserve the old
+    // path for oversized caller-constructed builders so assemble() still
+    // reports its existing combined branch and method-size diagnostics.
+    widths := list |> std.map(fn(item) if item.op != ? {true -> len(item.op), _ -> 0})
+    table := instructionLayout.slots(widths, instructionLayout.MAX_BYTES)
+    if table.type = :ok {true -> table.offsets, _ -> {
+        fn step(state, item) {
+            state.positions << state.pos
+            if item.op != ? {true -> state.pos <- state.pos + len(item.op), _ -> ?}
+            state
+        }
+        final := std.reduce(list, {pos: 0, positions: []}, step)
+        final.positions
+    }}
+}
+
+// assemble resolves every label and returns the instruction bytes, the label
+// table and the instruction length. `extra` chunks are appended verbatim after
+// the instructions and are not part of any label's position.
+fn assemble(a, extra) if type(a) != :object | type(a.ops) != :list | type(a.branches) != :list {
+    true -> fail('invalid assembler')
+    _ -> if a.error != ? {true -> fail(a.error), _ -> {
+        chunks := if extra = ? {true -> [], _ -> extra}
+        if type(chunks) != :list {true -> fail('extra must be a list of byte strings'), _ -> {
+            valid := chunks |> std.every(fn(c) type(c) = :string & std.every(c, fn(v) codepoint(v) <= 255))
+            if !valid {true -> fail('invalid extra byte string'), _ -> {
+                layout := _layout(a.ops)
+                positions := _slotPositions(a.ops)
+                problems := []
+                if layout.duplicate -> problems << 'duplicate label'
+                patched := a.ops |> std.map(fn(item) if item.op != ? {true -> item.op, _ -> ''})
+                std.each(a.branches, fn(f) {
+                    target := layout.labels.(f.name)
+                    if target = ? {true -> problems << ('undefined label ' + f.name), _ -> {
+                        off := target - positions.(f.slot)
+                        if off < -32768 | off > 32767 {true -> problems << ('branch out of range to ' + f.name), _ ->
+                            patched.(f.slot) <- patched.(f.slot).(0) + _s2(off)}
+                    }}
+                })
+                appended := str.join(chunks, '')
+                if layout.pos + len(appended) > 65535 -> problems << 'method code exceeds 65535 bytes'
+                if len(problems) > 0 {true -> fail(str.join(problems, '; ')), _ ->
+                    {type: :ok, value: str.join(patched, '') + appended, labels: layout.labels, end: layout.pos}}
+            }}
+        }}
+    }}
+}

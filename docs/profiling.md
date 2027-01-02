@@ -4,8 +4,8 @@ Detailed profiling instruments the tree-walking interpreter's AST dispatch.
 For example:
 
 ```sh
-magnolia profile tools/bench-shader-noise.oak --detail --scope=noise2D --limit=20
-magnolia profile tools/bench-gui-shader.oak --detail --file=gui-shader --json=shader-profile.json
+magnolia profile bench/bench-shader-noise.oak --detail --scope=noise2D --limit=20
+magnolia profile bench/bench-gui-shader.oak --detail --file=gui-shader --json=shader-profile.json
 magnolia profile my-program.oak --detail --vm -- one two
 ```
 

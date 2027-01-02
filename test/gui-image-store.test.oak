@@ -1,0 +1,84 @@
+images := import('gui-image-store')
+
+fn raster(w, h, data) { type: :ok, width: w, height: h, pixels: data }
+
+fn run(t) {
+ 'invalid budgets are rejected' |> t.eq([
+  images.create(1).type, images.create({ maxImages: 0 }).type,
+  images.create({ maxPixels: images.MAX_TOTAL_PIXELS + 1 }).type,
+  images.create({ maxImages: 1.5 }).type
+ ], [:error, :error, :error, :error])
+ words := images.create({ maxImages: 2, maxPixels: 2 })
+ signed := words.put(raster(1, 1, [-65536]))
+ wide := words.put(raster(1, 1, [8589869056]))
+ 'accepted signed and wide opaque words are preserved' |> t.eq([
+  words.snapshot(signed.value).pixels.0, words.snapshot(wide.value).pixels.0
+ ], [-65536, 8589869056])
+ words.dispose()
+ store := images.create({ maxImages: 2, maxPixels: 4 })
+ 'malformed raster dimensions and lengths are rejected' |> t.eq([
+  store.put(raster(0, 1, [])).type, store.put(raster(2, 1, [4294967295])).type,
+  store.put(1).type, store.stats().images
+ ], [:error, :error, :error, 0])
+ data := [4294901760, 4278255360]
+ first := store.put(raster(2, 1, data))
+ ref := first.value
+ data.0 <- 4278190080
+ snapshot := store.snapshot(ref)
+ 'store owns an input copy' |> t.eq([first.type, snapshot.pixels.0, store.stats().pixels], [:ok, 4294901760, 2])
+ snapshot.pixels.0 <- 4278190080
+ 'observations are independent copies' |> t.eq(store.snapshot(ref).pixels.0, 4294901760)
+ broken := store.update(ref, raster(2, 1, [0, 4278255360]))
+ 'invalid alpha leaves image and revision unchanged' |> t.eq([broken.type, store.snapshot(ref).pixels.0], [:error, 4294901760])
+ second := store.put(raster(1, 1, [4278190335]))
+ 'count limit leaves state unchanged' |> t.eq([store.put(raster(1, 1, [4294967295])).type, store.stats().images], [:error, 2])
+ over := store.update(ref, raster(2, 2, [4294967295, 4294967295, 4294967295, 4294967295]))
+ 'pixel budget rejects update atomically' |> t.eq([over.type, store.stats().pixels, store.snapshot(ref).width], [:error, 3, 2])
+ replacement := [4278190080, 4294967295]
+ updated := store.update(ref, raster(1, 2, replacement))
+ replacement.0 <- 123
+ current := updated.value
+ 'update also owns a copy of new pixels' |> t.eq(store.snapshot(current).pixels.0, 4278190080)
+ 'updates advance revision and invalidate old refs' |> t.eq([
+  current.id = ref.id, current.revision, store.snapshot(ref).type, store.snapshot(current).height
+ ], [true, 2, :error, 2])
+ 'stale references cannot update or remove' |> t.eq([
+  store.update(ref, raster(1, 1, [4294967295])).type, store.remove(ref).type, store.stats().images
+ ], [:error, :error, 2])
+ other := images.create(?)
+ otherRef := other.put(raster(1, 1, [4294967295])).value
+ 'different stores do not accept each others references' |> t.eq([
+  otherRef.id != ref.id, store.snapshot(otherRef).type, other.snapshot(current).type
+ ], [true, :error, :error])
+ calls := []
+ draw := fn(_, x, y, w, h, values) {
+  calls << [x, y, w, h, values.0]
+  values.0 <- 123
+  { type: :ok }
+ }
+ result := store.present(draw, ?, current, 3, 4)
+ 'present uses owned copy and passes geometry to callback' |> t.eq([
+  result.type, calls, store.snapshot(current).pixels.0
+ ], [:ok, [[3, 4, 1, 2, 4278190080]], 4278190080])
+ 'stale present does not call host' |> t.eq([store.present(draw, ?, ref, 0, 0).type, len(calls)], [:error, 1])
+ 'host errors are propagated' |> t.eq(store.present(fn(window, x, y, width, height, values) { type: :error, message: 'host' }, ?, current, 0, 0).message, 'host')
+ 'invalid refs and callbacks are rejected' |> t.eq([
+  store.snapshot(?).type, store.snapshot({ id: '1', revision: 1 }).type,
+  store.present(1, ?, current, 0, 0).type
+ ], [:error, :error, :error])
+ store.remove(second.value)
+ more := store.put(raster(1, 1, [4294967295]))
+ 'removed ids are not reused' |> t.eq([more.type, more.value.id != second.value.id, store.snapshot(second.value).type], [:ok, true, :error])
+ reentrant := store.present(fn(window, x, y, width, height, values) {
+  removed := store.remove(more.value)
+  [removed.type, values.0]
+ }, ?, more.value, 0, 0)
+ 'reentrant removal does not invalidate the callback copy' |> t.eq([reentrant, store.stats().images], [[:ok, 4294967295], 1])
+ done := store.dispose()
+ again := store.dispose()
+ 'dispose clears budget, blocks operations, and is idempotent' |> t.eq([
+  done.type, again.type, store.stats().state, store.stats().images, store.stats().pixels,
+  store.put(raster(1, 1, [4294967295])).type, store.snapshot(current).type, store.remove(current).type
+ ], [:ok, :ok, :disposed, 0, 0, :error, :error, :error])
+ other.dispose()
+}

@@ -26,6 +26,7 @@ import (
 	utf16pkg "unicode/utf16"
 	"unsafe"
 
+	"github.com/spcfork/magnolia/internal/pathresolve"
 	"github.com/spcfork/magnolia/internal/websocket"
 )
 
@@ -473,6 +474,13 @@ func (c *Context) getGoChan(arg Value, fnName string) (chan Value, *runtimeError
 	}
 
 	return ch, nil
+}
+
+// rawMemoryRangeOK only checks representability and address arithmetic. It
+// cannot determine whether the address is mapped, writable, or owned by the
+// caller; the raw memory APIs remain unsafe for untrusted input.
+func rawMemoryRangeOK(addr uintptr, length uint64) bool {
+	return length <= uint64(^uint(0)>>1) && length <= uint64(^uintptr(0)-addr)
 }
 
 func rawMemoryRegion(addr uintptr, length int) []byte {
@@ -1414,6 +1422,9 @@ func (c *Context) oakMemRead(args []Value) (Value, *runtimeError) {
 				reason: fmt.Sprintf("memread address must be non-negative, got %d", v),
 			}
 		}
+		if uint64(v) > uint64(^uintptr(0)) {
+			return nil, &runtimeError{reason: "memread address exceeds platform address size"}
+		}
 		addr = uintptr(v)
 	case PointerValue:
 		addr = uintptr(v)
@@ -1436,7 +1447,10 @@ func (c *Context) oakMemRead(args []Value) (Value, *runtimeError) {
 		}
 	}
 
-	region := rawMemoryRegion(uintptr(addr), int(length))
+	if !rawMemoryRangeOK(addr, uint64(length)) {
+		return nil, &runtimeError{reason: "memread range exceeds platform address space"}
+	}
+	region := rawMemoryRegion(addr, int(length))
 	buf := append([]byte(nil), region...)
 	value := StringValue(buf)
 	return &value, nil
@@ -1459,6 +1473,9 @@ func (c *Context) oakMemWrite(args []Value) (Value, *runtimeError) {
 			return nil, &runtimeError{
 				reason: fmt.Sprintf("memwrite address must be non-negative, got %d", v),
 			}
+		}
+		if uint64(v) > uint64(^uintptr(0)) {
+			return nil, &runtimeError{reason: "memwrite address exceeds platform address size"}
 		}
 		addr = uintptr(v)
 	case PointerValue:
@@ -1483,6 +1500,9 @@ func (c *Context) oakMemWrite(args []Value) (Value, *runtimeError) {
 		}
 	}
 
+	if !rawMemoryRangeOK(addr, uint64(len(*data))) {
+		return nil, &runtimeError{reason: "memwrite range exceeds platform address space"}
+	}
 	region := rawMemoryRegion(addr, len(*data))
 	return IntValue(copy(region, *data)), nil
 }
@@ -2992,7 +3012,7 @@ func (c *Context) oakReq(args []Value) (Value, *runtimeError) {
 	}
 
 	argErr := runtimeError{
-		reason: fmt.Sprintf("Mismatched types in call req(%s)", args[0]),
+		reason: "req() expects {url: string, method?: string, headers?: object, body?: string}",
 	}
 
 	data, ok1 := args[0].(ObjectValue)
@@ -3044,8 +3064,8 @@ func (c *Context) oakReq(args []Value) (Value, *runtimeError) {
 		url.stringContent(),
 		strings.NewReader(body.stringContent()),
 	)
-	if err != nil {
-		return errObj(fmt.Sprintf("Could not initialize request in req(): %s", err.Error())), nil
+	if err != nil || req.URL.Host == "" || (req.URL.Scheme != "http" && req.URL.Scheme != "https") {
+		return requestFailure(method.stringContent(), url.stringContent(), "validate", "invalid or unsupported URL or HTTP method", "Use a valid HTTP(S) URL and method."), nil
 	}
 
 	// construct headers
@@ -3056,7 +3076,7 @@ func (c *Context) oakReq(args []Value) (Value, *runtimeError) {
 			req.Header.Set(k, valStr.stringContent())
 		} else {
 			return nil, &runtimeError{
-				reason: fmt.Sprintf("Could not set request header, value %s is not a string", v),
+				reason: fmt.Sprintf("req() header %q must have a string value", k),
 			}
 		}
 	}
@@ -3064,7 +3084,8 @@ func (c *Context) oakReq(args []Value) (Value, *runtimeError) {
 	// send request
 	resp, err := client.Do(req)
 	if err != nil {
-		return errObj(fmt.Sprintf("Could not send request: %s", err.Error())), nil
+		cause, hint := requestTransportCause(err)
+		return requestFailure(method.stringContent(), url.stringContent(), "send", cause, hint), nil
 	}
 	defer resp.Body.Close()
 
@@ -3080,7 +3101,7 @@ func (c *Context) oakReq(args []Value) (Value, *runtimeError) {
 	} else {
 		buf, err := io.ReadAll(resp.Body)
 		if err != nil {
-			return errObj(fmt.Sprintf("Could not read response: %s", err.Error())), nil
+			return requestFailure(method.stringContent(), url.stringContent(), "read", "could not read response body", "Check whether the server closed the response prematurely."), nil
 		}
 		strBuf := StringValue(buf)
 		respBody = &strBuf
@@ -3531,13 +3552,16 @@ func (ctx *Context) oakSocketListen(args []Value) (Value, *runtimeError) {
 	}()
 
 	closer := func(_ []Value) (Value, *runtimeError) {
-		ctx.eng.Add(1)
-		go func() {
-			defer ctx.eng.Done()
-			if err := listener.Close(); err != nil {
+		// Release the address before returning so an immediate subsequent
+		// listener cannot race an asynchronously scheduled Close.
+		if err := listener.Close(); err != nil {
+			// Keep the existing asynchronous error callback behavior.
+			ctx.eng.Add(1)
+			go func() {
+				defer ctx.eng.Done()
 				sendErr(fmt.Sprintf("Could not close socket listener: %s", err.Error()))
-			}
-		}()
+			}()
+		}
 		return null, nil
 	}
 
@@ -4148,100 +4172,6 @@ func (c *Context) rtSysInfo(_ []Value) (Value, *runtimeError) {
 	}, nil
 }
 
-// realPathForWrite resolves existing ancestors even when the final path does
-// not exist. A dangling link or other resolution failure is not a safe path.
-// This is a path check, not an atomic defense against concurrent replacement.
-func realPathForWrite(p string) string {
-	if p == "" {
-		return ""
-	}
-	var abs string
-	if filepath.IsAbs(p) {
-		abs = p
-	} else {
-		// Drive-relative paths on Windows have per-drive semantics, not cwd semantics.
-		if filepath.VolumeName(p) != "" {
-			return ""
-		}
-		cwd, err := os.Getwd()
-		if err != nil {
-			return ""
-		}
-		abs = cwd + string(filepath.Separator) + p
-	}
-	if rp, err := filepath.EvalSymlinks(abs); err == nil {
-		return rp
-	}
-	// Walk parent traversals from the physical root instead of cleaning them
-	// lexically across symlinks. A traversal through a missing component is
-	// ambiguous and is refused.
-	parts := strings.Split(filepath.ToSlash(abs), "/")
-	hasParent := false
-	for _, part := range parts {
-		if part == ".." {
-			hasParent = true
-			break
-		}
-	}
-	if hasParent {
-		volume := filepath.VolumeName(abs)
-		current := volume + string(filepath.Separator)
-		missing := false
-		for _, part := range strings.Split(filepath.ToSlash(abs[len(volume):]), "/") {
-			switch part {
-			case "", ".":
-				continue
-			case "..":
-				if missing {
-					return ""
-				}
-				info, err := os.Stat(current)
-				if err != nil || !info.IsDir() {
-					return ""
-				}
-				current = filepath.Dir(current)
-			default:
-				next := filepath.Join(current, part)
-				if missing {
-					current = next
-					continue
-				}
-				if rp, err := filepath.EvalSymlinks(next); err == nil {
-					current = rp
-					continue
-				}
-				if _, err := os.Lstat(next); !os.IsNotExist(err) {
-					return ""
-				}
-				missing = true
-				current = next
-			}
-		}
-		return current
-	}
-	current := filepath.Clean(abs)
-	var missing []string
-	for {
-		if rp, err := filepath.EvalSymlinks(current); err == nil {
-			for i := len(missing) - 1; i >= 0; i-- {
-				rp = filepath.Join(rp, missing[i])
-			}
-			return rp
-		}
-		// If the entry exists, resolution failed for another reason (including
-		// a dangling link). Do not turn it into a lexical path.
-		if _, err := os.Lstat(current); !os.IsNotExist(err) {
-			return ""
-		}
-		parent := filepath.Dir(current)
-		if parent == current {
-			return ""
-		}
-		missing = append(missing, filepath.Base(current))
-		current = parent
-	}
-}
-
 // rtRealpath returns a symlink-resolved absolute path, including the nearest
 // existing ancestor for a missing leaf. An empty string means resolution failed.
 func (c *Context) rtRealpath(args []Value) (Value, *runtimeError) {
@@ -4252,7 +4182,7 @@ func (c *Context) rtRealpath(args []Value) (Value, *runtimeError) {
 	if !ok {
 		return MakeString(""), nil
 	}
-	return MakeString(realPathForWrite(string(*p))), nil
+	return MakeString(pathresolve.ForWrite(string(*p))), nil
 }
 
 // rtSelfExe returns the absolute path of the running executable, so

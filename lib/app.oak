@@ -1,0 +1,172 @@
+// Magnolia application facade: lifecycle, events, retained UI and adapters.
+// All methods are synchronous and must be used from a single execution lane.
+core := import('app-core')
+events := import('app-core-events')
+guiEvents := import('app-core-gui')
+workers := import('app-core-worker')
+uiOwners := import('app-core-ui')
+busLib := import('async/event-bus')
+uiLib := import('ui-sdk')
+surface := import('ui-surface')
+
+fn _error(message) { type: :error, message: message }
+fn _ok(value) { type: :ok, value: value }
+
+// create({width, height, styles}) constructs a private scope, event bus and
+// retained UI. Existing app-core adapters provide the ownership guarantees.
+fn create(options) if options != ? & type(options) != :object {
+	true -> _error('app options must be an object')
+	_ -> {
+		scope := core.create()
+		bus := busLib.create()
+		ui := uiLib.createApp(options)
+		handle := { api: ? }
+
+		fn available?() scope.state() != :disposing & scope.state() != :disposed
+		fn on(event, handler) events.subscribe(scope, bus, event, handler)
+		// Unsubscribe before invoking the handler, including during reentrant emit.
+		fn once(event, handler) if type(handler) != :function {true -> _error('event handler must be a function'), _ -> {
+			binding := { token: ?, fired: false }
+			owned := on(event, fn(payload, key) if !binding.fired -> {
+				binding.fired <- true
+				if binding.token != ? -> scope.release(binding.token)
+				handler(payload, key)
+			})
+			if owned.type = :ok -> {
+				binding.token <- owned.value
+				if binding.fired -> scope.release(binding.token)
+			}
+			owned
+		}}
+		fn emit(event, payload) if true {
+			!available?() -> _error('application is disposed')
+			type(event) != :string & type(event) != :atom -> _error('event must be a string or atom')
+			_ -> _ok(bus.emitSync(event, payload))
+		}
+
+		// Reserve first so a full/disposed scope cannot create an orphan node.
+		// Each created node has a separate token, including descendants.
+		fn node(kind, parent, text, className, opts) if !available?() {
+			true -> _error('application is disposed')
+			_ -> {
+				parentId := if parent = ? { true -> surface.ROOT_ID, _ -> parent }
+				if true {
+					type(parentId) != :int | uiLib.mirrorNode(ui, parentId) = ? -> _error('unknown ui parent')
+					className != ? & type(className) != :string -> _error('ui class must be a string')
+					opts != ? & type(opts) != :object -> _error('ui options must be an object')
+					kind = :text & text != ? & type(text) != :string -> _error('ui text must be a string')
+					_ -> {
+						binding := { id: ? }
+						owned := scope.own(fn() if binding.id != ? -> { uiLib.destroy(ui, binding.id), ? })
+						if owned.type = :error {
+							true -> owned
+							_ -> {
+								binding.id <- if kind = :view {
+									true -> uiLib.View(ui, parentId, className, opts)
+									_ -> uiLib.Text(ui, parentId, text, className, opts)
+								}
+								{ type: :ok, id: binding.id, token: owned.value }
+							}
+						}
+					}
+				}
+			}
+		}
+		fn view(parent, className, opts) node(:view, parent, ?, className, opts)
+		fn text(parent, value, className, opts) node(:text, parent, value, className, opts)
+		// Reject stale ids and non-text nodes before touching either UI tree.
+		fn setText(id, value) if !available?() {
+			true -> _error('application is disposed')
+			_ -> if type(id) != :int | type(value) != :string {
+				true -> _error('text update requires an integer node id and string')
+				_ -> {
+					current := uiLib.mirrorNode(ui, id)
+					if current = ? | current.kind != surface.NODE_TYPE.text {
+						true -> _error('unknown ui text node')
+						_ -> { uiLib.setText(ui, id, value), _ok(id) }
+					}
+				}
+			}
+		}
+		// Pass the gui-shader module explicitly to avoid an eager graphics import
+		// in headless apps. The caller must not register the shader twice.
+		fn ownShader(shaderModule, shader) if type(shaderModule) != :object | type(shader) != :object {
+			true -> _error('shader module and shader must be objects')
+			_ -> if type(shaderModule.unregisterShader) != :function {
+				true -> _error('shader module is missing unregisterShader')
+				_ -> scope.own(fn() { shaderModule.unregisterShader(shader), ? })
+			}
+		}
+		// Children have separate event buses and UI trees. Lifecycle transitions
+		// are independent, while the parent owns the child's eventual disposal.
+		fn child(options) if options != ? & type(options) != :object {
+			true -> _error('child options must be an object')
+			_ -> {
+				binding := { app: ? }
+				owned := scope.own(fn() if binding.app != ? -> binding.app.dispose())
+				if owned.type = :error {
+					true -> owned
+					_ -> {
+						binding.app <- create(options)
+						{ type: :ok, app: binding.app, token: owned.value }
+					}
+				}
+			}
+		}
+		fn frameWith(overlay?) if scope.state() = :mounted | scope.state() = :active | scope.state() = :suspended {
+			true -> _ok(if overlay? { true -> uiLib.frameOverlay(ui), _ -> uiLib.frame(ui) })
+			_ -> _error('frame requires a mounted application')
+		}
+		fn frame() frameWith(false)
+		fn frameOverlay() frameWith(true)
+		// A synchronous plugin receives the facade and returns a cleanup
+		// function. Reserve first, and roll back if disposal happens inside it.
+		fn use(install) if type(install) != :function {
+			true -> _error('plugin installer must be a function')
+			_ -> {
+				binding := { live: true, cleanup: ? }
+				owned := scope.own(fn() {
+					binding.live <- false
+					if type(binding.cleanup) = :function -> binding.cleanup()
+				})
+				if owned.type = :error {
+					true -> owned
+					_ -> {
+						cleanup := install(handle.api)
+						if type(cleanup) != :function {
+							true -> {
+								if binding.live -> scope.release(owned.value)
+								_error('plugin installer must return a cleanup function')
+							}
+							_ -> if binding.live {
+								true -> { binding.cleanup <- cleanup, owned }
+								_ -> {
+									result := cleanup()
+									if type(result) = :object & result.type = :error {
+										true -> { type: :error, message: 'app disposed during plugin install', cause: result }
+										_ -> _error('app disposed during plugin install')
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		handle.api <- {
+			type: :app
+			state: scope.state, size: scope.size
+			mount: scope.mount, activate: scope.activate, suspend: scope.suspend, unmount: scope.unmount
+			dispose: scope.dispose, own: scope.own, release: scope.release
+			on: on, once: once, emit: emit, use: use
+			view: view, text: text, setText: setText, frame: frame, frameOverlay: frameOverlay
+			child: child, ownShader: ownShader
+			onWindow: fn(window, event, handler) guiEvents.subscribe(scope, window, event, handler)
+			ownNode: fn(existingUI, id) uiOwners.ownNode(scope, existingUI, id)
+			ownLatest: fn(lane) workers.ownLatest(scope, lane)
+			// Escape hatches; callers must respect the underlying contracts.
+			ui: ui, bus: bus
+		}
+		handle.api
+	}
+}

@@ -371,7 +371,13 @@ wat := '(data (i32.const 1024) "' << encoded.escaped << '")'
 
 ### `___runtime_lib?(name)`
 
-Built-in function (Oak native only) that checks if a name is a runtime library.
+On the native interpreter and bytecode VM this checks the available embedded
+and snapshot libraries. In generated JavaScript and Go it checks the bundle's
+module registry and aliases instead. A dynamically evaluated program can only
+import helpers included in that bundle. In generated bundles
+`___runtime_lib(name)` / `___stdlibs()` may expose placeholder or generated
+code rather than the original Oak source; do not feed those values back into
+an Oak parser as though they were source.
 
 ```oak
 ___runtime_lib?('std')   // => true

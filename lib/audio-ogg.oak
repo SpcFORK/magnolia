@@ -27,7 +27,10 @@
 {
 	pmap: pmap
 } := import('thread')
+std := import('std')
 bitwise := import('bitwise')
+longBytes := import('int64-bytes')
+int64 := import('int64')
 
 // ---- clamp -----------------------------------------------------------
 
@@ -265,6 +268,56 @@ fn _readOggPageHeader(data, off) if true {
 	}
 }
 
+// Read one complete Ogg page and preserve its 64-bit granule bit pattern.
+// The CRC is checked with its field zeroed; packet/stream sequencing and
+// codec-specific granule semantics are deliberately not inferred. A page is
+// naturally bounded by 255 lacing bytes and 65025 payload bytes.
+fn readPageExact(data, off) if true {
+	type(data) != :string -> {type: :error, code: :input}
+	type(off) != :int -> {type: :error, code: :offset}
+	off < 0 | off > len(data) -> {type: :error, code: :offset}
+	_ -> {
+		pg := _readOggPageHeader(data, off)
+		if pg = ? {true -> {type: :error, code: :header}, _ -> {
+			next := off + pg.headerLen + pg.dataLen
+			if next > len(data) {true -> {type: :error, code: :payload}, _ -> {
+				page := slice(data, off, next)
+				zeroed := slice(page, 0, 22) + _byteStr([0,0,0,0]) + slice(page, 26)
+				if _crc32Ogg(zeroed) != _readU32LE(data, off + 22) {
+					true -> {type: :error, code: :checksum}
+					_ -> {
+						granuleBytes := range(8) |> map(fn(i) _readU8(data, off + 6 + i))
+						decoded := longBytes.read(granuleBytes, 0, :little)
+						if decoded.type = :error {true -> {type: :error, code: :byte}, _ -> {
+							g := decoded.value
+							{type: :ok, granule: g, granuleUnknown: g.hi = -1 & g.lo = 4294967295,
+								headerType: pg.headerType, serial: pg.serial, pageSeq: pg.pageSeq,
+								headerLen: pg.headerLen, dataLen: pg.dataLen, next: next}
+						}}
+					}
+				}
+			}}
+		}}
+	}
+}
+
+// Return just the rewritten page as a new byte string. The input page must
+// first pass structural and CRC checks; an invalid value cannot alter it.
+fn withPageGranuleExact(data, off, granule) if !int64.long?(granule) {
+	true -> {type: :error, code: :value}
+	_ -> {
+		pg := readPageExact(data, off)
+		if pg.type = :error {true -> pg, _ -> {
+			page := slice(data, off, pg.next)
+			g := _byteStr(longBytes.write(granule, :little).value)
+			zeroed := slice(page, 0, 6) + g + slice(page, 14, 22) +
+				_byteStr([0,0,0,0]) + slice(page, 26)
+			crc := _byteStr(_u32LE(_crc32Ogg(zeroed)))
+			{type: :ok, value: slice(zeroed, 0, 22) + crc + slice(zeroed, 26)}
+		}}
+	}
+}
+
 // _readPcmSamples decodes 16-bit LE PCM bytes into normalised floats.
 fn _readPcmSamples(data, off, nBytes) {
 	totalSamples := int(nBytes / 2)
@@ -361,3 +414,82 @@ fn pbatchOgg(specs) pmap(specs, fn(s) ogg(s.samples, s.sampleRate, s.channels, s
 
 // pbatchParseOgg decodes multiple OGG byte strings in parallel.
 fn pbatchParseOgg(dataList) pmap(dataList, parseOgg)
+
+// Strict complete-file reader for this module's custom PCM-in-Ogg profile.
+// This is not a general Ogg/Vorbis/Opus demultiplexer. Every page is CRC
+// checked before any samples are decoded; the legacy parseOgg is unchanged.
+fn _onePcmPacket?(data, off) {
+ page := _readOggPageHeader(data,off)
+ if page = ? | page.nSegments = 0 {true -> false, _ -> {
+  good := true
+  range(page.nSegments) |> std.each(fn(i) if i = page.nSegments-1 {
+   true -> if page.segTable.(i) = 255 -> good <- false
+   _ -> if page.segTable.(i) != 255 -> good <- false
+  })
+  good
+ }}
+}
+fn parseOggChecked(data) if true {
+ type(data) != :string -> {type: :error, code: :input}
+ len(data) > 8388608 -> {type: :error, code: :limit}
+ _ -> {
+  bos := readPageExact(data,0)
+  if bos.type != :ok {true -> bos, _ -> {
+   id := bos.headerLen
+   if bos.headerType != 2 | bos.pageSeq != 0 | bos.dataLen != 16 | !_onePcmPacket?(data,0) |
+    slice(data,id,id+8) != 'PCM     ' | bos.granule.hi != 0 | bos.granule.lo != 0 {
+    true -> {type: :error, code: :format}
+    _ -> {
+     channels := _readU16LE(data,id+8)
+     rate := _readU32LE(data,id+10)
+     depth := _readU16LE(data,id+14)
+     if channels < 1 | channels > 32 | rate < 1 | rate > 384000 | depth != 16 {
+      true -> {type: :error, code: :format}
+      _ -> {
+       st := {pos:bos.next, sequence:1, count:0, done:false, problem:?}
+       fn visit() if !st.done & st.problem = ? {
+        true -> if st.sequence >= 4096 {true -> st.problem <- :limit, _ -> if st.pos >= len(data) {
+         true -> st.problem <- :eos
+         _ -> {
+          page := readPageExact(data,st.pos)
+          if page.type != :ok {true -> st.problem <- page.code, _ -> if true {
+           page.serial != bos.serial | page.pageSeq != st.sequence -> st.problem <- :sequence
+           (page.headerType != 0 & page.headerType != 4) | !_onePcmPacket?(data,st.pos) -> st.problem <- :format
+           page.dataLen % 2 != 0 -> st.problem <- :frames
+           st.count + int(page.dataLen/2) > 65536 -> st.problem <- :limit
+           _ -> {
+            st.count <- st.count + int(page.dataLen/2)
+            if page.granule.hi != 0 | page.granule.lo != st.count {
+             true -> st.problem <- :granule
+             _ -> {
+              st.pos <- page.next
+              st.sequence <- st.sequence + 1
+              st.done <- page.headerType = 4
+              visit()
+             }
+            }
+           }
+          }}
+         }
+        }}
+       }
+       visit()
+       if true {
+        st.problem != ? -> {type: :error, code: st.problem}
+        st.pos != len(data) -> {type: :error, code: :trailing}
+        st.count % channels != 0 -> {type: :error, code: :frames}
+        _ -> {
+         decoded := parseOgg(data)
+         if decoded = ? {true -> {type: :error, code: :format}, _ -> {
+          type: :ok, sampleRate:decoded.sampleRate, channels:decoded.channels,
+          bitDepth:decoded.bitDepth, samples:decoded.samples
+         }}
+        }
+       }
+      }
+     }
+    }
+   }
+  }}
+ }
+}

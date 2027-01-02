@@ -43,18 +43,27 @@ events := import('gui-events')
 - `formEventContext(window)`
 - `formInRect?(mx, my, x, y, w, h)`
 
-## Win32 dispatch subscriptions
+## Dispatch subscriptions
 
 - `onMouseMove`
 - `onLButtonDown`
 - `onLButtonUp`
 - `onRButtonDown`
 - `onRButtonUp`
+- `onMButtonDown`, `onMButtonUp`, `onMouseWheel`
 - `onKeyDown`
 - `onKeyUp`
 - `onChar`
 - `onResize`
 - `isResizeDispatch?(window, step)`
+
+The mouse move/button, wheel and resize subscriptions also handle browser
+input envelopes. Mouse callbacks receive design-resolution coordinates when
+configured; raw web input records contain physical canvas coordinates. Browser
+wheel delta has its sign inverted (up is positive) but retains DOM delta units;
+the raw event contains `deltaMode`. Win32 wheel delta is in 120-per-notch units.
+Browser programmatic resize queues a resize notification. Other Win32-specific
+subscriptions are not implied to work on web.
 
 ## Constants
 

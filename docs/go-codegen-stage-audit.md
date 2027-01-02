@@ -3,8 +3,8 @@
 Closeout working-tree audit after C19; 66 `test/*.test.oak` entrypoints.
 Each stage has a 30-second deadline. Timed-out programs are **not** passes.
 No program in this sweep was executed: compilation is not semantic validation.
-Explicit-oracle execution coverage is in `codegen_go_conformance_test.go`,
-`codegen_go_records_test.go` and `codegen_go_deforest_test.go`.
+Explicit-oracle execution coverage is in `test/go/codegen_go_conformance_test.go`,
+`test/go/codegen_go_records_test.go` and `test/go/codegen_go_deforest_test.go`.
 
 Reproduce (after building a fresh Magnolia binary):
 

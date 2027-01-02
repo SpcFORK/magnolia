@@ -1,0 +1,88 @@
+// Bounded byte-string scanning for binary formats. These helpers do not
+// decode Unicode or interpret protocol-specific fields. Offsets are byte
+// positions; end is exclusive. Callers choose their allowed byte range.
+std := import('std')
+bytes := import('bytes')
+MAX_SCAN_BYTES := 1048576
+SCAN_CHUNK_BYTES := 2048
+
+fn _error(code, at) { type: :error, code: code, at: at }
+fn _bounds(raw, start, end, low, high) if true {
+ type(raw) != :string -> :input
+ type(start) != :int | type(end) != :int -> :bounds
+ start < 0 | end < start | end > len(raw) -> :bounds
+ type(low) != :int | type(high) != :int -> :range
+ low < 0 | high > 255 | low > high -> :range
+ _ -> ?
+}
+
+// A small first chunk makes short strings and early failures cheap; later
+// chunks bound temporary allocations and recursion for long valid ranges.
+// Callers cap the range at MAX_SCAN_BYTES (plus one terminator byte).
+fn _first(raw, start, end, low, high, stopZero?) {
+ _firstChunk(raw, start, end, low, high, stopZero?, 64)
+}
+fn _firstChunk(raw, start, end, low, high, stopZero?, chunkSize) if start >= end {
+ true -> ?
+ _ -> {
+  count := if end - start > chunkSize {
+   true -> chunkSize
+   _ -> end - start
+  }
+  found := ?
+  if stopZero? {
+   true -> std.range(count) |> std.each(fn(i) if found = ? -> {
+    b := bytes.at(raw, start + i)
+    if true {
+     b = 0 -> found <- { at: start + i, zero?: true }
+     b < low | b > high -> found <- { at: start + i, zero?: false }
+    }
+   })
+   _ -> std.range(count) |> std.each(fn(i) if found = ? -> {
+    b := bytes.at(raw, start + i)
+    if b < low | b > high -> found <- { at: start + i, zero?: false }
+   })
+  }
+  if found = ? {
+   true -> _firstChunk(raw, start + count, end, low, high, stopZero?, SCAN_CHUNK_BYTES)
+   _ -> found
+  }
+ }
+}
+
+// Validate every byte in [start, end) against the inclusive range [low, high].
+fn validate(raw, start, end, low, high) {
+ problem := _bounds(raw, start, end, low, high)
+ if problem != ? { true -> _error(problem, start), _ -> if end - start > MAX_SCAN_BYTES {
+  true -> _error(:limit, start)
+  _ -> {
+   bad := _first(raw, start, end, low, high, false)
+   if bad != ? { true -> _error(:byte, bad.at), _ -> { type: :ok, next: end } }
+  }
+ } }
+}
+
+// Read one NUL-terminated byte string in [start, end), with at most maxBytes
+// content bytes. The terminator itself need not be within the allowed range.
+// On success next points just after it. Empty strings are allowed.
+fn readZero(raw, start, end, maxBytes, low, high) {
+ problem := _bounds(raw, start, end, low, high)
+ if problem != ? { true -> _error(problem, start), _ -> if type(maxBytes) != :int {
+  true -> _error(:limit, start)
+  _ -> if maxBytes < 0 | maxBytes > MAX_SCAN_BYTES {
+   true -> _error(:limit, start)
+   _ -> {
+    available := end - start
+    count := if available > maxBytes + 1 { true -> maxBytes + 1, _ -> available }
+    found := _first(raw, start, start + count, low, high, true)
+    if true {
+     found != ? & !found.zero? -> _error(:byte, found.at)
+     found != ? & found.at - start <= maxBytes ->
+      { type: :ok, value: std.slice(raw, start, found.at), next: found.at + 1 }
+     available > maxBytes -> _error(:limit, start + maxBytes)
+     _ -> _error(:truncated, end)
+    }
+   }
+  }
+ } }
+}

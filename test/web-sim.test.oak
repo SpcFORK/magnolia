@@ -1,0 +1,90 @@
+sim := import('web-sim')
+web := import('gui-web')
+gui := import('GUI')
+pipe := import('web-pipeline')
+
+fn run(t) {
+ host := sim.create()
+ 'invalid simulator inputs fail before queueing' |> t.eq(
+  [host.route(1, {}).type, host.request(1).value.type, host.event(1).type, host.tick(0).type, host.pendingCount()],
+  [:error, :error, :error, :error, 0]
+ )
+ host.route('/vert', { type: :resp, resp: { status: 200, headers: {}, body: 'vertex source' } })
+ host.route('/frag', { type: :resp, resp: { status: 200, headers: {}, body: 'fragment source' } })
+ pipeline := pipe.WebPipeline(host.window, { transport: host.request })
+ program := pipeline.loadProgram('/vert', '/frag')
+ 'pipeline defers fixture delivery' |> t.eq([host.pendingCount(), program.value], [2, ?])
+ delivered := host.pump()
+ 'pipeline builds and uses the recorded program after pump' |> t.eq(
+  [delivered.delivered, program.value.type, program.value.vertex.source,
+   program.value.fragment.source, len(host.window.webgl.programs)]
+  [2, :ok, 'vertex source', 'fragment source', 1]
+ )
+ html := import('data-html')
+ css := import('data-css')
+ doc := html.serialize(html.tag('p', html.style([css.declaration('color', 'red')]), 'Hello & welcome'))
+ 'generated HTML can be routed as a deterministic text fixture' |> t.eq(host.routeText('/page', doc.value, 'text/html').type, :ok)
+ page := pipeline.fetchText('/page')
+ 'generated page waits for the fixture pump' |> t.eq(page.value, ?)
+ host.pump()
+ 'pipeline receives the exact generated HTML' |> t.eq(page.value, '<p style="color: red;">Hello &amp; welcome</p>')
+ 'routeText rejects non-string inputs' |> t.eq(host.routeText('/bad', 7, 'text/html').type, :error)
+ host.route('/data', { type: :resp, resp: { status: 200, headers: {}, body: '{"value":42}' } })
+ data := pipeline.fetchJson('/data')
+ 'JSON resource waits for the simulated response' |> t.eq(data.value, ?)
+ host.pump()
+ 'pipeline parses fixture JSON' |> t.eq(data.value.value, 42)
+ pipeline.beginFrame()
+ web.drawPackedImageData(host.window, 0, 0, 1, 1, [4294901760])
+ gui.drawText(host.window, 1, 2, 'hi', gui.rgb(1, 2, 3))
+ pipeline.endFrame()
+ frame := host.frames.0
+ 'actual GUI frame commands delivered in order' |> t.eq(
+  [len(host.frames), len(frame), frame.0.type, frame.1.type, frame.1.data.0, frame.2.type, frame.3.type]
+  [1, 4, :frame_begin, :image_data, 4294901760, :text, :frame_end]
+ )
+ draw := pipeline.draw(0.1, 0.2, 0.3)
+ n := len(host.operations)
+ 'pipeline records the WebGL draw sequence' |> t.eq(
+  [draw.type, host.operations.(n - 3).type, host.operations.(n - 2).type, host.operations.(n - 1).type],
+  [:ok, :webgl_clear_color, :webgl_clear, :webgl_draw_arrays]
+ )
+ 'host queues a simulated event' |> t.eq(host.event({ type: :keydown, key: 'A' }).type, :ok)
+ 'gui-web drains the simulated event' |> t.eq([web.pollEvents(host.window).0.key, len(web.pollEvents(host.window))], ['A', 0])
+ 'debug snapshots are captured as strings' |> t.eq([(host.trace.0).0, type((host.trace.0).1)], [:operation, :string])
+ ticks := []
+ pipeline.runFrameLoop(fn(dt) ticks << dt)
+ host.tick(0.25)
+ host.tick(0.5)
+ pipeline.stopFrameLoop()
+ 'explicit frame ticks call the installed callback only while scheduled' |> t.eq(
+  [ticks, host.tick(1).type, host.tick(-1).type], [[0.25, 0.5], :error, :error]
+ )
+ missing := pipeline.fetchText('/missing')
+ host.pump()
+ 'unmatched request resolves to an error without network' |> t.eq(missing.value.type, :error)
+ // A callback queues another request; a pump handles only its initial batch.
+ chained := host.request({ url: '/vert' }).then(fn(_) host.request({ url: '/frag' }))
+ first := host.pump()
+ 'nested request is deferred to next pump' |> t.eq([first.delivered, host.pendingCount(), chained.value], [1, 1, ?])
+ host.pump()
+ 'nested thenable settles after second pump' |> t.eq(chained.value.resp.body, 'fragment source')
+ late := pipeline.loadProgram('/vert', '/frag')
+ pipeline.destroy()
+ before := len(host.window.webgl.programs)
+ host.pump()
+ 'late shader completions respect destroyed pipeline' |> t.eq([late.value.type, len(host.window.webgl.programs)], [:error, before])
+ waiting := host.request({ url: '/vert' })
+ closed := host.close()
+ 'close cancels queued requests exactly once' |> t.eq([closed.cancelled, waiting.value.type, host.close().cancelled], [1, :error, 0])
+ 'closed host refuses new requests' |> t.eq([host.request({ url: '/vert' }).value.type, host.routeText('/late', 'x', 'text/plain').type], [:error, :error])
+ {
+  secondHost := sim.create()
+  secondHost.route('/ok', { type: :resp, resp: { status: 200, headers: {}, body: 'ok' } })
+  first := secondHost.request({ url: '/ok' })
+  second := secondHost.request({ url: '/ok' })
+  first.then(fn(_) secondHost.close())
+  secondHost.pump()
+  'closing from a callback cancels remaining in-flight batch' |> t.eq([first.value.type, second.value.type], [:resp, :error])
+ }
+}

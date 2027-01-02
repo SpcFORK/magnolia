@@ -10,9 +10,12 @@ Backends:
 
 - Windows via `windows` (Win32)
 - Linux via `linux` (X11)
-- Web/JS runtimes with a Canvas/WebGL command middleware state
+- Browser JavaScript via a Canvas 2D surface
+- Node.js: a real window/presentation backend is not yet implemented; window creation returns an error
 
-This library is intentionally small and focuses on a consistent API shape.
+`GUI.loadIndexedPNG` and `GUI.drawIndexedPNG` provide bounded PNG loading and opaque presentation
+(the function names predate expanded color support); see [GUI assets](gui-assets.md) for format, opacity
+and VFS limitations.
 
 ## Split modules
 
@@ -24,12 +27,13 @@ GUI internals are split into focused modules that can also be imported directly:
 - [gui-form](gui-form.md)
 - [gui-loop](gui-loop.md)
 
-The web backend uses a command queue model; a host must interpret the
-commands to actually present them. `options.webBridge` receives operations
-recorded by `gui-web` individually, but immediate-mode drawing also writes
-straight to `window.messages` and is not forwarded through that callback.
-For complete frame batches, pass `options.webFrameBridge`; see the frame
-helpers below and [the browser worker graph](../samples/web-worker-graph/).
+The browser facade creates and presents its own Canvas 2D surface. The
+`gui-web` command recorder remains available independently for deterministic
+simulations and bridge integrations. `options.webBridge` receives individual
+records, but immediate-mode drawing also writes directly to `window.messages`;
+`options.webFrameBridge` receives a complete frame batch. Those callbacks are
+not required for browser presentation. Browser WebGL operations execute on a
+detached context and are composited into Canvas; a recorder alone does not present.
 
 ## Sound controls
 
@@ -131,7 +135,8 @@ Icon spec can be:
 
 - Windows: registers a default class and creates a top-level window.
 - Linux: creates a default X11 window.
-- Web: creates logical state with no native host window API calls.
+- Browser: creates a Canvas 2D element; unsupported browser contexts return an error.
+- Node.js: currently returns an error rather than a non-presenting recorder.
 
 Returns:
 
@@ -152,7 +157,8 @@ Moves the window top-left position where supported.
 
 - Windows: uses Win32 `SetWindowPos` without resizing.
 - Linux: uses X11 `XMoveWindow`.
-- Web: records `:window_move` middleware op and updates window state.
+- Browser: positions the Canvas in viewport CSS pixels; page CSS can affect layout. Initial `options.x` and `options.y` use the same coordinates. This does not move the browser's operating-system window. Screen-centering helpers use the viewport, not monitor bounds.
+- The standalone `gui-web` recorder only records the move.
 
 ### `resize(window, width, height)`
 
@@ -160,7 +166,8 @@ Resizes the window where supported.
 
 - Windows: uses Win32 `SetWindowPos` with current position.
 - Linux: uses X11 `XResizeWindow`.
-- Web: updates middleware state and records `:window_resize`.
+- Browser: updates the Canvas dimensions and queues a resize event.
+- The standalone `gui-web` recorder updates state and records `:window_resize`.
 
 ### `scale(window, scaleX, scaleY?)`
 
@@ -204,16 +211,13 @@ Optional frame batching helpers.
 - On Linux drawing uses X11; Vulkan/OpenGL native presenters are not implemented.
   `rendererInfo` reports the X11 fallback instead of claiming GPU selection.
   macOS has no native GUI backend here and window creation reports unsupported.
-- On Web, `beginFrame` clears the command list and records `:frame_begin`.
-  `endFrame` records `:frame_end`, then synchronously calls the optional
-  `webFrameBridge(commands)` with a shallow copy of `window.messages`,
-  including immediate-mode draw commands. The list is copied; the command
-  objects are not, so the host should not mutate them. Copying the list takes
-  time and memory proportional to its length. Bridge exceptions are not caught. `webBridge` still receives its individual `gui-web` records,
-  including the frame markers. Hosts using both callbacks must avoid drawing
-  the same operation twice. No browser drawing occurs without a host bridge;
-  `rendererInfo` reports `:web_commands` / `:host_unconfirmed`, not a proven
-  WebGL context or completed GPU frame.
+- In a browser, `beginFrame` clears the frame commands and `endFrame` validates
+  and presents them on Canvas 2D. Unsupported commands and presentation errors
+  fail rather than being silently ignored. `rendererInfo` reports `:canvas2d`
+  after successful presentation; this is not a claim of WebGL or GPU rendering.
+  Optional `webFrameBridge` receives a shallow copy after presentation;
+  `webBridge` receives individual `gui-web` records. Command objects are not
+  copied, and bridge exceptions are not caught.
 
 To inspect a specific request on a real host, run `magnolia
 samples/renderer-selection.oak vulkan` (or `opengl`, `d3d11`, `ddraw`, `gdi`,
@@ -250,39 +254,42 @@ Configures canvas metadata (`id`, `width`, `height`, `dpr`) and records
 
 ### `initWebGL(window, contextName?, attrs?)`
 
-Initializes WebGL middleware context metadata and records `:webgl_init`.
+Initializes a real browser WebGL context (or configures a recorder), and records `:webgl_init`.
 
 ### `webglCreateShader(window, shaderType, source)`
 
-Records shader creation and returns `{type: :ok, shader: {...}}`.
+Compiles a browser shader and returns `{type: :ok, shader: {...}}`, or an error. Recorder-only windows record the operation without compiling.
 
 ### `webglCreateProgram(window, vertexShader, fragmentShader)`
 
-Records program creation and returns `{type: :ok, program: {...}}`.
+Links a browser program and returns `{type: :ok, program: {...}}`, or an error. Recorder-only windows record the operation without linking.
 
 ### `webglUseProgram(window, program)`
 
-Sets the active program and records `:webgl_use_program`.
+Uses the program on the browser context and records `:webgl_use_program`.
 
 ### `webglClearColor(window, r, g, b, a)`
 
-Sets clear color state and records `:webgl_clear_color`.
+Sets the browser clear color and records `:webgl_clear_color`.
 
 ### `webglViewport(window, x, y, width, height)`
 
-Sets viewport state and records `:webgl_viewport`.
+Sets the browser viewport and records `:webgl_viewport`.
 
 ### `webglClear(window, mask?)`
 
-Records `:webgl_clear` (default mask is `GL_COLOR_BUFFER_BIT`).
+Clears the browser buffer and records `:webgl_clear` (default mask is `GL_COLOR_BUFFER_BIT`).
 
 ### `webglDrawArrays(window, mode?, first?, count)`
 
-Records `:webgl_draw_arrays` (default mode is `GL_TRIANGLES`).
+Draws on the browser context and records `:webgl_draw_arrays` (default mode is `GL_TRIANGLES`).
 
 ### `webglFlush(window)`
 
-Records `:webgl_flush` and returns queued commands.
+Composites a snapshot of the browser WebGL buffer into the Canvas frame, records `:webgl_flush`, and returns queued commands. See [gui-web](gui-web.md) for limitations.
+
+`webglCreateArrayBuffer(window, values)` uploads bounded float vertex data;
+`webglBindAttribute(window, program, name, buffer, size)` binds a float attribute.
 
 ## Event and loop helpers
 
@@ -307,6 +314,11 @@ Runs a simple loop:
 - applies `frameMs` pacing and clamps `dt` to `maxFrameDtMs` after long stalls
 - on Windows, marks resize/paint-related dispatches as urgent so the next frame is not delayed
 - exits on `:closed`
+
+Browser windows yield between turns using `requestAnimationFrame`, consuming at
+most 64 events from the queue present at the start of each turn. Closing the
+window removes the canvas and cancels its outstanding frame callback. A
+headless `gui-web` recorder is manually driven and is not a displayed window.
 
 ### Event-Bus integration
 
@@ -664,42 +676,12 @@ if window.type = :ok {
 }
 ```
 
-### WebGL Example (Middleware Queue)
+### WebGL and Canvas sample
 
-```oak
-gui := import('GUI')
-
-window := gui.createWindow('WebGL Sample', 960, 540, {
-    canvasId: 'app-canvas'
-})
-
-if window.type = :ok & gui.isWeb?() -> {
-    gui.createCanvas(window, 'app-canvas', {
-        width: 960
-        height: 540
-        dpr: 1
-    })
-
-    gui.initWebGL(window, 'webgl', {
-        alpha: true
-        antialias: true
-        depth: true
-    })
-
-    vert := gui.webglCreateShader(window, :vertex, 'attribute vec2 aPos; void main(){ gl_Position = vec4(aPos, 0.0, 1.0); }')
-    frag := gui.webglCreateShader(window, :fragment, 'precision mediump float; void main(){ gl_FragColor = vec4(0.08, 0.52, 0.95, 1.0); }')
-    prog := gui.webglCreateProgram(window, vert.shader, frag.shader)
-
-    gui.webglUseProgram(window, prog.program)
-    gui.webglViewport(window, 0, 0, window.width, window.height)
-    gui.webglClearColor(window, 0.02, 0.03, 0.08, 1.0)
-    gui.webglClear(window, gui.GL_COLOR_BUFFER_BIT | gui.GL_DEPTH_BUFFER_BIT)
-    gui.webglDrawArrays(window, gui.GL_TRIANGLES, 0, 3)
-
-    queued := gui.webglFlush(window)
-    println(string(queued))
-}
-```
+See `samples/gui-sample.oak`: its browser view uses an actual WebGL 1 vertex
+buffer and fragment shader, draws Canvas controls on top, and falls back to
+Canvas if WebGL initialization fails. The browser test checks presentation and
+input. Node GUI presentation and a full WebGL API are not yet implemented.
 
 ### Logging Sample
 

@@ -1,6 +1,11 @@
 package main
 
 import (
+	"bytes"
+	"math/rand"
+	"os"
+	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -381,5 +386,98 @@ func TestParseTopLevelMissingComma(t *testing.T) {
 	_, err := p.parse()
 	if err == nil || !strings.Contains(err.Error(), "Unexpected token var(y), expected ,") {
 		t.Fatalf("expected top-level comma error, got %v", err)
+	}
+}
+
+// referenceLiteralDecode preserves the original rune-by-rune decoder as an
+// independent oracle, including invalid UTF-8 and malformed escape behavior.
+func referenceLiteralDecode(payload string) []byte {
+	var out bytes.Buffer
+	runes := []rune(payload)
+	for i := 0; i < len(runes); i++ {
+		c := runes[i]
+		if c == '\\' {
+			if i+1 >= len(runes) {
+				break
+			}
+			i++
+			c = runes[i]
+			switch c {
+			case 't':
+				_ = out.WriteByte('\t')
+			case 'n':
+				_ = out.WriteByte('\n')
+			case 'r':
+				_ = out.WriteByte('\r')
+			case 'f':
+				_ = out.WriteByte('\f')
+			case 'x':
+				if i+2 >= len(runes) {
+					_ = out.WriteByte('x')
+					continue
+				}
+				hex, err := strconv.ParseUint(string(runes[i+1])+string(runes[i+2]), 16, 8)
+				if err == nil {
+					i += 2
+					_ = out.WriteByte(byte(hex))
+				} else {
+					_ = out.WriteByte('x')
+				}
+			default:
+				_, _ = out.WriteRune(c)
+			}
+		} else {
+			_, _ = out.WriteRune(c)
+		}
+	}
+	return out.Bytes()
+}
+
+func TestStringLiteralDecoderDifferential(t *testing.T) {
+	cases := []string{"", "ascii text", "é😀", "\\", "\\n\\t\\r\\f", "\\x00\\xff", "\\x1", "\\xZZ", string([]byte{0xff, 'a'})}
+	random := rand.New(rand.NewSource(59861))
+	alphabet := []byte{'a', 'x', '0', 'f', 'n', '\\', '\'', '\n', 0, 0x80, 0xc3, 0xa9, 0xff}
+	for i := 0; i < 4096; i++ {
+		b := make([]byte, random.Intn(64))
+		for j := range b {
+			b[j] = alphabet[random.Intn(len(alphabet))]
+		}
+		cases = append(cases, string(b))
+	}
+	for _, input := range cases {
+		p := newParser([]token{{kind: stringLiteral, payload: input}})
+		node, err := p.parseUnit()
+		if err != nil {
+			t.Fatalf("%q: %v", input, err)
+		}
+		got := node.(stringNode).payload
+		want := referenceLiteralDecode(input)
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("input %q: got %x (%v), want %x (%v)", input, got, got == nil, want, want == nil)
+		}
+	}
+	p := newParser([]token{{kind: stringLiteral, payload: "same"}, {kind: stringLiteral, payload: "same"}})
+	a, _ := p.parseUnit()
+	b, _ := p.parseUnit()
+	a.(stringNode).payload[0] = 'X'
+	if string(b.(stringNode).payload) != "same" {
+		t.Fatal("decoded strings unexpectedly share mutable storage")
+	}
+}
+
+// The Go parser must accept the production C code generator as well as
+// focused syntax fixtures. Keep this as an ordinary test, not an env-driven
+// scratch probe that silently skips during CI.
+func TestParseCodegenC(t *testing.T) {
+	const path = "lib/codegen-c.oak"
+	source, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tokenizer := newTokenizer(string(source), path)
+	tokens := tokenizer.tokenize()
+	parser := newParser(tokens)
+	if _, err := parser.parse(); err != nil {
+		t.Fatalf("parse %s: %v", path, err)
 	}
 }

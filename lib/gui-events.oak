@@ -3,10 +3,11 @@
 // Magnolia GUI facade.
 
 windows := import('windows')
-eventBusLib := import('async/event-bus')
+eventRegistry := import('gui-event-bus')
 { _default: _default } := import('gui-common')
 guiInput := import('gui-input')
 guiThread := import('gui-thread')
+guiResolution := import('gui-resolution')
 bytes := import('bytes')
 
 // ─── Thread-safe event emission ─────────────────────────────────────────────
@@ -36,58 +37,22 @@ fn emitFromWorker(window, event, payload) emitThreadSafe(window, event, payload)
 // Reusable coordinate result — avoids allocating a new {x:, y:} per dispatch.
 _mapResult := { x: 0, y: 0 }
 
-fn _mapMouseXY(window, physX, physY) {
-	r := window._res
-	if r != ? {
-		true -> {
-			sx := _default(r.sx, 1.0)
-			sy := _default(r.sy, 1.0)
-			ox := _default(r.ox, 0)
-			oy := _default(r.oy, 0)
-			_mapResult.x <- if sx > 0 { true -> int((float(physX) - float(ox)) / sx), _ -> physX }
-			_mapResult.y <- if sy > 0 { true -> int((float(physY) - float(oy)) / sy), _ -> physY }
-			_mapResult
-		}
-		_ -> {
-			_mapResult.x <- physX
-			_mapResult.y <- physY
-			_mapResult
-		}
-	}
-}
+fn _mapMouseXY(window, physX, physY) guiResolution.physicalToLogicalInto(window, physX, physY, _mapResult)
 
 // ─── Event bus lazy init ────────────────────────────────────────────────────
 
-fn _ensureEventBus(window) if window.type {
-	:ok -> {
-		bus := window.eventBus
-		if bus {
-			? -> {
-				created := eventBusLib.create()
-				window.eventBus <- created
-				created
-			}
-			_ -> bus
-		}
-	}
-}
+fn _ensureEventBus(window) eventRegistry.ensure(window)
 
 fn eventBus(window) _ensureEventBus(window)
 
-fn on(window, event, handler) if bus := _ensureEventBus(window) {
-	? -> ?
-	_ -> bus.on(event, handler)
-}
+fn on(window, event, handler) eventRegistry.on(window, event, handler)
 
 fn once(window, event, handler) if bus := _ensureEventBus(window) {
 	? -> ?
 	_ -> bus.once(event, handler)
 }
 
-fn off(window, event, tokenOrHandler) if bus := _ensureEventBus(window) {
-	? -> 0
-	_ -> bus.off(event, tokenOrHandler)
-}
+fn off(window, event, tokenOrHandler) eventRegistry.off(window, event, tokenOrHandler)
 
 fn emit(window, event, payload, onDone) if bus := _ensureEventBus(window) {
 	? -> 0
@@ -302,6 +267,11 @@ fn _extractKeyEvent(window, evt, expectedMsgType, expectedEvtType) if true {
 	evt.type = expectedEvtType -> {
 		{ matched: true, key: _default(evt.key, ?), evt: evt }
 	}
+	window.backend = :web & type(evt.event) = :object &
+		((expectedEvtType = :keyDown & evt.event.type = :keydown) |
+		(expectedEvtType = :keyUp & evt.event.type = :keyup)) -> {
+		{ matched: true, key: _default(evt.event.key, ?), evt: evt.event }
+	}
 	formMsgType(window) = expectedMsgType -> {
 		vk := formMsgWParam(window)
 		key := _vkKeyName(vk)
@@ -344,68 +314,47 @@ fn onceKeyUpEvent(window, handler) {
 	token
 }
 
-// ─── Win32 mouse/keyboard dispatch subscribers ──────────────────────────────
-// Each helper subscribes to :dispatch and fires handler only when the
-// Windows message type matches. Returns the token for gui.off().
-
-fn onMouseMove(window, handler) on(window, :dispatch, fn(_) if formMsgType(window) =
-	FORM_WM_MOUSEMOVE -> {
-	lp := formMsgLParam(window)
-	m := _mapMouseXY(window, formLoWord(lp), formHiWord(lp))
-	handler(m.x, m.y)
+// ─── Cross-platform mouse dispatch subscribers ──────────────────────────────
+// Browser events carry CSS-normalized canvas coordinates in the dispatch
+// envelope. Native Win32 events continue to use the message buffer.
+fn _onMouse(window, handler, nativeType, webType, webButton) on(window, :dispatch, fn(step) {
+	evt := if window.backend = :web {true -> step.event, _ -> ?}
+	if type(evt) = :object & evt.type = webType {
+		true -> if (type(evt.x) = :int | type(evt.x) = :float) &
+			(type(evt.y) = :int | type(evt.y) = :float) &
+			(webButton = ? | evt.button = webButton) -> {
+			m := _mapMouseXY(window, int(evt.x), int(evt.y))
+			handler(m.x, m.y)
+		}
+		_ -> if window.backend != :web & formMsgType(window) = nativeType -> {
+			lp := formMsgLParam(window)
+			m := _mapMouseXY(window, formLoWord(lp), formHiWord(lp))
+			handler(m.x, m.y)
+		}
+	}
 })
 
-fn onLButtonDown(window, handler) on(window, :dispatch, fn(_) if formMsgType(window) =
-	FORM_WM_LBUTTONDOWN -> {
-	lp := formMsgLParam(window)
-	m := _mapMouseXY(window, formLoWord(lp), formHiWord(lp))
-	handler(m.x, m.y)
-})
+fn onMouseMove(window, handler) _onMouse(window, handler, FORM_WM_MOUSEMOVE, :mousemove, ?)
+fn onLButtonDown(window, handler) _onMouse(window, handler, FORM_WM_LBUTTONDOWN, :mousedown, 0)
+fn onLButtonUp(window, handler) _onMouse(window, handler, FORM_WM_LBUTTONUP, :mouseup, 0)
+fn onRButtonDown(window, handler) _onMouse(window, handler, FORM_WM_RBUTTONDOWN, :mousedown, 2)
+fn onRButtonUp(window, handler) _onMouse(window, handler, FORM_WM_RBUTTONUP, :mouseup, 2)
+fn onMButtonDown(window, handler) _onMouse(window, handler, FORM_WM_MBUTTONDOWN, :mousedown, 1)
+fn onMButtonUp(window, handler) _onMouse(window, handler, FORM_WM_MBUTTONUP, :mouseup, 1)
 
-fn onLButtonUp(window, handler) on(window, :dispatch, fn(_) if formMsgType(window) =
-	FORM_WM_LBUTTONUP -> {
-	lp := formMsgLParam(window)
-	m := _mapMouseXY(window, formLoWord(lp), formHiWord(lp))
-	handler(m.x, m.y)
-})
-
-fn onRButtonDown(window, handler) on(window, :dispatch, fn(_) if formMsgType(window) =
-	FORM_WM_RBUTTONDOWN -> {
-	lp := formMsgLParam(window)
-	m := _mapMouseXY(window, formLoWord(lp), formHiWord(lp))
-	handler(m.x, m.y)
-})
-
-fn onRButtonUp(window, handler) on(window, :dispatch, fn(_) if formMsgType(window) =
-	FORM_WM_RBUTTONUP -> {
-	lp := formMsgLParam(window)
-	m := _mapMouseXY(window, formLoWord(lp), formHiWord(lp))
-	handler(m.x, m.y)
-})
-
-fn onMButtonDown(window, handler) on(window, :dispatch, fn(_) if formMsgType(window) =
-	FORM_WM_MBUTTONDOWN -> {
-	lp := formMsgLParam(window)
-	m := _mapMouseXY(window, formLoWord(lp), formHiWord(lp))
-	handler(m.x, m.y)
-})
-
-fn onMButtonUp(window, handler) on(window, :dispatch, fn(_) if formMsgType(window) =
-	FORM_WM_MBUTTONUP -> {
-	lp := formMsgLParam(window)
-	m := _mapMouseXY(window, formLoWord(lp), formHiWord(lp))
-	handler(m.x, m.y)
-})
-
-// WM_MOUSEWHEEL: wParam high word = wheel delta (signed, 120 per notch).
-// wParam low word = MK_ key flags. lParam = screen coords (not client).
-fn onMouseWheel(window, handler) on(window, :dispatch, fn(_) if formMsgType(window) =
-	FORM_WM_MOUSEWHEEL -> {
-	wp := formMsgWParam(window)
-	// high word of wParam is a signed 16-bit delta
-	raw := (wp >> 16) & 65535
-	delta := if raw > 32767 { true -> raw - 65536, _ -> raw }
-	handler(delta)
+// Win32 reports 120 per wheel notch. Browser deltas use the device's DOM
+// deltaMode units, with sign inverted so scrolling up is positive on both.
+fn onMouseWheel(window, handler) on(window, :dispatch, fn(step) {
+	evt := if window.backend = :web {true -> step.event, _ -> ?}
+	if type(evt) = :object & evt.type = :wheel {
+		true -> if type(evt.delta) = :int | type(evt.delta) = :float -> handler(evt.delta)
+		_ -> if window.backend != :web & formMsgType(window) = FORM_WM_MOUSEWHEEL -> {
+			wp := formMsgWParam(window)
+			raw := (wp >> 16) & 65535
+			delta := if raw > 32767 { true -> raw - 65536, _ -> raw }
+			handler(delta)
+		}
+	}
 })
 
 fn onLButtonDblClk(window, handler) on(window, :dispatch, fn(_) if formMsgType(window) =
@@ -457,69 +406,45 @@ fn onMouseLeave(window, handler) {
 }
 
 fn onKeyDown(window, handler) on(window, :dispatch, fn(evt) {
-	// web/headless hosts publish pre-extracted { type, key } payloads
 	if evt.type = :keyDown {
 		true -> handler(_default(evt.key, ?))
-		_ -> if formMsgType(window) = FORM_WM_KEYDOWN -> handler(formMsgWParam(window))
+		_ -> if window.backend = :web & type(evt.event) = :object & evt.event.type = :keydown {
+			true -> handler(_default(evt.event.key, ?))
+			_ -> if formMsgType(window) = FORM_WM_KEYDOWN -> handler(formMsgWParam(window))
+		}
 	}
 })
 
 fn onKeyUp(window, handler) on(window, :dispatch, fn(evt) if evt.type = :keyUp {
 	true -> handler(_default(evt.key, ?))
-	_ -> if formMsgType(window) = FORM_WM_KEYUP -> handler(formMsgWParam(window))
+	_ -> if window.backend = :web & type(evt.event) = :object & evt.event.type = :keyup {
+		true -> handler(_default(evt.event.key, ?))
+		_ -> if formMsgType(window) = FORM_WM_KEYUP -> handler(formMsgWParam(window))
+	}
 })
 
 fn onChar(window, handler) on(window, :dispatch, fn(_) if formMsgType(window) = FORM_WM_CHAR -> {
 	handler(formMsgWParam(window))
 })
 
-fn onResize(window, handler) on(window, :dispatch, fn(_) if formMsgType(window) = GUI_WM_SIZE -> {
-	lp := formMsgLParam(window)
-	physW := formLoWord(lp)
-	physH := formHiWord(lp)
-	// Refresh scale factors when the physical window changes.
-	// Write to _res sub-object directly to avoid extra module call.
-	r := window._res
-	if r != ? {
-		true -> {
-			r.pw <- physW
-			r.ph <- physH
-			// Inline recompute of scale factors
-			dw := float(r.dw)
-			dh := float(r.dh)
-			pw := float(physW)
-			ph := float(physH)
-			mode := _default(r.mode, 'fit')
-			pp := _default(r.pp, false)
-			if mode {
-				'stretch' -> {
-					r.sx <- pw / dw
-					r.sy <- ph / dh
-					r.ox <- 0
-					r.oy <- 0
-				}
-				'fill' -> {
-					s := if pw / dw > ph / dh { true -> pw / dw, _ -> ph / dh }
-					r.sx <- s
-					r.sy <- s
-					r.ox <- int((pw - dw * s) / 2.0)
-					r.oy <- int((ph - dh * s) / 2.0)
-				}
-				_ -> {
-					s := if pw / dw < ph / dh { true -> pw / dw, _ -> ph / dh }
-					if pp -> {
-						floored := int(s)
-						if floored < 1 { true -> s <- 1.0, _ -> s <- float(floored) }
-					}
-					r.sx <- s
-					r.sy <- s
-					r.ox <- int((pw - dw * s) / 2.0)
-					r.oy <- int((ph - dh * s) / 2.0)
-				}
-			}
-			handler(r.dw, r.dh)
+// Report logical dimensions with design resolution, physical dimensions otherwise.
+// Use the same scale computation as creation and programmatic resize.
+fn _deliverResize(window, handler, width, height) if window._res != ? {
+	true -> {
+		guiResolution.updatePhysicalSize(window, width, height)
+		handler(window._res.dw, window._res.dh)
+	}
+	_ -> handler(width, height)
+}
+fn onResize(window, handler) on(window, :dispatch, fn(step) {
+	evt := if window.backend = :web {true -> step.event, _ -> ?}
+	if type(evt) = :object & evt.type = :resize {
+		true -> if type(evt.width) = :int & type(evt.height) = :int & evt.width >= 0 & evt.height >= 0 ->
+			_deliverResize(window, handler, evt.width, evt.height)
+		_ -> if window.backend != :web & formMsgType(window) = GUI_WM_SIZE -> {
+			lp := formMsgLParam(window)
+			_deliverResize(window, handler, formLoWord(lp), formHiWord(lp))
 		}
-		_ -> handler(physW, physH)
 	}
 })
 

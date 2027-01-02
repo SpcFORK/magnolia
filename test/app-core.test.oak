@@ -1,0 +1,143 @@
+core := import('app-core')
+
+fn run(t) {
+	{
+		s := core.create()
+		a := s.state()
+		bad := s.activate()
+		b := s.mount()
+		c := s.activate()
+		d := s.suspend()
+		e := s.unmount()
+		f := s.mount()
+		g := s.dispose()
+		h := s.dispose()
+		'lifecycle transitions and idempotent disposal' |> t.eq(
+			[a, bad.type, b.value, c.value, d.value, e.value, f.value,
+			 g.type, g.released, h.type, h.released, s.state()]
+			[:created, :error, :mounted, :active, :suspended, :unmounted, :mounted,
+			 :ok, 0, :ok, 0, :disposed]
+		)
+	}
+	{
+		s := core.create()
+		s.mount()
+		s.activate()
+		bad := s.unmount()
+		'active scope must suspend before unmount' |> t.eq([bad.type, s.state()], [:error, :active])
+	}
+	{
+		s := core.create()
+		seen := []
+		a := s.own(fn() seen << 1)
+		b := s.own(fn() seen << 2)
+		c := s.own(fn() seen << 3)
+		early := s.release(b.value)
+		again := s.release(b.value)
+		result := s.dispose()
+		'release once and dispose in reverse registration order' |> t.eq(
+			[a.type, c.type, early.type, again.type, seen, result.type, result.released, s.size()]
+			[:ok, :ok, :ok, :error, [2, 3, 1], :ok, 2, 0]
+		)
+	}
+	{
+		a := core.create()
+		b := core.create()
+		seen := []
+		ta := a.own(fn() seen << :a)
+		tb := b.own(fn() seen << :b)
+		cross := b.release(ta.value)
+		b.release(tb.value)
+		a.dispose()
+		'ownership tokens cannot accidentally release another scope' |> t.eq([cross.type, seen], [:error, [:b, :a]])
+	}
+	{
+		s := core.create()
+		seen := []
+		token := 0
+		r := s.own(fn() { seen << s.release(token).type, seen << :once })
+		token <- r.value
+		result := s.release(token)
+		'reentrant release does not run a resource twice' |> t.eq([result.type, seen, s.size()], [:ok, [:error, :once], 0])
+	}
+	{
+		s := core.create()
+		seen := []
+		s.own(fn() seen << :last)
+		s.own(fn() { seen << :bad, { type: :error, message: 'failed' } })
+		s.own(fn() {
+			seen << s.dispose().type
+			seen << s.own(fn() ?).type
+			seen << s.release(1).type
+		})
+		result := s.dispose()
+		'cleanup errors aggregate and do not stop later releases' |> t.eq(
+			[seen, result.type, result.released, len(result.failures), result.failures.0.cause.message, s.state(), s.size()]
+			[[:error, :error, :error, :bad, :last], :error, 3, 1, 'failed', :disposed, 0]
+		)
+	}
+	{
+		s := core.create()
+		r := s.own(fn() { type: :error, message: 'no' })
+		failed := s.release(r.value)
+		again := s.release(r.value)
+		'incremental release detaches even if cleanup returns an error' |> t.eq(
+			[failed.type, failed.cause.message, again.type, s.size()]
+			[:error, 'no', :error, 0]
+		)
+	}
+	{
+		s := core.create()
+		seen := []
+		s.own(fn() seen << :other)
+		r := s.own(fn() { seen << :begin, outcome := s.dispose(), seen << outcome.released })
+		result := s.release(r.value)
+		'disposal during manual cleanup never releases the current entry twice' |> t.eq(
+			[result.type, seen, s.state(), s.size()]
+			[:ok, [:begin, :other, 1], :disposed, 0]
+		)
+	}
+	{
+		s := core.create()
+		seen := []
+		r := s.own(fn() { s.own(fn() seen << :added), seen << :released })
+		s.release(r.value)
+		before := s.size()
+		s.dispose()
+		'reentrant registration during manual release remains owned' |> t.eq([before, seen], [1, [:released, :added]])
+	}
+	{
+		s := core.create()
+		bad := s.own(1)
+		s.dispose()
+		closed := s.own(fn() ?)
+		'disposed scopes reject new resources' |> t.eq([bad.type, closed.type, s.size()], [:error, :error, 0])
+	}
+	{
+		s := core.create()
+		count := 0
+		fn cycle(i) if i < core.MAX_RESOURCES + 3 {
+			true -> {
+				r := s.own(fn() count <- count + 1)
+				if r.type = :ok -> s.release(r.value)
+				cycle(i + 1)
+			}
+		}
+		cycle(0)
+		'released tombstones are compacted before the bound' |> t.eq([count, s.size()], [core.MAX_RESOURCES + 3, 0])
+	}
+	{
+		s := core.create()
+		fn fill(i) if i < core.MAX_RESOURCES {
+			true -> { s.own(fn() ?), fill(i + 1) }
+		}
+		fill(0)
+		extra := s.own(fn() ?)
+		before := s.size()
+		result := s.dispose()
+		'active resources have an explicit bound' |> t.eq(
+			[extra.type, before, result.released, s.size()]
+			[:error, core.MAX_RESOURCES, core.MAX_RESOURCES, 0]
+		)
+	}
+}

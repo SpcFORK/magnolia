@@ -2,6 +2,10 @@
 
 `import('data-csv')` provides RFC 4180 CSV parsing and serialization with support for quoted fields, embedded newlines, and configurable delimiters.
 
+`loadChecked(path, schema, vfs?)` reads a file and validates the header and
+rows; see [checked CSV files](csv-files.md) for its result and limitations.
+The existing parser is permissive and is not a strict RFC validator.
+
 ## Quick Start
 
 ```oak

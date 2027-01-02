@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math"
 	"os"
@@ -674,8 +675,11 @@ func (co *compiler) addAtom(name string) int {
 }
 
 func (co *compiler) addFloat(v float64) int {
+	// Numeric equality merges +0 and -0, but their signs are observable in
+	// formatting and arithmetic. Intern the exact representation instead.
+	bits := math.Float64bits(v)
 	for i, c := range co.constants {
-		if c.kind == constFloat && c.f == v {
+		if c.kind == constFloat && math.Float64bits(c.f) == bits {
 			return i
 		}
 	}
@@ -776,6 +780,13 @@ func (co *compiler) resolveUpvalue(name string) bool {
 // assignment that opted into statement mode) so the caller can skip the
 // POP. TODO-28b.
 func (co *compiler) compileStmtExpr(expr astNode) bool {
+	// Literal values in statement position are discarded, cannot fail and
+	// have no side effects. Keep all other expressions, and keep the final
+	// expression in compileNodeTail/compileNodesInto as the result.
+	switch expr.(type) {
+	case intNode, floatNode, boolNode, stringNode, atomNode, nullNode:
+		return true
+	}
 	// Determine the stack effect from the direct statement, not from mutable
 	// compiler state: compiling its RHS can recursively compile more statements
 	// (including function bodies) and must not overwrite this decision.
@@ -1260,6 +1271,38 @@ func bytecodePureExpr(node astNode) bool {
 	return false
 }
 
+// storeDestructured consumes one extracted value and resolves its target with
+// the same local/upvalue rules as a simple assignment. The source container
+// remains below it on the VM stack for the remaining pattern entries.
+func (co *compiler) storeDestructured(name string, isLocal bool) {
+	localIdx := co.resolveLocal(name)
+	if isLocal {
+		localIdx = co.declareLocal(name)
+		co.markMutated(name)
+	}
+	if localIdx >= 0 {
+		if len(co.parentLocals) == 0 {
+			co.markMutated(name)
+		}
+		co.emitOp(opStoreLocal)
+		co.emitU16(localIdx)
+	} else if depth, slot, ok := co.resolveUpvalueCoord(name); ok {
+		if depth == len(co.parentLocals) {
+			co.markMutated(name)
+		}
+		co.emitOp(opStoreUpvalFast)
+		co.emitU16(depth)
+		co.emitU16(slot)
+		co.emitU16(co.addString(name))
+	} else if co.resolveUpvalue(name) {
+		co.emitOp(opStoreUpval)
+		co.emitU16(co.addString(name))
+	} else {
+		co.emitOp(opStoreLocal)
+		co.emitU16(co.declareLocal(name))
+	}
+}
+
 // compileAssignment handles := and <- for identifiers, property access, and
 // destructuring. stmt marks a statement-position assignment (TODO-28b): the
 // assigned value is discarded by the block loop, so identifier/property
@@ -1381,9 +1424,7 @@ func (co *compiler) compileAssignment(n assignmentNode, stmt bool) {
 				co.emitOp(opConstInt)
 				co.emitI32(i)
 				co.emitOp(opGetProp)
-				idx := co.declareLocal(ident.payload)
-				co.emitOp(opStoreLocal)
-				co.emitU16(idx)
+				co.storeDestructured(ident.payload, n.isLocal)
 			}
 		}
 
@@ -1401,9 +1442,7 @@ func (co *compiler) compileAssignment(n assignmentNode, stmt bool) {
 				co.emitOp(opGetProp)
 			}
 			if ident, ok := entry.val.(identifierNode); ok {
-				idx := co.declareLocal(ident.payload)
-				co.emitOp(opStoreLocal)
-				co.emitU16(idx)
+				co.storeDestructured(ident.payload, n.isLocal)
 			} else {
 				co.emitOp(opPop)
 			}
@@ -1495,6 +1534,12 @@ func (co *compiler) compileIfTail(n ifExprNode, isTail bool) {
 			// single shared body emitted after all tests.
 			var toBody []int
 			for _, t := range g.targets {
+				// A failed target must try the next target in the group, not
+				// skip the shared body and all the remaining candidates.
+				if len(groupSkips) > 0 {
+					co.patchI32(groupSkips[len(groupSkips)-1], co.offset())
+					groupSkips = groupSkips[:0]
+				}
 				if bt, isBool := t.(boolNode); isBool {
 					// TODO-28a wave 2 (+2e): equality-with-bool guard.
 					// opEqTrueJump peeks the cond and falls through on
@@ -2086,20 +2131,9 @@ func (co *compiler) compileFnCall(n fnCallNode) {
 }
 
 func (co *compiler) compileFnCallTail(n fnCallNode, isTail bool) {
-	// Check for import() calls
-	if ident, ok := n.fn.(identifierNode); ok && ident.payload == "import" && len(n.args) == 1 && n.restArg == nil {
-		if strArg, ok := n.args[0].(stringNode); ok {
-			// import('literal') → opImport with constant index
-			idx := co.addString(string(strArg.payload))
-			co.emitOp(opImport)
-			co.emitU16(idx)
-			return
-		}
-		// import(expr) → evaluate expr, then opImportDyn
-		co.compileNode(n.args[0])
-		co.emitOp(opImportDyn)
-		return
-	}
+	// Resolve import like every other function value. An identifier named
+	// import can be rebound, captured or passed as an argument; emitting an
+	// unconditional import opcode bypasses those lexical bindings.
 
 	// Do not specialize a call solely from a map/filter/each/reduce spelling.
 	// The callee and the standard-library helpers are mutable, and std's
@@ -2112,146 +2146,12 @@ func (co *compiler) compileFnCallTail(n fnCallNode, isTail bool) {
 	// Keep opBuiltin execution for existing chunks, but do not emit an
 	// unguarded spelling-based specialization here.
 
-	// TODO-28d: self-recursive call fusion. The callee name is the function
-	// being compiled (pre-declared in the enclosing scope, so it can only
-	// resolve as an upvalue — a shadowing local disables the fusion), the
-	// arity matches exactly, rest args excluded. Args only, no callee.
-	// Checked FIRST: strictly cheaper than the known-callee cache (no
-	// resolution at all).
-	if n.restArg == nil && len(co.fnCtxStack) > 0 {
-		if id, ok := n.fn.(identifierNode); ok {
-			ctx := co.fnCtxStack[len(co.fnCtxStack)-1]
-			if id.payload == ctx.name && ctx.name != "" && len(n.args) == ctx.arity && co.resolveLocal(id.payload) < 0 {
-				// TODO-28d wave 3d: identity-arg elision. When arg i IS the
-				// callee's own param i (bare identifier resolving to local
-				// slot i), a tail frame-reuse call would copy locals[i] onto
-				// itself — pushing it is pure waste. Wave 3g adds one
-				// literal-STEP arg (locals[s] ± imm with s == its own param
-				// index — the recursion counter): computed in the op instead
-				// of pushed. Only sound when every other arg is
-				// side-effect-free (an impure arg evaluated before the frame
-				// copy could observe a rebounded identity/counter local);
-				// arity ≤ 8 for the u8 mask.
-				mask := 0
-				decSlot := -1
-				var decImm int64
-				othersPure := true
-				for ai, arg := range n.args {
-					if aid, okA := arg.(identifierNode); okA {
-						if sl := co.resolveLocal(aid.payload); sl == ai {
-							mask |= 1 << uint(ai)
-							continue
-						}
-					}
-					if bd, okB := arg.(binaryNode); okB && (bd.op == minus || bd.op == plus) && decSlot < 0 {
-						if bid, okI := bd.left.(identifierNode); okI {
-							if sl := co.resolveLocal(bid.payload); sl == ai {
-								if lit, okL := bd.right.(intNode); okL && lit.payload >= math.MinInt32 && lit.payload <= math.MaxInt32 {
-									// arg = locals[ai] - decImm: `a - k` gives
-									// decImm = k; `a + k` gives decImm = -k
-									// (stays inside i32 — see range guards).
-									if bd.op == minus {
-										if lit.payload > math.MinInt32 {
-											decSlot, decImm = ai, lit.payload
-											continue
-										}
-									} else if lit.payload > math.MinInt32 {
-										decSlot, decImm = ai, -lit.payload
-										continue
-									}
-								}
-							}
-						}
-					}
-					if !isPureCompileNode(arg) {
-						othersPure = false
-					}
-				}
-				if len(co.parentLocals) > 0 && len(n.args) <= 8 && (mask != 0 || decSlot >= 0) && othersPure {
-					for ai, arg := range n.args {
-						if mask&(1<<uint(ai)) != 0 || ai == decSlot {
-							continue
-						}
-						co.compileNode(arg)
-					}
-					if isTail {
-						// Frame-reuse variants: elided args are already in the
-						// frame's locals; the copy skips them.
-						if decSlot >= 0 {
-							co.emitOp(opTailCallSelfStep)
-							co.emit(byte(len(n.args) & 0xFF))
-							co.emit(byte(mask))
-							co.emitU16(decSlot)
-							co.emitI32(int(decImm))
-						} else {
-							co.emitOp(opTailCallSelfInplace)
-							co.emit(byte(len(n.args) & 0xFF))
-							co.emit(byte(mask))
-						}
-					} else {
-						// TODO-28d wave 3h: NON-tail self-call with elided
-						// args — the callee's fresh frame needs the values,
-						// so the VM rebuilds the full arg list from the
-						// caller's locals (identity args) and the in-op
-						// counter computation, without LOAD_LOCAL/
-						// ADD_CONST_LOCAL dispatches. Old order is preserved:
-						// all other args proved pure, so nothing could
-						// observe a locals rebound between positions.
-						co.emitOp(opCallSelfElide)
-						co.emit(byte(len(n.args) & 0xFF))
-						co.emit(byte(mask))
-						if decSlot >= 0 {
-							co.emitU16(decSlot)
-							co.emitI32(int(decImm))
-						} else {
-							co.emitU16(0xFFFF)
-							co.emitI32(0)
-						}
-					}
-					return
-				}
-				for _, arg := range n.args {
-					co.compileNode(arg)
-				}
-				if isTail && len(co.parentLocals) > 0 {
-					co.emitOp(opTailCallSelf)
-				} else {
-					co.emitOp(opCallSelf)
-				}
-				co.emit(byte(len(n.args) & 0xFF))
-				return
-			}
-		}
-	}
+	// Recursive names are mutable bindings. Do not infer the callee from the
+	// current frame: it may have been rebound since this closure was created,
+	// including through a later evaluation. Resolve it before evaluating args.
 
-	// TODO-28d wave 2e: known-callee fusion — the callee is a plain
-	// identifier that resolves to the CHUNK TOP LEVEL and is never mutated
-	// anywhere. Only then is the callee closure instance stable for the
-	// whole run, which is what lets the VM memoize it per site and skip
-	// the scope-chain resolution on hits. Inner-fn callees are created
-	// fresh per enclosing call — an armed cache would serve a stale
-	// closure from a previous activation (found by TestBytecodeObjectSpread).
-	if id, ok := n.fn.(identifierNode); ok && n.restArg == nil && id.payload != "" && co.resolveLocal(id.payload) < 0 {
-		if depth, uslot, ok2 := co.resolveUpvalueCoord(id.payload); ok2 && len(co.parentLocals) > 0 && depth == len(co.parentLocals) && !co.mutatedNames[id.payload] {
-			nameIdx := co.addString(id.payload)
-			siteIdx := co.knownSiteCount
-			co.knownSiteCount++
-			for _, arg := range n.args {
-				co.compileNode(arg)
-			}
-			if isTail && len(co.parentLocals) > 0 {
-				co.emitOp(opTailCallKnown)
-			} else {
-				co.emitOp(opCallKnown)
-			}
-			co.emitU16(depth)
-			co.emitU16(uslot)
-			co.emitU16(nameIdx)
-			co.emitU16(siteIdx)
-			co.emit(byte(len(n.args) & 0xFF))
-			return
-		}
-	}
+	// A later evaluation may rebind even a chunk-top-level function, so
+	// do not memoize a callee solely from this chunk's mutation analysis.
 
 	// Generic function call
 	co.compileNode(n.fn)
@@ -2312,15 +2212,7 @@ func compileNodesInto(co *compiler, nodes []astNode) {
 }
 
 func compileToByteCode(nodes []astNode) *bytecodeChunk {
-	// Pass 1 (harvest): a throwaway compile collects mutatedNames/defCount.
-	// The opCallKnown fusion is order-sensitive — a call site compiled
-	// BEFORE a rebinding must still see the mark — so the real pass is
-	// seeded with the full-program set. Marks depend only on the AST, so
-	// both passes harvest identical sets.
-	probe := newCompiler()
-	compileNodesInto(probe, nodes)
 	co := newCompiler()
-	co.mutatedNames = probe.mutatedNames // shared: same traversal, same marks
 	compileNodesInto(co, nodes)
 	co.emitOp(opHalt)
 
@@ -2735,18 +2627,18 @@ func (vm *VM) fetchU8() byte {
 	return b
 }
 
+// Decode before advancing the PC, including on a truncated operand. The
+// standard little-endian helpers allow these hot methods to inline in VM.run.
 func (vm *VM) fetchU16() int {
-	lo := vm.chunk.code[vm.pc]
-	hi := vm.chunk.code[vm.pc+1]
+	v := binary.LittleEndian.Uint16(vm.chunk.code[vm.pc:])
 	vm.pc += 2
-	return int(lo) | int(hi)<<8
+	return int(v)
 }
 
 func (vm *VM) fetchI32() int {
-	b := vm.chunk.code
-	v := int(int32(b[vm.pc]) | int32(b[vm.pc+1])<<8 | int32(b[vm.pc+2])<<16 | int32(b[vm.pc+3])<<24)
+	v := binary.LittleEndian.Uint32(vm.chunk.code[vm.pc:])
 	vm.pc += 4
-	return v
+	return int(int32(v))
 }
 
 // currentFrame returns the top call frame, or nil at top-level.
@@ -5941,7 +5833,10 @@ func (c *closureVal) Eq(other Value) bool {
 	}
 
 	if oc, ok := other.(*closureVal); ok {
-		return c.fnIdx == oc.fnIdx
+		// A function template may be instantiated multiple times, including
+		// with different captured scopes. Aliases share the closure value;
+		// independently evaluated closures must remain distinct.
+		return c == oc
 	}
 	return false
 }

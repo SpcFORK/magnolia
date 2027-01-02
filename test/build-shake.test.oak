@@ -1,0 +1,66 @@
+std := import('std')
+shake := import('build-shake')
+
+fn run(t) {
+ // Only discarded literals are safe to remove without effect or binding
+ // analysis. Keep the result, unknown nodes and all scope metadata.
+ literal := {type: :string, val:'discard me'}
+ effect := {type: :fnCall, function:{type: :identifier, val:'f'}, args:[], restArg:?}
+ last := {type: :int, val:42}
+ block := {type: :block, exprs:[literal,effect,last], decls:['visible'], hasLocal:true}
+ result := shake.block(block)
+ 'AST block shaking keeps effects, result and scope metadata without mutating input' |> t.eq([
+  result.exprs, result.decls, result.hasLocal, len(block.exprs)
+ ], [[effect,last],['visible'],true,3])
+ 'a final literal is a value and an unknown expression may have effects' |> t.eq(
+  shake.block({type: :block, exprs:[{type: :unknown},literal]}).exprs, [{type: :unknown},literal])
+ 'non-block and empty-block inputs are unchanged' |> t.eq([
+  shake.block(literal), shake.block({type: :block, exprs:[]}).exprs
+ ], [literal, []])
+ // Direct VM compiler entry points do not necessarily pass through build.
+ vm := import('wasm-vm')
+ ast := import('syntax').parse('\'dead\'\n42')
+ tree := {type: :block, exprs:ast}
+ wasmOn := vm.compileProgram(tree)
+ wasmOff := vm.compileProgram(tree, false)
+ mgbOn := vm.compileMGBProgram(tree)
+ mgbOff := vm.compileMGBProgram(tree, false)
+ 'standalone WASM and MGB compilers shake blocks and support opt-out' |> t.eq([
+  len(wasmOn.bytecode) < len(wasmOff.bytecode), len(mgbOn.bytecode) < len(mgbOff.bytecode), len(tree.exprs)
+ ], [true,true,2])
+ // The payloads can be ASTs, bytecode sections, source chunks, or any
+ // other values. All semantics (including side effects) are caller roots.
+ nodes := [{name:'entry'}, {name:'helper'}, {name:'dead'}, {name:'effect'}]
+ edges := [[1,1], [0], [], [1]]
+ fn deps(i) edges.(i)
+ shared := shake.shake(nodes, [3,0], deps, true)
+ fallback := shake.shake(nodes, [3,0], deps, false)
+ 'general shaker retains ordered cyclic reachable artifacts' |> t.eq(
+  shared.value |> std.map(fn(n) n.name), ['entry','helper','effect'])
+ 'fallback has the same reachability and ordering' |> t.eq(fallback.value, shared.value)
+ 'no roots means no retained artifacts' |> t.eq(shake.shake(nodes, [], deps).value, [])
+ 'invalid roots and dependencies are errors, not silently dropped' |> t.eq([
+  shake.shake(nodes, [4], deps).type,
+  shake.shake(nodes, ['0'], deps).type,
+  shake.shake(nodes, [0], fn(_) [-1]).type,
+  shake.shake(nodes, [0], fn(_) ?).type,
+  shake.shake(?, [], deps).type
+ ], [:error,:error,:error,:error,:error])
+ // Exhaustive small graphs, including cycles and duplicate roots.
+ names := ['a','b','c']
+ failures := []
+ std.range(512) |> std.each(fn(mask) {
+  graph := names |> std.map(fn(_, i) names |> std.map(fn(_, j) if (mask & (1 << (i*3+j))) != 0 {true -> j, _ -> ?}) |> std.filter(fn(x) x != ?))
+  std.range(8) |> std.each(fn(rootMask) {
+   roots := std.range(3) |> std.filter(fn(i) (rootMask & (1 << i)) != 0)
+   expected := roots |> std.map(fn(i) i)
+   // Relax every edge repeatedly; three passes suffice for three nodes.
+   std.range(3) |> std.each(fn(_) std.range(3) |> std.each(fn(i) if expected |> std.contains?(i) ->
+    graph.(i) |> std.each(fn(j) if !(expected |> std.contains?(j)) -> expected << j)))
+   actual := shake.shake(names, roots, fn(i) graph.(i))
+   want := std.range(3) |> std.filter(fn(i) expected |> std.contains?(i)) |> std.map(fn(i) names.(i))
+   if actual.value != want & len(failures) < 5 -> failures << [mask, rootMask, actual.value, want]
+  })
+ })
+ 'all small directed graphs match independent fixed-point traversal' |> t.eq(failures, [])
+}

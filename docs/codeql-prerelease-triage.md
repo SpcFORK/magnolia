@@ -39,6 +39,33 @@ defense-in-depth, not a sandbox against a malicious local operator or concurrent
 filesystem mutation. Hostile-fixture tests and a real AOT benchmark smoke run
 cover the change; rescan and review remain necessary.
 
+## Benchmark shell boundary follow-up
+
+`bench/todo04/run_m5.py` and `bench/todo04/run_bench.py` used shell command
+strings containing operator-configurable executable or output paths. In this
+local developer-tool context the operator already chooses executable tools;
+no remote exploit is established. Nevertheless, a path containing shell syntax
+should not silently become an additional command. Both build paths now pass
+argument vectors directly to subprocess, and missing M5 executables are
+reported as backend failures. Tests exercise paths with spaces and shell
+metacharacters and verify they remain single arguments. This does not make an
+untrusted executable, source file, environment or output directory safe; the
+operator still grants the configured tools their normal privileges. The change
+has not been independently reviewed or rescanned and is not a disposition of
+any particular CodeQL annotation.
+
+## Raw-memory range arithmetic follow-up
+
+The native `memread` and `memwrite` builtins now reject integer addresses that
+cannot fit the platform pointer width and nonempty ranges whose length cannot
+fit `int` or whose end would wrap the address space. Tests cover wrapping
+addresses on amd64 and truncation/oversize lengths on 386, without dereferencing
+those invalid addresses. Existing zero-length behavior and atom-reference
+writes are retained. These checks do **not** establish that a non-wrapping
+address is mapped, belongs to the caller, remains live or is writable: raw
+memory operations remain unsafe and must not receive untrusted input. This is
+not a generated-backend parity claim or a CodeQL finding disposition.
+
 ## Still open
 
 The command and path findings include developer-facing benchmark scripts,

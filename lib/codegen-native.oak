@@ -35,6 +35,7 @@
 	format: format
 	printf: printf
 } := import('fmt')
+internPool := import('intern-pool')
 
 // ---------------------------------------------------------------------------
 // Target architectures
@@ -147,6 +148,11 @@ cs createIRCompiler() {
 	nextLabel := [0]
 	instructions := []
 	stringPool := []
+	stringIndex := internPool.open(internPool.MAX_ENTRIES, 0)
+	// The public compiler exposes the mutable list. Once it escapes, callers
+	// can modify existing slots without changing its length; use the original
+	// linear search thereafter rather than trusting a stale index.
+	poolPrivate := [true]
 	functionPool := []
 	// st.0 = current name->vreg env; st.1 = [name, label] fn pairs.
 	// Captured-list index ops are reliable at closure depth where captured
@@ -155,6 +161,8 @@ cs createIRCompiler() {
 	// compile() result can hand it out (object-member fns cannot read the
 	// st pair reliably).
 	fnTablePairs := []
+	fnIndex := internPool.open(internPool.MAX_ENTRIES, 0)
+	fnPrivate := [true]
 	st := [{}, fnTablePairs]
 
 	fn freshReg() {
@@ -173,7 +181,7 @@ cs createIRCompiler() {
 
 	fn emit(inst) instructions << inst
 
-	fn internString(s) {
+	fn internStringLinear(s) {
 		idx := indexOf(stringPool, s)
 		if idx {
 			-1 -> {
@@ -183,13 +191,44 @@ cs createIRCompiler() {
 			_ -> idx
 		}
 	}
+	fn internString(s) if !poolPrivate.0 {
+		true -> internStringLinear(s)
+		_ -> {
+			// Values are actual pool indices, not the indexer's own slot: the
+			// legacy compiler also accepts nonstrings and NUL-containing keys.
+			entry := stringIndex.intern(s, len(stringPool))
+			if entry.type = :error {
+				true -> internStringLinear(s)
+				_ -> if entry.added? {
+					true -> { stringPool << s, len(stringPool) - 1 }
+					_ -> stringIndex.get(entry.index).value
+				}
+			}
+		}
+	}
 
-	// find a function label by name in the pair list
-	fn findFn(pairs, name, i) if i < len(pairs) {
-		true -> {
-			if pairs.(i).0 = name {
-				true -> pairs.(i).1
-				_ -> findFn(pairs, name, i + 1)
+	// Preserve the first declared label; the public pair table can escape and
+	// be mutated, so only trust the index while it remains private.
+	fn findFnLinear(pairs, name, i) if i < len(pairs) {
+		true -> if pairs.(i).0 = name {
+			true -> pairs.(i).1
+			_ -> findFnLinear(pairs, name, i + 1)
+		}
+	}
+	fn rememberFn(name, label) if fnPrivate.0 -> {
+		entry := fnIndex.intern(name, label)
+		// Once any declaration cannot be indexed, a later lookup must not
+		// mistake an incomplete index for proof that a name is absent.
+		if entry.type = :error -> fnPrivate.0 <- false
+	}
+	fn findFn(pairs, name) if !fnPrivate.0 {
+		true -> findFnLinear(pairs, name, 0)
+		_ -> {
+			entry := fnIndex.lookup(name)
+			if entry.type {
+				:ok -> entry.value
+				:missing -> ?
+				_ -> findFnLinear(pairs, name, 0)
 			}
 		}
 	}
@@ -447,13 +486,14 @@ cs createIRCompiler() {
 						body: node.body
 					}
 					ftab << [node.name, fnLabel]
+					rememberFn(node.name, fnLabel)
 					compileFnBody(node, fnLabel)
 					freshReg()
 				}
 			}
 			node.type == :fnCall -> if node.function.type = :identifier {
 				true -> {
-					fnLabel := findFn(ftab, node.function.val, 0)
+					fnLabel := findFn(ftab, node.function.val)
 					if fnLabel {
 						? -> {
 							// not a known function (builtin/extern): nil
@@ -491,6 +531,8 @@ cs createIRCompiler() {
 			emit(irLabel('main_top'))
 			topReg := compileNode(ast)
 			emit(irRetQ(topReg)) // plain ret: main_top runs in _start's frame
+			poolPrivate.0 <- false
+			fnPrivate.0 <- false
 			{
 				instructions: instructions
 				stringPool: stringPool
@@ -500,9 +542,9 @@ cs createIRCompiler() {
 			}
 		}
 		compileNode: compileNode
-		getFnTable: fn() fnTablePairs
+		getFnTable: fn() { fnPrivate.0 <- false, fnTablePairs }
 		getInstructions: fn() instructions
-		getStringPool: fn() stringPool
+		getStringPool: fn() { poolPrivate.0 <- false, stringPool }
 		getFunctionPool: fn() functionPool
 	}
 }

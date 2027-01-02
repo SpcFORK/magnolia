@@ -6,7 +6,17 @@
 	_screenPositionFor: _screenPositionFor
 } := import('gui-common')
 guiThread := import('gui-thread')
-{ filter: filter, slice: slice } := import('std')
+runtime := import('runtime')
+guiResolution := import('gui-resolution')
+{ slice: slice, each: each } := import('std')
+
+// Input is independent of frame commands. Keep this list explicit: unknown
+// messages retain their historical command-list behavior.
+_inputTypes := { keydown: true, keyup: true, keypress: true
+	mousedown: true, mouseup: true, mousemove: true
+	wheel: true, resize: true, scroll: true, touchstart: true
+	touchmove: true, touchend: true }
+_inputLimit := 1024
 
 fn _isFn?(value) type(value) = :function
 
@@ -50,12 +60,15 @@ cs createWindowState(title, width, height, frameMs, updateOnDispatch, options) {
 		height: height
 		x: _default(opts.x, 0)
 		y: _default(opts.y, 0)
+		_positionRequested: opts.x != ? | opts.y != ?
 		visible: _default(opts.visible, true)
 		fullscreen: _default(opts.fullscreen, false)
 		frameMs: frameMs
 		updateOnDispatch: updateOnDispatch
 		closed: false
 		messages: []
+		_inputEvents: []
+		_inputHead: 0
 		webBridge: webBridge
 		webFrameBridge: webFrameBridge
 		canvas: {
@@ -82,11 +95,12 @@ cs createWindowState(title, width, height, frameMs, updateOnDispatch, options) {
 fn showWindow(window) if window.type {
 	:ok -> if window.backend {
 		:web -> {
-			window.visible <- true
-			_webRecord(window, {
-				type: :window_show
-			})
-			window
+			changed := if window._browser != ? {true -> __oak_js_try(fn() window._browser.canvas.style.display <- ''), _ -> {type: :ok}}
+			if changed.type = :error {true -> _err('browser GUI could not show canvas', ?), _ -> {
+				window.visible <- true
+				_webRecord(window, {type: :window_show})
+				window
+			}}
 		}
 		_ -> _err('showWindow is only available on web backend', window.backend)
 	}
@@ -96,28 +110,41 @@ fn showWindow(window) if window.type {
 fn hideWindow(window) if window.type {
 	:ok -> if window.backend {
 		:web -> {
-			window.visible <- false
-			_webRecord(window, {
-				type: :window_hide
-			})
-			window
+			changed := if window._browser != ? {true -> __oak_js_try(fn() window._browser.canvas.style.display <- 'none'), _ -> {type: :ok}}
+			if changed.type = :error {true -> _err('browser GUI could not hide canvas', ?), _ -> {
+				window.visible <- false
+				_webRecord(window, {type: :window_hide})
+				window
+			}}
 		}
 		_ -> _err('hideWindow is only available on web backend', window.backend)
 	}
 	_ -> window
 }
 
+// A browser surface is positioned in viewport CSS pixels, not desktop screen
+// coordinates. Headless recorder windows continue to emit the logical move.
 fn moveWindow(window, x, y) if window.type {
 	:ok -> if window.backend {
-		:web -> {
-			window.x <- x
-			window.y <- y
-			_webRecord(window, {
-				type: :window_move
-				x: x
-				y: y
-			})
-			window
+		:web -> if window._browser != ? & (!_browserNumber?(x) | !_browserNumber?(y)) {
+			true -> _err('browser GUI position must contain finite coordinates within range', ?)
+			_ -> {
+				changed := if window._browser != ? {
+					true -> __oak_js_try(fn() {
+						style := window._browser.canvas.style
+						style.position <- 'fixed'
+						style.left <- string(x) + 'px'
+						style.top <- string(y) + 'px'
+					})
+					_ -> {type: :ok}
+				}
+				if changed.type = :error {true -> _err('browser GUI could not move canvas', ?), _ -> {
+					window.x <- x
+					window.y <- y
+					_webRecord(window, {type: :window_move, x: x, y: y})
+					window
+				}}
+			}
 		}
 		_ -> _err('moveWindow is only available on web backend', window.backend)
 	}
@@ -126,18 +153,34 @@ fn moveWindow(window, x, y) if window.type {
 
 fn resizeWindow(window, width, height) if window.type {
 	:ok -> if window.backend {
-		:web -> {
-			window.width <- width
-			window.height <- height
-			window.canvas.width <- width
-			window.canvas.height <- height
-			window.webgl.viewport <- [0, 0, width, height]
-			_webRecord(window, {
-				type: :window_resize
-				width: width
-				height: height
-			})
-			window
+		:web -> if window._browser != ? & (type(width) != :int | type(height) != :int | width < 1 | height < 1 | width > 4096 | height > 4096) {
+			true -> _err('browser GUI dimensions must be integers from 1 to 4096', ?)
+			_ -> {
+				changed := if window._browser != ? {true -> __oak_js_try(fn() {
+     window._browser.canvas.width <- width
+     window._browser.canvas.height <- height
+     if window._browser.gl != ? -> {
+      window._browser.gl.canvas.width <- width
+      window._browser.gl.canvas.height <- height
+      call(window._browser.gl.context, :viewport, 0, 0, width, height)
+     }
+    }), _ -> {type: :ok}}
+				if changed.type = :error {true -> _err('browser GUI could not resize canvas', ?), _ -> {
+					if window._res != ? {
+						true -> guiResolution.updatePhysicalSize(window, width, height)
+						_ -> {window.width <- width, window.height <- height}
+					}
+					window.canvas.width <- width
+					window.canvas.height <- height
+					window.webgl.viewport <- [0, 0, width, height]
+					_webRecord(window, {type: :window_resize, width: width, height: height})
+					queued := if window._browser != ? {
+						true -> dispatchEvent(window, {type: :resize, width: width, height: height})
+						_ -> {type: :ok}
+					}
+					if queued.type = :error {true -> _browserFail(window, queued), _ -> window}
+				}}
+			}
 		}
 		_ -> _err('resizeWindow is only available on web backend', window.backend)
 	}
@@ -146,37 +189,36 @@ fn resizeWindow(window, width, height) if window.type {
 
 // ─── Easy window positioning ────────────────────────────────────────────────
 //
-// Web positioning is best-effort: the browser owns the canvas placement, so the
-// helpers here record the logical position and keep width/height in sync.  The
-// "screen" is treated as the canvas bounds (left/top = 0,0).
-
-// getPrimaryScreenSize(window) -> { type: :ok, width, height, left, top }
-cs getPrimaryScreenSize(window) {
-	{
-		type: :ok
-		width: _default(window.width, 0)
-		height: _default(window.height, 0)
-		left: 0
-		top: 0
+// A browser cannot place an OS window on a monitor. Its available area is the
+// current viewport; recorder-only windows retain their deterministic bounds.
+// getPrimaryScreenSize(window) -> { type: :ok, width, height, left, top } | error
+fn getPrimaryScreenSize(window) if window._browser != ? {
+	true -> if !_browserNumber?(globalThis.innerWidth) | !_browserNumber?(globalThis.innerHeight) | globalThis.innerWidth < 1 | globalThis.innerHeight < 1 {
+		true -> _err('browser GUI viewport dimensions unavailable', ?)
+		_ -> {type: :ok, width: globalThis.innerWidth, height: globalThis.innerHeight, left: 0, top: 0}
 	}
+	_ -> {type: :ok, width: _default(window.width, 0), height: _default(window.height, 0), left: 0, top: 0}
 }
 
-// centerWindow(window) — "screen middle" on web records a move to the canvas
-// origin offset by half the canvas size (typically 0,0 for a full-canvas app).
+// Positioning uses the actual canvas size, not design-resolution units.
+fn _positionWidth(window) if window._browser != ? {true -> guiResolution.physicalWidth(window), _ -> _default(window.width, 0)}
+fn _positionHeight(window) if window._browser != ? {true -> guiResolution.physicalHeight(window), _ -> _default(window.height, 0)}
+
 fn centerWindow(window) {
 	size := getPrimaryScreenSize(window)
-	coords := _screenPositionFor(size, window.width, window.height, :center, 0)
-	moveWindow(window, coords.x, coords.y)
-	window
+	if size.type = :error {true -> size, _ -> {
+		coords := _screenPositionFor(size, _positionWidth(window), _positionHeight(window), :center, 0)
+		moveWindow(window, coords.x, coords.y)
+	}}
 }
 
-// positionWindow(window, position, options) — best-effort logical positioning.
 fn positionWindow(window, position, options) {
 	size := getPrimaryScreenSize(window)
-	margin := _default(_default(options, {}).margin, 0)
-	coords := _screenPositionFor(size, window.width, window.height, position, margin)
-	moveWindow(window, coords.x, coords.y)
-	window
+	if size.type = :error {true -> size, _ -> {
+		margin := _default(_default(options, {}).margin, 0)
+		coords := _screenPositionFor(size, _positionWidth(window), _positionHeight(window), position, margin)
+		moveWindow(window, coords.x, coords.y)
+	}}
 }
 
 fn setFullscreen(window, enabled) if window.type {
@@ -229,159 +271,235 @@ fn createCanvas(window, id, options) if window.type {
 fn initWebGL(window, contextName, attrs) if window.type {
 	:ok -> if window.backend {
 		:web -> {
-			window.webgl.version <- _default(contextName, window.webgl.version)
-			window.webgl.contextAttrs <- _default(attrs, window.webgl.contextAttrs)
-			_webRecord(window, {
-				type: :webgl_init
-				canvasId: window.canvas.id
-				context: window.webgl.version
-				attrs: window.webgl.contextAttrs
-			})
-			{
-				type: :ok
-				context: window.webgl.version
-			}
+			name := _default(contextName, window.webgl.version)
+			options := _default(attrs, window.webgl.contextAttrs)
+			ready := if window._browser != ? {true -> _browserGLInit(window, name, options), _ -> {type: :ok}}
+			if ready.type = :error {true -> ready, _ -> {
+				window.webgl.version <- name
+				window.webgl.contextAttrs <- options
+				_webRecord(window, {type: :webgl_init, canvasId: window.canvas.id, context: name, attrs: options})
+				{type: :ok, context: name}
+			}}
 		}
 		_ -> _err('initWebGL is only available on web backend', window.backend)
 	}
 	_ -> window
 }
 
+// Release browser objects without leaving handles usable by later commands.
+fn _discardBrowserGL(window) if window._browser != ? -> {
+	host := window._browser
+	gl := host.gl
+	if gl != ? -> {
+		__oak_js_try(fn() {
+			call(gl.context, :useProgram, ?)
+			keys(gl.buffers) |> each(fn(k) call(gl.context, :deleteBuffer, gl.buffers.(k)))
+			keys(gl.programs) |> each(fn(k) call(gl.context, :deleteProgram, gl.programs.(k)))
+			keys(gl.shaders) |> each(fn(k) call(gl.context, :deleteShader, gl.shaders.(k)))
+		})
+		gl.buffers <- {}
+		gl.bufferRecords <- {}
+		gl.programs <- {}
+		gl.programRecords <- {}
+		gl.shaders <- {}
+		gl.shaderRecords <- {}
+	}
+	host.glSnapshots <- []
+	host.frameOpen <- false
+}
+
+// Drop local resource records and best-effort delete their browser objects.
+// This does not create or restore a lost browser context or undo operations
+// already delivered to an external bridge. Pending local messages are lost.
+fn invalidateWebGLResources(window) if type(window) != :object {
+	true -> _err('invalidateWebGLResources requires a web window', ?)
+	_ -> if window.type {
+		:ok -> if window.backend {
+			:web -> if type(window.webgl) != :object | type(window.messages) != :list |
+				type(window.webgl.nextId) != :int | window.webgl.nextId < 1 {
+				true -> _err('invalidateWebGLResources requires initialized web state', ?)
+				_ -> {
+					dropped := len(window.messages)
+					_discardBrowserGL(window)
+					window.messages <- []
+					window.webgl.commands <- []
+					window.webgl.shaders <- []
+					window.webgl.programs <- []
+					window.webgl.buffers <- []
+					window.webgl.activeProgram <- ?
+					window.webgl._shaderPrograms <- {}
+					// Keep nextId monotonic so old queued IDs are not reused.
+					{ type: :ok, droppedMessages: dropped }
+				}
+			}
+			_ -> _err('invalidateWebGLResources is only available on web backend', window.backend)
+		}
+		_ -> window
+	}
+}
+
+// On a real browser window, execute before recording; failed operations do not
+// claim success or enter the command stream. Recorder-only windows retain their
+// deterministic, host-independent behavior.
+fn _webGLOp(window, op) if window._browser != ? {
+	true -> _browserGLExecute(window, op)
+	_ -> { type: :ok }
+}
 fn webglCreateShader(window, shaderType, source) if window.type {
 	:ok -> if window.backend {
 		:web -> {
-			shaderId := _nextResourceId(window.webgl)
-			shader := {
-				id: shaderId
-				type: shaderType
-				source: source
-			}
-			window.webgl.shaders <- window.webgl.shaders << shader
-			_webRecord(window, {
-				type: :webgl_create_shader
-				shader: shader
-			})
-			{
-				type: :ok
-				shader: shader
-			}
+			shader := { id: _nextResourceId(window.webgl), type: shaderType, source: source }
+			op := { type: :webgl_create_shader, shader: shader }
+			result := _webGLOp(window, op)
+			if result.type = :error { true -> result, _ -> {
+				window.webgl.shaders <- window.webgl.shaders << shader
+				_webRecord(window, op)
+				{ type: :ok, shader: shader }
+			} }
 		}
 		_ -> _err('webglCreateShader is only available on web backend', window.backend)
 	}
 	_ -> window
 }
-
 fn webglCreateProgram(window, vertexShader, fragmentShader) if window.type {
 	:ok -> if window.backend {
 		:web -> {
-			programId := _nextResourceId(window.webgl)
-			program := {
-				id: programId
-				vertex: vertexShader
-				fragment: fragmentShader
-			}
-			window.webgl.programs <- window.webgl.programs << program
-			_webRecord(window, {
-				type: :webgl_create_program
-				program: program
-			})
-			{
-				type: :ok
-				program: program
-			}
+			program := { id: _nextResourceId(window.webgl), vertex: vertexShader, fragment: fragmentShader }
+			op := { type: :webgl_create_program, program: program }
+			result := _webGLOp(window, op)
+			if result.type = :error { true -> result, _ -> {
+				window.webgl.programs <- window.webgl.programs << program
+				_webRecord(window, op)
+				{ type: :ok, program: program }
+			} }
 		}
 		_ -> _err('webglCreateProgram is only available on web backend', window.backend)
 	}
 	_ -> window
 }
-
+// Bounded float vertex data and attributes are enough for ordinary WebGL 1
+// shaders; buffers and attribute pointers are owned by their browser context.
+fn webglCreateArrayBuffer(window, values) if window.type {
+	:ok -> if window.backend {
+		:web -> if type(values) != :list { true -> _err('WebGL buffer requires a list', ?), _ -> {
+			valid := { ok: len(values) > 0 & len(values) <= 65536 }
+			values |> each(fn(v) if !_browserNumber?(v) -> valid.ok <- false)
+			if !valid.ok { true -> _err('invalid or oversized WebGL buffer', ?), _ -> {
+				buffer := { id: _nextResourceId(window.webgl), values: values }
+				op := { type: :webgl_create_buffer, buffer: buffer }
+				result := _webGLOp(window, op)
+				if result.type = :error { true -> result, _ -> {
+					window.webgl.buffers <- window.webgl.buffers << buffer
+					_webRecord(window, op)
+					{ type: :ok, buffer: buffer }
+				} }
+			} }
+		} }
+		_ -> _err('webglCreateArrayBuffer is only available on web backend', window.backend)
+	}
+	_ -> window
+}
+fn webglBindAttribute(window, program, name, buffer, size) if window.type {
+	:ok -> if window.backend {
+		:web -> if type(name) != :string | type(size) != :int | size < 1 | size > 4 {
+			true -> _err('invalid WebGL attribute', ?)
+			_ -> {
+				op := { type: :webgl_bind_attribute, program: program, name: name, buffer: buffer, size: size }
+				result := _webGLOp(window, op)
+				if result.type = :error { true -> result, _ -> { _webRecord(window, op), { type: :ok } } }
+			}
+		}
+		_ -> _err('webglBindAttribute is only available on web backend', window.backend)
+	}
+	_ -> window
+}
 fn webglUseProgram(window, program) if window.type {
 	:ok -> if window.backend {
 		:web -> {
-			window.webgl.activeProgram <- program
-			_webRecord(window, {
-				type: :webgl_use_program
-				program: program
-			})
-			{ type: :ok }
+			op := { type: :webgl_use_program, program: program }
+			result := _webGLOp(window, op)
+			if result.type = :error { true -> result, _ -> {
+				window.webgl.activeProgram <- program
+				_webRecord(window, op)
+				{ type: :ok }
+			} }
 		}
 		_ -> _err('webglUseProgram is only available on web backend', window.backend)
 	}
 	_ -> window
 }
-
 fn webglClearColor(window, r, g, b, a) if window.type {
 	:ok -> if window.backend {
 		:web -> {
-			window.webgl.clearColor <- [r, g, b, a]
-			_webRecord(window, {
-				type: :webgl_clear_color
-				color: window.webgl.clearColor
-			})
-			{ type: :ok }
+			color := [r, g, b, a]
+			op := { type: :webgl_clear_color, color: color }
+			result := _webGLOp(window, op)
+			if result.type = :error { true -> result, _ -> {
+				window.webgl.clearColor <- color
+				_webRecord(window, op)
+				{ type: :ok }
+			} }
 		}
 		_ -> _err('webglClearColor is only available on web backend', window.backend)
 	}
 	_ -> window
 }
-
 fn webglViewport(window, x, y, width, height) if window.type {
 	:ok -> if window.backend {
 		:web -> {
-			window.webgl.viewport <- [x, y, width, height]
-			_webRecord(window, {
-				type: :webgl_viewport
-				viewport: window.webgl.viewport
-			})
-			{ type: :ok }
+			viewport := [x, y, width, height]
+			op := { type: :webgl_viewport, viewport: viewport }
+			result := _webGLOp(window, op)
+			if result.type = :error { true -> result, _ -> {
+				window.webgl.viewport <- viewport
+				_webRecord(window, op)
+				{ type: :ok }
+			} }
 		}
 		_ -> _err('webglViewport is only available on web backend', window.backend)
 	}
 	_ -> window
 }
-
 fn webglClear(window, mask, colorBufferBit) if window.type {
 	:ok -> if window.backend {
 		:web -> {
-			useMask := _default(mask, colorBufferBit)
-			_webRecord(window, {
-				type: :webgl_clear
-				mask: useMask
-			})
-			{ type: :ok }
+			op := { type: :webgl_clear, mask: _default(mask, colorBufferBit) }
+			result := _webGLOp(window, op)
+			if result.type = :error { true -> result, _ -> { _webRecord(window, op), { type: :ok } } }
 		}
 		_ -> _err('webglClear is only available on web backend', window.backend)
 	}
 	_ -> window
 }
-
 fn webglDrawArrays(window, mode, first, count, trianglesMode) if window.type {
 	:ok -> if window.backend {
 		:web -> {
-			_webRecord(window, {
-				type: :webgl_draw_arrays
-				mode: _default(mode, trianglesMode)
-				first: _default(first, 0)
-				count: count
-				program: window.webgl.activeProgram
-			})
-			{ type: :ok }
+			op := { type: :webgl_draw_arrays, mode: _default(mode, trianglesMode), first: _default(first, 0), count: count, program: window.webgl.activeProgram }
+			result := _webGLOp(window, op)
+			if result.type = :error { true -> result, _ -> { _webRecord(window, op), { type: :ok } } }
 		}
 		_ -> _err('webglDrawArrays is only available on web backend', window.backend)
 	}
 	_ -> window
 }
-
 fn webglFlush(window) if window.type {
 	:ok -> if window.backend {
 		:web -> {
-			_webRecord(window, {
-				type: :webgl_flush
-			})
-			{
-				type: :ok
-				commands: window.webgl.commands
-			}
+			op := { type: :webgl_flush }
+			result := _webGLOp(window, op)
+			if result.type = :error { true -> result, _ -> {
+				// Snapshot data remains private to the browser presenter, not the
+				// command stream delivered to recorders or external frame bridges.
+				presented := if window._browser != ? & !window._browser.frameOpen {
+					true -> __oak_js_try(fn() call(window._browser.context, :drawImage, result.snapshot, 0, 0))
+					_ -> { type: :ok }
+				}
+				if presented.type = :error { true -> _err('WebGL canvas composition failed', ?), _ -> {
+					if window._browser != ? & window._browser.frameOpen -> window._browser.glSnapshots << result.snapshot
+					_webRecord(window, op)
+					{ type: :ok, commands: window.webgl.commands }
+				} }
+			} }
 		}
 		_ -> _err('webglFlush is only available on web backend', window.backend)
 	}
@@ -390,7 +508,7 @@ fn webglFlush(window) if window.type {
 
 // --- Canvas 2D helpers ---
 
-// colorToCss converts a packed RGBA integer (0xAABBGGRR or 0x00RRGGBB) to
+// colorToCss converts a packed GUI color (0xAABBGGRR or 0x00BBGGRR) to
 // a CSS 'rgba(r,g,b,a)' string suitable for Canvas 2D fillStyle / strokeStyle.
 fn colorToCss(packed) {
 	r := packed & 255
@@ -405,6 +523,7 @@ fn colorToCss(packed) {
 fn beginFrame(window) if window.type = :ok {
 	true -> {
 		window.messages <- []
+  if window._browser != ? -> {window._browser.frameOpen <- true, window._browser.glSnapshots <- []}
 		if type(window.webgl) = :object -> window.webgl.commands <- []
 		_webRecord(window, { type: :frame_begin, width: window.width, height: window.height })
 		window
@@ -418,8 +537,22 @@ fn beginFrame(window) if window.type = :ok {
 fn endFrame(window) if window.type = :ok {
 	true -> {
 		_webRecord(window, { type: :frame_end })
-		if _isFn?(window.webFrameBridge) -> window.webFrameBridge(slice(window.messages, 0, len(window.messages)))
-		window
+  if window._browser != ? -> window._browser.frameOpen <- false
+		presented := if window._browser != ? {
+			true -> browserPresent(window, window.messages)
+			_ -> {type: :ok}
+		}
+		if presented.type = :error {
+			true -> _browserFail(window, presented)
+			_ -> {
+				if window._browser != ? -> {
+					window.lastPresentedBackend <- :canvas2d
+					window.lastPresentResult <- presented
+				}
+				if _isFn?(window.webFrameBridge) -> window.webFrameBridge(slice(window.messages, 0, len(window.messages)))
+				window
+			}
+		}
 	}
 	_ -> window
 }
@@ -449,26 +582,64 @@ fn stopFrameLoop(window) if window.type = :ok {
 	_ -> window
 }
 
-// dispatchEvent pushes a browser input event object into window.messages.
-// evt should carry { type: :keydown/:mousedown/:mousemove/:resize, ... }.
+// Known input never enters the frame command stream. The queue is owned by
+// the window's execution context. Reject overflow rather than silently losing
+// a key or button transition. Unknown records retain the old command behavior.
 fn dispatchEvent(window, evt) if window.type = :ok {
-	true -> {
-		window.messages <- window.messages << evt
-		window
+	true -> if true {
+		_default(window.closed, false) -> _err('web window is closed', ?)
+		type(evt) != :object -> _err('web input must be an event object', ?)
+		_inputTypes.(string(evt.type)) = true -> {
+			if window._inputEvents = ? -> window._inputEvents <- []
+			head := _default(window._inputHead, 0)
+			if head >= 512 -> {
+				window._inputEvents <- slice(window._inputEvents, head, len(window._inputEvents))
+				window._inputHead <- 0
+				head <- 0
+			}
+			if len(window._inputEvents) - head >= _inputLimit {
+				true -> _err('web input queue is full', ?)
+				_ -> { window._inputEvents << evt, window }
+			}
+		}
+		_ -> { window.messages <- window.messages << evt, window }
 	}
 	_ -> window
 }
 
-// pollEvents drains and returns all :input-category messages (type starting
-// with :key, :mouse, :resize, :scroll, :touch) then clears them.
-fn pollEvents(window) if window.type = :ok {
+fn pendingEventCount(window) if window.type = :ok & window._inputEvents != ? {
+	true -> len(window._inputEvents) - _default(window._inputHead, 0)
+	_ -> 0
+}
+
+// Poll one input without copying the rest of the queue. Reset its storage when
+// empty so steady-state single-event polling does not retain consumed events.
+fn pollEvent(window) if window.type = :ok & window._inputEvents != ? {
 	true -> {
-		inputTypes := { keydown: true, keyup: true, keypress: true
-			mousedown: true, mouseup: true, mousemove: true
-			wheel: true, resize: true, scroll: true, touchstart: true
-			touchmove: true, touchend: true }
-		evts := window.messages |> filter(fn(m) inputTypes.(string(m.type)) = true)
-		window.messages <- window.messages |> filter(fn(m) inputTypes.(string(m.type)) != true)
+		head := _default(window._inputHead, 0)
+		if head >= len(window._inputEvents) {
+			true -> ?
+			_ -> {
+				evt := window._inputEvents.(head)
+				head <- head + 1
+				if head = len(window._inputEvents) {
+					true -> { window._inputEvents <- [], window._inputHead <- 0 }
+					_ -> window._inputHead <- head
+				}
+				evt
+			}
+		}
+	}
+	_ -> ?
+}
+
+// Transfer the pending batch; subsequent events go into a fresh queue.
+fn pollEvents(window) if window.type = :ok & window._inputEvents != ? {
+	true -> {
+		head := _default(window._inputHead, 0)
+		evts := slice(window._inputEvents, head, len(window._inputEvents))
+		window._inputEvents <- []
+		window._inputHead <- 0
 		evts
 	}
 	_ -> []
@@ -510,4 +681,548 @@ fn drawImageData(window, x, y, w, h, pixelBytes) if window.type = :ok {
 		data: pixelBytes
 	})
 	_ -> window
+}
+
+// Shared GUI signatures for the DrawList presenter. These are normal gui-web
+// commands, not a second drawing protocol. Colors are packed 0xRRGGBB.
+fn fillRect(window, x, y, width, height, color, borderColor, exact) if window.type = :ok & window.backend = :web {
+ true -> { _webRecord(window, {type: :rect, x: x, y: y, width: width, height: height, color: color, borderColor: borderColor}), window }
+ _ -> _err('fillRect requires a web window', window)
+}
+fn drawLine(window, x1, y1, x2, y2, color) if window.type = :ok & window.backend = :web {
+ true -> { _webRecord(window, {type: :line, x1: x1, y1: y1, x2: x2, y2: y2, color: color}), window }
+ _ -> _err('drawLine requires a web window', window)
+}
+// Optional font lets producers preserve their font choice without bypassing
+// the shared command API. Existing GUI callers can omit it.
+fn drawText(window, x, y, text, color, font) if window.type = :ok & window.backend = :web {
+ true -> {
+  op := {type: :text, x: x, y: y, text: text, color: color}
+  if font != ? -> op.font <- font
+  _webRecord(window, op)
+  window
+ }
+ _ -> _err('drawText requires a web window', window)
+}
+
+// Return a browser host value for an explicit JavaScript module export.
+fn createBrowserHost(engine) if runtime.goVersion() != 'js' {
+ true -> _err('browser host presentation requires the JavaScript target', ?)
+ _ -> __oak_gui_web_createBrowser(engine)
+}
+
+// Installs the browser presentation API provided by the JS runtime. The Oak
+// GUI bridge remains usable headlessly on other targets without host DOM APIs.
+fn installBrowserHost(engine) if runtime.goVersion() != 'js' {
+ true -> _err('browser host presentation requires the JavaScript target', ?)
+ _ -> {__oak_gui_web_installBrowser(engine), {type: :ok}}
+}
+
+// WebGL uses a detached drawing buffer, composited into the existing Canvas
+// window at each flush. This keeps input and Canvas 2D on the same visible
+// surface instead of attempting incompatible context types on one canvas.
+fn _browserGLInit(window, name, attrs) if true {
+	window.closed -> _err('WebGL window is closed', ?)
+	name != 'webgl' & name != 'webgl2' & name != 'experimental-webgl' ->
+		_err('unsupported WebGL context name', name)
+	window._browser.gl != ? -> _browserGLExisting(window._browser.gl, name)
+	_ -> _browserGLCreateContext(window, name, attrs)
+}
+
+fn _browserGLExisting(state, name) if state.name = name {
+	true -> { type: :ok }
+	_ -> _err('WebGL context already initialized with another version', ?)
+}
+
+fn _browserGLCreateContext(window, name, attrs) {
+	built := __oak_js_try(fn() {
+		canvas := call(globalThis.document, :createElement, 'canvas')
+		canvas.width <- window._browser.canvas.width
+		canvas.height <- window._browser.canvas.height
+		gl := call(canvas, :getContext, _browserText(name), attrs)
+		if gl != ? -> {
+			canvas: canvas, context: gl, name: name
+			shaders: {}, shaderRecords: {}
+			programs: {}, programRecords: {}
+			buffers: {}, bufferRecords: {}
+		}
+	})
+	if built.type != :ok | built.ok = ? {
+		true -> _err('WebGL context unavailable', name)
+		_ -> {
+			window._browser.gl <- built.ok
+			{ type: :ok }
+		}
+	}
+}
+
+fn _browserGLCompile(state, record) if true {
+	record.type != :vertex & record.type != :fragment -> _err('invalid WebGL shader stage', ?)
+	type(record.source) != :string -> _err('WebGL shader requires source text', ?)
+	_ -> {
+		gl := state.context
+		stage := if record.type = :vertex { true -> gl.VERTEX_SHADER, _ -> gl.FRAGMENT_SHADER }
+		shader := call(gl, :createShader, stage)
+		if shader = ? {
+			true -> _err('WebGL could not allocate shader', ?)
+			_ -> _browserGLCompileShader(state, record, shader)
+		}
+	}
+}
+
+fn _browserGLCompileShader(state, record, shader) {
+	gl := state.context
+	call(gl, :shaderSource, shader, _browserText(record.source))
+	call(gl, :compileShader, shader)
+	compiled? := call(gl, :getShaderParameter, shader, gl.COMPILE_STATUS)
+	if compiled? {
+		true -> {
+			key := string(record.id)
+			state.shaders.(key) <- shader
+			state.shaderRecords.(key) <- record
+			{ type: :ok }
+		}
+		_ -> {
+			log := call(gl, :getShaderInfoLog, shader)
+			call(gl, :deleteShader, shader)
+			detail := if log = ? { true -> '', _ -> _browserOakText(log) }
+			_err('WebGL shader compilation failed', detail)
+		}
+	}
+}
+
+fn _browserGLLink(state, record) {
+	vertex := record.vertex
+	fragment := record.fragment
+	if type(vertex) != :object | type(fragment) != :object {
+		true -> _err('WebGL program requires two shaders', ?)
+		_ -> _browserGLLinkShaders(state, record, vertex, fragment)
+	}
+}
+
+fn _browserGLLinkShaders(state, record, vertex, fragment) {
+	vk := string(vertex.id)
+	fk := string(fragment.id)
+	validVertex? := state.shaderRecords.(vk) = vertex & vertex.type = :vertex
+	validFragment? := state.shaderRecords.(fk) = fragment & fragment.type = :fragment
+	if !validVertex? | !validFragment? {
+		true -> _err('WebGL shader belongs to another context or is stale', ?)
+		_ -> {
+			gl := state.context
+			program := call(gl, :createProgram)
+			if program = ? {
+				true -> _err('WebGL could not allocate program', ?)
+				_ -> _browserGLLinkProgram(state, record, program, vk, fk)
+			}
+		}
+	}
+}
+
+fn _browserGLLinkProgram(state, record, program, vk, fk) {
+	gl := state.context
+	call(gl, :attachShader, program, state.shaders.(vk))
+	call(gl, :attachShader, program, state.shaders.(fk))
+	call(gl, :linkProgram, program)
+	linked? := call(gl, :getProgramParameter, program, gl.LINK_STATUS)
+	if linked? {
+		true -> {
+			key := string(record.id)
+			state.programs.(key) <- program
+			state.programRecords.(key) <- record
+			{ type: :ok }
+		}
+		_ -> {
+			log := call(gl, :getProgramInfoLog, program)
+			call(gl, :deleteProgram, program)
+			detail := if log = ? { true -> '', _ -> _browserOakText(log) }
+			_err('WebGL program link failed', detail)
+		}
+	}
+}
+
+fn _browserGLBuffer(state, record) {
+	gl := state.context
+	buffer := call(gl, :createBuffer)
+	if buffer = ? {
+		true -> _err('WebGL could not allocate buffer', ?)
+		_ -> {
+			data := __oak_js_new(globalThis.Float32Array, record.values)
+			call(gl, :bindBuffer, gl.ARRAY_BUFFER, buffer)
+			call(gl, :bufferData, gl.ARRAY_BUFFER, data, gl.STATIC_DRAW)
+			key := string(record.id)
+			state.buffers.(key) <- buffer
+			state.bufferRecords.(key) <- record
+			{ type: :ok }
+		}
+	}
+}
+
+fn _browserGLAttribute(state, op) if type(op.program) != :object | type(op.buffer) != :object {
+	true -> _err('WebGL attribute requires a program and buffer', ?)
+	_ -> _browserGLBindAttribute(state, op)
+}
+
+fn _browserGLBindAttribute(state, op) {
+	pk := string(op.program.id)
+	bk := string(op.buffer.id)
+	validProgram? := state.programRecords.(pk) = op.program
+	validBuffer? := state.bufferRecords.(bk) = op.buffer
+	if !validProgram? | !validBuffer? {
+		true -> _err('WebGL attribute resources belong to another context or are stale', ?)
+		_ -> {
+			gl := state.context
+			name := _browserText(op.name)
+			location := call(gl, :getAttribLocation, state.programs.(pk), name)
+			if location < 0 {
+				true -> _err('WebGL attribute not found', op.name)
+				_ -> _browserGLSetAttribute(gl, state.buffers.(bk), location, op.size)
+			}
+		}
+	}
+}
+
+fn _browserGLSetAttribute(gl, buffer, location, size) {
+	call(gl, :bindBuffer, gl.ARRAY_BUFFER, buffer)
+	call(gl, :enableVertexAttribArray, location)
+	call(gl, :vertexAttribPointer, location, size, gl.FLOAT, false, 0, 0)
+	{ type: :ok }
+}
+
+fn _browserGLUse(state, program) if type(program) != :object {
+	true -> _err('WebGL program is required', ?)
+	_ -> {
+		key := string(program.id)
+		if !(state.programRecords.(key) = program) {
+			true -> _err('WebGL program belongs to another context or is stale', ?)
+			_ -> {
+				call(state.context, :useProgram, state.programs.(key))
+				{ type: :ok }
+			}
+		}
+	}
+}
+
+fn _browserGLSnapshot(state) {
+	call(state.context, :flush)
+	snapshot := call(globalThis.document, :createElement, 'canvas')
+	snapshot.width <- state.canvas.width
+	snapshot.height <- state.canvas.height
+	ctx := call(snapshot, :getContext, '2d')
+	if ctx = ? {
+		true -> _err('WebGL snapshot canvas unavailable', ?)
+		_ -> {
+			call(ctx, :drawImage, state.canvas, 0, 0)
+			{ type: :ok, snapshot: snapshot }
+		}
+	}
+}
+
+fn _browserGLDispatch(state, op) {
+	gl := state.context
+	if op.type {
+		:webgl_create_shader -> _browserGLCompile(state, op.shader)
+		:webgl_create_program -> _browserGLLink(state, op.program)
+		:webgl_create_buffer -> _browserGLBuffer(state, op.buffer)
+		:webgl_bind_attribute -> _browserGLAttribute(state, op)
+		:webgl_use_program -> _browserGLUse(state, op.program)
+		:webgl_clear_color -> { call(gl, :clearColor, op.color.0, op.color.1, op.color.2, op.color.3), { type: :ok } }
+		:webgl_viewport -> { call(gl, :viewport, op.viewport.0, op.viewport.1, op.viewport.2, op.viewport.3), { type: :ok } }
+		:webgl_clear -> { call(gl, :clear, op.mask), { type: :ok } }
+		:webgl_draw_arrays -> { call(gl, :drawArrays, op.mode, op.first, op.count), { type: :ok } }
+		:webgl_flush -> _browserGLSnapshot(state)
+		_ -> _err('unsupported WebGL operation', ?)
+	}
+}
+
+fn _browserGLExecute(window, op) {
+	ready := _browserGLInit(window, window.webgl.version, window.webgl.contextAttrs)
+	if ready.type = :error {
+		true -> ready
+		_ -> _browserGLExecuteReady(window._browser.gl, op)
+	}
+}
+
+fn _browserGLExecuteReady(state, op) {
+	gl := state.context
+	result := __oak_js_try(fn() if call(gl, :isContextLost) {
+		true -> _err('WebGL context is lost', ?)
+		_ -> _browserGLDispatch(state, op)
+	})
+	if true {
+		result.type = :error -> _err('browser WebGL operation failed', ?)
+		result.ok.type = :error -> result.ok
+		_ -> {
+			check := __oak_js_try(fn() call(gl, :getError))
+			if check.type = :error | check.ok != 0 {
+				true -> _err('WebGL reported an error', check.ok)
+				_ -> result.ok
+			}
+		}
+	}
+}
+
+// Browser host for the existing GUI backend. This is Oak code using browser
+// globals directly; the deterministic createWindowState recorder remains usable
+// by tests and native simulations without a DOM.
+fn _browserText(s) call(__oak_js_new(globalThis.TextDecoder), :decode,
+	__oak_js_new(globalThis.Uint8Array, bits(s)))
+fn _browserOakText(s) bits(call(globalThis.Array, :from,
+	call(__oak_js_new(globalThis.TextEncoder), :encode, s)))
+fn _browserModifiers(e) {
+	shift := if e.shiftKey = true {true -> 1, _ -> 0}
+	ctrl := if e.ctrlKey = true {true -> 2, _ -> 0}
+	alt := if e.altKey = true {true -> 8, _ -> 0}
+	shift | ctrl | alt
+}
+fn _browserFail(window, failure) {
+	window.lastPresentResult <- failure
+	if window._browser != ? & _isFn?(window._browser.onError) -> window._browser.onError(failure)
+	failure
+}
+fn _browserInput(window, event) {
+	queued := dispatchEvent(window, event)
+	if queued.type = :error -> _browserFail(window, queued)
+}
+fn _browserPointer(window, kind, e) if !window.closed -> {
+	rect := call(window._browser.canvas, :getBoundingClientRect)
+	// Dispatch coordinates are physical canvas units; typed mouse handlers
+	// apply the shared design-resolution transform once, when configured.
+	physicalWidth := if window._res != ? {true -> window._res.pw, _ -> window.width}
+	physicalHeight := if window._res != ? {true -> window._res.ph, _ -> window.height}
+	if rect.width > 0 & rect.height > 0 & physicalWidth > 0 & physicalHeight > 0 -> _browserInput(window, {
+		type: kind
+		x: guiResolution._logicalCoord(e.clientX - rect.left, 0, rect.width / physicalWidth)
+		y: guiResolution._logicalCoord(e.clientY - rect.top, 0, rect.height / physicalHeight)
+		button: e.button, buttons: e.buttons, modifiers: _browserModifiers(e)
+	})
+}
+fn _browserKey(window, kind, e) if !window.closed -> _browserInput(window, {
+	type: kind, key: _browserOakText(e.key), code: _browserOakText(e.code)
+	repeat: e.repeat = true, modifiers: _browserModifiers(e)
+})
+
+// Only the GUI facade calls this on the JS target. No DOM means no window;
+// command-only clients should use createWindowState, not claim presentation.
+fn browserOpen(window, onError) if true {
+	runtime.goVersion() != 'js' -> _err('browser GUI requires the web target', ?)
+	type(window.width) != :int | type(window.height) != :int | window.width < 1 | window.height < 1 | window.width > 4096 | window.height > 4096 -> _err('browser GUI dimensions must be integers from 1 to 4096', ?)
+	type(window.title) != :string -> _err('browser GUI title must be a string', ?)
+	window._positionRequested & (!_browserNumber?(window.x) | !_browserNumber?(window.y)) -> _err('browser GUI position must contain finite coordinates within range', ?)
+	type(globalThis.document) != :object | type(globalThis.document.createElement) != :function -> _err('browser GUI requires a document', ?)
+	type(globalThis.requestAnimationFrame) != :function | type(globalThis.cancelAnimationFrame) != :function -> _err('browser GUI requires animation frames', ?)
+	type(globalThis.TextEncoder) != :function | type(globalThis.TextDecoder) != :function | type(globalThis.Uint8Array) != :function -> _err('browser GUI requires text and byte support', ?)
+	_ -> {
+		doc := globalThis.document
+		parent := if doc.body != ? {true -> doc.body, _ -> doc.documentElement}
+		if parent = ? | type(parent.appendChild) != :function {
+			true -> _err('browser GUI requires a document container', ?)
+			_ -> {
+				candidate := {canvas: ?}
+				built := __oak_js_try(fn() {
+					canvas := call(doc, :createElement, 'canvas')
+					candidate.canvas <- canvas
+					canvas.width <- window.width
+					canvas.height <- window.height
+					canvas.tabIndex <- 0
+					canvas.title <- _browserText(window.title)
+					if !window.visible -> canvas.style.display <- 'none'
+					if window._positionRequested -> {
+						canvas.style.position <- 'fixed'
+						canvas.style.left <- string(window.x) + 'px'
+						canvas.style.top <- string(window.y) + 'px'
+					}
+					ctx := call(canvas, :getContext, '2d')
+					if ctx = ? {true -> ?, _ -> {call(parent, :appendChild, canvas), {canvas: canvas, context: ctx}}}
+				})
+				if built.type != :ok | built.ok = ? {
+					true -> {
+						if candidate.canvas != ? & candidate.canvas.parentNode != ? -> __oak_js_try(fn() call(candidate.canvas.parentNode, :removeChild, candidate.canvas))
+						_err('browser GUI could not create a Canvas 2D window', ?)
+					}
+					_ -> {
+						canvas := built.ok.canvas
+						window._browser <- {canvas: canvas, context: built.ok.context, onError: onError, raf: ?, generation: 0, running: false}
+						canvas.onpointerdown <- fn(e) {
+							call(canvas, :focus)
+							if type(canvas.setPointerCapture) = :function -> __oak_js_try(fn() call(canvas, :setPointerCapture, e.pointerId))
+							_browserPointer(window, :mousedown, e)
+						}
+						canvas.onpointerup <- fn(e) _browserPointer(window, :mouseup, e)
+						canvas.onpointermove <- fn(e) _browserPointer(window, :mousemove, e)
+						canvas.onwheel <- fn(e) if !window.closed -> _browserInput(window, {
+							type: :wheel, delta: 0 - e.deltaY, deltaMode: e.deltaMode, modifiers: _browserModifiers(e)
+						})
+						canvas.onkeydown <- fn(e) _browserKey(window, :keydown, e)
+						canvas.onkeyup <- fn(e) _browserKey(window, :keyup, e)
+						{type: :ok}
+					}
+				}
+			}
+		}
+	}
+}
+
+fn browserClose(window) if window._browser != ? -> {
+	host := window._browser
+	_discardBrowserGL(window)
+	host.gl <- ?
+	host.running <- false
+	host.generation <- host.generation + 1
+	if host.raf != ? -> __oak_js_try(fn() call(globalThis, :cancelAnimationFrame, host.raf))
+	host.raf <- ?
+	canvas := host.canvas
+	canvas.onpointerdown <- ?
+	canvas.onpointerup <- ?
+	canvas.onpointermove <- ?
+	canvas.onwheel <- ?
+	canvas.onkeydown <- ?
+	canvas.onkeyup <- ?
+	if canvas.parentNode != ? -> __oak_js_try(fn() call(canvas.parentNode, :removeChild, canvas))
+}
+
+// At most one outstanding browser frame. Closed/replaced callbacks cannot
+// re-enter Oak; callback exceptions become a terminal window error.
+fn browserSchedule(window, callback) if window._browser = ? | window.closed {
+	true -> _err('browser GUI is not open', ?)
+	_ -> {
+		host := window._browser
+		generation := host.generation
+		if host.raf != ? {
+			true -> _err('browser GUI frame already scheduled', ?)
+			_ -> {
+				scheduled := __oak_js_try(fn() call(globalThis, :requestAnimationFrame, fn(_) {
+					host.raf <- ?
+					if !window.closed & host.running & host.generation = generation -> {
+						result := __oak_js_try(fn() callback())
+						if result.type = :error & !window.closed -> _browserFail(window, _err('browser GUI callback failed', ?))
+					}
+					?
+				}))
+				if scheduled.type = :error {
+					true -> _browserFail(window, _err('browser GUI could not schedule a frame', ?))
+					_ -> {host.raf <- scheduled.ok, {type: :ok}}
+				}
+			}
+		}
+	}
+}
+
+fn _browserNumber?(v) (type(v) = :int | type(v) = :float) & v = v & v > -10000000 & v < 10000000
+fn _browserImageValid?(op) if true {
+	type(op.width) != :int | type(op.height) != :int | op.width < 1 | op.height < 1 | op.width > 4096 | op.height > 4096 | op.width * op.height > 81920 -> false
+	op.format = :argb32 -> if type(op.data) != :list | len(op.data) != op.width * op.height {
+		true -> false
+		_ -> {
+			fn valid(i) if i >= len(op.data) {true -> true, _ -> if type(op.data.(i)) != :int {true -> false, _ -> valid(i + 1)}}
+			valid(0)
+		}
+	}
+	op.format != ? -> false
+	_ -> type(op.data) = :string & len(op.data) = op.width * op.height * 4
+}
+// Validate before drawing so an unsupported operation cannot be silently lost.
+fn _browserValidate(commands) {
+	state := {depth: 0, error: ?}
+	if len(commands) < 2 | commands.0.type != :frame_begin | commands.(len(commands) - 1).type != :frame_end -> state.error <- 'invalid frame markers'
+	commands |> each(fn(op, i) if state.error = ? -> if op.type {
+		:frame_begin -> if i != 0 -> state.error <- 'unexpected frame begin'
+		:frame_end -> if i != len(commands) - 1 -> state.error <- 'unexpected frame end'
+		:rect -> if !_browserNumber?(op.x) | !_browserNumber?(op.y) | !_browserNumber?(op.width) | !_browserNumber?(op.height) | type(op.color) != :int | (op.borderColor != ? & type(op.borderColor) != :int) -> state.error <- 'invalid rectangle'
+		:line -> if !_browserNumber?(op.x1) | !_browserNumber?(op.y1) | !_browserNumber?(op.x2) | !_browserNumber?(op.y2) | type(op.color) != :int -> state.error <- 'invalid line'
+		:text -> if !_browserNumber?(op.x) | !_browserNumber?(op.y) | type(op.text) != :string | type(op.color) != :int | (op.font != ? & type(op.font) != :string) -> state.error <- 'invalid text'
+		:pushClip -> if !_browserNumber?(op.x) | !_browserNumber?(op.y) | !_browserNumber?(op.width) | !_browserNumber?(op.height) | (op.translateX != ? & !_browserNumber?(op.translateX)) | (op.translateY != ? & !_browserNumber?(op.translateY)) {true -> state.error <- 'invalid clip', _ -> state.depth <- state.depth + 1}
+		:popClip -> if state.depth < 1 {true -> state.error <- 'unmatched clip', _ -> state.depth <- state.depth - 1}
+		:alpha -> if !_browserNumber?(op.alpha) | op.alpha < 0 | op.alpha > 1 -> state.error <- 'invalid alpha'
+		:image_data -> if !_browserNumber?(op.x) | !_browserNumber?(op.y) | !_browserImageValid?(op) -> state.error <- 'invalid image'
+		:webgl_init, :webgl_create_shader, :webgl_create_program, :webgl_create_buffer, :webgl_bind_attribute, :webgl_use_program, :webgl_clear_color, :webgl_viewport, :webgl_clear, :webgl_draw_arrays -> ?
+		:webgl_flush -> ?
+		_ -> state.error <- 'unsupported browser drawing operation'
+	})
+	if state.depth != 0 & state.error = ? -> state.error <- 'unclosed clip'
+	if state.error = ? {true -> {type: :ok}, _ -> _err('browser GUI: ' + state.error, ?)}
+}
+
+fn _browserImage(ctx, op) {
+	scratch := call(globalThis.document, :createElement, 'canvas')
+	scratch.width <- op.width
+	scratch.height <- op.height
+	sctx := call(scratch, :getContext, '2d')
+	image := call(sctx, :createImageData, op.width, op.height)
+	bytes := if op.format = :argb32 {true -> ?, _ -> bits(op.data)}
+	fn copy(i) if i < op.width * op.height -> {
+		if op.format = :argb32 {
+			true -> {
+				p := op.data.(i)
+				image.data.(i * 4) <- (p >> 16) & 255
+				image.data.(i * 4 + 1) <- (p >> 8) & 255
+				image.data.(i * 4 + 2) <- p & 255
+				image.data.(i * 4 + 3) <- (p >> 24) & 255
+			}
+			_ -> {
+				image.data.(i * 4) <- bytes.(i * 4)
+				image.data.(i * 4 + 1) <- bytes.(i * 4 + 1)
+				image.data.(i * 4 + 2) <- bytes.(i * 4 + 2)
+				image.data.(i * 4 + 3) <- bytes.(i * 4 + 3)
+			}
+		}
+		copy(i + 1)
+	}
+	copy(0)
+	call(sctx, :putImageData, image, 0, 0)
+	call(ctx, :drawImage, scratch, op.x, op.y)
+}
+fn browserPresent(window, commands) {
+	valid := _browserValidate(commands)
+ snapshots := _default(window._browser.glSnapshots, [])
+ snapshotCount := {value: 0, next: 0}
+ commands |> each(fn(op) if op.type = :webgl_flush -> snapshotCount.value <- snapshotCount.value + 1)
+ if valid.type = :ok & snapshotCount.value != len(snapshots) -> valid <- _err('missing WebGL frame snapshot', ?)
+	if valid.type = :error {true -> valid, _ -> {
+		ctx := window._browser.context
+		saves := {count: 0, failed: false}
+		result := __oak_js_try(fn() {
+			call(ctx, :save)
+			saves.count <- saves.count + 1
+			// The canvas keeps physical dimensions; drawing uses design units.
+			if window._res != ? -> {
+				r := window._res
+				call(ctx, :translate, r.ox, r.oy)
+				call(ctx, :scale, r.sx, r.sy)
+			}
+			ctx.textBaseline <- 'top'
+			commands |> each(fn(op) if op.type {
+				:rect -> {
+					ctx.fillStyle <- colorToCss(op.color)
+					call(ctx, :fillRect, op.x, op.y, op.width, op.height)
+					if op.borderColor != ? & op.borderFromLines != true -> {
+						ctx.strokeStyle <- colorToCss(op.borderColor)
+						call(ctx, :strokeRect, op.x, op.y, op.width, op.height)
+					}
+				}
+				:line -> {ctx.strokeStyle <- colorToCss(op.color), call(ctx, :beginPath), call(ctx, :moveTo, op.x1, op.y1), call(ctx, :lineTo, op.x2, op.y2), call(ctx, :stroke)}
+				:text -> {ctx.fillStyle <- colorToCss(op.color), if op.font != ? -> ctx.font <- _browserText(op.font), call(ctx, :fillText, _browserText(op.text), op.x, op.y)}
+				:pushClip -> {call(ctx, :save), saves.count <- saves.count + 1, call(ctx, :beginPath), call(ctx, :rect, op.x, op.y, op.width, op.height), call(ctx, :clip), call(ctx, :translate, _default(op.translateX, 0), _default(op.translateY, 0))}
+				:popClip -> {call(ctx, :restore), saves.count <- saves.count - 1}
+				:alpha -> ctx.globalAlpha <- op.alpha
+			:image_data -> _browserImage(ctx, op)
+				:webgl_flush -> {
+     call(ctx, :drawImage, snapshots.(snapshotCount.next), 0, 0)
+     snapshotCount.next <- snapshotCount.next + 1
+    }
+			})
+			call(ctx, :restore)
+			saves.count <- saves.count - 1
+		})
+		if result.type = :error {
+			true -> {
+				fn restoreSaved() if saves.count > 0 & !saves.failed -> {
+					res := __oak_js_try(fn() call(ctx, :restore))
+					if res.type = :error {true -> saves.failed <- true, _ -> {saves.count <- saves.count - 1, restoreSaved()}}
+				}
+				restoreSaved()
+				_err('browser Canvas presentation failed', ?)
+			}
+			_ -> {type: :ok, backend: :canvas2d}
+		}
+	}}
 }

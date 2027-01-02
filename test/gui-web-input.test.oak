@@ -1,0 +1,158 @@
+// The deterministic web backend tests the shared input/GUI boundary. It is
+// not a browser presentation test.
+web := import('gui-web')
+gui := import('GUI')
+sim := import('web-sim')
+std := import('std')
+
+fn run(t) {
+
+	frames := []
+	w := web.createWindowState('test', 20, 10, 16, false, {
+	 visible: false
+	 webFrameBridge: fn(frame) frames << frame
+	})
+	gui.queueWebInput(w, {type: :keydown, key: 'A'})
+	gui.beginFrame(w)
+	gui.drawText(w, 1, 2, 'hello', 255)
+	gui.queueWebInput(w, {type: :mousemove, x: 4, y: 5})
+	gui.endFrame(w)
+	first := gui.pollWebInput(w)
+	frame := frames.0
+	t.eq('input survives frames in FIFO order', [len(first), first.0.key, first.1.x], [2, 'A', 4])
+	t.eq('frame contains commands only', [len(frame), frame.0.type, frame.1.type, frame.2.type], [3, :frame_begin, :text, :frame_end])
+	t.eq('poll leaves drawing commands intact', len(w.messages), 3)
+	t.eq('second poll is empty', len(web.pollEvents(w)), 0)
+	web.dispatchEvent(w, {type: :keyup, key: 'A'})
+	t.eq('a returned batch does not grow', len(first), 2)
+	t.eq('subsequent events use a new batch', web.pollEvents(w).0.type, :keyup)
+
+	minimal := {type: :ok, backend: :web, messages: []}
+	web.dispatchEvent(minimal, {type: :wheel, delta: 7})
+	web.beginFrame(minimal)
+	t.eq('minimal window lazily creates its queue', web.pollEvents(minimal).0.delta, 7)
+	web.dispatchEvent(minimal, {type: :custom, value: 42})
+	t.eq('unknown records retain command behavior', [len(web.pollEvents(minimal)), minimal.messages.1.value], [0, 42])
+	t.eq('non-object input is rejected', web.dispatchEvent(minimal, 7).type, :error)
+
+	w2 := web.createWindowState('poll', 20, 10, 16, false, {visible: false})
+	gui.queueWebInput(w2, {type: :keydown, key: 'A'})
+	gui.queueWebInput(w2, {type: :keyup, key: 'A'})
+	step := gui.poll(w2)
+	t.eq('GUI.poll consumes one normalized envelope', [step.type, step.event.type, step.event.key], [:dispatch, :keydown, 'A'])
+	t.eq('batch poll returns only remaining input', [web.pollEvents(w2).0.type, gui.poll(w2).type], [:keyup, :idle])
+	gui.queueWebInput(w2, {type: :keydown, key: 65})
+	gui.queueWebInput(w2, {type: :mousedown, x: 2, y: 3, button: 0, buttons: 1})
+	gui.queueWebInput(w2, {type: :keydown, key: 'not-ascii'})
+	keyInput := gui.pollBoundedInput(w2)
+	mouseInput := gui.pollBoundedInput(w2)
+	t.eq('bounded web input accepts only its selected numeric subset', [keyInput.value.key, mouseInput.value.x, mouseInput.value.buttons, gui.pollBoundedInput(w2).type], [65, 2, 1, :idle])
+	gui.queueWebInput(w2, {type: :keydown, key: 'a', modifiers: 1})
+	gui.queueWebInput(w2, {type: :keyup, key: 'é'})
+	gui.queueWebInput(w2, {type: :keydown, key: 'Enter'})
+	printable := gui.pollBoundedInput(w2)
+	t.eq('browser printable keys normalize to numeric ASCII', [printable.value.key, printable.value.modifiers], [97, 1])
+	t.eq('bounded adapter rejects non-ASCII and named keys', [gui.pollBoundedInput(w2).type, gui.pollBoundedInput(w2).type], [:idle, :idle])
+
+	mouse := web.createWindowState('mouse', 40, 40, 16, false, {visible: false})
+	mouse._res <- {sx: 2.0, sy: 2.0, ox: 2, oy: 4}
+	hits := []
+	gui.onMouseMove(mouse, fn(x, y) hits << [:move, x, y])
+	gui.onLButtonDown(mouse, fn(x, y) hits << [:leftDown, x, y])
+	gui.onLButtonUp(mouse, fn(x, y) hits << [:leftUp, x, y])
+	gui.onRButtonDown(mouse, fn(x, y) hits << [:rightDown, x, y])
+	gui.onMButtonUp(mouse, fn(x, y) hits << [:middleUp, x, y])
+	gui.onMouseWheel(mouse, fn(delta) hits << [:wheel, delta])
+	gui.queueWebInput(mouse, {type: :mousemove, x: 10, y: 12})
+	gui.queueWebInput(mouse, {type: :mousedown, x: 10, y: 12, button: 0})
+	gui.queueWebInput(mouse, {type: :mouseup, x: 10, y: 12, button: 0})
+	gui.queueWebInput(mouse, {type: :mousedown, x: 10, y: 12, button: 2})
+	gui.queueWebInput(mouse, {type: :mouseup, x: 10, y: 12, button: 1})
+	gui.queueWebInput(mouse, {type: :wheel, delta: -48})
+	gui.queueWebInput(mouse, {type: :mousedown, x: 'bad', y: 12, button: 0})
+	gui.run(mouse, ?, ?)
+	t.eq('mouse subscribers dispatch web buttons and logical coordinates', hits,
+	 [[:move, 4, 4], [:leftDown, 4, 4], [:leftUp, 4, 4], [:rightDown, 4, 4], [:middleUp, 4, 4], [:wheel, -48]])
+	gui.queueWebInput(mouse, {type: :mousedown, x: 10, y: 12, button: 0, buttons: 1})
+	gui.queueWebInput(mouse, {type: :mousedown, x: 1, y: 12, button: 0, buttons: 1})
+	t.eq('bounded input maps physical coordinates before bounds checking', gui.pollBoundedInput(mouse).value.x, 4)
+	t.eq('bounded input rejects clicks in the letterbox', gui.pollBoundedInput(mouse).type, :idle)
+	gui.queueWebInput(mouse, {type: :mousemove, x: 10, y: 12, button: -1, buttons: 0})
+	t.eq('browser pointer move accepts its sentinel button', gui.pollBoundedInput(mouse).value.type, :mousemove)
+
+	resized := web.createWindowState('resize', 40, 30, 16, false, {visible: false})
+	gui.setDesignResolution(resized, 10, 10, {pixelPerfect: true})
+	resizeCalls := []
+	gui.onResize(resized, fn(width, height) resizeCalls << [width, height])
+	gui.queueWebInput(resized, {type: :resize, width: 5, height: 5})
+	gui.run(resized, ?, ?)
+	t.eq('web resize shares design-resolution scale computation', [resizeCalls, resized._res.sx, resized._res.pw], [[[10, 10]], 0.5, 5])
+
+	w3 := web.createWindowState('run', 20, 10, 16, false, {visible: false})
+	seen := {keys: [], typed: [], events: []}
+	gui.onKeyDown(w3, fn(key) seen.keys << key)
+	gui.onKeyDownEvent(w3, fn(key, evt) seen.typed << [key, evt.type])
+	gui.queueWebInput(w3, {type: :keydown, key: 'A'})
+	gui.run(w3, fn(win, step) {
+	 seen.events << step.event.key
+	 if step.event.key = 'A' -> gui.queueWebInput(win, {type: :keydown, key: 'B'})
+	}, ?)
+	t.eq('callbacks receive queued input and newly queued input waits', [seen.keys, seen.typed, seen.events, web.pendingEventCount(w3)], [['A'], [['A', :keydown]], ['A'], 1])
+	gui.run(w3, fn(win, step) seen.events << step.event.key, ?)
+	t.eq('next turn dispatches deferred input', [seen.keys, seen.events, web.pendingEventCount(w3)], [['A', 'B'], ['A', 'B'], 0])
+
+	many := web.createWindowState('batch', 20, 10, 16, false, {visible: false})
+	batch := {count: 0}
+	std.range(70) |> std.each(fn(i) gui.queueWebInput(many, {type: :keydown, key: i}))
+	gui.run(many, fn(_, _) batch.count <- batch.count + 1, ?)
+	t.eq('one turn dispatches at most 64 inputs', [batch.count, web.pendingEventCount(many)], [64, 6])
+	gui.run(many, fn(_, _) batch.count <- batch.count + 1, ?)
+	t.eq('later turns continue in order', [batch.count, web.pendingEventCount(many)], [70, 0])
+
+	startInput := web.createWindowState('start input', 20, 10, 16, false, {visible: false})
+	startEvents := {count: 0}
+	gui.onRunStart(startInput, fn(_) gui.queueWebInput(startInput, {type: :keydown, key: 'late'}))
+	gui.run(startInput, fn(_, _) startEvents.count <- startEvents.count + 1, ?)
+	t.eq('events queued during startup wait for the next turn', [startEvents.count, web.pendingEventCount(startInput)], [0, 1])
+	gui.run(startInput, fn(_, _) startEvents.count <- startEvents.count + 1, ?)
+	t.eq('startup event is delivered on the next turn', startEvents.count, 1)
+
+	closed := web.createWindowState('close', 20, 10, 16, false, {visible: false})
+	lifecycle := {done: 0, called: 0}
+	gui.onClosed(closed, fn(_) lifecycle.done <- lifecycle.done + 1)
+	gui.onDispatch(closed, fn(_) gui.close(closed))
+	gui.queueWebInput(closed, {type: :keydown, key: 'x'})
+	gui.queueWebInput(closed, {type: :keyup, key: 'x'})
+	gui.run(closed, fn(_, _) lifecycle.called <- lifecycle.called + 1, ?)
+	gui.run(closed, fn(_, _) lifecycle.called <- lifecycle.called + 1, ?)
+	t.eq('closing during dispatch stops callbacks and clears input once', [lifecycle.done, lifecycle.called, web.pendingEventCount(closed), gui.poll(closed).type], [1, 0, 0, :closed])
+	t.eq('closed windows reject input', web.dispatchEvent(closed, {type: :keyup}).type, :error)
+
+	startClose := web.createWindowState('start', 20, 10, 16, false, {visible: true})
+	startState := {closed: 0, frames: 0}
+	gui.onRunStart(startClose, fn(_) gui.close(startClose))
+	gui.onClosed(startClose, fn(_) startState.closed <- startState.closed + 1)
+	gui.run(startClose, ?, fn(_, _) startState.frames <- startState.frames + 1)
+	t.eq('closing in runStart does not render or emit closed twice', [startState.closed, startState.frames], [1, 0])
+
+	frameClose := web.createWindowState('frame', 20, 10, 16, false, {visible: true})
+	frameState := {frames: 0, notices: 0, closed: 0}
+	gui.onFrame(frameClose, fn(_) frameState.notices <- frameState.notices + 1)
+	gui.onClosed(frameClose, fn(_) frameState.closed <- frameState.closed + 1)
+	gui.run(frameClose, ?, fn(win, _) {frameState.frames <- frameState.frames + 1, gui.close(win)})
+	t.eq('closing inside frame prevents later frame notifications', [frameState.frames, frameState.notices, frameState.closed], [1, 0, 1])
+
+	q := web.createWindowState('bounded', 1, 1, 16, false, {visible: false})
+	std.range(1024) |> std.each(fn(i) web.dispatchEvent(q, {type: :keydown, key: i}))
+	t.eq('full queue rejects without dropping input', [web.dispatchEvent(q, {type: :keyup}).type, web.pendingEventCount(q)], [:error, 1024])
+	std.range(512) |> std.each(fn(_) web.pollEvent(q))
+	std.range(512) |> std.each(fn(i) web.dispatchEvent(q, {type: :keyup, key: i}))
+	remaining := web.pollEvents(q)
+	t.eq('partially consumed queue compacts while preserving order', [len(remaining), remaining.0.key, remaining.511.key, remaining.512.key, remaining.1023.key, web.pendingEventCount(q)], [1024, 512, 1023, 0, 511, 0])
+
+	host := sim.create()
+	std.range(1024) |> std.each(fn(i) host.event({type: :keydown, key: i}))
+	t.eq('simulator propagates queue overflow', host.event({type: :keyup}).type, :error)
+	host.close()
+
+}

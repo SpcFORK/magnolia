@@ -41,6 +41,19 @@ build := import('build')
 - **Minification**: Optimizes output for production
 - **Tree shaking**: Removes unused code
 
+## Builtins in bundled modules
+
+The builder includes public runtime builtin names in a module's exports unless
+that module declares the name itself. This lets bundled imports use values
+such as `std.len` or `math.pow` without source-level capture aliases. Explicit
+local declarations, including `?`, win. Capability support still differs by
+target: JavaScript has host-specific stubs and the C target currently exposes
+some host-only builtins as `?`. Internal `___` hooks are not covered by this
+public export list. First-class `import` in a generated bundle can resolve
+included modules; it does not make dynamically named modules discoverable at
+build time. Relative dynamic imports are not generally portable. Generating
+these exports increases bundle size; this is not yet optimized away.
+
 ## Functions
 
 ### `configure(config)`
@@ -236,6 +249,8 @@ prints the full reference.
 magnolia build --entry src/main.oak --output dist/bundle.oak     # Magnolia bundle
 magnolia build --web --entry src/app.oak --output dist/app.js    # or: build --web src/app.oak -o dist/app.js
 magnolia build src/main.oak -o dist/main.c --c --no-optimize
+# Export the entry module as the default export of an ES module:
+magnolia build --web --esm --entry src/app.oak --output dist/app.mjs
 ```
 
 | Flag | Config |
@@ -243,6 +258,7 @@ magnolia build src/main.oak -o dist/main.c --c --no-optimize
 | `--entry FILE` or first positional argument | `entry` |
 | `--output FILE`, `-o FILE` | `output` |
 | `--web` `--ts` `--wasm` `--bin` `--ast` `--doc` `--graph` `--lua` `--java` `--go` `--c` `--cc` `--native` | the matching `<target>?` |
+| `--esm` (with `--web`) | `esm?: true` |
 | `--include a,b` | `includes` |
 | `--includeVFS PATH` (also `--include-vfs`) | `includeVFS` |
 | `--no-optimize` | `optimize?: false` |
@@ -398,6 +414,13 @@ oak build --entry [src] --output [dest] [options]
 | `--ts` | `.ts` | TypeScript with type stubs |
 | `--lua` | `.lua` | Lua 5.4 |
 | `--java` | `.java` | Java 17+ |
+
+`--esm` modifies `--web`: the entry module is the JavaScript default export,
+rather than being automatically installed as a global. Entry code can still
+perform its own side effects. It cannot be combined with `--includeVFS` and
+the output should be served as a JavaScript module (normally `.mjs`). Exported
+values retain their generated Oak representations; host-friendly wrappers may
+provide a conventional JavaScript API.
 
 **Options:**
 - `--entry` — Entrypoint for the bundle

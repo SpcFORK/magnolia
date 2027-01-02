@@ -609,7 +609,8 @@ _Auto-generated from Magnolia source._
 
 ### `insertBefore(core, parentId, childId, anchorId)`
 
-> returns `?`
+Returns an `:ok` or `:error` result; see the tree invariants in
+[ui-core](ui-core.md#insertbeforecore-parentid-childid-anchorid).
 
 ### `removeChild(core, parentId, childId)`
 

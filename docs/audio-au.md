@@ -77,3 +77,7 @@ All header fields are big-endian unsigned 32-bit integers. Sample data follows t
 | 8         | Signed 8-bit       | 2     |
 | 16        | Signed 16-bit BE   | 3     |
 | 32        | Signed 32-bit BE   | 5     |
+
+For bounded complete-file PCM parsing and writing, use `audio.parseAuChecked`
+and `audio.auPcmChecked`; see [checked PCM audio](audio-pcm-checked.md).
+The legacy APIs above are unchanged.

@@ -1,0 +1,129 @@
+// Integration of the shared ZIP writer with the bounded MIDP image preflight.
+// This is not a complete MIDP implementation or a Java security sandbox.
+std := import('std')
+Virtual := import('Virtual')
+debug := import('debug')
+applet := import('applet')
+{ le2: le2 } := import('bytes')
+compiler := import('jvm-java-subset')
+zip := import('zip-store')
+midlet := import('midlet')
+b64 := import('b64')
+crypto := import('crypto')
+fixture := import('./fixtures/midp-image-golden.oak')
+lifecycle := import('./fixtures/owned-lifecycle.oak')
+classfile := import('applet-class')
+str := import('str')
+
+fn run(t) {
+ compiled := compiler.compile('Demo.java', 'public class Demo { public static int calc() { return 1; } }')
+ 'MIDP test class compiles' |> t.eq(compiled.type, :ok)
+ class := compiled.classes.0
+ image := bits(b64.decodeBytes(fixture.encoded()))
+ vfs := Virtual.createVirtualFS({'Demo.class': class, photo: image})
+ archive := zip.write([{name: 'Demo.class', bytes: vfs.readFile('Demo.class')},
+  {name: 'photo', bytes: vfs.readFile('photo')}])
+ 'MIDP test archive writes' |> t.eq(archive.type, :ok)
+ prepared := midlet._prepareImages([class], {resourceNames: ['photo'], resourceJar: archive.value})
+ if prepared.type != :ok -> debug.println(prepared)
+ 'MIDP preflight accepts a selected stored image' |> t.eq(prepared.type, :ok)
+ if prepared.type = :ok -> {
+  asset := prepared.value.('asset:photo')
+  'MIDP preflight decodes the image bytes' |> t.eq([asset.width, asset.height, asset.pixels.0], [1, 1, 4294901760])
+ }
+ 'MIDP preflight rejects mismatched class bytes' |> t.eq(midlet._prepareImages(['wrong'], {resourceNames: ['photo'], resourceJar: archive.value}).type, :error)
+ 'MIDP preflight rejects duplicate and unsafe resource names' |> t.eq([
+  midlet._prepareImages([class], {resourceNames: ['photo', 'photo'], resourceJar: archive.value}).type,
+  midlet._prepareImages([class], {resourceNames: ['../photo'], resourceJar: archive.value}).type], [:error, :error])
+ // Applet exact-container preservation accepts ZIP comments, whereas the
+ // intentionally narrower MIDlet resource selector rejects them.
+ commented := std.slice(archive.value, 0, len(archive.value) - 2) + le2(4) + 'note'
+ bundle := applet.bundleJar([class], 'Demo', commented)
+ unpacked := if bundle.type = :ok {true -> applet.unbundle(bundle.value), _ -> {}}
+ denied := midlet._prepareImages([class], {resourceNames: ['photo'], resourceJar: commented})
+ 'applet archive retains exact commented JAR' |> t.eq([
+  bundle.type, unpacked.type, unpacked.entry, unpacked.jar = commented], [:ok, :ok, 'Demo', true])
+ 'MIDP resource profile still rejects archive comments' |> t.eq([denied.type, denied.message],
+  [:error, 'MIDP probe: photo: bounded resource JAR index absent or unsupported'])
+
+ // The Oak-only Java subset produces genuine class bytes, which flow through
+ // the regular class reader, applet verifier/linker and finite MIDP host.
+ owned := compiler.compile('OwnedMidlet.java',lifecycle.midletSource())
+ parsed := classfile.parseClass(owned.classes.0)
+ 'MIDlet class has protected concrete lifecycle methods with exact descriptors' |> t.eq([
+  classfile.method(parsed.value,'startApp','()V').flags,
+  classfile.method(parsed.value,'pauseApp','()V').flags,
+  classfile.method(parsed.value,'destroyApp','(Z)V').flags,
+  classfile.method(parsed.value,'destroyApp','()V')], [4,4,4,?])
+ image2 := midlet.compile(owned.classes,{entry:'OwnedMidlet'})
+ run := midlet.run(owned.classes,{entry:'OwnedMidlet',sequence:'full'})
+ 'Oak-authored MIDlet class links and runs the complete bounded lifecycle' |> t.eq([
+  owned.type,parsed.type,parsed.value.major,parsed.value.super,image2.type,image2.stats.methods,
+  run.type,run.output,run.phase,run.actions,run.steps],
+  [:ok,:ok,49,'javax/microedition/midlet/MIDlet',:ok,5,:ok,
+   'midlet:start\nmidlet:pause\nmidlet:start\nmidlet:destroy\n','destroyed',
+   ['start','pause','resume','destroy'],22])
+ 'explicit start sequence does not invent later callbacks' |> t.eq(
+  midlet.run(owned.classes,{entry:'OwnedMidlet',sequence:'start'}).actions,['start'])
+ fillers := std.range(40) |> std.map(fn(i) 'public static void extra'+string(i)+'() {}') |> str.join(' ')
+ wide := compiler.compile('WideMidlet.java',
+  'public class WideMidlet extends javax.microedition.midlet.MIDlet { '+fillers+
+  ' protected void startApp() {} protected void pauseApp() {} protected void destroyApp(boolean force) {} }')
+ wideRun := midlet.run(wide.classes,{entry:'WideMidlet',sequence:'full'})
+ 'MIDlet preflights indexed large class member lists' |> t.eq([
+  wide.type,wideRun.type,wideRun.phase,wideRun.actions],[:ok,:ok,'destroyed',['start','pause','resume','destroy']])
+ toggle := compiler.compile('Toggle.java',lifecycle.booleanMidletSource())
+ toggleImage := midlet.compile(toggle.classes,{entry:'Toggle'})
+ boolCalls := [0,1,2] |> std.map(fn(value) {
+  begun := applet.run(toggleImage.value,{},{method:'startApp',persistentMethod?:true})
+  result := applet.dispatchMethod(begun.session,'destroyApp','(Z)V',[value])
+  [result.type,result.output,result.message]
+ })
+ 'MIDlet boolean callback receives 0 and 1 and rejects other integers' |> t.eq(boolCalls,[
+  [:ok,'no\n',?],[:ok,'yes\n',?],[:error,?,
+   'JVM callback uncompiled, busy or exceeds four-call/int32-void bound']])
+ forced := midlet.run(toggle.classes,{entry:'Toggle',sequence:'full'})
+ 'full lifecycle delivers forced destroy as true' |> t.eq([forced.type,forced.output],[:ok,'yes\n'])
+ unsupportedPaint := midlet.run(owned.classes,{entry:'OwnedMidlet',sequence:'start',canvasPaint?:true})
+ 'unsupported MIDP paint is refused before the lifecycle starts' |> t.eq([
+  unsupportedPaint.type,unsupportedPaint.message,unsupportedPaint.output],[:error,
+  'MIDP probe: specialized MIDP paint, constructor and deferred profiles are not supported by this linker',?])
+ // Invalid later callback bytecode must fail BEFORE startApp prints anything.
+ pause := classfile.method(parsed.value,'pauseApp','()V')
+ broken := std.slice(owned.classes.0,0,pause.codeOffset) + char(255) +
+  std.slice(owned.classes.0,pause.codeOffset + 1)
+ refused := midlet.run([broken],{entry:'OwnedMidlet',sequence:'full'})
+ 'MIDlet preflights unreachable-until-later callbacks before output' |> t.eq([
+  refused.type,refused.message,refused.output],[:error,
+  'MIDP probe: OwnedMidlet.pauseApp()V at byte 0: unsupported JVM opcode 0xff',?])
+ ownedJar := zip.write([{name:'OwnedMidlet.class',bytes:owned.classes.0},{name:'photo',bytes:image}])
+ withImage := midlet.run(owned.classes,{entry:'OwnedMidlet',sequence:'full',
+  resourceJar:ownedJar.value,resourceNames:['photo']})
+ 'real MIDlet lifecycle accepts a preflighted image from its own JAR' |> t.eq([
+  ownedJar.type,withImage.type,withImage.output,withImage.phase],[:ok,:ok,run.output,'destroyed'])
+ pin := {sha256:crypto.sha256(ownedJar.value),bytes:len(ownedJar.value)}
+ specialized := ['construct-only','start-deferred'] |> std.map(fn(sequence) {
+  r := midlet.run(owned.classes,{entry:'OwnedMidlet',sequence:sequence,
+   resourceJar:ownedJar.value,sourcePin:pin})
+  [r.type,r.message,r.output]
+ })
+ 'pinned constructor and deferred modes refuse before guest execution' |> t.eq(specialized,
+  std.range(2) |> std.map(fn(_) [:error,
+   'MIDP probe: specialized MIDP paint, constructor and deferred profiles are not supported by this linker',?]))
+ wrongClass := midlet.run([broken],{entry:'OwnedMidlet',sequence:'full',
+  resourceJar:ownedJar.value,resourceNames:['photo']})
+ 'invalid class is rejected with resources before lifecycle execution' |> t.eq([wrongClass.type,wrongClass.output],[:error,?])
+ // Explicit descriptors and access flags are kept narrow for new MIDlets.
+ invalid := [
+  'protected static void startApp() {}',
+  'void startApp() {}',
+  'protected int startApp() { return 1; }',
+  'protected void pauseApp(int n) {}',
+  'protected void destroyApp() {}',
+  'protected void destroyApp(int force) {}',
+  'protected void other() {}'
+ ] |> std.map(fn(body) compiler.compile('Demo.java',
+  'public class Demo extends javax.microedition.midlet.MIDlet { ' + body + ' }').type)
+ 'invalid MIDlet lifecycle declarations are refused' |> t.eq(invalid,
+  [:error,:error,:error,:error,:error,:error,:error])
+}

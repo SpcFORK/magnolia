@@ -1,0 +1,82 @@
+// Canonical prefix tables shared by DEFLATE and bounded baseline JPEG.
+std := import('std')
+debug := import('debug')
+Virtual := import('Virtual')
+h := import('compression-huffman')
+deflate := import('compression-deflate')
+coeff := import('image-jpeg-coeff')
+jpeg := import('image-jpeg')
+golden := import('./fixtures/huffman-deflate-golden.oak')
+fixture := import('./fixtures/huffman-jpeg-synthetic.oak')
+
+fn parseDht(values) {
+ s := {data: bits(values), error: ?, huff: {}}
+ coeff.parseDHT(s, 0, len(s.data))
+ s
+}
+fn run(t) {
+ // Frozen HUF1 samples from the original frequency-tree codec. Header order
+ // from newly compressed multi-symbol strings may vary with object iteration.
+ samples := [
+  ['HUF1:|', ''],
+  ['HUF1:78:1|0', 'x'],
+  ['HUF1:61:3,6e:2,62:1|100110110', 'banana'],
+  ['HUF1:65:1,63:1,61:2,62:2,67:1|0010111110011010', 'cabbage']
+ ]
+ samples |> std.each(fn(sample, i) {
+  ('original HUF1 fixture ' + string(i)) |> t.eq(h.decompress(sample.0), sample.1)
+  ('original HUF1 round trip ' + string(i)) |> t.eq(h.decompress(h.compress(sample.1)), sample.1)
+ })
+ 'original single-symbol HUF1 encoding' |> t.eq(h.compress('x'), 'HUF1:78:1|0')
+ fromLengths := h.canonicalFromLengths([2,1,2,0], [65,66,67,68], 2, true)
+ fromCounts := h.canonicalFromCounts([1,2], [66,65,67], true)
+ 'canonical mapping and ordering' |> t.eq([fromLengths.type, fromLengths.table, fromCounts.table],
+  [:ok, {'1:0':66,'2:2':65,'2:3':67}, {'1:0':66,'2:2':65,'2:3':67}])
+ 'canonical strict and permissive policy' |> t.eq([
+  h.canonicalFromLengths([1,1,1], [0,1,2], 2, true).code,
+  h.canonicalFromLengths([1,1,1], [0,1,2], 2, false).table.('1:2'),
+  h.canonicalFromCounts([3], [1,2,3], true).code,
+  h.canonicalFromCounts([0,1], [42], true).table.('2:0')], [:oversubscribed,2,:oversubscribed,42])
+ 'canonical rejects malformed and oversized input' |> t.eq([
+  h.canonicalFromLengths('bad', [], 2, true).code, h.canonicalFromLengths([1], [], 2, true).code,
+  h.canonicalFromLengths([-1], [0], 2, true).code, h.canonicalFromLengths([3], [0], 2, true).code,
+  h.canonicalFromLengths([1], [?], 2, true).code, h.canonicalFromLengths([], [], 25, true).code,
+  h.canonicalFromCounts([1,-1], [], true).code, h.canonicalFromCounts([1], [], true).code,
+  h.canonicalFromCounts([1], [0], 1).code,
+  h.canonicalFromLengths(std.zeros(4097), std.zeros(4097), 2, true).code],
+  [:input,:count,:length,:length,:symbol,:limit,:count,:count,:input,:limit])
+ golden.cases() |> std.each(fn(v, i) {
+  actual := string(deflate._huffman(v.lengths))
+  if actual != v.expected -> debug.println({vector:i,actual:actual,expected:v.expected})
+  ('DEFLATE pre-extraction mapping ' + string(i)) |> t.eq(actual, v.expected)
+ })
+ valid := parseDht([0,1,2,0,0,0,0,0,0,0,0,0,0,0,0,0,0,65,66,67])
+ over := parseDht([0,3,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,65,66,67])
+ empty := parseDht([0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0])
+ truncated := parseDht([0,1,0])
+ 'JPEG DHT preserves mappings and errors' |> t.eq([
+  valid.error, valid.huff.('0:0'), over.error, over.huff,
+  empty.error, truncated.error],
+  [?, {'1:0':65,'2:2':66,'2:3':67}, 'oversubscribed Huffman table', {},
+   'invalid Huffman symbol count', 'truncated Huffman header'])
+ raw := fixture.gray()
+ parsed := coeff.decode(raw)
+ image := jpeg.decode(raw)
+ applet := import('applet-api').prepareImage(raw)
+ 'JPEG and applet image retain frozen results' |> t.eq([
+  image.type, image.width, image.height, image.pixels.0, len(image.pixels),
+  applet.type, applet.pixels.0, parsed.type,
+  import('b64').encodeBytes(bits(coeff.coefficientBytes(parsed)))],
+  [:ok,8,8,4288716960,64,:ok,4288716960,:ok,
+   'gAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'])
+ cls := import('jvm-java-subset').compile('Demo.java', 'public class Demo { public static int calc() { return 1; } }').classes.0
+ archive := import('zip-store').write([{name:'Demo.class',bytes:cls},{name:'photo',bytes:raw}])
+ midlet := import('midlet')._prepareImages([cls], {resourceNames:['photo'],resourceJar:archive.value})
+ 'MIDlet resource JPEG retains frozen pixels' |> t.eq([
+  midlet.type, midlet.value.('asset:photo').width, midlet.value.('asset:photo').pixels.0], [:ok,8,4288716960])
+ vm := Virtual.createStandardVM()
+ vm.globalScope.huffman <- h
+ source := 'r := huffman.canonicalFromCounts([1,2], [10,20,30], true)\n[r.type, r.table.(\'2:3\'), huffman.canonicalFromCounts([3], [1,2,3], true).code]'
+ 'Virtual tree calls shared Huffman helper' |> t.eq(vm.run(source), [:ok,30,:oversubscribed])
+ 'Virtual bytecode calls shared Huffman helper' |> t.eq(vm.runBytecode(source, {sync:true}), [:ok,30,:oversubscribed])
+}

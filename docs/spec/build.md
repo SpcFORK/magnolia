@@ -952,7 +952,7 @@ _Auto-generated from Magnolia source._
 
 ## Module: `pack-utils`
 
-- `MagicBytes` · `'oak �'`
+- `MagicBytes` · `'oak �'`
 - `MaxBundleSizeLen` · `24`
 ### `encodeBundleSize(bundleSize)`
 

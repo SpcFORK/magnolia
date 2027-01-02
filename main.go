@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/spcfork/magnolia/internal/allocprof"
+	"github.com/spcfork/magnolia/internal/wasmcli"
 )
 
 func cutArg(index int) {
@@ -44,7 +45,7 @@ func main() {
 		}
 
 		if arg == "wasm" {
-			os.Exit(runWasmCLI(os.Args[2:], os.Stdout, os.Stderr))
+			os.Exit(wasmcli.Run(os.Args[2:], os.Stdout, os.Stderr))
 		}
 
 		if argsLen > 2 {
@@ -77,7 +78,7 @@ func main() {
 		if isCommand := performCommandIfExists(arg); !isCommand {
 			switch {
 			case strings.HasSuffix(arg, ".wasm"):
-				os.Exit(runWasmCLI(os.Args[1:], os.Stdout, os.Stderr))
+				os.Exit(wasmcli.Run(os.Args[1:], os.Stdout, os.Stderr))
 			case strings.HasSuffix(arg, ".mb"), strings.HasSuffix(arg, ".mgb"), strings.HasSuffix(arg, ".magb"):
 				runFileBinary(arg)
 			default:

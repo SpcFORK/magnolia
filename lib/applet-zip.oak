@@ -8,242 +8,18 @@ classfile := import('./applet-class.oak')
 manifest := import('./jvm-jar-manifest.oak')
 path := import('path')
 bytes := import('bytes')
+directory := import('zip-directory')
+ranges := import('bounded-ranges')
+reachability := import('bounded-reachability')
 { atChecked: _at, u16Checked: _u2, u32Checked: _u4 } := import('bytes')
-{ u32: _u32 } := import('int64')
 
 fn stdError(message) std.error(message)
 fn _validName?(name) path.safeEntryName?(name)
 
-_LENGTH_BASE := [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
-_LENGTH_EXTRA := [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
-_DIST_BASE := [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
-_DIST_EXTRA := [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
-_CODE_ORDER := [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
-
-// RFC 1951 canonical Huffman table. Stored codes are read MSB-first, while
-// *non-Huffman* extra fields use LSB-first bit order.
-fn _huffman(lengths) {
-	counts := std.range(16) |> std.map(fn(_) 0)
-	lengths |> std.each(fn(length) if length > 0 & length <= 15 -> counts.(length) <- counts.(length) + 1)
-	nextCode := std.range(16) |> std.map(fn(_) 0)
-	code := 0
-	table := {}
-	fn buildLength(i) if i <= 15 -> {
-		code <- (code + counts.(i - 1)) << 1
-		nextCode.(i) <- code
-		buildLength(i + 1)
-	}
-	buildLength(1)
-	lengths |> std.each(fn(length, symbol) if length > 0 & length <= 15 -> {
-		table.(string(length) + ':' + string(nextCode.(length))) <- symbol
-		nextCode.(length) <- nextCode.(length) + 1
-	})
-	table
-}
-
-// Returns {type: :ok, value: bytes} or a structured error. Bounds on *both*
-// input and output prevent ZIP bombs, malformed trees and infinite blocks.
-fn inflate(raw, expected, limit) {
-	pos := 0
-	bitsLeft := 0
-	current := 0
-	output := []
-	problem := ?
-	fn fail(message) if problem = ? -> problem <- message
-	fn bit() if bitsLeft = 0 & pos >= len(raw) {
-		true -> {
-			fail('truncated DEFLATE stream')
-			0
-		}
-		_ -> {
-			if bitsLeft = 0 -> {
-				current <- _at(raw, pos)
-				pos <- pos + 1
-				bitsLeft <- 8
-			}
-			value := current & 1
-			current <- current >> 1
-			bitsLeft <- bitsLeft - 1
-			value
-		}
-	}
-	fn read(n) {
-		val := 0
-		fn loop(i) if i >= n | problem != ? {
-			true -> val
-			_ -> {
-				val <- val | (bit() << i)
-				loop(i + 1)
-			}
-		}
-		loop(0)
-	}
-	fn decode(table) {
-		code := 0
-		fn scan(n) if n > 15 | problem != ? {
-			true -> {
-				fail('invalid DEFLATE Huffman code')
-				?
-			}
-			_ -> {
-				code <- (code << 1) | bit()
-				found := table.(string(n) + ':' + string(code))
-				if found != ? { true -> found, _ -> scan(n + 1) }
-			}
-		}
-		scan(1)
-	}
-	fn emit(n) if len(output) >= limit | len(output) >= expected {
-		true -> fail('DEFLATE output exceeds advertised size or limit')
-		_ -> output << (n & 255)
-	}
-	fn backref(distance, length) if distance <= 0 | distance > len(output) {
-		true -> fail('invalid DEFLATE back-reference')
-		_ -> {
-			fn copy(i) if i >= length | problem != ? {
-				true -> ?
-				_ -> {
-					emit(output.(len(output) - distance))
-					copy(i + 1)
-				}
-			}
-			copy(0)
-		}
-	}
-	fn dynamicTrees() {
-		hlit := 257 + read(5)
-		hdist := 1 + read(5)
-		hclen := 4 + read(4)
-		codeLengths := std.range(19) |> std.map(fn(_) 0)
-		std.range(hclen) |> std.each(fn(i) codeLengths.(_CODE_ORDER.(i)) <- read(3))
-		codeTree := _huffman(codeLengths)
-		lengths := []
-		fn nextLength() if len(lengths) >= hlit + hdist | problem != ? {
-			true -> ?
-			_ -> {
-				symbol := decode(codeTree)
-				if symbol != ? -> if symbol {
-					16 -> {
-						if len(lengths) = 0 -> fail('DEFLATE repeat without previous length')
-						n := 3 + read(2)
-						std.range(n) |> std.each(fn(_) lengths << lengths.(len(lengths) - 1))
-					}
-					17 -> {
-						n := 3 + read(3)
-						std.range(n) |> std.each(fn(_) lengths << 0)
-					}
-					18 -> {
-						n := 11 + read(7)
-						std.range(n) |> std.each(fn(_) lengths << 0)
-					}
-					_ -> lengths << symbol
-				}
-				if len(lengths) > hlit + hdist -> fail('DEFLATE code length overflow')
-				nextLength()
-			}
-		}
-		nextLength()
-		if len(lengths) != hlit + hdist | lengths.(256) = 0 -> fail('incomplete DEFLATE literal tree')
-		[_huffman(std.slice(lengths, 0, hlit)), _huffman(std.slice(lengths, hlit))]
-	}
-	fn compressed(litTree, distTree) {
-		fn symbolLoop() if problem = ? -> {
-			symbol := decode(litTree)
-			if symbol != ? -> if true {
-				symbol == 256 -> ?
-				symbol < 256 -> {
-					emit(symbol)
-					symbolLoop()
-				}
-				_ -> {
-					index := symbol - 257
-					if index < 0 | index >= len(_LENGTH_BASE) {
-						true -> fail('invalid DEFLATE length code')
-						_ -> {
-							length := _LENGTH_BASE.(index) + read(_LENGTH_EXTRA.(index))
-							distCode := decode(distTree)
-							if distCode = ? | distCode >= len(_DIST_BASE) {
-								true -> fail('invalid DEFLATE distance code')
-								_ -> {
-									distance := _DIST_BASE.(distCode) + read(_DIST_EXTRA.(distCode))
-									backref(distance, length)
-									symbolLoop()
-								}
-							}
-						}
-					}
-				}
-			}
-		}
-		symbolLoop()
-	}
-	fn block() if problem = ? -> {
-		final := read(1)
-		kind := read(2)
-		if kind {
-			0 -> {
-				bitsLeft <- 0
-				n := read(16)
-				inverted := read(16)
-				if (n ^ inverted) != 65535 -> fail('invalid DEFLATE stored block length')
-				fn copy(i) if i >= n | problem != ? {
-					true -> ?
-					_ -> {
-						emit(read(8))
-						copy(i + 1)
-					}
-				}
-				copy(0)
-			}
-			1 -> {
-				litLens := std.range(288) |> std.map(fn(i) if true {
-					i < 144 -> 8
-					i < 256 -> 9
-					i < 280 -> 7
-					_ -> 8
-				})
-				compressed(_huffman(litLens), _huffman(std.range(32) |> std.map(fn(_) 5)))
-			}
-			2 -> {
-				trees := dynamicTrees()
-				if problem = ? -> compressed(trees.(0), trees.(1))
-			}
-			_ -> fail('reserved DEFLATE block type')
-		}
-		if final = 0 & problem = ? -> block()
-	}
-	if expected < 0 | expected > limit {
-		true -> std.error('invalid or oversized DEFLATE output')
-		_ -> {
-			block()
-			if problem != ? | len(output) != expected {
-				true -> std.error(if problem = ? { true -> 'DEFLATE size mismatch', _ -> problem })
-				_ -> { type: :ok, value: output |> std.map(char) |> str.join(''), consumed: pos }
-			}
-		}
-	}
-}
-
-// JS bitwise operators produce signed 32-bit values; normalize after every
-// XOR and emulate a logical right shift so native Oak and bundled JS agree.
-fn _shr(n, count)((n & 2147483647) >> count) + if n >= 2147483648 { true -> 1 << (31 - count), _ -> 0 }
-fn _crcTable() std.range(256) |> std.map(fn(i) {
-	crc := i
-	std.range(8) |> std.each(fn(_) crc <- if crc & 1 {
-		0 -> _shr(crc, 1)
-		_ -> _u32(_shr(crc, 1) ^ 3988292384)
-	})
-	crc
-})
-_CRC_TABLE := _crcTable()
-fn crc32(raw) {
-	crc := 4294967295
-	std.range(len(raw)) |> std.each(fn(i) {
-		byte := bytes.at(raw, i)
-		crc <- _u32(_shr(crc, 8) ^ _CRC_TABLE.((crc ^ byte) & 255))
-	})
-	_u32(crc ^ 4294967295)
-}
+// Compatibility exports; the implementations are format-neutral and shared
+// with image and media libraries.
+fn inflate(raw, expected, limit) import('compression-deflate').inflate(raw, expected, limit)
+fn crc32(raw) import('checksum-crc32').crc32(raw)
 
 // Validate the local header and CRC for every consumed entry, including the
 // manifest. Resource entries not consumed by the VM are never executed.
@@ -256,7 +32,9 @@ fn _member(raw, name, local, flags, method, compressedSize, size, checksum, end,
 		dataStart := local + 30 + localNameLen + _u2(raw, local + 28)
 		if dataStart + compressedSize > len(raw) | dataStart + compressedSize > end |
 			std.slice(raw, local + 30, local + 30 + localNameLen) != name |
-			_u2(raw, local + 8) != method {
+			_u2(raw, local + 6) != flags | _u2(raw, local + 8) != method |
+			((flags & 8) = 0 & (_u4(raw, local + 14) != checksum |
+			 _u4(raw, local + 18) != compressedSize | _u4(raw, local + 22) != size)) {
 			true -> std.error('inconsistent ZIP local header')
 			_ -> {
 				bytes := std.slice(raw, dataStart, dataStart + compressedSize)
@@ -280,14 +58,7 @@ fn entries(raw) if type(raw) = :string & len(raw) <= 67108864 {
 	_ -> std.error('ZIP/JAR must be a binary file of at most 64 MiB')
 }
 fn _entries(raw) {
-	end := len(raw) - 22
-	lower := if end > 65535 { true -> end - 65535, _ -> 0 }
-	fn findEnd(i) if true {
-		i < lower -> ?
-		_u4(raw, i) = 101010256 & i + 22 + _u2(raw, i + 20) = len(raw) -> i
-		_ -> findEnd(i - 1)
-	}
-	eocd := findEnd(end)
+	eocd := directory.findEnd(raw, 65535)
 	if eocd = ? {
 		true -> std.error('ZIP end-of-central-directory record missing')
 		_ -> _central(raw, eocd)
@@ -324,11 +95,12 @@ fn _central(raw, eocd) {
 							extraLen := _u2(raw, pos + 30)
 							commentLen := _u2(raw, pos + 32)
 							local := _u4(raw, pos + 42)
-							finish := pos + 46 + nameLen + extraLen + commentLen
-							if finish > len(raw) | finish > offset + dirSize | size = 4294967295 | compressedSize = 4294967295 {
+							fields := ranges.partition(pos + 46, [nameLen, extraLen, commentLen], offset + dirSize)
+							finish := fields.end
+							if fields.type != :ok | size = 4294967295 | compressedSize = 4294967295 {
 								true -> problem <- 'invalid ZIP entry size or ZIP64 extension'
 								_ -> {
-									name := std.slice(raw, pos + 46, pos + 46 + nameLen)
+									name := std.slice(raw, fields.offsets.0, fields.offsets.1)
 									if !_validName?(name) & !str.endsWith?(name, '/') -> problem <- 'unsafe ZIP entry name'
 									if str.endsWith?(name, '.class') & problem = ? {
 										true -> {
@@ -400,12 +172,8 @@ fn _central(raw, eocd) {
 					parsed := classes |> std.map(fn(bytes) classfile.parseClass(bytes).value)
 					infos := {}
 					parsed |> std.each(fn(cls) infos.(cls.name) <- cls)
-					fn descendsFrom?(name, ancestor, depth) if true {
-						depth >= 64 | name = ? -> false
-						name = ancestor -> true
-						infos.(name) = ? -> false
-						_ -> descendsFrom?(infos.(name).super, ancestor, depth + 1)
-					}
+					fn superEdges(name) if infos.(name) = ? { true -> [], _ -> [infos.(name).super] }
+					fn descendsFrom?(name, ancestor, depth) reachability.reaches(name, ancestor, 64 - depth, superEdges)
 					applets := []
 					mains := []
 					parsed |> std.each(fn(cls) {
@@ -459,15 +227,7 @@ fn selectClass(raw, owner) if type(raw) != :string | len(raw) > 67108864 |
 	}
 }
 fn _selectClass(raw, wanted) {
-	end := len(raw) - 22
-	lower := if end > 65535 { true -> end - 65535, _ -> 0 }
-	fn findEnd(i) if true {
-		i < lower -> ?
-		_u4(raw, i) = 101010256 &
-			i + 22 + _u2(raw, i + 20) = len(raw) -> i
-		_ -> findEnd(i - 1)
-	}
-	eocd := findEnd(end)
+	eocd := directory.findEnd(raw, 65535)
 	if eocd = ? {
 		true -> std.error('ZIP end-of-central-directory record missing')
 		_ -> _selectCentral(raw, eocd, wanted)
@@ -488,7 +248,7 @@ fn _selectCentral(raw, eocd, wanted) {
 			pos := offset
 			selected := ?
 			problem := ?
-			std.range(count) |> std.each(fn(_) if problem = ? -> {
+			std.loop(count, fn(_, breakSteps) if problem = ? -> {
 				if pos + 46 > offset + dirSize |
 					_u4(raw, pos) != 33639248 {
 					true -> problem <- 'invalid selective ZIP central-directory entry'
@@ -498,12 +258,13 @@ fn _selectCentral(raw, eocd, wanted) {
 						nameLen := _u2(raw, pos + 28)
 						extraLen := _u2(raw, pos + 30)
 						commentLen := _u2(raw, pos + 32)
-						finish := pos + 46 + nameLen + extraLen + commentLen
-						if finish > offset + dirSize | size = 4294967295 |
+						fields := ranges.partition(pos + 46, [nameLen, extraLen, commentLen], offset + dirSize)
+						finish := fields.end
+						if fields.type != :ok | size = 4294967295 |
 							compressedSize = 4294967295 {
 							true -> problem <- 'invalid selective ZIP entry size or ZIP64 extension'
 							_ -> {
-								name := std.slice(raw, pos + 46, pos + 46 + nameLen)
+								name := std.slice(raw, fields.offsets.0, fields.offsets.1)
 								safe := if str.endsWith?(name, '/') {
 									true -> std.slice(name, 0, len(name) - 1)
 									_ -> name
@@ -554,6 +315,7 @@ fn _selectCentral(raw, eocd, wanted) {
 						pos <- finish
 					}
 				}
+				if problem != ? -> breakSteps()
 			})
 			if problem = ? & pos != offset + dirSize ->
 				problem <- 'selective ZIP central-directory length mismatch'
@@ -564,4 +326,134 @@ fn _selectCentral(raw, eocd, wanted) {
 			}
 		}
 	}
+}
+
+// Select one explicitly named local resource from a bounded ZIP/JAR.
+fn selectResource(raw, wanted, limit) if type(raw) != :string |
+    len(raw) < 98 | len(raw) > 1048576 | type(wanted) != :string |
+    len(wanted) < 1 | len(wanted) > 64 |
+    str.contains?(wanted, '/') | !_validName?(wanted) |
+    type(limit) != :int | limit < 1 | limit > 65536 {
+    true -> std.error('bounded resource requires a local JAR, simple name and <=64 KiB member')
+    _ -> {
+        // This deliberately narrow resource route admits no trailing ZIP
+        // comment, multi-disk archive, ZIP64 or more than 128 members.
+        eocd := len(raw) - 22
+        count := _u2(raw, eocd + 10)
+        dirSize := _u4(raw, eocd + 12)
+        offset := _u4(raw, eocd + 16)
+        if directory.findEnd(raw, 0) != eocd |
+            _u2(raw, eocd + 4) != 0 | _u2(raw, eocd + 6) != 0 |
+            _u2(raw, eocd + 8) != count | count < 1 | count > 128 |
+            _u2(raw, eocd + 20) != 0 | dirSize = ? |
+            dirSize > 16384 | offset = ? | offset = 4294967295 |
+            offset + dirSize != eocd {
+            true -> std.error('bounded resource JAR index absent or unsupported')
+            _ -> {
+                seen := {}
+                locals := {}
+                pos := offset
+                chosen := ?
+                problem := ?
+                std.loop(count, fn(_, breakSteps) if problem = ? -> {
+                    if pos + 46 > offset + dirSize |
+                        _u4(raw, pos) != 33639248 {
+                        true -> problem <- 'invalid resource JAR central entry'
+                        _ -> {
+                            flags := _u2(raw, pos + 8)
+                            method := _u2(raw, pos + 10)
+                            crc := _u4(raw, pos + 16)
+                            compressed := _u4(raw, pos + 20)
+                            size := _u4(raw, pos + 24)
+                            local := _u4(raw, pos + 42)
+                            nameLen := _u2(raw, pos + 28)
+                            fields := ranges.partition(pos + 46, [nameLen, _u2(raw, pos + 30),
+                                _u2(raw, pos + 32)], offset + dirSize)
+                            finish := fields.end
+                            if fields.type != :ok |
+                                size = 4294967295 | compressed = 4294967295 |
+                                local = 4294967295 | local + 30 > offset |
+                                flags != 0 & flags != 8 |
+                                method != 0 & method != 8 {
+                                true -> problem <- 'resource JAR has unsupported size, offset, flags or method'
+                                _ -> {
+                                    name := std.slice(raw, fields.offsets.0, fields.offsets.1)
+                                    safe := if str.endsWith?(name, '/') {
+                                        true -> std.slice(name, 0, len(name) - 1)
+                                        _ -> name
+                                    }
+                                    if !_validName?(safe) | seen.('name:' + name) != ? |
+                                        locals.('local:' + string(local)) != ? {
+                                        true -> problem <- 'unsafe or duplicate resource JAR name/offset'
+                                        _ -> {
+                                            seen.('name:' + name) <- true
+                                            locals.('local:' + string(local)) <- true
+                                            if name = wanted -> chosen <- {
+                                                name: name, local: local, flags: flags,
+                                                method: method, crc: crc,
+                                                compressed: compressed, size: size
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            pos <- finish
+                        }
+                    }
+                    if problem != ? -> breakSteps()
+                })
+                if problem = ? & pos != offset + dirSize ->
+                    problem <- 'resource JAR directory length mismatch'
+                if problem != ? {
+                    true -> std.error(problem)
+                    _ -> if chosen = ? {
+                        true -> std.error('resource not present in local JAR: ' + wanted)
+                        _ -> if chosen.size > limit |
+                            (chosen.compressed = 0 & chosen.size > 0) |
+                            chosen.size > chosen.compressed * 256 {
+                            true -> std.error('resource size or inflation ratio exceeds limit')
+                            _ -> {
+                                local := chosen.local
+                                start := local + 30 + _u2(raw, local + 26) +
+                                    _u2(raw, local + 28)
+                                dataEnd := start + chosen.compressed
+                                descStart := if chosen.flags = 8 &
+                                    _u4(raw, dataEnd) = 134695760 {
+                                    true -> dataEnd + 4, _ -> dataEnd
+                                }
+                                descEnd := if chosen.flags = 8 {
+                                    true -> descStart + 12, _ -> dataEnd
+                                }
+                                nextLocal := offset
+                                keys(locals) |> std.each(fn(key) {
+                                    index := int(std.slice(key, 6))
+                                    if index > local & index < nextLocal ->
+                                        nextLocal <- index
+                                })
+                                if start > offset | dataEnd > offset |
+                                    descEnd != nextLocal |
+                                    (chosen.flags = 8 &
+                                     (_u4(raw, descStart) != chosen.crc |
+                                      _u4(raw, descStart + 4) != chosen.compressed |
+                                      _u4(raw, descStart + 8) != chosen.size)) {
+                                    true -> std.error('resource JAR descriptor/entry overlaps')
+                                    _ -> {
+                                        value := _member(raw, chosen.name,
+                                            local, chosen.flags, chosen.method,
+                                            chosen.compressed, chosen.size,
+                                            chosen.crc, offset, limit)
+                                        if value.type = :error {
+                                            true -> value
+                                            _ -> {type: :ok, name: chosen.name,
+                                                size: chosen.size, value: value.value}
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

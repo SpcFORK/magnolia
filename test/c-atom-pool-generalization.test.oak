@@ -1,0 +1,61 @@
+// Shared intern pool in the private generated-C atom table. These tests
+// preserve generated source; they do not claim general generated-C parity.
+std := import('std')
+str := import('str')
+debug := import('debug')
+Virtual := import('Virtual')
+codegen := import('codegen-c')
+
+fn render(names) {
+ nodes := names |> std.map(fn(name) {type: :atom,val:name})
+ codegen.renderCBundle({type: :block,exprs:[{type: :list,elems:nodes}]})
+}
+fn emitted(code) str.split(code,'\n') |> std.filter(fn(line) str.startsWith?(line,'mg_list_push(__t1, mg_mkatom('))
+
+fn run(t) {
+ binary := 'n' + char(0) + 'z'
+ names := ['alpha','beta','alpha','__proto__','','beta',binary,binary,'data']
+ code := render(names)
+ table := str.split(code,'\n') |> std.filter(fn(line) str.startsWith?(line,'static const char* __mg_atoms[]'))
+ expectedTable := 'static const char* __mg_atoms[] = { "alpha", "beta", "__proto__", "", "n' + char(0) + 'z", "data" };'
+ // The existing renderer places a raw NUL in C source here; this test only
+ // freezes the prior output, not NUL-containing atom interoperability.
+ 'generated C atom table retains frozen order' |> t.eq(table,[expectedTable])
+ ids := [0,1,0,2,3,1,4,4,5]
+ 'generated C atom references retain frozen IDs' |> t.eq(emitted(code), ids |>
+  std.map(fn(id) 'mg_list_push(__t1, mg_mkatom(' + string(id) + '));'))
+ // Includes the std.import bridge added to the shared C runtime.
+ 'generated C source retains baseline size' |> t.eq(len(code),79106)
+
+ // Independent linear oracle interleaves unique and repeated values, NUL
+ // fallbacks, empty strings and JS-special property names.
+ corpus := []
+ std.range(300) |> std.each(fn(i) corpus << if true {
+  i % 17 = 0 -> binary
+  i % 19 = 0 -> '__proto__'
+  i % 23 = 0 -> ''
+  _ -> 'atom-' + string((i * 37) % 127)
+ })
+ reference := []
+ expected := []
+ corpus |> std.each(fn(name) {
+  idx := std.indexOf(reference,name)
+  if idx = -1 -> {reference << name, idx <- len(reference) - 1}
+  expected << 'mg_list_push(__t1, mg_mkatom(' + string(idx) + '));'
+ })
+ actual := emitted(render(corpus))
+ if string(actual) != string(expected) -> debug.println('generated C atom IDs differ from linear reference')
+ 'C renderer matches independent linear interning oracle' |> t.eq(actual,expected)
+ oversized := 'x'
+ std.range(17) |> std.each(fn(_) oversized <- oversized + oversized)
+ oversized <- oversized + 'x'
+ largeCode := render([oversized,'short',oversized,'short'])
+ 'oversized keys use the legacy scan without shifting indexed IDs' |> t.eq(emitted(largeCode),
+  [0,1,0,1] |> std.map(fn(id) 'mg_list_push(__t1, mg_mkatom(' + string(id) + '));'))
+ vm := Virtual.createStandardVM()
+ vm.globalScope.codegen <- codegen
+ vm.globalScope.str <- str
+ source := 'nodes := [{type: :atom, val: \'same\'}, {type: :atom, val: \'same\'}]\nc := codegen.renderCBundle({type: :block, exprs: [{type: :list, elems: nodes}]})\nstr.contains?(c, \'static const char* __mg_atoms[] = { "same", "data" };\')'
+ 'Virtual tree renders a deduplicated C atom table' |> t.eq(vm.run(source),true)
+ 'Virtual bytecode renders a deduplicated C atom table' |> t.eq(vm.runBytecode(source,{sync:true}),true)
+}

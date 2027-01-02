@@ -37,6 +37,19 @@ fn run(t) {
 	}
 
 	{
+		// Null-valued API entries do not override built-ins. They must work
+		// both in the body preparation pass and at ordinary call sites.
+		runtime := import('macro-runtime')
+		body := runtime.expandState(syntax.parse('mc calc(n) string(comprehend(:binary, :plus, n, 2))\ncalc(40)'), 'test', [], {comprehend: ?})
+		call := runtime.expandState(syntax.parse('mc unused(n) n\nmatch(1, [[1, 42]], 0)'), 'test', [], {match: ?})
+		'null API entry preserves built-ins in macro bodies' |> t.eq([body.type, Virtual.createVM().('eval')(body.ast)], [:ok, 42])
+		'null API entry preserves built-ins at call sites' |> t.eq([call.type, Virtual.createVM().('eval')(call.ast)], [:ok, 42])
+		api := {match: syntax.Macro(fn(_) { type: :int, val: 99 })}
+		overridden := runtime.expandState(syntax.parse('mc calc(n) { fn match(x) string(x + 2), match(n) }\n[calc(40), match(1)]'), 'test', [], api)
+		'API override leaves its body name as an ordinary Virtual call' |> t.eq(Virtual.createVM().('eval')(overridden.ast), [42, 99])
+	}
+
+	{
 		'macroDefs extracts only mc top-level declarations' |> t.assert(
 			{
 				ast := syntax.parse('mc square(v) v + v\nfn macro_old(y) y\nz := 1')
@@ -113,64 +126,13 @@ fn run(t) {
 				)
 			}
 		}
-		'hygienize renames macro-introduced bindings that collide with call-site names' |> t.assert(
-			{
-				introducer := syntax.Macro(fn(args) {
-					type: :block
-					tok: args.(0).tok
-					exprs: [
-						{
-							type: :assignment
-							isLocal: true
-							left: { type: :identifier, val: 'tmp' }
-							right: { type: :int, val: 5 }
-						}
-						{ type: :identifier, val: 'tmp' }
-					]
-				})
-				introducer.hygienic <- true
-				// call site uses tmp too: the macro's own tmp must NOT capture it
-				expanded := syntax.parseWithMacros('tmp := 9\nstepped(tmp)', {
-					stepped: introducer
-				})
-				inner := expanded.(1).exprs
-				renamed := inner.(0).left.val
-				renamed != 'tmp' & inner.(1).val = renamed & expanded.(0).left.val = 'tmp'
-			}
-		)
-		'hygienic expansion preserves caller identifiers and binary metadata' |> t.assert(
-			{
-				m := syntax.Macro(fn(args) {
-					type: :block
-					exprs: [
-						{ type: :assignment, local?: true, left: { type: :identifier, val: 'tmp' }, right: { type: :int, val: 5 } }
-						{ type: :binary, op: :plus, marker: 'keep', left: { type: :identifier, val: 'tmp' }, right: args.(0) }
-					]
-				})
-				m.hygienic <- true
-				x := syntax.parseWithMacros('m(tmp)', { m: m })
-				body := x.(0).exprs
-				body.(0).local? = true & body.(0).left.val != 'tmp' & body.(1).left.val = body.(0).left.val &
-					body.(1).right.val = 'tmp' & body.(1).op = :plus & body.(1).marker = 'keep'
-			}
-		)
-		'hygiene preserves literal property and object keys' |> t.assert(
-			{
-				m := syntax.Macro(fn(args) {
-					type: :block
-					exprs: [
-						{ type: :assignment, local?: true, left: { type: :identifier, val: 'tmp' }, right: { type: :int, val: 1 } }
-						{ type: :propertyAccess, left: { type: :identifier, val: 'tmp' }, right: { type: :identifier, val: 'tmp' } }
-						{ type: :object, entries: [{ key: { type: :identifier, val: 'tmp' }, val: { type: :identifier, val: 'tmp' } }] }
-						args.(0)
-					]
-				})
-				m.hygienic <- true
-				x := syntax.parseWithMacros('m(tmp)', { m: m }).(0).exprs
-				rename := x.(0).left.val
-				x.(1).left.val = rename & x.(1).right.val = 'tmp' & x.(2).entries.(0).key.val = 'tmp' & x.(2).entries.(0).val.val = rename & x.(3).val = 'tmp'
-			}
-		)
+		'unsupported hygiene requests fail before running the expander' |> t.eq({
+			state := {calls: 0}
+			m := syntax.Macro(fn(args) {state.calls <- state.calls + 1, {type: :null}})
+			m.hygienic <- true
+			err := syntax.parseWithMacros('m(1)', {m: m})
+			[err.type, err.error, err.macro, state.calls]
+		}, [:error, 'hygienic macro descriptors are unsupported', 'm', 0])
 		'macro expansion descends into class methods' |> t.eq(
 			{
 				x := syntax.parseWithMacros('cs Thing() { fn get() m(21) }', {
@@ -207,18 +169,51 @@ fn run(t) {
 			syntax.parseWithMacros('bad(1)', { bad: syntax.Macro(fn(_) 5) }).error
 			'macro must return one AST node'
 		)
+		'malformed nested macro output fails with field paths and call site' |> t.eq({
+			bad := [
+				{type: :binary, op: :plus, left: {type: :int, val: 1}},
+				{type: :fnCall, function: {type: :identifier, val: 'f'}, args: 1},
+				{type: :list, elems: [{type: :bogus}]},
+				{type: :object, entries: [{key: {type: :string, val: 'x'}, val: ?}]},
+				{type: :ifExpr, cond: {type: :bool, val: true}, branches: [{type: :int, val: 1}]},
+				{type: :function, args: [1], body: {type: :null}}
+			]
+			bad |> import('std').map(fn(node) {
+				err := syntax.parseWithMacros('  m(1)', {m: syntax.Macro(fn(args) node)})
+				[err.type, err.macro, err.pos, err.error]
+			})
+		}, [
+			[:error, 'm', [2, 1, 3], 'malformed macro AST at $.right: expected an AST node'],
+			[:error, 'm', [2, 1, 3], 'malformed macro AST at $.args: expected a list'],
+			[:error, 'm', [2, 1, 3], 'malformed macro AST at $.elems.0: unknown AST node kind'],
+			[:error, 'm', [2, 1, 3], 'malformed macro AST at $.entries.0.val: expected an AST node'],
+			[:error, 'm', [2, 1, 3], 'malformed macro AST at $.branches.0: expected an if branch'],
+			[:error, 'm', [2, 1, 3], 'malformed macro AST at $.args.0: expected a parameter name']
+		])
+		'cyclic macro AST is rejected within the structural depth bound' |> t.eq({
+			cycle := {type: :unary, op: :minus}
+			cycle.right <- cycle
+			err := syntax.parseWithMacros('m()', {m: syntax.Macro(fn(args) cycle)})
+			[err.type, import('str').endsWith?(err.error, ': AST nesting limit exceeded'), err.macro]
+		}, [:error, true, 'm'])
+		'validation does not mutate generated nodes or borrowed caller syntax' |> t.eq({
+			arg := syntax.parse('x').0
+			node := {type: :binary, op: :plus, left: arg, right: {type: :int, val: 1}}
+			call := {type: :fnCall, function: {type: :identifier, val: 'm'}, args: [arg]}
+			result := syntax.expandMacros(call, {m: syntax.Macro(fn(args) node)})
+			[result.type, result.left.val, node.left = arg, node.right.val, len(keys(node))]
+		}, [:binary, 'x', true, 1, 4])
+		'macro errors include the original call site' |> t.eq({
+			err := syntax.parseWithMacros('\n  bad(1)', {bad: syntax.Macro(fn(_) 5)})
+			[err.macro, err.pos]
+		}, ['bad', [3, 2, 3]])
+		'macro diagnostics retain explicit positions and do not mutate errors' |> t.eq({
+			original := {type: :error, kind: :macro, error: 'bad input', pos: [9, 4, 2]}
+			err := syntax.parseWithMacros('bad(1)', {bad: syntax.Macro(fn(_) original)})
+			[err.macro, err.pos, type(original.macro)]
+		}, ['bad', [9, 4, 2], :null])
 		if ___runtime_go_version() != 'js' -> {
 			ctx2 := Virtual.createVirtualContext()
-			ctx2.define('tmp', 9)
-			ctx2.defineMacro('m', fn(args) {
-				type: :block
-				exprs: [
-					{ type: :assignment, local?: true, left: { type: :identifier, val: 'tmp' }, right: { type: :int, val: 5 } }
-					{ type: :binary, op: :plus, left: { type: :identifier, val: 'tmp' }, right: args.(0) }
-				]
-			})
-			ctx2.vm.macros.m.hygienic <- true
-			'hygienic macro evaluates generated and caller bindings separately' |> t.eq(ctx2.evalExpr('m(tmp)'), 14)
 			vm2 := Virtual.createVM()
 			'Virtual persists mc declarations across evaluations' |> t.eq(
 				{ vm2.run('mc twice(n) string(n * 2)'), vm2.run('twice(6)') }

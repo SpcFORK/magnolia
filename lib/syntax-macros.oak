@@ -31,10 +31,99 @@ fn Macro(expand) {
 // must simply answer false rather than crash on property access.
 fn macro?(x) type(x) = :object & x.type = :macro & x.expand != ?
 
-// Accepted root kinds for expander results. Child fields are not validated.
+// Accepted node kinds for expander results.
 fn macroNodeType?(t) contains?([:null, :empty, :int, :float, :string, :atom, :bool,
 	:identifier, :list, :object, :unary, :binary, :assignment, :propertyAccess,
 	:fnCall, :function, :ifExpr, :ifBranch, :block, :class], t)
+
+// Validate the structural fields consumed by the walker and backends before
+// descending into a macro result. Metadata remains opaque. A bounded walk
+// also rejects cyclic results rather than recursively exhausting the runtime.
+// This checks shape, not binding correctness or whether an operator is legal.
+fn validateMacroTree(root) {
+ state := {error: ?, count: 0}
+ fn fail(path, why) if state.error = ? -> state.error <- path + ': ' + why
+ fn nodes(xs, path, depth) if type(xs) != :list {
+  true -> fail(path, 'expected a list')
+  _ -> xs |> each(fn(x, i) if state.error = ? -> state.visit(x, path + '.' + string(i), depth))
+ }
+ fn params(xs, path) if type(xs) != :list {true -> fail(path, 'expected a parameter list')
+  _ -> xs |> each(fn(x, i) if state.error = ? & type(x) != :string -> fail(path + '.' + string(i), 'expected a parameter name'))
+ }
+ fn visit(n, path, depth) if state.error = ? -> if true {
+  depth > 256 -> fail(path, 'AST nesting limit exceeded')
+  state.count >= 100000 -> fail(path, 'AST node limit exceeded')
+  type(n) != :object -> fail(path, 'expected an AST node')
+  !macroNodeType?(n.type) -> fail(path, 'unknown AST node kind')
+  _ -> {
+   state.count <- state.count + 1
+   d := depth + 1
+   if n.type {
+    :null, :empty -> ?
+    :int -> if type(n.val) != :int -> fail(path + '.val', 'expected an integer')
+    :float -> if type(n.val) != :float -> fail(path + '.val', 'expected a float')
+    :bool -> if type(n.val) != :bool -> fail(path + '.val', 'expected a boolean')
+    :string, :identifier -> if type(n.val) != :string -> fail(path + '.val', 'expected a string')
+    :atom -> if type(n.val) != :string & type(n.val) != :atom -> fail(path + '.val', 'expected an atom name')
+    :list -> nodes(n.elems, path + '.elems', d)
+    :block -> nodes(n.exprs, path + '.exprs', d)
+    :object -> if type(n.entries) != :list { true -> fail(path + '.entries', 'expected a list')
+     _ -> n.entries |> each(fn(e, i) if state.error = ? -> if type(e) != :object {
+      true -> fail(path + '.entries.' + string(i), 'expected an entry')
+      _ -> {
+       visit(e.key, path + '.entries.' + string(i) + '.key', d)
+       visit(e.val, path + '.entries.' + string(i) + '.val', d)
+      }
+     })
+    }
+    :unary -> {
+     if type(n.op) != :atom -> fail(path + '.op', 'expected an operator')
+     visit(n.right, path + '.right', d)
+    }
+    :binary -> {
+     if type(n.op) != :atom -> fail(path + '.op', 'expected an operator')
+     visit(n.left, path + '.left', d)
+     visit(n.right, path + '.right', d)
+    }
+    :assignment, :propertyAccess -> { visit(n.left, path + '.left', d), visit(n.right, path + '.right', d) }
+    :fnCall -> {
+     visit(n.function, path + '.function', d)
+     nodes(n.args, path + '.args', d)
+     if type(n.restArg) != :null -> visit(n.restArg, path + '.restArg', d)
+    }
+    :function -> {
+     params(n.args, path + '.args')
+     if type(n.restArg) != :null & type(n.restArg) != :string -> fail(path + '.restArg', 'expected a parameter name')
+     visit(n.body, path + '.body', d)
+    }
+    :class -> {
+     if type(n.args) != :null -> params(n.args, path + '.args')
+     if type(n.restArg) != :null & type(n.restArg) != :string -> fail(path + '.restArg', 'expected a parameter name')
+     visit(n.body, path + '.body', d)
+     if type(n.parents) != :null -> nodes(n.parents, path + '.parents', d)
+     if type(n.staticExprs) != :null -> nodes(n.staticExprs, path + '.staticExprs', d)
+    }
+    :ifBranch -> { visit(n.target, path + '.target', d), visit(n.body, path + '.body', d) }
+    :ifExpr -> {
+     visit(n.cond, path + '.cond', d)
+     if type(n.branches) != :list {true -> fail(path + '.branches', 'expected a list')
+      _ -> n.branches |> each(fn(b, i) if state.error = ? -> if type(b) != :object | b.type != :ifBranch {
+       true -> fail(path + '.branches.' + string(i), 'expected an if branch')
+       _ -> visit(b, path + '.branches.' + string(i), d)
+      })
+     }
+    }
+   }
+  }
+ }
+ // nodes is created before visit; the shared object makes that forward
+ // reference explicit across backends with value-captured closure environments.
+ state.visit <- visit
+ visit(root, '$', 0)
+ result := state.error
+ state.visit <- _
+ result
+}
 
 // A non-mutating preflight mirrors the macro walker's supported children.
 // Macro-free modules can then bypass allocation and cloning entirely.
@@ -64,6 +153,19 @@ fn hasMacroCall(ast, macros) {
 	state.found
 }
 
+// Add the current call-site location to an expansion error without mutating
+// the expander's object or replacing any more precise location it supplied.
+fn macroErrorAt(error, call) {
+	out := clone(error)
+	if out.macro = ? & type(call.function) = :object -> out.macro <- call.function.val
+	if out.pos = ? -> {
+		tok := if type(call.function) = :object { true -> call.function.tok, _ -> ? }
+		if type(tok) != :object -> tok <- call.tok
+		if type(tok) = :object & type(tok.pos) = :list -> out.pos <- tok.pos
+	}
+	out
+}
+
 fn expandMacros(ast, macros) {
 	macros := default(macros, {})
 	budget := { depth: 0, count: 0, error: ? }
@@ -90,9 +192,14 @@ fn expandMacros(ast, macros) {
 						if node.restArg != ? -> fnCallNode.restArg := expandNode(node.restArg)
 						fnCallNode
 					}
-					_ -> if budget.depth >= 64 | budget.count >= 4096 {
+					_ -> if macro.hygienic = true {
 						true -> {
-							budget.error <- { type: :error, kind: :macro, error: 'macro expansion limit exceeded' }
+							budget.error <- macroErrorAt({type: :error, kind: :macro, error: 'hygienic macro descriptors are unsupported'}, node)
+							node
+						}
+						_ -> if budget.depth >= 64 | budget.count >= 4096 {
+						true -> {
+							budget.error <- macroErrorAt({ type: :error, kind: :macro, error: 'macro expansion limit exceeded' }, node)
 							node
 						}
 						_ -> {
@@ -101,20 +208,24 @@ fn expandMacros(ast, macros) {
 							expanded := macro.expand(node.args, node, macros)
 							result := if type(expanded) != :object | (expanded.type != :error & !macroNodeType?(expanded.type)) {
 								true -> {
-									budget.error <- { type: :error, kind: :macro, error: 'macro must return one AST node' }
+									budget.error <- macroErrorAt({ type: :error, kind: :macro, error: 'macro must return one AST node' }, node)
 									node
 								}
 								_ -> if expanded.type = :error {
-									true -> { budget.error <- expanded, node }
-									_ -> if macro.hygienic = true {
-										true -> expandNode(hygienize(expanded, node))
-										_ -> expandNode(expanded)
+									true -> { budget.error <- macroErrorAt(expanded, node), node }
+									_ -> {
+										invalid := validateMacroTree(expanded)
+										if invalid != ? {
+											true -> { budget.error <- macroErrorAt({type: :error, kind: :macro, error: 'malformed macro AST at ' + invalid}, node), node }
+											_ -> expandNode(expanded)
+										}
 									}
 								}
 							}
 							budget.depth <- budget.depth - 1
 							result
 						}
+					}
 					}
 				}
 				_ -> {
@@ -206,244 +317,6 @@ fn expandMacros(ast, macros) {
 		_ -> expandNode(ast)
 	}
 	if budget.error = ? { true -> result, _ -> budget.error }
-}
-
-// --- macro hygiene -----------------------------------------------------
-// A macro's introduced bindings must not capture user variables at the call
-// site (anaphoric capture). hygienize renames every binding the expansion
-// introduces (decl LHS, fn params) that collides with an identifier used
-// inside the macro call's arguments — consistently across the whole expanded
-// subtree, and never touching the user's own argument nodes.
-
-// collectIdents gathers every identifier value in a subtree (names in USE).
-fn collectIdents(node, acc) if true {
-	node = ? -> acc
-	type(node) = :object -> if node.type {
-		:identifier -> {
-			acc << node.val
-			acc
-		}
-		:fnCall -> {
-			collectIdents(node.function, acc)
-			node.args |> each(fn(a) collectIdents(a, acc))
-			collectIdents(node.restArg, acc)
-			acc
-		}
-		:binary -> {
-			collectIdents(node.left, acc)
-			collectIdents(node.right, acc)
-			acc
-		}
-		:assignment -> {
-			collectIdents(node.left, acc)
-			collectIdents(node.right, acc)
-			acc
-		}
-		:propertyAccess -> {
-			collectIdents(node.left, acc)
-			collectIdents(node.right, acc)
-			acc
-		}
-		:unary -> collectIdents(node.right, acc)
-		:list -> {
-			node.elems |> each(fn(e) collectIdents(e, acc))
-			acc
-		}
-		:object -> {
-			node.entries |> each(fn(e) {
-				collectIdents(e.key, acc)
-				collectIdents(e.val, acc)
-			})
-			acc
-		}
-		:function -> {
-			node.args |> each(fn(p) acc << p)
-			if node.restArg != ? & node.restArg != '' -> acc << node.restArg
-			collectIdents(node.body, acc)
-			acc
-		}
-		:ifExpr -> {
-			collectIdents(node.cond, acc)
-			node.branches |> each(fn(b) {
-				collectIdents(b.target, acc)
-				collectIdents(b.body, acc)
-			})
-			acc
-		}
-		:block -> {
-			node.exprs |> each(fn(e) collectIdents(e, acc))
-			acc
-		}
-		_ -> acc
-	}
-	_ -> acc
-}
-
-// Track borrowed call-site subtrees by identity. Reused argument nodes must
-// not be rewritten even when their identifiers collide with generated locals.
-fn collectBorrowed(node, acc) if type(node) {
-	:object -> {
-		acc << node
-		keys(node) |> each(fn(k) if k != 'tok' -> collectBorrowed(node.(k), acc))
-	}
-	:list -> node |> each(fn(n) collectBorrowed(n, acc))
-}
-fn borrowed?(node, borrowed) borrowed |> std.some(fn(x) x = node)
-
-// collectBindings gathers names the subtree INTRODUCES: decl (`:=`) left
-// sides and fn parameter names — not ordinary uses.
-fn collectBindings(node, acc, borrowed) if true {
-	node = ? -> acc
-	borrowed?(node, borrowed) -> acc
-	type(node) = :object -> if node.type {
-		:assignment -> {
-			if node.left != ? & node.left.type = :identifier & (node.isLocal = true | node.local? = true) -> acc << node.left.val
-			collectBindings(node.right, acc, borrowed)
-			acc
-		}
-		:function -> {
-			node.args |> each(fn(p) acc << p)
-			if node.restArg != ? & node.restArg != '' -> acc << node.restArg
-			collectBindings(node.body, acc, borrowed)
-			acc
-		}
-		:fnCall -> {
-			collectBindings(node.function, acc, borrowed)
-			node.args |> each(fn(a) collectBindings(a, acc, borrowed))
-			acc
-		}
-		:binary -> {
-			collectBindings(node.left, acc, borrowed)
-			collectBindings(node.right, acc, borrowed)
-			acc
-		}
-		:propertyAccess -> {
-			collectBindings(node.left, acc, borrowed)
-			collectBindings(node.right, acc, borrowed)
-			acc
-		}
-		:unary -> collectBindings(node.right, acc, borrowed)
-		:list -> {
-			node.elems |> each(fn(e) collectBindings(e, acc, borrowed))
-			acc
-		}
-		:object -> {
-			node.entries |> each(fn(e) {
-				collectBindings(e.key, acc, borrowed)
-				collectBindings(e.val, acc, borrowed)
-			})
-			acc
-		}
-		:ifExpr -> {
-			collectBindings(node.cond, acc, borrowed)
-			node.branches |> each(fn(b) {
-				collectBindings(b.target, acc, borrowed)
-				collectBindings(b.body, acc, borrowed)
-			})
-			acc
-		}
-		:block -> {
-			node.exprs |> each(fn(e) collectBindings(e, acc, borrowed))
-			acc
-		}
-		_ -> acc
-	}
-	_ -> acc
-}
-
-gensymCounter := 0
-
-// hygienize renames introduced bindings that collide with call-site names.
-// Generated identifiers avoid names visible in this expansion and its arguments.
-fn hygienize(expanded, callNode) {
-	borrowed := []
-	collectBorrowed(callNode.args, borrowed)
-	collectBorrowed(callNode.restArg, borrowed)
-	userNames := []
-	callNode.args |> each(fn(a) collectIdents(a, userNames))
-	collectIdents(callNode.restArg, userNames)
-	introduced := collectBindings(expanded, [], borrowed)
-	used := collectIdents(expanded, [])
-	renames := {}
-	fn fresh() {
-		gensymCounter <- gensymCounter + 1
-		name := '__oak_macro_g' + string(gensymCounter)
-		if contains?(used, name) | contains?(userNames, name) { true -> fresh(), _ -> name }
-	}
-	introduced |> each(fn(nm) if contains?(userNames, nm) & renames.(nm) = ? -> {
-		renamed := fresh()
-		renames.(nm) <- renamed
-		used << renamed
-	})
-	if len(keys(renames)) = 0 {
-		true -> expanded
-		_ -> renameIdents(expanded, renames, borrowed)
-	}
-}
-
-// Preserve all node metadata; only rewrite generated identifiers. This is
-// deliberately limited hygiene, not a complete scope-aware macro expander.
-fn renameIdents(node, renames, borrowed) if true {
-	node = ? -> ?
-	borrowed?(node, borrowed) -> node
-	type(node) = :object -> if node.type {
-		:identifier -> if mapped := renames.(node.val) {
-			? -> node
-			_ -> { copy := clone(node), copy.val <- mapped, copy }
-		}
-		:fnCall -> {
-			copy := clone(node)
-			copy.function <- renameIdents(node.function, renames, borrowed)
-			copy.args <- node.args |> map(fn(a) renameIdents(a, renames, borrowed))
-			if node.restArg != ? -> copy.restArg <- renameIdents(node.restArg, renames, borrowed)
-			copy
-		}
-		:binary, :assignment -> {
-			copy := clone(node)
-			copy.left <- renameIdents(node.left, renames, borrowed)
-			copy.right <- renameIdents(node.right, renames, borrowed)
-			copy
-		}
-		:propertyAccess -> {
-			copy := clone(node)
-			copy.left <- renameIdents(node.left, renames, borrowed)
-			if node.right.type != :identifier -> copy.right <- renameIdents(node.right, renames, borrowed)
-			copy
-		}
-		:unary -> { copy := clone(node), copy.right <- renameIdents(node.right, renames, borrowed), copy }
-		:list -> { copy := clone(node), copy.elems <- node.elems |> map(fn(e) renameIdents(e, renames, borrowed)), copy }
-		:object -> {
-			copy := clone(node)
-			copy.entries <- node.entries |> map(fn(e) {
-				entry := clone(e)
-				if e.key.type != :identifier -> entry.key <- renameIdents(e.key, renames, borrowed)
-				entry.val <- renameIdents(e.val, renames, borrowed)
-				entry
-			})
-			copy
-		}
-		:function -> {
-			copy := clone(node)
-			copy.args <- node.args |> map(fn(p) if renames.(p) = ? { true -> p, _ -> renames.(p) })
-			if node.restArg != ? & node.restArg != '' & renames.(node.restArg) != ? -> copy.restArg <- renames.(node.restArg)
-			copy.body <- renameIdents(node.body, renames, borrowed)
-			copy
-		}
-		:ifExpr -> {
-			copy := clone(node)
-			copy.cond <- renameIdents(node.cond, renames, borrowed)
-			copy.branches <- node.branches |> map(fn(b) {
-				branch := clone(b)
-				branch.target <- renameIdents(b.target, renames, borrowed)
-				branch.body <- renameIdents(b.body, renames, borrowed)
-				branch
-			})
-			copy
-		}
-		:block -> { copy := clone(node), copy.exprs <- node.exprs |> map(fn(e) renameIdents(e, renames, borrowed)), copy }
-		_ -> node
-	}
-	_ -> node
 }
 
 // parseWithMacros parses source and applies AST macro expansion.

@@ -18,14 +18,56 @@ Env: MAGNOLIA_BIN, GO_CMD, GOROOT (defaults match the sandbox provisioning).
 import argparse
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
-MAGNOLIA = os.environ.get("MAGNOLIA_BIN", "/tmp/ref/magnolia")
-GO_CMD = os.environ.get("GO_CMD", "go")
+TRUSTED_EXEC_ROOT = os.path.realpath("/tmp/ref")
+
+
+def _validated_exec_path(value, default):
+    if not value:
+        return default  # Missing optional tools are reported per backend.
+    if not os.path.isabs(value):
+        raise RuntimeError(f"executable path must be absolute: {value!r}")
+    candidate_real = os.path.realpath(value)
+    allowed_root = TRUSTED_EXEC_ROOT
+    try:
+        common = os.path.commonpath([allowed_root, candidate_real])
+    except ValueError:
+        common = ""
+    if common != allowed_root:
+        raise RuntimeError(
+            f"executable path must be under {allowed_root!r}: {candidate_real!r}"
+        )
+
+    if not os.path.isfile(candidate_real) or not os.access(candidate_real, os.X_OK):
+        raise RuntimeError(f"executable is missing or not executable: {candidate_real!r}")
+    return candidate_real
+
+
+def _validated_exec_cmd(value, default):
+    if not value:
+        return default  # Preserve PATH/GOROOT lookup at execution time.
+    # A bare command may only request the Go tool, not an arbitrary program.
+    # Absolute overrides must resolve within the trusted toolchain directory.
+    if value == "go":
+        if not shutil.which("go"):
+            raise RuntimeError("go command not found on PATH")
+        return "go"
+    if not os.path.isabs(value):
+        raise RuntimeError(f"command must be 'go' or an absolute trusted path: {value!r}")
+    canonical = _validated_exec_path(value, default)
+    if os.path.basename(canonical).lower() not in ("go", "go.exe"):
+        raise RuntimeError(f"command must be the Go executable: {value!r}")
+    return canonical
+
+
+MAGNOLIA = _validated_exec_path(os.environ.get("MAGNOLIA_BIN"), "/tmp/ref/magnolia")
+GO_CMD = _validated_exec_cmd(os.environ.get("GO_CMD"), "go")
 GOROOT = os.environ.get("GOROOT", "")
 
 WORKLOADS = ["fib", "fib35", "arith", "sieve", "records", "pipe",
@@ -43,16 +85,19 @@ EXPECTED = {
 BUILD_TMP = "/tmp/m5_ledger"
 
 
-def sh(cmd, cwd=None, env=None):
-    return subprocess.run(cmd, shell=True, capture_output=True, text=True,
-                          cwd=cwd, env=env)
+def run_command(args, cwd=None, env=None):
+    # Executable and path options are data, never shell source.
+    try:
+        return subprocess.run(args, capture_output=True, text=True, cwd=cwd, env=env)
+    except OSError as exc:
+        raise RuntimeError(f'cannot execute {args[0]!r}: {exc}') from exc
 
 
 def go_env():
     e = dict(os.environ)
     if GOROOT:
         e["GOROOT"] = GOROOT
-        e["PATH"] = os.path.join(GOROOT, "bin") + ":" + e.get("PATH", "")
+        e["PATH"] = os.path.join(GOROOT, "bin") + os.pathsep + e.get("PATH", "")
     e.setdefault("GOPROXY", "direct")
     e.setdefault("GOSUMDB", "off")
     return e
@@ -60,7 +105,8 @@ def go_env():
 
 def reps_of(w):
     f = os.path.join(HERE, "oak", w + ".oak")
-    m = re.search(r"REPS=(\d+)", open(f).read())
+    with open(f, encoding="utf-8") as source:
+        m = re.search(r"REPS=(\d+)", source.read())
     return int(m.group(1)) if m else 1
 
 
@@ -84,7 +130,7 @@ def run_kind(w, kind):
 
     if kind == "magnolia-b":
         t0 = time.perf_counter()
-        r = subprocess.run([MAGNOLIA, "-b", oak], capture_output=True, text=True)
+        r = run_command([MAGNOLIA, "-b", oak])
         dt = (time.perf_counter() - t0) / reps_of(w)
         if r.returncode != 0:
             raise RuntimeError(f"{kind}/{w} rc={r.returncode}: {r.stderr[:300]}")
@@ -93,14 +139,14 @@ def run_kind(w, kind):
     if kind == "magnolia-c":
         csrc = os.path.join(BUILD_TMP, w + ".c")
         cbin = os.path.join(BUILD_TMP, w + "_c")
-        r = sh(f'"{MAGNOLIA}" build --entry "{oak}" --output "{csrc}" --c')
+        r = run_command([MAGNOLIA, 'build', '--entry', oak, '--output', csrc, '--c'])
         if r.returncode != 0:
             raise RuntimeError(f"--c/{w} transpile failed: {r.stderr[-300:]}")
-        r = sh(f'gcc -O2 -w -o "{cbin}" "{csrc}" -lm')
+        r = run_command(['gcc', '-O2', '-w', '-o', cbin, csrc, '-lm'])
         if r.returncode != 0:
             raise RuntimeError(f"--c/{w} gcc failed: {r.stderr[-300:]}")
         t0 = time.perf_counter()
-        r = subprocess.run([cbin], capture_output=True, text=True)
+        r = run_command([cbin])
         dt = (time.perf_counter() - t0) / reps_of(w)
         if r.returncode != 0:
             raise RuntimeError(f"{kind}/{w} rc={r.returncode}: {r.stderr[:300]}")
@@ -109,16 +155,16 @@ def run_kind(w, kind):
     if kind == "magnolia-go":
         gsrc = os.path.join(BUILD_TMP, w + ".go")
         gbin = os.path.join(BUILD_TMP, w + "_go")
-        r = sh(f'"{MAGNOLIA}" build --entry "{oak}" --output "{gsrc}" --go')
+        r = run_command([MAGNOLIA, 'build', '--entry', oak, '--output', gsrc, '--go'])
         if r.returncode != 0:
             raise RuntimeError(f"--go/{w} transpile failed: {r.stderr[-300:]}")
         gdir = os.path.dirname(gsrc)
         gname = os.path.basename(gsrc)
-        r = sh(f'"{GO_CMD}" build -o "{gbin}" "{gname}"', cwd=gdir, env=go_env())
+        r = run_command([GO_CMD, 'build', '-o', gbin, gname], cwd=gdir, env=go_env())
         if r.returncode != 0:
             raise RuntimeError(f"--go/{w} go build failed: {r.stderr[-300:]}")
         t0 = time.perf_counter()
-        r = subprocess.run([gbin], capture_output=True, text=True)
+        r = run_command([gbin])
         dt = (time.perf_counter() - t0) / reps_of(w)
         if r.returncode != 0:
             raise RuntimeError(f"{kind}/{w} rc={r.returncode}: {r.stderr[:300]}")

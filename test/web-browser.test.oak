@@ -1,0 +1,234 @@
+url := import('web-url')
+document := import('web-document')
+sim := import('web-sim')
+browser := import('web-browser')
+gui := import('GUI')
+std := import('std')
+fn run(t) {
+ styling := import('web-style')
+ styled := import('web-dom').parse('<style>*{color:blue;background-color:#0f0}body{color:red}*{color:yellow}body{background-color:#123456}@media all{body{color:white}}</style><body style="color:#fa0;background-color:nope">X</body>')
+ 'body colors use simple specificity, inline declarations and reject unsupported colors' |> t.eq([styling.bodyColors(styled.value), styling.color('#abc'), styling.color('#ggg')], [{text: 4294945280, background: 4279383126}, 4289379276, ?])
+ 'URL resolution uses path directories while preserving URL separators' |> t.eq([
+  url.resolve('https://example.test/a/page', '../next?q=1#part').value,
+  url.resolve('https://example.test/a/', 'next').value,
+  url.resolve('/a//page', 'next').value,
+  url.resolve('/a//', 'next').value,
+  url.resolve('/a/page?old', '?new').value,
+  url.resolve('/a/page?old', '#section').value,
+  url.resolve('/a/page?old#section', '?new').value,
+  url.resolve('/a/page', '../../../top').value
+ ], ['https://example.test/next?q=1', 'https://example.test/a/next', '/a//next', '/a//next', '/a/page?new', '/a/page?old', '/a/page?new', '/top'])
+ 'URL resolution rejects unsupported schemes, credentials and backslashes' |> t.eq([
+  url.resolve(?, 'javascript:alert(1)').kind, url.resolve(?, 'https://user@example.test/').kind,
+  url.resolve(?, 'https://example.test\\x').kind, url.resolve('bad', '/relative').kind
+ ], [:web_url, :web_url, :web_url, :web_url])
+ source := '<title>Caf&#233; &amp; tea</title><h1>Hello</h1><p>See <a href="next?a=1&amp;b=2">next</a>.</p><script>bad()</script><style>p{color:red}</style>'
+ parsed := document.preview(source)
+ 'preview extracts text, basic entities and links without scripts' |> t.eq([parsed.title, parsed.lines, parsed.links],
+  ['Café & tea', ['Hello', 'See next.'], [{href: 'next?a=1&b=2', label: 'next'}]])
+ 'preview bounds and types are checked' |> t.eq([document.preview(1).kind, document.preview(strRepeat(4097)).kind], [:web_document, :web_document])
+ badTransport := browser.create({transport: 7})
+ 'invalid explicit transport cannot fall back to the network' |> t.eq(badTransport.navigate('/x').value.type, :error)
+ manyLines := std.range(257) |> std.map(fn(_) '<p>x</p>') |> import('str').join('')
+ manyLinks := std.range(129) |> std.map(fn(_) '<a href="/x">x</a>') |> import('str').join('')
+ 'preview rejects excessive lines and links' |> t.eq([document.preview(manyLines).kind, document.preview(manyLinks).kind], [:web_document, :web_document])
+ // An already-resolved transport invokes resource callbacks synchronously.
+ // Each callback may draw while later image nodes are still being annotated.
+ imageData := import('fs').readFile('test/fixtures/foreign-indexed.png')
+ immediate := fn(req) import('web-fetch').resolved({type: :resp, resp: {status: 200, headers: {'content-type': if req.url = '/sync' {true -> 'text/html', _ -> 'image/png'}}, body: if req.url = '/sync' {true -> '<img src="/one"><img src="/two">', _ -> imageData}}})
+ syncBrowser := browser.create({transport: immediate})
+ imageCounts := []
+ syncBrowser.onChange(fn(_) imageCounts << len(syncBrowser.drawList(200, 100).images))
+ syncBrowser.navigate('/sync')
+ 'reentrant resource draws update cached image rows' |> t.eq([imageCounts, len(syncBrowser.drawList(200, 100).images)], [[1, 2], 2])
+ syncBrowser.close()
+ host := sim.create()
+ host.routeText('/pages/index', source, 'text/html')
+ host.routeText('/pages/next?a=1&b=2', '<title>Two</title><p>Second</p>', 'text/html')
+ host.routeText('/binary', 'binary-data', 'image/png')
+ host.routeText('/plain', '<not parsed>\nline two', 'text/plain')
+ host.route('/notfound', {type: :resp, resp: {status: 404, headers: {'content-type': 'text/html'}, body: '<p>Missing</p>'}})
+ viewer := browser.create({transport: host.request})
+ colorHost := sim.create()
+ colorHost.routeText('/color', '<body style="color:red;background-color:blue"><p>Text</p></body>', 'text/html')
+ colored := browser.create({transport: colorHost.request})
+ colored.navigate('/color')
+ colorHost.pump()
+ nativeOps := []
+ fakeGUI := {beginFrame: fn(_) {type: :ok}, endFrame: fn(_) {type: :ok},
+  fillRect: fn(_, x, y, w, h, color, border, exact) {nativeOps << [:rect, color], {type: :ok}},
+  drawText: fn(_, x, y, text, color) {nativeOps << [:text, color], {type: :ok}}}
+ fakeWindow := {width: 128, height: 128, backend: :windows}
+ colored.present(fakeGUI, fakeWindow)
+ 'Windows presentation uses ui-surface and GDI BGR colors' |> t.eq([nativeOps.0, nativeOps.1], [[:rect, 16711680], [:text, 255]])
+ colored.close()
+ colorHost.close()
+ // Plain-text navigation keeps its line-count error and the last committed
+ // page when a subsequent response exceeds the preview limit.
+ lineHost := sim.create()
+ lineText := std.range(255) |> std.map(fn(_) '\n') |> import('str').join('')
+ lineHost.routeText('/max', lineText, 'text/plain')
+ lineHost.routeText('/over', lineText + '\n', 'application/json')
+ lineBrowser := browser.create({transport: lineHost.request})
+ lineMax := lineBrowser.navigate('/max')
+ lineHost.pump()
+ lineSnapshot := lineBrowser.snapshot()
+ lineOver := lineBrowser.navigate('/over')
+ lineHost.pump()
+ 'plain text and JSON preserve the 256-line boundary and previous page' |> t.eq([
+  lineMax.value.type, len(lineSnapshot.lines), lineSnapshot.lines.255,
+  lineOver.value.type, lineOver.value.error, lineBrowser.snapshot().url
+ ], [:ok, 256, '', :error, 'text preview line limit exceeded', '/max'])
+ lineBrowser.close()
+ lineHost.close()
+ 'response and DOM are unavailable until a page commits' |> t.eq([viewer.response().type, viewer.dom().type], [:error, :error])
+ first := viewer.navigate('/pages/index')
+ 'navigation waits for the simulator pump' |> t.eq([viewer.snapshot().status, first.value], [:loading, ?])
+ host.pump()
+ tree := viewer.dom()
+ 'navigation exposes an independent bounded source tree' |> t.eq([tree.type, len(import('web-dom').selectAll(tree.value, 'a').value)], [:ok, 1])
+ firstSnapshot := viewer.snapshot()
+ 'host renderer receives the last committed response' |> t.eq([viewer.response().url, viewer.response().contentType, viewer.response().body], ['/pages/index', 'text/html', source])
+ 'navigation commits the preview and records history' |> t.eq([first.value.type, firstSnapshot.url, firstSnapshot.title, firstSnapshot.lines, firstSnapshot.history],
+  [:ok, '/pages/index', 'Café & tea', ['Hello', 'See next.'], ['/pages/index']])
+ list := viewer.drawList(200, 150)
+ 'link rows and visible source links expose bounded hit rectangles' |> t.eq([len(list.links), list.links.0.index, list.links.0.y, len(viewer.drawList(200, 80).links)], [1, 0, 84, 1])
+ firstSnapshot.links.0.href <- '/tampered'
+ firstSnapshot.lines.0 <- 'tampered'
+ 'snapshots do not expose internal line or link lists' |> t.eq([viewer.snapshot().links.0.href, viewer.snapshot().lines.0], ['next?a=1&b=2', 'Hello'])
+ 'incomplete GUI adapters fail before drawing' |> t.eq(viewer.present({beginFrame: fn(_) ?, endFrame: fn(_) ?}, host.window).type, :error)
+ presented := viewer.present(gui, host.window)
+ frame := host.frames.0
+ 'GUI presentation emits a frame through the simulator' |> t.eq([presented.type, len(host.frames), frame.0.type, frame.(len(frame) - 1).type], [:ok, 1, :frame_begin, :frame_end])
+ next := viewer.openLink(0)
+ host.pump()
+ 'relative links fetch resolved paths' |> t.eq([next.value.type, viewer.snapshot().url, viewer.snapshot().title], [:ok, '/pages/next?a=1&b=2', 'Two'])
+ back := viewer.back()
+ host.pump()
+ 'back reloads the previous entry' |> t.eq([back.value.type, viewer.snapshot().index, viewer.snapshot().url], [:ok, 0, '/pages/index'])
+ forward := viewer.forward()
+ host.pump()
+ 'forward reloads the next entry' |> t.eq([forward.value.type, viewer.snapshot().index], [:ok, 1])
+ plain := viewer.navigate('/plain')
+ host.pump()
+ 'plain text is not interpreted as HTML' |> t.eq([plain.value.type, viewer.snapshot().lines], [:ok, ['<not parsed>', 'line two']])
+ binary := viewer.navigate('/binary')
+ host.pump()
+ 'unsupported media is rejected without replacing the committed page' |> t.eq([binary.value.type, viewer.snapshot().url], [:error, '/plain'])
+ missing := viewer.navigate('/notfound')
+ host.pump()
+ 'HTTP error status can still display response content' |> t.eq([missing.value.status, viewer.snapshot().lines], [404, ['Missing']])
+ bad := viewer.navigate('/absent')
+ host.pump()
+ 'failed navigation keeps the last committed page' |> t.eq([bad.value.type, viewer.snapshot().status, viewer.snapshot().url, viewer.response().url], [:error, :error, '/notfound', '/notfound'])
+ old := viewer.navigate('/pages/index')
+ newer := viewer.navigate('/plain')
+ host.pump()
+ 'superseded completion cannot replace a newer navigation' |> t.eq([old.value.type, newer.value.type, viewer.snapshot().url], [:error, :ok, '/plain'])
+ pending := viewer.navigate('/pages/index')
+ viewer.close()
+ host.pump()
+ 'close invalidates navigation and releases its drawing UI' |> t.eq([pending.value.type, viewer.snapshot().status, viewer.navigate('/plain').value.type, viewer.drawList(200, 100).type, viewer.scrollTo(0).type], [:error, :closed, :error, :error, :error])
+ host.close()
+ imageHost := sim.create()
+ imageHost.window.width <- 128
+ imageHost.window.height <- 128
+ imageHost.routeText('/index', '<p>Picture</p><img src="red.png"><img src="missing.png">', 'text/html')
+ imageHost.routeText('/red.png', import('fs').readFile('test/fixtures/foreign-indexed.png'), 'image/png')
+ imageHost.routeText('/alpha.png', import('fs').readFile('test/fixtures/foreign-indexed-transparent.png'), 'image/png')
+ imageHost.routeText('/alpha', '<img src="alpha.png">', 'text/html')
+ imageHost.routeText('/rgba.png', import('fs').readFile('test/fixtures/browser-rgba.png'), 'image/png')
+ imageHost.routeText('/rgba', '<img src="rgba.png">', 'text/html')
+ pictures := browser.create({transport: imageHost.request})
+ notifications := []
+ pictures.onChange(fn(event) notifications << [event.src, event.status])
+ pictures.navigate('/index')
+ imageHost.pump()
+ 'HTML images share the simulated transport and wait for a second pump' |> t.eq([len(pictures.snapshot().images), pictures.snapshot().images.0.status, imageHost.pendingCount()], [2, :loading, 2])
+ imageHost.pump()
+ view := pictures.snapshot()
+ 'indexed PNG decodes and missing resources fail independently' |> t.eq([view.images.0.status, view.images.0.width, view.images.0.height, view.images.1.status, view.status], [:ready, 1, 1, :error, :ready])
+ 'image completion and failure notify the listener' |> t.eq(notifications, [['red.png', :ready], ['missing.png', :error]])
+ pictures.onChange(?)
+ 'image failures retain transport diagnostics' |> t.eq(import('str').contains?(view.images.1.error.error, 'no fixture'), true)
+ commands := pictures.drawList(128, 128)
+ 'headless image sidecar and resource API contain decoded pixels' |> t.eq([len(commands.images), commands.images.0.pixels.0, pictures.resources().0.pixels.0], [1, 4294901760, 4294901760])
+ commands.images.0.pixels.0 <- 0
+ 'image pixels returned by drawList are copied' |> t.eq(pictures.drawList(128, 128).images.0.pixels.0, 4294901760)
+ rendered := pictures.present(gui, imageHost.window)
+ imageCommands := comprehend(:array, op, imageHost.frames.0, op.type = :image_data, op)
+ 'GUI frame automatically presents the decoded image' |> t.eq([rendered.type, len(imageCommands), imageCommands.0.format, imageCommands.0.data.0], [:ok, 1, :argb32, 4294901760])
+ webRendered := pictures.present(import('gui-web'), imageHost.window)
+ webImages := comprehend(:array, op, imageHost.frames.1, op.type = :image_data, op)
+ 'gui-web presents the same decoded image through its frame bridge' |> t.eq([webRendered.type, len(webImages), webImages.0.data.0], [:ok, 1, 4294901760])
+ pictures.navigate('/alpha')
+ imageHost.pump()
+ imageHost.pump()
+ transparent := pictures.present(gui, imageHost.window)
+ lastFrame := imageHost.frames.2
+ 'GUI composites transparent images on the preview white background and ends the frame' |> t.eq([transparent.type, lastFrame.(len(lastFrame) - 1).type, pictures.resources().0.pixels.0 >> 24, (lastFrame |> std.filter(fn(op) op.type = :image_data)).0.data.0], [:ok, :frame_end, 0, 4294967295])
+ pictures.navigate('/rgba')
+ imageHost.pump()
+ imageHost.pump()
+ rgba := pictures.resources().0
+ rgbaPresented := pictures.present(gui, imageHost.window)
+ rgbaFrame := imageHost.frames.3 |> std.filter(fn(op) op.type = :image_data)
+ 'RGBA resources preserve alpha while the white preview blends both pixels' |> t.eq([rgba.width, rgba.height, rgba.pixels, rgbaPresented.type, rgbaFrame.0.data],
+  [2, 1, [2164195328, 255], :ok, [4294934399, 4294967295]])
+ pictures.navigate('/index')
+ imageHost.pump()
+ pictures.close()
+ imageHost.pump()
+ 'closing cancels pending image updates' |> t.eq(pictures.snapshot().images.0.status, :cancelled)
+ imageHost.close()
+ sizeHost := sim.create()
+ sizeHost.routeText('/rgba.png', import('fs').readFile('test/fixtures/browser-rgba.png'), 'image/png')
+ sizeHost.routeText('/sized', '<img src="/rgba.png" width="10" style="width:4px;height:2px">', 'text/html')
+ sizeHost.routeText('/aspect', '<img src="/rgba.png" width="6">', 'text/html')
+ sizeHost.routeText('/auto', '<img src="/rgba.png" width="20" style="width:auto;height:4px">', 'text/html')
+ sizeHost.routeText('/hidden', '<img src="/rgba.png" width="0">', 'text/html')
+ sizeHost.routeText('/invalid', '<img src="/rgba.png" width="12oops" height="99999999999">', 'text/html')
+ sized := browser.create({transport: sizeHost.request})
+ sized.navigate('/sized')
+ sizeHost.pump(), sizeHost.pump()
+ scaled := sized.drawList(11, 50).images.0
+ 'PNG sizing applies inline CSS, clips and preserves decoded resource pixels' |> t.eq([
+  scaled.width, scaled.height, scaled.layoutWidth, scaled.layoutHeight, scaled.pixels, sized.resources().0.pixels
+ ], [3, 2, 4, 2, [2164195328,2164195328,255,2164195328,2164195328,255], [2164195328,255]])
+ sized.navigate('/aspect')
+ sizeHost.pump(), sizeHost.pump()
+ aspect := sized.drawList(128, 128).images.0
+ 'one image dimension retains the intrinsic aspect ratio' |> t.eq([aspect.width, aspect.height], [6, 3])
+ sized.navigate('/auto')
+ sizeHost.pump(), sizeHost.pump()
+ automatic := sized.drawList(128, 128).images.0
+ 'auto overrides the HTML width and height preserves aspect ratio' |> t.eq([automatic.width, automatic.height], [8, 4])
+ sized.navigate('/hidden')
+ sizeHost.pump(), sizeHost.pump()
+ 'zero width emits no image' |> t.eq(len(sized.drawList(128, 128).images), 0)
+ sized.navigate('/invalid')
+ sizeHost.pump(), sizeHost.pump()
+ original := sized.drawList(128, 128).images.0
+ 'invalid dimensions do not change intrinsic image size' |> t.eq([original.width, original.height], [2, 1])
+ scale := import('image-scale')
+ 'projection rejects invalid inputs and oversized output' |> t.eq([
+  scale.project(?, 1, 1, 1, 1).type,
+  scale.project({width: 1, height: 1, pixels: [7]}, 4096, 4096, 4096, 4096).type
+ ], [:error, :error])
+ sized.close(), sizeHost.close()
+ delayed := import('web-fetch').pending()
+ transport := fn(req) if req.url {
+  '/old' -> import('web-fetch').resolved({type: :resp, resp: {status: 200, headers: {'content-type': 'text/html'}, body: '<img src="red.png">'}})
+  '/new' -> import('web-fetch').resolved({type: :resp, resp: {status: 200, headers: {'content-type': 'text/html'}, body: '<p>New</p>'}})
+  _ -> delayed
+ }
+ race := browser.create({transport: transport})
+ raceEvents := []
+ race.onChange(fn(event) raceEvents << event)
+ race.navigate('/old')
+ race.navigate('/new')
+ delayed._resolve({type: :resp, resp: {status: 200, headers: {}, body: import('fs').readFile('test/fixtures/foreign-indexed.png')}})
+ 'late image completions cannot modify a new committed page' |> t.eq([race.snapshot().url, len(race.snapshot().images), len(raceEvents)], ['/new', 0, 0])
+ race.close()
+}
+fn strRepeat(n) std.range(n) |> std.map(fn(_) 'x') |> import('str').join('')

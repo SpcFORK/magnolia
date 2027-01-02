@@ -68,6 +68,38 @@ func TestBuiltinComprehensionContexts(t *testing.T) {
 	}
 }
 
+func TestBuiltinBindingContexts(t *testing.T) {
+	programs := []string{
+		"let_value(40, x, x + 2)",
+		"if_present(40, x, x + 2, 0)",
+		"tap_value(42, x, x + 1)",
+		"recover_result({type: :error, code: 42}, e, e.code)",
+	}
+	for _, bytecode := range []bool{false, true} {
+		ctx := NewContext(t.TempDir())
+		ctx.LoadBuiltins()
+		eval := ctx.Eval
+		if bytecode {
+			eval = ctx.EvalBytecode
+		}
+		for _, src := range programs {
+			got, err := eval(strings.NewReader(src))
+			if err != nil || !got.Eq(IntValue(42)) {
+				t.Fatalf("bytecode=%v source=%q: %v %v", bytecode, src, got, err)
+			}
+		}
+		if ctx.macroDeclarations != nil {
+			t.Fatalf("bytecode=%v builtins polluted macro declarations", bytecode)
+		}
+		if got, err := eval(strings.NewReader("o := { if_present: fn(x) x + 1 }\no.if_present(41)")); err != nil || !got.Eq(IntValue(42)) {
+			t.Fatalf("bytecode=%v property call: %v %v", bytecode, got, err)
+		}
+		if _, err := eval(strings.NewReader("let_value(missing(), 1, 2)")); err == nil || !strings.Contains(err.Error(), "let_value expects") {
+			t.Fatalf("bytecode=%v invalid binder was not rejected: %v", bytecode, err)
+		}
+	}
+}
+
 func TestMacroInNativeWorker(t *testing.T) {
 	out := runWorkerProgram(t, `
 mc twice(n) string(n * 2)

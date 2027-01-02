@@ -91,7 +91,7 @@ This is distinct from current `:flat_map`, which stops on a non-list
 projection, and current folds, which treat an error object as an accumulator.
 It is also distinct from `errors.allOk`: that function accepts ordinary
 non-error values and returns `{ok: true}` on success rather than an `:ok`
-wrapper. `csv-files.loadChecked` and multi-stage validation are candidate
+wrapper. `data-csv.loadChecked` and multi-stage validation are candidate
 opt-in compositions; inspect their existing error identity, row ordering and
 side effects before substitution. `guard` already handles one explicit result;
 this proposal would add bounded per-item traversal, not implicit return from

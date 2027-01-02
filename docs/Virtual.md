@@ -81,6 +81,28 @@ result := vm.eval('myVar + 50')
 println(result)  // => 150
 ```
 
+## Empty function arguments
+
+The tree interpreter preserves `_` separately from null in function
+parameters, including virtual callbacks passed to host functions and
+`createVirtualContext().call`. Its object-backed scopes use an internal
+sentinel because assigning `_` to an object field deletes the field. This is a
+focused argument-binding guarantee, not a claim of complete Virtual parity.
+The existing `runBytecode` outer API can still return null for a program whose
+final result is `_`; inspecting the value *inside* the program is a distinct
+case.
+
+## Tree-walk lexical scopes
+
+Tree-walk closures share lexical bindings with their defining scope, including
+scalar updates and closures that outlive the call that created them. Local
+bindings shadow outer bindings, and null-valued bindings remain present. This
+also applies to helper functions executed while expanding `mc` declarations.
+Raw scope objects passed to `evalAst` and `evalExpr` remain usable at the API
+boundary; `run` starts with its own merged scope. Virtual retains its existing
+fallback of creating an assignment target when no binding is found, unlike the
+native engine's error. This does not establish full tree/bytecode parity.
+
 ## Supported Operations
 
 ### Literals

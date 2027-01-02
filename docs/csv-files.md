@@ -1,10 +1,10 @@
 # CSV files and checked records
 
-`csv-files` is an optional composition of `foreign(:csv)`, comprehensions,
-`guard`, and `validate`. It leaves `data-csv` and existing callers unchanged.
+Checked CSV file loading is part of `data.CSV` and `import('data-csv')`.
+Existing string parsing remains unchanged.
 
 ```oak
-csv := import('csv-files')
+csv := import('data').CSV
 schema := { name: [:string, :required], city: [:string, :required] }
 result := csv.loadChecked('people.csv', schema) // or pass a VFS as third argument
 if result.type = :ok -> result.value |> import('std').each(fn(row) {
@@ -12,8 +12,11 @@ if result.type = :ok -> result.value |> import('std').each(fn(row) {
 })
 ```
 
-`loadChecked(path, schema, vfs?)` reads once with `foreign(:csv)` and its
-**default** CSV delimiter and parsing options. The first row supplies headers.
+`loadChecked(path, schema, vfs?)` reads once using the bounded foreign file
+reader and the CSV parser with its **default** delimiter and parsing options.
+The optional reader may be a VFS object or a synchronous `readFile(path)`
+function. In Virtual code, pass `vfs.readFile` directly: Virtual bridges guest
+callbacks passed as arguments but not those nested inside objects. The first row supplies headers.
 Headers must be 1–256 unique nonempty strings; `__proto__` is not a
 supported header. A missing file, invalid VFS, size-limit failure, missing
 header, or invalid header returns an outer error. Otherwise the outer result

@@ -414,7 +414,6 @@ fn ruleFlatMap(toks, source, n, i) {
 // pipeCall? set — stdlib iterables whose first argument is the collection;
 // plain-call form f(xs, ...) should expand into the pipe-with sugar.
 PIPE_CALLS := ['map', 'each', 'filter', 'reduce', 'sorted', 'join', 'flatMap', 'take', 'drop', 'some', 'every', 'find']
-ALNUM_CHARS := 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
 
 // R10 — f(xs, R1, ..., Rn) → xs |> with f(R1, ...) Rn   (expand INTO sugar;
 // never fold pipes away — lambda-carrying calls belong in with-form)
@@ -763,60 +762,10 @@ fn rprev(toks, k) if true {
 	_ -> k
 }
 
-// wordy? — identifier-shaped bare word (atoms can't carry hyphens/spaces)
-fn wordy?(s, j) if true {
-	j >= len(s) -> true
-	contains?(ALNUM_CHARS, string(s.(j))) -> wordy?(s, j + 1)
-	_ -> false
-}
-
-// R14 — bare-word strings in comparisons: prefer atoms (`x = 'ok'` -> `x = :ok`)
-fn ruleAtomCmp(toks, source, n, i) {
-	found := ?
-	w := string(toks.(i).val)
-	if len(w) > 0 & wordy?(w, 0) {
-		true -> {
-			nx := rnext(toks, n, i + 1)
-			if nx > 0 & (toks.(nx).type = :eq | toks.(nx).type = :neq) {
-				true -> {
-					other := rnext(toks, n, nx + 1)
-					if other > 0 & (toks.(other).type = :identifier | toks.(other).type = :stringLiteral) & toks.(other).pos.1 = toks.(nx).pos.1 {
-						true -> {
-							opSrc := trim(srcSlice(source, toks.(i).pos.0, toks.(nx).pos.0))
-							rightSrc := trim(srcSlice(source, toks.(nx).pos.0, toks.(other).pos.0))
-							endTok := toks.(other)
-							off := toks.(other).pos.0 + len(string(toks.(other).val))
-							rep := ':' + w + ' ' + opSrc + ' ' + rightSrc
-							h := mkHint('atom-cmp', toks.(i), 'bare-word string in comparison — use an atom to keep key symbols stable', rep)
-							h.start := toks.(i).pos.0
-							h.end := off
-							found <- h
-						}
-					}
-				}
-				_ -> {
-					pv := rprev(toks, i - 1)
-					if pv > 0 & (toks.(pv).type = :eq | toks.(pv).type = :neq) {
-						true -> {
-							other := rprev(toks, pv - 1)
-							if other >= 0 & (toks.(other).type = :identifier | toks.(other).type = :stringLiteral) & toks.(other).pos.1 = toks.(pv).pos.1 {
-								true -> {
-									leftSrc := trim(srcSlice(source, toks.(other).pos.0, toks.(pv).pos.0))
-									opSrc := trim(srcSlice(source, toks.(pv).pos.0, toks.(i).pos.0))
-									h := mkHint('atom-cmp', toks.(i), 'bare-word string in comparison — use an atom to keep key symbols stable', leftSrc + ' ' + opSrc + ' :' + w)
-									h.start := toks.(other).pos.0
-									h.end := toks.(i).pos.0 + len(w) + 2
-									found <- h
-								}
-							}
-						}
-					}
-				}
-			}
-		}
-	}
-	found
-}
+// R14 previously suggested replacing string literals in comparisons with
+// atoms. They are different types, and a token-local rule cannot know that
+// every producer and consumer should change too. Do not suggest a rewrite
+// that changes behavior for string inputs such as environment variables.
 
 // R15 — arms sharing an identical single-line result: chain the heads
 // (`200 -> 'ok', 201 -> 'ok'` -> `200, 201 -> 'ok'`)
@@ -1320,156 +1269,156 @@ fn ruleLineLen(toks, source, n) {
 	acc
 }
 
-// R17 — a decl immediately before an if, used only inside the block: move
-// it into the block body. Supersede gate: moving reorders the decl AFTER
-// the condition evaluates, so calls/builtin inits only move when the
-// condition has no call paths (identifier-before-paren); prim-literal
-// inits (no identifiers, no calls) move regardless.
-fn ruleDeclIntoIf(toks, source, n, i, P) {
-	found := ?
-	nameIdx := rprev(toks, i - 1)
-	if nameIdx >= 0 & toks.(nameIdx).type = :identifier {
-		true -> {
-			name := string(toks.(nameIdx).val)
-			initStart := rnext(toks, n, i + 1)
-			if initStart > 0 {
+// R17 — a conservative dependency check for one literal declaration used
+// by a single branch block. A reference anywhere outside that body may be a
+// condition, pattern, later use, or an indirect dependency through a closure.
+// Shadowed names are deliberately rejected until binding resolution can prove
+// they are distinct. Nonliteral initializers may have observable effects when
+// no branch matches, so they cannot be moved by this rule.
+fn declIfDependencySafe?(toks, n, nameIdx, bodyOpen, bodyClose) {
+	name := string(toks.(nameIdx).val)
+	outside := false
+	inside := false
+	redeclared := false
+	fn scanBindingUse(k) if k < n -> {
+		t := toks.(k)
+		if k != nameIdx & t.type = :identifier & string(t.val) = name -> {
+			if k > bodyOpen & k < bodyClose {
 				true -> {
-					fn findNl(k) if true {
-						k >= n -> 0 - 1
-						stmtNl?(toks, k) & P.(k) = P.(initStart) -> k
-						_ -> findNl(k + 1)
-					}
-					le2 := findNl(initStart)
-					if le2 > 0 {
-						true -> {
-							// if directly, or after a decl head (`r := if ...`)
-							nx1 := rnext(toks, n, le2 + 1)
-							ifIdx := 0 - 1
-							if true {
-								nx1 > 0 & toks.(nx1).type = :ifKeyword -> ifIdx <- nx1
-								nx1 > 0 & toks.(nx1).type = :identifier -> {
-									a1 := rnext(toks, n, nx1 + 1)
-									b1 := rnext(toks, n, a1 + 1)
-									if a1 > 0 & toks.(a1).type = :assign & b1 > 0 & toks.(b1).type = :ifKeyword {
-										true -> ifIdx <- b1
-									}
-								}
-							}
-							if ifIdx > 0 {
-								true -> {
-									fn findLb(k, d) if true {
-										k >= n -> 0 - 1
-										d = 0 & toks.(k).type = :leftBrace -> k
-										openTok?(toks.(k)) -> findLb(k + 1, d + 1)
-										closeTok?(toks.(k)) -> findLb(k + 1, d - 1)
-										_ -> findLb(k + 1, d)
-									}
-									lb := findLb(ifIdx + 1, 0)
-									if lb > ifIdx {
-										true -> {
-											rb := matchClose(toks, lb)
-											if rb > lb + 1 {
-												true -> {
-													callInCond := false
-													fn scanCond(k) if k >= lb {
-														true -> ?
-														_ -> {
-															if toks.(k).type = :leftParen {
-																true -> {
-																	p := rprev(toks, k - 1)
-																	if p >= ifIdx & p < k & toks.(p).type = :identifier {
-																		true -> callInCond <- true
-																	}
-																}
-															}
-															scanCond(k + 1)
-														}
-													}
-													scanCond(ifIdx + 1)
-													LIT_TYPES := [:numberLiteral, :stringLiteral, :plus, :minus, :times, :divide, :modulus, :eq, :neq, :greater, :less, :geq, :leq, :and, :or, :exclam]
-													pureInit := true
-													fn scanInit(k) if k >= le2 {
-														true -> ?
-														_ -> {
-															if toks.(k).type != :comma & toks.(k).type != :newline {
-																true -> if !contains?(LIT_TYPES, toks.(k).type) {
-																	true -> pureInit <- false
-																}
-															}
-															scanInit(k + 1)
-														}
-													}
-													scanInit(initStart)
-													if !callInCond | pureInit {
-														true -> {
-															uses := 0
-															redecl := false
-															fn scanBody(k) if k >= rb {
-																true -> ?
-																_ -> {
-																	if toks.(k).type = :identifier & trim(string(toks.(k).val)) = name {
-																		true -> {
-																			uses <- uses + 1
-																			nx := rnext(toks, n, k + 1)
-																			if nx > 0 & toks.(nx).type = :assign {
-																				true -> redecl <- true
-																			}
-																		}
-																	}
-																	scanBody(k + 1)
-																}
-															}
-															scanBody(lb + 1)
-															if uses > 0 & !redecl {
-																true -> {
-																	e1 := toks.(lb).pos.0 + 1
-																	srcLen := len(source)
-																	fn skipWs(m) if m < srcLen & (slice(source, m, m + 1) = ' ' | slice(source, m, m + 1) = '\t') {
-																		true -> skipWs(m + 1)
-																		_ -> m
-																	}
-																	j2 := skipWs(e1)
-																	if j2 < srcLen & slice(source, j2, j2 + 1) = '\n' {
-																		true -> {
-																			k2 := skipWs(j2 + 1)
-																			if k2 < srcLen {
-																				true -> {
-																					// text after the brace already begins with the
-																					// original newline+indent — just append the decl;
-																					// if-as-expression keeps its `name :=` head
-																					indentFull := slice(source, e1, k2)
-																					condSrc := srcSlice(source, toks.(ifIdx).pos.0, e1)
-																					outerHead := if nx1 > 0 & nx1 != ifIdx {
-																						true -> srcSlice(source, toks.(nx1).pos.0, toks.(ifIdx).pos.0)
-																						_ -> ''
-																					}
-																					declSrc := trim(srcSlice(source, toks.(nameIdx).pos.0, toks.(le2).pos.0))
-																					rep := if outerHead != '' {
-																						true -> outerHead + ' ' + condSrc
-																						_ -> condSrc
-																					} + indentFull + declSrc
-																					found <- mkHintSpan('decl-into-if', toks.(nameIdx), toks.(lb), 1, 'decl feeds only this if — move it into the block (kept after the condition; prim inits always move, call inits only when the condition has no call paths)', rep)
-																				}
-																			}
-																		}
-																	}
-																}
-															}
-														}
-													}
-												}
-											}
-										}
-									}
-								}
-							}
-						}
-					}
+					inside <- true
+					next := rnext(toks, n, k + 1)
+					if next > 0 & toks.(next).type = :assign -> redeclared <- true
 				}
+				_ -> outside <- true
+			}
+		}
+		scanBindingUse(k + 1)
+	}
+	scanBindingUse(0)
+	inside & !outside & !redeclared
+}
+
+// A single real token literal has no effects to lose on an unmatched branch.
+fn declIfLiteral?(tok) if tok.type {
+	:numberLiteral, :stringLiteral, :trueLiteral, :falseLiteral -> true
+	_ -> false
+}
+
+// If the declaration is safely local to a single braced branch, wrap that
+// branch body in a new block containing the declaration. A declaration placed
+// directly inside `if { ... }` would instead be parsed as a match target.
+fn ruleDeclIntoIf(toks, source, n, i, P) {
+	nameIdx := rprev(toks, i - 1)
+	if true {
+		nameIdx < 0, toks.(nameIdx).type != :identifier | P.(nameIdx) <= 0 -> ?
+		_ -> declIfAfterName(toks, source, n, i, P, nameIdx)
+	}
+}
+
+fn declIfAfterName(toks, source, n, i, P, nameIdx) {
+	initStart := rnext(toks, n, i + 1)
+	if true {
+		initStart < 0, !declIfLiteral?(toks.(initStart)) -> ?
+		_ -> {
+			fn findNl(k) if true {
+				k >= n -> 0 - 1
+				stmtNl?(toks, k) & P.(k) = P.(initStart) -> k
+				_ -> findNl(k + 1)
+			}
+			le2 := findNl(initStart)
+			if le2 < 0 { true -> ?, _ -> declIfAfterInit(toks, source, n, P, nameIdx, initStart, le2) }
+		}
+	}
+}
+
+fn declIfAfterInit(toks, source, n, P, nameIdx, initStart, le2) {
+	nx := rnext(toks, n, le2 + 1)
+	afterInit := rnext(toks, n, initStart + 1)
+	if nx < 0 | afterInit != nx {
+		true -> ?
+		_ -> declIfWithHead(toks, source, n, nameIdx, le2, nx, P)
+	}
+}
+
+fn declIfWithHead(toks, source, n, nameIdx, le2, nx, P) {
+	ifIdx := if toks.(nx).type = :ifKeyword {
+		true -> nx
+		_ -> {
+			a := rnext(toks, n, nx + 1)
+			b := if a >= 0 { true -> rnext(toks, n, a + 1), _ -> 0 - 1 }
+			if true {
+				a < 0 | b < 0 -> 0 - 1
+				toks.(nx).type = :identifier & toks.(a).type = :assign & toks.(b).type = :ifKeyword -> b
+				_ -> 0 - 1
 			}
 		}
 	}
-	found
+	if ifIdx < 0 { true -> ?, _ -> declIfCondition(toks, source, n, nameIdx, le2, nx, ifIdx, P) }
+}
+
+fn declIfCondition(toks, source, n, nameIdx, le2, nx, ifIdx, P) {
+	cond := rnext(toks, n, ifIdx + 1)
+	if cond < 0 { true -> ?, _ -> {
+		// Only a simple, non-calling condition is currently proven safe.
+		isCond := toks.(cond).type = :identifier | declIfLiteral?(toks.(cond))
+		lb := rnext(toks, n, cond + 1)
+		if true {
+			!isCond | lb < 0, toks.(lb).type != :leftBrace -> ?
+			_ -> declIfBranch(toks, source, n, nameIdx, le2, nx, lb, P)
+		}
+	} }
+}
+
+fn declIfBranch(toks, source, n, nameIdx, le2, nx, lb, P) {
+	rb := matchClose(toks, lb)
+	if rb <= lb { true -> ?, _ -> {
+		fn findDeclBranchArrow(k) if true {
+			k >= rb -> 0 - 1
+			toks.(k).type = :branchArrow & P.(k) = P.(lb) -> k
+			_ -> findDeclBranchArrow(k + 1)
+		}
+		arrow := findDeclBranchArrow(lb + 1)
+		target := rnext(toks, n, lb + 1)
+		afterTarget := if target >= 0 { true -> rnext(toks, n, target + 1), _ -> 0 - 1 }
+		if true {
+			arrow < 0, target < 0, afterTarget != arrow,
+				!declIfLiteral?(toks.(target)) & toks.(target).type != :identifier &
+				toks.(target).type != :underscore -> ?
+			_ -> declIfAfterArrow(toks, source, n, nameIdx, le2, nx, rb, arrow)
+		}
+	} }
+}
+
+fn declIfAfterArrow(toks, source, n, nameIdx, le2, nx, rb, arrow) {
+	body := rnext(toks, n, arrow + 1)
+	if true {
+		body < 0, toks.(body).type != :leftBrace -> ?
+		_ -> {
+			close := matchClose(toks, body)
+			after := if close > body { true -> rnext(toks, n, close + 1), _ -> 0 - 1 }
+			if true {
+				close <= body | after != rb, !declIfDependencySafe?(toks, n, nameIdx, body, close) -> ?
+				_ -> declIfResult(toks, source, nameIdx, le2, nx, rb, body, close)
+			}
+		}
+	}
+}
+
+fn declIfResult(toks, source, nameIdx, le2, nx, rb, body, close) {
+	// Preserve comments/whitespace between the declaration and if.
+	between := slice(source, toks.(le2).pos.0, toks.(nx).pos.0)
+	if trim(between) = '' -> between <- ''
+	decl := srcSlice(source, toks.(nameIdx).pos.0, toks.(le2).pos.0)
+	head := slice(source, toks.(nx).pos.0, toks.(body).pos.0)
+	originalBody := slice(source, toks.(body).pos.0, toks.(close).pos.0 + 1)
+	tail := slice(source, toks.(close).pos.0 + 1, toks.(rb).pos.0 + 1)
+	indent := lineIndent(source, toks.(body).pos.0)
+	unit := if sContains?(indent, '\t') | indent = '' { true -> '\t', _ -> '    ' }
+	inner := indent + unit
+	replacement := between + head + '{\n' + inner + decl + '\n' + inner + originalBody +
+		'\n' + indent + '}' + tail
+	mkHintSpan('decl-into-if', toks.(nameIdx), toks.(rb), 1,
+		'declaration is local to this branch — move it inside', replacement)
 }
 
 // joinParts — comma-join non-empty string parts
@@ -1599,10 +1548,6 @@ fn checkTokens(toks, source, allowRaw, n, walk?) {
 				h9 := ruleIfFold(toks, source, n, i)
 				if h9 != ? -> acc << h9
 			}
-			if t.type = :stringLiteral -> {
-				h6 := ruleAtomCmp(toks, source, n, i)
-				if h6 != ? -> acc << h6
-			}
 			if t.type = :identifier {
 				true -> {
 					h := ruleJoinFold(toks, source, n, i)
@@ -1672,11 +1617,10 @@ fn checkTokens(toks, source, allowRaw, n, walk?) {
 	// starve the pool (main goroutine sat on chan receive forever).
 	// the token walk was defined but never invoked, so every token rule
 	// (sugar-if, arm-chain, fn-brace, depth, if-fold, ...) was dead code
-	// walk? = true only from the `magnolia hints` CLI: the token rules
-	// (sugar-if, if-fold, fn-brace, ...) are report/--fix only. Build-time
-	// transpile.hintFix and the pre-run hints pass never ran them (the walk
-	// used to be dead code): several are not behavior-preserving everywhere
-	// (string-push), and the walk is too heavy to pay on every run/build.
+	// Token rules run only when walk? is explicitly true. The hints CLI and
+	// source-file diagnostic pass request them; build-time hintFix does not.
+	// They are suggestions, not guaranteed behavior-preserving rewrites
+	// (for example, string-push), and can be costly on large inputs.
 	if walk? = true -> go(0, 0, 0, 0)
 	each(ruleNullArm(toks, subr.endOffs(toks, source, n), n, P), fn(h) acc << widenArmDelete(source, h))
 	// an if-fold rewrites its whole chain: span hints inside it (sugar-if on
@@ -1896,14 +1840,20 @@ fn ruleImportPos(toks, source, n) {
 					}
 				}
 			}
-			// hasRootImport — statement contains a relative-depth-0 import(
-			fn hasRootImport(j, e, d) if j >= e {
+			// Tokenization inserts separator commas before newlines. A complete
+			// import statement may be followed only by those separators.
+			fn onlySeparators(j, e) if j >= e {
+				true -> true
+				_ -> toks.(j).type = :comma & onlySeparators(j + 1, e)
+			}
+			// hasRootImport — statement is a direct, literal import call.
+			fn hasRootImport(j, e, d, start) if j >= e {
 				true -> false
 				_ -> {
 					t := toks.(j)
 					// literal paths only: `m := import(name)` may depend on
 					// statements above it and must never be hoisted
-					if d = 0 & t.type = :identifier & t.val = 'import' & j + 3 < e & toks.(j + 1).type = :leftParen & toks.(j + 2).type = :stringLiteral & (toks.(j + 3).type = :rightParen | (toks.(j + 3).type = :comma & j + 4 < e & toks.(j + 4).type = :rightParen)) {
+					if d = 0 & t.type = :identifier & t.val = 'import' & (j = start | toks.(j - 1).type = :assign) & j + 3 < e & toks.(j + 1).type = :leftParen & toks.(j + 2).type = :stringLiteral & ((toks.(j + 3).type = :rightParen & onlySeparators(j + 4, e)) | (toks.(j + 3).type = :comma & j + 4 < e & toks.(j + 4).type = :rightParen & onlySeparators(j + 5, e))) {
 						true -> true
 						_ -> {
 							d2 := d
@@ -1911,7 +1861,7 @@ fn ruleImportPos(toks, source, n) {
 								t.type = :leftParen | t.type = :leftBrace | t.type = :leftBracket -> d2 <- d + 1
 								t.type = :rightParen | t.type = :rightBrace | t.type = :rightBracket -> d2 <- d - 1
 							}
-							hasRootImport(j + 1, e, d2)
+							hasRootImport(j + 1, e, d2, start)
 						}
 					}
 				}
@@ -1932,6 +1882,19 @@ fn ruleImportPos(toks, source, n) {
 			}
 			firstNonImpTok := ?
 			seenImp := {}
+			// A lexical import binding can turn apparent imports into ordinary
+			// calls. Without binding analysis, never propose moving or deleting
+			// any import in a file that explicitly rebinds the name.
+			fn importRebound?(j) if j >= n {
+				true -> false
+				_ -> if toks.(j).type = :identifier & toks.(j).val = 'import' &
+					((j + 1 < n & (toks.(j + 1).type = :assign | toks.(j + 1).type = :nonlocalAssign)) |
+					(j > 0 & (toks.(j - 1).type = :fnKeyword | toks.(j - 1).type = :csKeyword))) {
+					true -> true
+					_ -> importRebound?(j + 1)
+				}
+			}
+			rebound? := importRebound?(0)
 			// names bound by the statement (identifiers before `import`)
 			fn boundNames(j, e, acc) if j >= e | (toks.(j).type = :identifier & toks.(j).val = 'import') {
 				true -> acc
@@ -1963,7 +1926,7 @@ fn ruleImportPos(toks, source, n) {
 				true -> false
 				_ -> {
 					e := stmtEnd(j, 0)
-					def? := toks.(j).type = :fnKeyword | toks.(j).type = :csKeyword | hasRootImport(j, e, 0)
+					def? := toks.(j).type = :fnKeyword | toks.(j).type = :csKeyword | hasRootImport(j, e, 0, j)
 					if !def? & stmtHasCall?(j, if e < b {
 						true -> e
 						_ -> b
@@ -1983,7 +1946,7 @@ fn ruleImportPos(toks, source, n) {
 				true -> ?
 				_ -> {
 					e := stmtEnd(m, 0)
-					imp := hasRootImport(m, e, 0)
+					imp := hasRootImport(m, e, 0, m)
 					endTok0 := if e > m {
 						true -> e - 1
 						_ -> m
@@ -1996,7 +1959,7 @@ fn ruleImportPos(toks, source, n) {
 					// between the insert point and the original position
 					safe? := imp & (firstNonImpTok = ? | !usedIn?(boundNames(m, e, []), firstNonImpTok, m) & !callBetween?(firstNonImpTok, m))
 					if imp & seenImp.(txt0) = ? -> seenImp.(txt0) <- e
-					if imp & haveNonImport & (dup? | safe?) {
+					if imp & !rebound? & haveNonImport & (dup? | safe?) {
 						true -> {
 							endTok := endTok0
 							txt := txt0

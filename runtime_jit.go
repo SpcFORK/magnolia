@@ -23,12 +23,9 @@
 // compile/free still work (useful for tests and inspection).
 package main
 
-import "sync"
+import "github.com/spcfork/magnolia/internal/jitregistry"
 
-var (
-	jitRegionsMu sync.Mutex
-	jitRegions   = map[uintptr]uintptr{} // addr -> mapped length
-)
+var jitRegions jitregistry.Registry
 
 func jitErr(message string) ObjectValue {
 	return syscallErrObj(message)
@@ -68,9 +65,7 @@ func (c *Context) oakRuntimeJITCompile(args []Value) (Value, *runtimeError) {
 		_ = jitMunmap(addr, len(code))
 		return jitErr("jit mprotect failed: " + err.Error()), nil
 	}
-	jitRegionsMu.Lock()
-	jitRegions[addr] = uintptr(len(code))
-	jitRegionsMu.Unlock()
+	jitRegions.Register(addr, uintptr(len(code)))
 	return IntValue(int64(addr)), nil
 }
 
@@ -85,31 +80,33 @@ func (c *Context) oakRuntimeJITCall(args []Value) (Value, *runtimeError) {
 	if !ok || int64(addr) <= 0 {
 		return jitErr("___runtime_jit_call address must be a positive integer"), nil
 	}
-	jitRegionsMu.Lock()
-	_, known := jitRegions[uintptr(addr)]
-	jitRegionsMu.Unlock()
+	var value Value
+	known := jitRegions.Call(uintptr(addr), func() {
+		words := make([]uintptr, 0, len(args)-1)
+		for _, arg := range args[1:] {
+			switch a := arg.(type) {
+			case IntValue:
+				words = append(words, uintptr(int64(a)))
+			case BoolValue:
+				if a {
+					words = append(words, 1)
+				} else {
+					words = append(words, 0)
+				}
+			case PointerValue:
+				words = append(words, uintptr(a))
+			default:
+				value = jitErr("___runtime_jit_call arguments must be integers (machine words)")
+				return
+			}
+		}
+		result, _, _ := oakSyscallN(uintptr(addr), words...)
+		value = IntValue(int64(result))
+	})
 	if !known {
 		return jitErr("___runtime_jit_call address was not produced by ___runtime_jit_compile"), nil
 	}
-	words := make([]uintptr, 0, len(args)-1)
-	for _, arg := range args[1:] {
-		switch a := arg.(type) {
-		case IntValue:
-			words = append(words, uintptr(int64(a)))
-		case BoolValue:
-			if a {
-				words = append(words, 1)
-			} else {
-				words = append(words, 0)
-			}
-		case PointerValue:
-			words = append(words, uintptr(a))
-		default:
-			return jitErr("___runtime_jit_call arguments must be integers (machine words)"), nil
-		}
-	}
-	result, _, _ := oakSyscallN(uintptr(addr), words...)
-	return IntValue(int64(result)), nil
+	return value, nil
 }
 
 // oakRuntimeJITCallMany bulk-invokes the native function once per list
@@ -127,26 +124,29 @@ func (c *Context) oakRuntimeJITCallMany(args []Value) (Value, *runtimeError) {
 	if !ok || int64(addr) <= 0 {
 		return jitErr("___runtime_jit_call_many address must be a positive integer"), nil
 	}
-	jitRegionsMu.Lock()
-	_, known := jitRegions[uintptr(addr)]
-	jitRegionsMu.Unlock()
+	var value Value
+	known := jitRegions.Call(uintptr(addr), func() {
+		list, ok := args[1].(*ListValue)
+		if !ok {
+			value = jitErr("___runtime_jit_call_many second argument must be a list of integers")
+			return
+		}
+		out := make(ListValue, 0, len(*list))
+		for _, arg := range *list {
+			iv, ok := arg.(IntValue)
+			if !ok {
+				value = jitErr("___runtime_jit_call_many elements must be integers (machine words)")
+				return
+			}
+			result, _, _ := oakSyscallN(uintptr(addr), uintptr(int64(iv)))
+			out = append(out, IntValue(int64(result)))
+		}
+		value = &out
+	})
 	if !known {
 		return jitErr("___runtime_jit_call_many address was not produced by ___runtime_jit_compile"), nil
 	}
-	list, ok := args[1].(*ListValue)
-	if !ok {
-		return jitErr("___runtime_jit_call_many second argument must be a list of integers"), nil
-	}
-	out := make(ListValue, 0, len(*list))
-	for _, arg := range *list {
-		iv, ok := arg.(IntValue)
-		if !ok {
-			return jitErr("___runtime_jit_call_many elements must be integers (machine words)"), nil
-		}
-		result, _, _ := oakSyscallN(uintptr(addr), uintptr(int64(iv)))
-		out = append(out, IntValue(int64(result)))
-	}
-	return &out, nil
+	return value, nil
 }
 
 func (c *Context) oakRuntimeJITFree(args []Value) (Value, *runtimeError) {
@@ -157,16 +157,13 @@ func (c *Context) oakRuntimeJITFree(args []Value) (Value, *runtimeError) {
 	if !ok || int64(addr) <= 0 {
 		return jitErr("___runtime_jit_free address must be a positive integer"), nil
 	}
-	jitRegionsMu.Lock()
-	size, known := jitRegions[uintptr(addr)]
-	if known {
-		delete(jitRegions, uintptr(addr))
-	}
-	jitRegionsMu.Unlock()
+	known, err := jitRegions.Release(uintptr(addr), func(size uintptr) error {
+		return jitMunmap(uintptr(addr), int(size))
+	})
 	if !known {
 		return jitErr("___runtime_jit_free address was not produced by ___runtime_jit_compile"), nil
 	}
-	if err := jitMunmap(uintptr(addr), int(size)); err != nil {
+	if err != nil {
 		return jitErr("jit munmap failed: " + err.Error()), nil
 	}
 	return BoolValue(true), nil

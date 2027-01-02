@@ -342,6 +342,19 @@ func TestFoldIfConstantConditionMatchesBranch(t *testing.T) {
 	}
 }
 
+func TestFoldIfPreservesEarlierDynamicTargets(t *testing.T) {
+	for _, source := range []string{
+		"if true { probe() -> 1, true -> 2 }",
+		"if true { false -> 0, probe() -> 1, true -> 2, _ -> 3 }",
+	} {
+		if node := optimizedFirstNode(t, source); node == nil {
+			t.Fatalf("nil optimized node for %q", source)
+		} else if _, ok := node.(ifExprNode); !ok {
+			t.Errorf("%q: folded away dynamic target: %T", source, node)
+		}
+	}
+}
+
 func TestFoldIfConstantConditionMatchesWildcard(t *testing.T) {
 	// if 99 { 1 -> 10, _ -> 20 } should fold to 20 (wildcard)
 	node := optimizedFirstNode(t, "if 99 { 1 -> 10, _ -> 20 }")
@@ -484,22 +497,13 @@ func TestSimplifyDoubleNegation(t *testing.T) {
 	expectOptimizedResult(t, "x := false, !!x", BoolValue(false))
 }
 
-func TestSimplifyDoubleNumericNegation(t *testing.T) {
-	node := optimizedFirstNode(t, "--x")
-	// Should reduce to just identifierNode x
-	if n, ok := node.(identifierNode); !ok {
-		t.Errorf("Expected identifierNode, got %T", node)
-	} else if n.payload != "x" {
-		t.Errorf("Expected 'x', got '%s'", n.payload)
-	}
-}
-
-func TestSimplifyDoubleBitwiseNot(t *testing.T) {
-	node := optimizedFirstNode(t, "~~x")
-	if n, ok := node.(identifierNode); !ok {
-		t.Errorf("Expected identifierNode, got %T", node)
-	} else if n.payload != "x" {
-		t.Errorf("Expected 'x', got '%s'", n.payload)
+func TestDoubleUnaryPreservesDynamicTypeChecks(t *testing.T) {
+	for _, source := range []string{"!!x", "--x", "~~x"} {
+		t.Run(source, func(t *testing.T) {
+			if _, ok := optimizedFirstNode(t, source).(unaryNode); !ok {
+				t.Fatalf("dynamic unary operators must not lose their type checks")
+			}
+		})
 	}
 }
 
@@ -809,87 +813,48 @@ func TestFoldObjectPropertyAccessMiss(t *testing.T) {
 	}
 }
 
-// --- Negation of comparison ---
-
-func TestNegateComparison(t *testing.T) {
-	// !(x > 3) → x <= 3
-	node := optimizedFirstNode(t, "!(x > 3)")
-	if n, ok := node.(binaryNode); !ok {
-		t.Errorf("Expected binaryNode, got %T", node)
-	} else if n.op != leq {
-		t.Errorf("Expected leq, got %v", n.op)
+// Untyped comparison negations cannot generally be inverted: equality and
+// inequality differ on composites, and ordered comparisons differ for NaN.
+func TestNegatedComparisonsRemainExplicit(t *testing.T) {
+	for _, src := range []string{"!(x = y)", "!(x != y)", "!(x > y)", "!(x < y)", "!(x >= y)", "!(x <= y)"} {
+		t.Run(src, func(t *testing.T) {
+			if _, ok := optimizedFirstNode(t, src).(unaryNode); !ok {
+				t.Fatalf("dynamic comparison was unsafely inverted")
+			}
+		})
 	}
 }
 
-func TestNegateEquality(t *testing.T) {
-	// !(x = y) → x != y
-	node := optimizedFirstNode(t, "!(x = y)")
-	if n, ok := node.(binaryNode); !ok {
-		t.Errorf("Expected binaryNode, got %T", node)
-	} else if n.op != neq {
-		t.Errorf("Expected neq, got %v", n.op)
+func TestSelfComparisonsRemainDynamic(t *testing.T) {
+	for _, src := range []string{"x = x", "x != x", "x == x"} {
+		t.Run(src, func(t *testing.T) {
+			if _, ok := optimizedFirstNode(t, src).(binaryNode); !ok {
+				t.Fatalf("dynamic self-comparison was folded without type knowledge")
+			}
+		})
 	}
 }
 
-func TestNegateNeq(t *testing.T) {
-	// !(x != y) → x = y
-	node := optimizedFirstNode(t, "!(x != y)")
-	if n, ok := node.(binaryNode); !ok {
-		t.Errorf("Expected binaryNode, got %T", node)
-	} else if n.op != eq {
-		t.Errorf("Expected eq, got %v", n.op)
-	}
-}
-
-func TestNegateLess(t *testing.T) {
-	// !(a < b) → a >= b
-	node := optimizedFirstNode(t, "!(a < b)")
-	if n, ok := node.(binaryNode); !ok {
-		t.Errorf("Expected binaryNode, got %T", node)
-	} else if n.op != geq {
-		t.Errorf("Expected geq, got %v", n.op)
-	}
-}
-
-func TestNegateGeq(t *testing.T) {
-	// !(a >= b) → a < b
-	node := optimizedFirstNode(t, "!(a >= b)")
-	if n, ok := node.(binaryNode); !ok {
-		t.Errorf("Expected binaryNode, got %T", node)
-	} else if n.op != less {
-		t.Errorf("Expected less, got %v", n.op)
-	}
-}
-
-// --- Self-equality folding ---
-
-func TestSelfEqualityTrue(t *testing.T) {
-	// x = x → true
-	node := optimizedFirstNode(t, "x = x")
-	if n, ok := node.(boolNode); !ok {
-		t.Errorf("Expected boolNode, got %T", node)
-	} else if !n.payload {
-		t.Errorf("Expected true")
-	}
-}
-
-func TestSelfEqualityNeq(t *testing.T) {
-	// x != x → false
-	node := optimizedFirstNode(t, "x != x")
-	if n, ok := node.(boolNode); !ok {
-		t.Errorf("Expected boolNode, got %T", node)
-	} else if n.payload {
-		t.Errorf("Expected false")
-	}
-}
-
-func TestSelfDeepEqTrue(t *testing.T) {
-	// x == x → true
-	node := optimizedFirstNode(t, "x == x")
-	if n, ok := node.(boolNode); !ok {
-		t.Errorf("Expected boolNode, got %T", node)
-	} else if !n.payload {
-		t.Errorf("Expected true")
+// Exercise the actual optimized tree and bytecode entry points, including a
+// NaN produced dynamically so constant folding cannot hide the comparison.
+func TestOptimizeDynamicComparisonSemantics(t *testing.T) {
+	program := `a := [1]
+ b := [1]
+ x := float('NaN')
+ y := x
+ [!(a = b), !(a != b), x = x, x != x, x == x, !(x < 0), x >= 0, x = y]`
+	want := "[true, true, false, true, false, true, false, false]"
+	for _, bytecode := range []bool{false, true} {
+		ctx := NewContext(t.TempDir())
+		ctx.LoadBuiltins()
+		eval := ctx.Eval
+		if bytecode {
+			eval = ctx.EvalBytecode
+		}
+		got, err := eval(strings.NewReader(program))
+		if err != nil || got == nil || got.String() != want {
+			t.Fatalf("bytecode=%v: got %v, error %v; want %s", bytecode, got, err, want)
+		}
 	}
 }
 

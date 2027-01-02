@@ -115,13 +115,13 @@ block
 
 ## OS Functions
 
-- `args()`: Returns command-line arguments as an array of strings.
-- `env()`: Returns the environment variables as an object.
-- `time()`: Returns the current time as a float.
-- `nanotime()`: Returns the current time in nanoseconds as an integer.
+- `args()`: Returns command-line arguments as an array of strings. In browser pages and workers, the JavaScript target returns the host location as one argument; a JS host without a location returns an empty list. The Magnolia `runtime.proc().argv` field uses this same `args()` value on supported backends.
+- `env()`: Returns the environment variables as an object. Browser hosts do not expose a process environment and return an empty object.
+- `time()`: Returns the current time as a float in seconds.
+- `nanotime()`: Returns a time value in nanoseconds. The JavaScript target scales `Date.now()` from milliseconds, so it does not provide nanosecond clock resolution.
 - `exit(code)`: Exits the program with the specified exit code.
 - `rand()`: Generates a random floating-point number between 0 and 1.
-- `srand(length)`: Seeds the random number generator with the specified length.
+- `srand(length)`: Returns `length` bytes from the host's cryptographic random source; it does not seed `rand()`.
 - `wait(duration)`: Pauses the program execution for the specified duration.
 - `exec(path, args, stdin)`: Executes a command specified by `path` with the given `args` and optional standard input `stdin`. Returns stdout, stderr, and end events.
 - `sysproc(library, name)`: Gets a system procedure from a library.

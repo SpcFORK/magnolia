@@ -49,7 +49,10 @@ _Auto-generated from Magnolia source._
 
 ### `insertBefore(core, parentId, childId, anchorId)`
 
-> returns `?`
+Returns `{type: :ok}` on success or `{type: :error, error: ...}` if the
+nodes or anchor are invalid, the move would create a cycle or move the root,
+or the resulting subtree would exceed `MAX_TREE_DEPTH`. Validation precedes
+mutation; inserting a node immediately before itself is a successful no-op.
 
 ### `removeChild(core, parentId, childId)`
 

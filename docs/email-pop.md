@@ -4,7 +4,7 @@
 
 `libemail-pop` provides a POP3 client/server subset built on `socket`.
 
-This is the `email-`prefixed version of `pop`. The legacy `import('pop')` still works.
+Migration: `import('pop')` was removed; use `import('email-pop')` or `import('email').pop` instead.
 
 This library currently works on Magnolia's native runtime. In the JavaScript runtime it will fail with structured socket `:error` results until stream socket support is added there.
 

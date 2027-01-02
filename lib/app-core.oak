@@ -1,0 +1,158 @@
+// app-core: an opt-in, synchronous lifecycle and resource scope.
+// The scope does not import a GUI, schedule work, or sandbox Oak/host code.
+// Use one scope from one execution lane; it is not concurrency-safe.
+
+MAX_RESOURCES := 1024
+// Tokens are unique within this loaded module instance and are not secrets.
+// Refuse exhaustion rather than silently reuse a token for another resource.
+MAX_TOKEN := 2147483647
+_nextToken := 1
+
+fn _error(message) { type: :error, message: message }
+fn _ok(value) { type: :ok, value: value }
+fn _isError(value) if type(value) = :object {
+	true -> value.type = :error
+	_ -> false
+}
+
+// create() returns a scope whose state and ownership table are private to its
+// closures. Resources are zero-argument synchronous cleanup functions.
+fn create() {
+	phase := :created
+	entries := []
+	// The ordered list preserves reverse-disposal order. Build the private
+	// lookup index only on the first manual release: dispose-only scopes do
+	// not pay to populate and delete entries they never search for.
+	byToken := ?
+	active := 0
+
+	fn state() phase
+	fn size() active
+
+	fn mount() if phase = :created | phase = :unmounted {
+		true -> { phase <- :mounted, _ok(phase) }
+		_ -> _error('mount requires a created or unmounted scope')
+	}
+	fn activate() if phase = :mounted | phase = :suspended {
+		true -> { phase <- :active, _ok(phase) }
+		_ -> _error('activate requires a mounted or suspended scope')
+	}
+	fn suspend() if phase = :active {
+		true -> { phase <- :suspended, _ok(phase) }
+		_ -> _error('suspend requires an active scope')
+	}
+	fn unmount() if phase = :mounted | phase = :suspended {
+		true -> { phase <- :unmounted, _ok(phase) }
+		_ -> _error('unmount requires a mounted or suspended scope')
+	}
+
+	// Compact inactive entries only before registration; no callbacks execute
+	// during compaction. This bounds tombstones under repeated own/release.
+	fn compact() {
+		live := []
+		fn walk(i) if i < len(entries) {
+			true -> {
+				entry := entries.(i)
+				if entry.active -> live << entry
+				walk(i + 1)
+			}
+		}
+		walk(0)
+		entries <- live
+	}
+	fn own(cleanup) if phase = :disposing | phase = :disposed {
+		true -> _error('cannot own resources while disposing or disposed')
+		_ -> if type(cleanup) != :function {
+			true -> _error('resource cleanup must be a function')
+			_ -> if _nextToken > MAX_TOKEN {
+				true -> _error('resource token space exhausted')
+				_ -> {
+					if len(entries) >= MAX_RESOURCES -> compact()
+					if active >= MAX_RESOURCES {
+						true -> _error('resource limit reached')
+						_ -> {
+							token := _nextToken
+							_nextToken <- _nextToken + 1
+							entry := { token: token, active: true, cleanup: cleanup }
+							entries << entry
+							if byToken != ? -> byToken.(token) <- entry
+						active <- active + 1
+							_ok(token)
+						}
+					}
+				}
+			}
+		}
+	}
+	// Construct the index from live entries before any cleanup callback runs.
+	// Once built, own/runCleanup keep it in sync across reentrant operations.
+	fn ensureIndex() if byToken = ? -> {
+		byToken <- {}
+		fn walk(i) if i < len(entries) -> {
+			entry := entries.(i)
+			if entry.active -> byToken.(entry.token) <- entry
+			walk(i + 1)
+		}
+		walk(0)
+	}
+	// Mark and detach before calling user code: a reentrant release cannot
+	// execute the same callback a second time.
+	fn runCleanup(entry) {
+		cleanup := entry.cleanup
+		entry.active <- false
+		if byToken != ? -> byToken.(entry.token) <- _
+		entry.cleanup <- _
+		active <- active - 1
+		cleanup()
+	}
+	fn release(token) if true {
+		phase = :disposing | phase = :disposed ->
+			_error('cannot release resources while disposing or disposed')
+		type(token) != :int -> _error('resource token must be an integer')
+		_ -> {
+			ensureIndex()
+			if entry := byToken.(token) {
+				? -> _error('unknown or already released resource')
+				_ -> {
+					result := runCleanup(entry)
+					if _isError(result) {
+						true -> { type: :error, message: 'resource cleanup failed', cause: result }
+						_ -> _ok(?)
+					}
+				}
+			}
+		}
+	}
+	fn dispose() if phase = :disposed {
+		true -> { type: :ok, released: 0 }
+		_ -> if phase = :disposing {
+			true -> _error('scope disposal is already in progress')
+			_ -> {
+				phase <- :disposing
+				count := active
+				failures := []
+				fn clean(i) if i >= 0 -> {
+					entry := entries.(i)
+					if entry.active -> {
+						result := runCleanup(entry)
+						if _isError(result) -> failures << { token: entry.token, cause: result }
+					}
+					clean(i - 1)
+				}
+				clean(len(entries) - 1)
+				entries <- []
+				// Release the private index backing store when the scope is kept
+				// alive after disposal; all indexed cleanups are already detached.
+				byToken <- ?
+				phase <- :disposed
+				if len(failures) = 0 {
+					true -> { type: :ok, released: count }
+					_ -> { type: :error, message: 'resource cleanup failed', released: count, failures: failures }
+				}
+			}
+		}
+	}
+
+	{ state: state, size: size, mount: mount, activate: activate, suspend: suspend,
+	  unmount: unmount, own: own, release: release, dispose: dispose }
+}

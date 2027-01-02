@@ -70,6 +70,7 @@ Abort := fn(msg) {
 
 Entry := ?
 Web? := false
+ESM? := false
 Wasm? := false
 Ast? := false
 Bin? := false
@@ -130,6 +131,7 @@ fn applyConfig(config) {
 	Abort <- state.Abort
 	Entry <- state.Entry
 	Web? <- state.Web?
+	ESM? <- config.esm? = true
 	Wasm? <- state.Wasm?
 	Ast? <- state.Ast?
 	Bin? <- state.Bin?
@@ -148,6 +150,9 @@ fn applyConfig(config) {
 	AbsoluteEntry <- state.AbsoluteEntry
 }
 
+// Passed to the standalone MGB compiler so --no-optimize / --no-transpile
+// also disable its block shaker, not only the shared AST middleware.
+BytecodeShake? := true
 Configured := ?
 
 fn configure(config) Configured <- config
@@ -267,7 +272,7 @@ fn addImportsFromSource(path, file) {
 // bundled modules before falling back to native import().
 fn formatIdent(name, key) buildIdent.formatIdent(Web? | Ts?, name, key)
 
-fn wrapModule(block) buildAst.wrapModule(block)
+fn wrapModule(block) buildAst.wrapModule(block, buildAst.BuiltinExports)
 
 fn bundleCommonPrefix(paths) buildAst.bundleCommonPrefix(paths)
 
@@ -284,7 +289,7 @@ fn renderOakBundle(bundleNode) buildRender.renderOakBundle(bundleNode, VFSFiles,
 // renderJSNodes is also responsible for adding the JavaScript Oak runtime,
 // which provides language compatibility features.
 fn renderJSBundle(bundleNode) buildRender.renderJSBundle(bundleNode, VFSFiles, encodeJSON
-	OakJSRuntime, formatIdent, clone)
+	OakJSRuntime, formatIdent, clone, ESM?)
 
 fn renderWasmBundle(bundleNode) {
 	typedWat := astWat.emitTypedWAT(bundleNode)
@@ -305,22 +310,26 @@ fn renderAstBundle(bundleNode) encodeJSON(bundleNode)
 fn renderBinBundle(bundleNode) {
 	vm := import('wasm-vm')
 
-	// Parse the runtime preamble and create a combined block
-	preambleAST := syntax.parse(OakNativeRuntime)
-	combinedExprs := []
-	preambleAST |> each(fn(node) combinedExprs << node)
-	if bundleNode.type {
-		:block -> bundleNode.exprs |> each(fn(node) combinedExprs << node)
-		_ -> combinedExprs << bundleNode
-	}
-	combinedNode := {
+	// A module can declare `import` after a function that captures it. Give
+	// that module an initial registry binding so earlier calls see the builtin
+	// and later calls see the declared value, just as in the interpreter.
+	if bundleNode.type = :block -> bundleNode.exprs |> each(fn(expr) if expr.type = :fnCall ->
+		if expr.function.type = :identifier & expr.function.val = '__oak_modularize' & len(expr.args) = 2 -> {
+			module := expr.args.1
+			if module.type = :function & module.body.type = :block &
+				(module.body.decls |> std.contains?('import')) -> module.bundleImportBinding? <- true
+		})
+
+	// Keep the preamble's host-import fallback distinct from module imports,
+	// which must resolve against the registry and the --include aliases.
+	preambleNode := {
 		type: :block
 		tok: bundleNode.tok
-		exprs: combinedExprs
+		exprs: syntax.parse(OakNativeRuntime)
 		decls: []
 	}
 
-	compiler := vm.compileMGBProgram(combinedNode)
+	compiler := vm.compileMGBBundleProgram(preambleNode, bundleNode, BytecodeShake?)
 
 	bcStr := vm.serializeBytecodeToString(compiler)
 	cpStr := vm.serializeConstantPool(compiler)
@@ -1574,13 +1583,17 @@ fn renderBundle(bundleNode) buildRender.renderBundle(
 )
 
 fn runOak(config) {
+	// Clear the previous build's passes before configure registers this
+	// build's optimizer and caller-supplied transpilers. Clearing afterward
+	// silently disabled both on every backend.
+	transpile.clearTranspilers()
 	applyConfig(config)
+	BytecodeShake? <- config.optimize? != false & config.transpile? != false
 
 	// clear state for repeated invocations from non-CLI callers
 	ModuleNodes <- {}
 	PreParsed <- {}
 	ImportFailure <- ?
-	transpile.clearTranspilers()
 
 	// Start from entrypoint and explicit includes, collect all static imports
 	Log(format('[magnolia build] Bundling with entrypoint {{0}}', Entry))
@@ -1738,6 +1751,8 @@ fn recompileOakBinary(config) {
 	}
 }
 fn run(config) if true {
+	config.esm? = true & (editedOakBinary?(config) | jvmInput?(config.entry)) ->
+		{ type: :error, message: '--esm requires an ordinary Oak entry' }
 	editedOakBinary?(config) -> recompileOakBinary(config)
 	jvmInput?(config.entry) -> {
 		// Lazy loading keeps ordinary Oak builds independent of applet files.

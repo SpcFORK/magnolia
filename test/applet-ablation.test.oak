@@ -1,0 +1,101 @@
+// Self-contained Applet pipeline ablation. The original class/JAR corpus has
+// broader opcode coverage; this exercises independent real class bytes without
+// writing incompatible stand-ins at those historical fixture paths.
+std := import('std')
+app := import('applet')
+classfile := import('applet-class')
+compiler := import('jvm-java-subset')
+zip := import('zip-store')
+reader := import('applet-zip')
+builder := import('build-applet')
+lifecycle := import('./fixtures/owned-lifecycle.oak')
+graphics := import('./fixtures/owned-graphics.oak')
+interfaces := import('./fixtures/interface-hierarchy.oak')
+
+fn run(t) {
+ generated := compiler.compile('OwnedApplet.java',lifecycle.appletSource())
+ 'ablation produces real Applet class bytes in Oak' |> t.eq(generated.type,:ok)
+ raw := generated.classes.0
+ info := app.inspect(raw)
+ 'generated class metadata' |> t.eq([info.type,info.value.name,info.value.super,info.value.major,
+  len(info.value.methods)],[:ok,'OwnedApplet','java/applet/Applet',49,3])
+ 'invalid class magic' |> t.eq(app.inspect('not-a-class').type,:error)
+ [0,1,2,3,7,9,10,24,100,len(raw)-1] |> std.each(fn(n) {
+  ('ablation rejects class truncation ' + string(n)) |> t.eq(app.inspect(std.slice(raw,0,n)).type,:error)
+ })
+ brokenPool := std.slice(raw,0,10) + char(255) + std.slice(raw,11)
+ 'invalid constant pool tag' |> t.eq(app.inspect(brokenPool).type,:error)
+ bundle := app.bundle([raw],'OwnedApplet')
+ unpacked := app.unbundle(bundle.value)
+ 'class bundle restores identical bytes' |> t.eq([bundle.type,unpacked.type,unpacked.value.0],[:ok,:ok,raw])
+ 'duplicate classes refused' |> t.eq([app.compile([raw,raw],{}).type,app.bundle([raw,raw],'OwnedApplet').type],[:error,:error])
+ 'missing selected method refused' |> t.eq(app.compile([raw],{method:'missing',desc:'()V'}).type,:error)
+ plain := app.compile([raw],{optimize?:false})
+ optimized := app.compile([raw],{optimize?:true})
+ p := app.run(plain.value,{},{})
+ o := app.run(optimized.value,{},{})
+ 'optimizer ablation preserves real lifecycle output and fields' |> t.eq([
+  plain.type,optimized.type,plain.stats.methods,optimized.stats.methods,p.type,o.type,p.output,o.output,
+  p.object.fields,o.object.fields],[:ok,:ok,3,3,:ok,:ok,'applet:init\napplet:start\n',
+  'applet:init\napplet:start\n',{},{}])
+ 'instruction budget limits optimized and unoptimized images' |> t.eq([
+  app.run(plain.value,{},{maxSteps:2}).type,app.run(optimized.value,{},{maxSteps:2}).type],[:error,:error])
+ selected := app.compile([raw],{method:'init',extraMethods:[{name:'start',desc:'()V'}]})
+ init := app.run(selected.value,{},{method:'init',persistentMethod?:true})
+ start := app.dispatchMethod(init.session,'start','()V',[])
+ 'retained dispatch reuses receiver and cumulative output' |> t.eq([
+  selected.type,init.type,start.type,init.object.refId = start.object.refId,start.output],
+  [:ok,:ok,:ok,true,'applet:init\napplet:start\n'])
+ startMethod := classfile.method(info.value,'start','()V')
+ bad := std.slice(raw,0,startMethod.codeOffset) + char(255) + std.slice(raw,startMethod.codeOffset+1)
+ 'selected later method is verified before construction' |> t.eq([
+  app.compile([bad],{method:'init',extraMethods:[{name:'start',desc:'()V'}]}).type,
+  app.compile([bad],{method:'init'}).type],[:error,:ok])
+ archive := zip.write([{name:'OwnedApplet.class',bytes:raw}])
+ contents := reader.entries(archive.value)
+ chosen := reader.selectClass(archive.value,'OwnedApplet')
+ 'Oak ZIP writer interoperates with Applet JAR readers' |> t.eq([
+  archive.type,contents.type,contents.count,contents.entry,contents.classes.0,chosen.type,chosen.value],[:ok,:ok,1,'OwnedApplet',raw,:ok,raw])
+ 'Builder recognizes the same Oak-compiled Applet entry' |> t.eq(builder.chooseEntry([raw]).value,'OwnedApplet')
+ 'JAR reader rejects unsafe selection and truncated archive' |> t.eq([
+  reader.selectClass(archive.value,'../OwnedApplet').type,
+  reader.entries(std.slice(archive.value,0,42)).type],[:error,:error])
+ // This paint class was archived as bytes in the project; it is the same
+ // Java-8 class used by the independent applet_web_pipeline conformance case.
+ gfx := graphics.classBytes()
+ gfxInfo := app.inspect(gfx)
+ 'owned graphics class metadata' |> t.eq([gfxInfo.type,gfxInfo.value.name,gfxInfo.value.major],[:ok,'GraphicsApplet',52])
+ gp := app.compile([gfx],{paint?:true,optimize?:false})
+ go := app.compile([gfx],{paint?:true,optimize?:true})
+ drawing1 := app.run(gp.value,{},{paint?:true})
+ drawing2 := app.run(go.value,{},{paint?:true})
+ 'real painting runs with and without optimization' |> t.eq([
+  gp.type,go.type,drawing1.type,drawing2.type,len(drawing1.draw)],[:ok,:ok,:ok,:ok,3])
+ 'paint command ablation preserves complete output' |> t.eq(drawing1.draw,drawing2.draw)
+ 'real paint geometry and colors' |> t.eq([
+  drawing1.draw.0.type,drawing1.draw.0.color,drawing1.draw.0.x,drawing1.draw.0.width,
+  drawing1.draw.1.type,drawing1.draw.1.color,drawing1.draw.1.text,drawing1.draw.2.type],
+  [:rect,'rgb(255,0,0)',4,30,:text,'rgb(0,128,255)','Oak canvas',:line])
+ 'no inherited paint is silently invented' |> t.eq(app.compile([raw],{paint?:true}).type,:error)
+ // Build a tiny interface/class graph directly in Oak. The entry uses an
+ // inherited concrete method through a transitive interface declaration.
+ graph := interfaces.classes()
+ image := app.compile(graph,{entry:'Main'})
+ invoke := app.run(image.value,{},{})
+ 'transitive interface dispatch links and executes inherited implementation' |> t.eq([
+  image.type,image.stats.methods,image.value.classes.Base.methods.('value()I') != ?,
+  invoke.type,invoke.steps],[:ok,4,true,:ok,14])
+ broken := interfaces.classes()
+ broken.3.methods.1.code <- bits([255])
+ rejected := app.compile(broken,{entry:'Main'})
+ 'reachable interface implementation is preflighted' |> t.eq([rejected.type,rejected.message],
+  [:error,'Base.value()I at byte 0: unsupported JVM opcode 0xff'])
+ unrelated := interfaces.classes()
+ unrelated.2.interfaces <- []
+ notLinked := app.compile(unrelated,{entry:'Main'})
+ wrongReceiver := app.run(notLinked.value,{},{})
+ 'unrelated receiver is not linked and fails interface dispatch' |> t.eq([
+  notLinked.type,notLinked.stats.methods,notLinked.value.classes.Base.methods.('value()I'),
+  wrongReceiver.type,wrongReceiver.message,wrongReceiver.steps],[:ok,3,?,:error,
+  'uncaught Java exception java/lang/IncompatibleClassChangeError: receiver does not implement Named',10])
+}

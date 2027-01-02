@@ -1,6 +1,7 @@
 package main
 
 import (
+	"os"
 	"strings"
 	"testing"
 )
@@ -452,4 +453,46 @@ std := import('std')
 xs := std.range(0, 64, 1)
 xs |> std.map(fn(x) x + 1) |> std.filter(fn(x) x % 2 == 0)
 `)
+}
+
+// BenchmarkLargeSourceFrontend isolates native lexing and parsing of checked-in
+// large files. Source reads and the parse-only tokenization are outside timing.
+// The parse-only tokens are immutable and reused; AST allocations are included.
+func BenchmarkLargeSourceFrontend(b *testing.B) {
+	for _, file := range []string{"lib/codegen-c.oak", "lib/codegen-go.oak", "lib/GUI.oak", "lib/hints.oak"} {
+		b.Run(file, func(b *testing.B) {
+			data, err := os.ReadFile(file)
+			if err != nil {
+				b.Fatal(err)
+			}
+			source := string(data)
+			tk := newTokenizer(source, file)
+			tokens := tk.tokenize()
+			parser := newParser(tokens)
+			if _, err := parser.parse(); err != nil {
+				b.Fatal(err)
+			}
+			b.Run("Tokenize", func(b *testing.B) {
+				b.ReportAllocs()
+				b.SetBytes(int64(len(data)))
+				for i := 0; i < b.N; i++ {
+					t := newTokenizer(source, file)
+					if len(t.tokenize()) == 0 {
+						b.Fatal("empty token stream")
+					}
+				}
+			})
+			b.Run("ParseTokens", func(b *testing.B) {
+				b.ReportAllocs()
+				b.SetBytes(int64(len(data)))
+				for i := 0; i < b.N; i++ {
+					p := newParser(tokens)
+					nodes, err := p.parse()
+					if err != nil || len(nodes) == 0 {
+						b.Fatalf("parse: %v", err)
+					}
+				}
+			})
+		})
+	}
 }

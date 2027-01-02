@@ -1,0 +1,82 @@
+// Frozen pre-worklist reachability behavior of Magnolia's JS prelude shaker.
+std := import('std')
+debug := import('debug')
+Virtual := import('Virtual')
+shaker := import('build-jsshake')
+
+fn cases() [
+ {runtime:'function a() { return b(); }\nfunction b() { return 2; }\nfunction c() { return 3; }\n', program:'a()', expected:'function a() { return b(); }\nfunction b() { return 2; }\n'}
+ {runtime:'function a() { return b(); }\nfunction b() { return a(); }\nfunction unused() { return 9; }\n', program:'a()', expected:'function a() { return b(); }\nfunction b() { return a(); }\n'}
+ {runtime:'function a() { return 1; }\nfunction a() { return b(); }\nfunction b() { return 2; }\nfunction z() { return 0; }\n', program:'a()', expected:'function a() { return 1; }\nfunction a() { return b(); }\nfunction b() { return 2; }\n'}
+ {runtime:'function use() { return helper(); }\nfunction helper() { return 1; }\nconsole.log(use());\nfunction dead() { return 0; }\n', program:'', expected:'function use() { return helper(); }\nfunction helper() { return 1; }\nconsole.log(use());\n'}
+ {runtime:'function a() { return 1; }\r\n\r\nfunction b() {\r\n  return a();\r\n}\r\nfunction dead() {}\r\n', program:'b()', expected:'function a() { return 1; }\r\n\r\nfunction b() {\r\n  return a();\r\n}\r\n'}
+ {runtime:'function a() { return 1; }\nfunction b() { return 2; }\n', program:'', expected:'\n'}
+ {runtime:'const one = 1;\nconst two = one + 1;\nconst three = 3;\n', program:'two', expected:'const one = 1;\nconst two = one + 1;\n'}
+ {runtime:'function a() {\n // b appears here\n return 1;\n}\nfunction b() { return 2; }\n', program:'a()', expected:'function a() {\n // b appears here\n return 1;\n}\n'}
+]
+
+fn run(t) {
+ cases() |> std.each(fn(c, i) {
+  actual := shaker.shake(c.runtime, c.program)
+  if actual != c.expected -> debug.println({case:i,actual:actual,expected:c.expected})
+  ('JS shaker frozen baseline ' + string(i)) |> t.eq(actual, c.expected)
+  chunks := shaker.splitChunks(c.runtime)
+  shared := shaker._reachable(chunks, c.program, true)
+  fallback := shaker._reachable(chunks, c.program, false)
+  ('JS shaker worklist fallback ' + string(i)) |> t.eq(
+   chunks |> std.map(fn(_, j) shared.(j)), chunks |> std.map(fn(_, j) fallback.(j)))
+ })
+ // A longer graph exercises breadth-first reachability, duplicates and cycles.
+ runtime := ''
+ std.range(128) |> std.each(fn(i) runtime <- runtime + 'function f' + string(i) + '() { return f' + string((i + 1) % 128) + '(); }\n')
+ program := 'f0()'
+ graph := runtime + 'function dead() { return 0; }\n'
+ 'JS shaker retains reachable cycle and removes dead declaration' |> t.eq(shaker.shake(graph, program), runtime)
+ chunks := shaker.splitChunks(graph)
+ shared := shaker._reachable(chunks, program, true)
+ fallback := shaker._reachable(chunks, program, false)
+ 'shared and legacy worklists mark the same declarations' |> t.eq(
+  chunks |> std.map(fn(_, i) shared.(i)), chunks |> std.map(fn(_, i) fallback.(i)))
+ // Oversized graphs must take the unbounded legacy path rather than dropping
+ // a side-effect chunk or introducing a new maximum bundle size.
+ largeChunks := std.range(65536) |> std.map(fn(_) {name:'unused', scan:''})
+ largeChunks << {name:?, scan:''}
+ largeLive := shaker._reachable(largeChunks, '', true)
+ 'JS shaker falls back above worklist capacity' |> t.eq([largeLive.(0), largeLive.(65536)], [?,true])
+ // Build renderer uses shaking for normal and ESM output but deliberately
+ // keeps the whole runtime when dynamically loaded VFS modules are present.
+ render := import('build-render')
+ str := import('str')
+ rt := 'function helper() { return 5; }\nconsole.log(helper());\nfunction dead() { return 0; }\n'
+ fn bundle(vfs, esm) render.renderJSBundle({type: :int,val:7}, vfs, fn(_) '[]', rt, fn(name) name, fn(x) x, esm)
+ ordinary := bundle({}, false), vfs := bundle({x:'content'}, false), esm := bundle({}, true)
+ 'web and ESM bundles retain side effects; VFS keeps full prelude' |> t.eq([
+  str.contains?(ordinary,'function helper'), str.contains?(ordinary,'console.log(helper())'),
+  str.contains?(ordinary,'function dead'), str.contains?(vfs,'function dead'),
+  str.contains?(esm,'function dead'), str.contains?(esm,'export default')], [true,true,false,true,false,true])
+ // Frozen lengths and noncryptographic CRCs of the current real runtime
+ // prelude. Synthetic fixtures above check exact strings; these cover
+ // representative whole-runtime dependency roots. The legacy reachability
+ // path is also checked on this runtime to keep the worklist differential.
+ real := import('runtime-js').OakJSRuntime
+ crc := import('checksum-crc32')
+ programs := ['', '__Oak_String(\'hello\')', '__oak_modularize(\'demo\',function(){return __oak_module_import(\'std\');});', '__oak_shr(8,2)']
+ // Updated for the runtime host-detection, argument, and browser-host changes;
+ // realShared vs realLegacy below continues to check the shaker independently.
+ realExpected := [[19515,3856145076], [19515,3856145076], [19582,1972055747], [19753,424219393]]
+ realChunks := shaker.splitChunks(real)
+ programs |> std.each(fn(root, i) {
+  out := shaker.shake(real, root)
+  ('real JS runtime baseline ' + string(i)) |> t.eq([len(out),crc.crc32(out)], realExpected.(i))
+  realShared := shaker._reachable(realChunks, root, true)
+  realLegacy := shaker._reachable(realChunks, root, false)
+  ('real JS runtime worklist parity ' + string(i)) |> t.eq(
+   realChunks |> std.map(fn(_, j) realShared.(j)), realChunks |> std.map(fn(_, j) realLegacy.(j)))
+ })
+ vm := Virtual.createStandardVM()
+ vm.globalScope.shaker <- shaker
+ vm.globalScope.sample <- cases().0.runtime
+ source := 'shaker.shake(sample, \'a()\')'
+ 'Virtual tree uses JS shaker' |> t.eq(vm.run(source), cases().0.expected)
+ 'Virtual bytecode uses JS shaker' |> t.eq(vm.runBytecode(source, {sync:true}), cases().0.expected)
+}

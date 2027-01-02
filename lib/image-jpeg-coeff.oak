@@ -1,0 +1,283 @@
+// Bounded JPEG baseline coefficient reader. Pure Magnolia; no host decoder.
+// This module does NOT perform IDCT, colorspace conversion, produce pixels,
+// or implement ImageProducer. The separate image-jpeg decoder uses these
+// coefficients and is reachable through applet and MIDlet image preparation.
+// Input is a byte string; output coefficients are unquantized JPEG DCT values
+// in natural 8x8 order, component-major and row-major in each component.
+// Scope: single interleaved baseline sequential scan, 8-bit quantizers, no
+// restart intervals, 1 or 3 components, power-of-two sampling 1 or 2 only.
+std := import('std')
+str := import('str')
+canonical := import('compression-huffman')
+zig := [0,1,8,16,9,2,3,10,17,24,32,25,18,11,4,5,12,19,26,33,40,48,41,34,27,20,13,6,7,14,21,28,35,42,49,56,57,50,43,36,29,22,15,23,30,37,44,51,58,59,52,45,38,31,39,46,53,60,61,54,47,55,62,63]
+fn bad(s,msg) if s.error = ? -> s.error <- msg
+fn byte(s,i) if i < 0 | i >= len(s.data) {
+ true -> {bad(s,'truncated JPEG'),0}
+ _ -> codepoint(s.data.(i)) & 255
+}
+fn be16(s,i) byte(s,i)*256+byte(s,i+1)
+fn ceildiv(a,b) int((a+b-1)/b)
+fn power?(x) x = 1 | x = 2
+fn parseDQT(s,a,e) {
+ fn loop(p) if p < e & s.error = ? {
+  true -> {
+   info := byte(s,p)
+   id := info & 15
+   if (info >> 4) != 0 | id > 3 | p+65 > e {
+    true -> bad(s,'unsupported or truncated quantization table')
+    _ -> {
+     vals := std.range(64) |> std.map(fn(i) byte(s,p+1+i))
+     if vals |> std.some(fn(v) v = 0) {true -> bad(s,'zero quantizer'), _ -> s.quant.(string(id)) <- vals}
+     loop(p+65)
+    }
+   }
+  }
+ }
+ loop(a)
+}
+fn parseDHT(s,a,e) {
+ fn loop(p) if p < e & s.error = ? {
+  true -> if p+17 > e {true -> bad(s,'truncated Huffman header'), _ -> {
+   info := byte(s,p)
+   cls := info >> 4
+   id := info & 15
+   if cls > 1 | id > 3 {true -> bad(s,'unsupported Huffman table selector'), _ -> {
+    counts := std.range(16) |> std.map(fn(i) byte(s,p+1+i))
+    total := 0
+    counts |> std.each(fn(v) total <- total+v)
+    if total < 1 | total > 256 | p+17+total > e {true -> bad(s,'invalid Huffman symbol count'), _ -> {
+     symbols := std.range(total) |> std.map(fn(i) byte(s,p+17+i))
+     built := canonical.canonicalFromCounts(counts, symbols, true)
+     if built.type = :error {
+      true -> bad(s,'oversubscribed Huffman table')
+      _ -> if s.error = ? -> s.huff.(string(cls)+':'+string(id)) <- built.table
+     }
+     loop(p+17+total)
+    }}
+   }}
+  }}
+ }
+ loop(a)
+}
+fn parseSOF(s,a,e) if s.frame != ? | e-a < 6 {
+ true -> bad(s,'duplicate or truncated JPEG frame')
+ _ -> {
+  precision := byte(s,a)
+  height := be16(s,a+1)
+  width := be16(s,a+3)
+  count := byte(s,a+5)
+  if precision != 8 | width < 1 | height < 1 | width > 512 | height > 512 |
+     width*height > 65536 | !(count = 1 | count = 3) | e-a != 6+3*count {
+   true -> bad(s,'unsupported frame precision, bounds or components')
+   _ -> {
+    comps := []
+    maxH := 0
+    maxV := 0
+    std.range(count) |> std.each(fn(i) {
+     off := a+6+3*i
+     id := byte(s,off)
+     factors := byte(s,off+1)
+     h := factors >> 4
+     v := factors & 15
+     q := byte(s,off+2)
+     if !power?(h) | !power?(v) | q > 3 | (comps |> std.some(fn(c) c.id = id)) ->
+      bad(s,'invalid frame component')
+     if h > maxH -> maxH <- h
+     if v > maxV -> maxV <- v
+     comps <- comps << {id:id,h:h,v:v,q:q,pred:0}
+    })
+    blocks := 0
+    comps |> std.each(fn(c) blocks <- blocks+c.h*c.v)
+    if blocks > 10 -> bad(s,'JPEG sampling blocks per MCU exceed baseline bound')
+    if count = 1 & (maxH != 1 | maxV != 1) -> bad(s,'unsupported grayscale sampling')
+    if s.error = ? {
+     true -> {
+      mw := ceildiv(width,8*maxH)
+      mh := ceildiv(height,8*maxV)
+      if mw*mh > 2048 -> bad(s,'JPEG MCU count exceeds limit')
+      comps |> std.each(fn(c) {
+       c.bw <- ceildiv(width*c.h,8*maxH)
+       c.bh <- ceildiv(height*c.v,8*maxV)
+       if c.bw*c.bh > 4096 -> bad(s,'JPEG component block bound exceeded')
+       if s.error = ? -> c.coeff <- std.range(c.bw*c.bh*64) |> std.map(fn(_) 0)
+      })
+      s.frame <- {width:width,height:height,components:comps,maxH:maxH,maxV:maxV,mw:mw,mh:mh}
+     }
+    }
+   }
+  }
+ }
+}
+fn scanHeader(s,a,e) if s.frame = ? | e-a < 4 {
+ true -> bad(s,'scan before frame or truncated scan')
+ _ -> {
+  count := byte(s,a)
+  comps := s.frame.components
+  if count != len(comps) | e-a != 1+2*count+3 {
+   true -> bad(s,'only one complete interleaved JPEG scan is supported')
+   _ -> {
+    std.range(count) |> std.each(fn(i) {
+     c := comps.(i)
+     sel := byte(s,a+2+2*i)
+     dc := sel >> 4
+     ac := sel & 15
+     if byte(s,a+1+2*i) != c.id | dc > 3 | ac > 3 |
+        s.huff.('0:'+string(dc)) = ? | s.huff.('1:'+string(ac)) = ? |
+        s.quant.(string(c.q)) = ? {
+      true -> bad(s,'unknown scan component or missing table')
+      _ -> {c.dc <- s.huff.('0:'+string(dc)),c.ac <- s.huff.('1:'+string(ac))}
+     }
+    })
+    p := a+1+2*count
+    if byte(s,p) != 0 | byte(s,p+1) != 63 | byte(s,p+2) != 0 -> bad(s,'non-baseline scan parameters')
+    if s.error = ? -> s.scan <- e
+   }
+  }
+ }
+}
+fn markers(s,p,n) if s.error = ? & s.scan = ? {
+ true -> if n >= 512 | p+2 > len(s.data) | byte(s,p) != 255 {
+  true -> bad(s,'missing marker or marker budget exceeded')
+  _ -> {
+   fn skipFF(i,left) if i < len(s.data) & byte(s,i) = 255 {
+    true -> if left = 0 {true -> {bad(s,'JPEG marker fill exceeds bound'),i}, _ -> skipFF(i+1,left-1)}
+    _ -> i
+   }
+   q := skipFF(p+1,512)
+   marker := byte(s,q)
+   if q+3 > len(s.data) | marker = 0 | marker = 216 | marker = 217 | (marker >= 208 & marker <= 215) {
+    true -> bad(s,'unexpected JPEG marker')
+    _ -> {
+     size := be16(s,q+1)
+     a := q+3
+     e := q+1+size
+     if size < 2 | e > len(s.data) {
+      true -> bad(s,'invalid JPEG segment length')
+      _ -> {
+       if marker = 224 & e-a >= 5 & std.slice(s.data,a,a+5) = 'JFIF'+char(0) -> s.jfif? <- true
+       if marker = 238 -> s.adobe? <- true
+       if marker = 219 -> parseDQT(s,a,e)
+       if marker = 196 -> parseDHT(s,a,e)
+       if marker = 192 -> parseSOF(s,a,e)
+       if marker = 218 -> scanHeader(s,a,e)
+       if marker = 221 -> bad(s,'restart intervals are not supported')
+       if (marker >= 193 & marker <= 207 & marker != 196) | marker = 204 -> bad(s,'non-baseline JPEG frame or arithmetic coding')
+       if !(marker = 219 | marker = 196 | marker = 192 | marker = 218 |
+            (marker >= 224 & marker <= 239) | marker = 254) -> bad(s,'unsupported JPEG marker')
+       markers(s,e,n+1)
+      }
+     }
+    }
+   }
+  }
+ }
+}
+fn bit(s) if s.error != ? {true -> 0, _ -> {
+ if s.left = 0 {
+  true -> if s.pos >= len(s.data) {true -> bad(s,'truncated JPEG entropy'), _ -> {
+   x := byte(s,s.pos)
+   s.pos <- s.pos+1
+   if x = 255 {
+    true -> if s.pos >= len(s.data) | byte(s,s.pos) != 0 {
+     true -> bad(s,'premature JPEG entropy marker')
+     _ -> s.pos <- s.pos+1
+    }
+   }
+   s.bits <- x
+   s.left <- 8
+  }}
+ }
+ if s.error = ? {
+  true -> {s.left <- s.left-1,(s.bits >> s.left) & 1}
+  _ -> 0
+ }
+}}
+fn symbol(s,tab) {
+ fn walk(width,code) if s.error != ? {true -> 0, _ -> if width > 16 {
+  true -> {bad(s,'invalid JPEG Huffman code'),0}
+  _ -> {
+   next := code*2+bit(s)
+   found := tab.(string(width)+':'+string(next))
+   if found = ? {true -> walk(width+1,next), _ -> found}
+  }
+ }}
+ walk(1,0)
+}
+fn value(s,n) if n = 0 {true -> 0, _ -> {
+ v := 0
+ std.range(n) |> std.each(fn(_) v <- v*2+bit(s))
+ if v < (1 << (n-1)) {true -> v-((1 << n)-1), _ -> v}
+}}
+fn block(s,c,bx,by) if s.error = ? {
+ true -> {
+  dcsize := symbol(s,c.dc)
+  if dcsize > 11 {true -> bad(s,'invalid baseline DC category'), _ -> {
+   c.pred <- c.pred+value(s,dcsize)
+   if c.pred < -2048 | c.pred > 2047 -> bad(s,'baseline DC predictor outside bound')
+   values := std.range(64) |> std.map(fn(_) 0)
+   values.(0) <- c.pred
+   fn ac(k) if k < 64 & s.error = ? {
+    true -> {
+     sym := symbol(s,c.ac)
+     run := sym >> 4
+     size := sym & 15
+     if size = 0 {
+      true -> if sym = 240 {true -> if k+16 > 64 {true -> bad(s,'invalid zero run'), _ -> ac(k+16)}, _ -> if sym != 0 -> bad(s,'invalid AC symbol')}
+      _ -> if size > 10 | k+run >= 64 {
+       true -> bad(s,'invalid baseline AC coefficient')
+       _ -> {values.(zig.(k+run)) <- value(s,size),ac(k+run+1)}
+      }
+     }
+    }
+   }
+   ac(1)
+   if bx < c.bw & by < c.bh & s.error = ? {
+    true -> std.range(64) |> std.each(fn(i) c.coeff.((by*c.bw+bx)*64+i) <- values.(i))
+   }
+  }}
+ }
+}
+fn decodeEntropy(s) {
+ f := s.frame
+ s.pos <- s.scan
+ s.left <- 0
+ s.bits <- 0
+ std.range(f.mh) |> std.each(fn(my) std.range(f.mw) |> std.each(fn(mx) {
+  f.components |> std.each(fn(c) std.range(c.v) |> std.each(fn(by) std.range(c.h) |>
+   std.each(fn(bx) block(s,c,mx*c.h+bx,my*c.v+by))))
+ }))
+ if s.error = ? & s.left > 0 & (s.bits & ((1 << s.left)-1)) != ((1 << s.left)-1) ->
+  bad(s,'non-one entropy padding')
+ if s.error = ? & (s.pos+2 != len(s.data) | byte(s,s.pos) != 255 | byte(s,s.pos+1) != 217) ->
+  bad(s,'missing JPEG end marker or trailing data')
+}
+// Parse bounded markers without consuming compressed image data. Used only
+// for estimating image work before the full coefficient decode.
+fn probe(data) if type(data) != :string | len(data) < 4 | len(data) > 1048576 {
+ true -> {type: :error,message:'JPEG input length outside 4..1048576 bytes'}
+ _ -> {
+  s := {data:data,error:?,frame:?,scan:?,quant:{},huff:{},jfif?:false,adobe?:false}
+  if byte(s,0) != 255 | byte(s,1) != 216 {true -> bad(s,'missing JPEG SOI'), _ -> markers(s,2,0)}
+  if s.error = ? & s.scan = ? -> bad(s,'missing JPEG scan')
+  if s.error != ? {true -> {type: :error,message:s.error}, _ -> {type: :ok,width:s.frame.width,height:s.frame.height}}
+ }
+}
+fn decode(data) if type(data) != :string | len(data) < 4 | len(data) > 1048576 {
+ true -> {type: :error,message:'JPEG input length outside 4..1048576 bytes'}
+ _ -> {
+  s := {data:data,error:?,frame:?,scan:?,quant:{},huff:{},jfif?:false,adobe?:false}
+  if byte(s,0) != 255 | byte(s,1) != 216 {true -> bad(s,'missing JPEG SOI'), _ -> markers(s,2,0)}
+  if s.error = ? & s.scan = ? -> bad(s,'missing JPEG scan')
+  if s.error = ? -> decodeEntropy(s)
+  if s.error != ? {true -> {type: :error,message:s.error}, _ -> {type: :ok,frame:s.frame,quant:s.quant,jfif?:s.jfif?,adobe?:s.adobe?}}
+ }
+}
+// Serialize only validated signed-16 coefficients, for independent comparison.
+fn coefficientBytes(result) if result.type != :ok {true -> ?, _ -> {
+ parts := []
+ result.frame.components |> std.each(fn(c) c.coeff |> std.each(fn(v) {
+  n := v & 65535
+  parts <- parts << char(n & 255) << char((n >> 8) & 255)
+ }))
+ str.join(parts,'')
+}}

@@ -57,11 +57,66 @@ Wraps a byte string so it is encoded using MessagePack `bin` family (`bin8`,
 
 Returns true when `value` is a `Binary(...)` wrapper object.
 
+### Opt-in bit-preserving IEEE payloads
+
+`Float32Bits(value)` and `Float64Bits(value)` wrap a validated JVM-compatible
+[`ieee754.f32` or `ieee754.f64`](ieee754.md) value. Use
+`serializeFloatBits(value)` or `serializePacketFloatBits(value)` to encode
+these explicit wrappers as MessagePack float32/float64, including their exact
+negative-zero and NaN payload bits. These serializers validate borrowed
+values again and return `:error` for malformed wrappers, including nested ones.
+The ordinary `serialize` and `serializePacket` APIs remain unchanged and treat
+the new wrappers as maps.
+
+`parseFloatBits(data)` and `parsePacketFloatBits(packet)` return these
+wrappers for float32/float64 **values**, including inside arrays and maps.
+They compose with the existing `Int64`/`UInt64` wrappers. Map keys retain the
+legacy stringification behavior, so they do not preserve float payloads.
+Like the existing parser, these APIs decode one value, accept trailing bytes,
+and are not strict or resource-bounded untrusted-input validators; the new
+float payloads themselves are checked for length and valid byte values.
+In the opt-in serializers, object keys `__msgpack_f32__` and
+`__msgpack_f64__` are reserved wrapper markers.
+
+```oak
+fp := import('ieee754')
+value := fp.f64(0x7FF80042, 0x12345678) // a NaN with a payload
+raw := msgpack.serializeFloatBits(msgpack.Float64Bits(value))
+restored := msgpack.parseFloatBits(raw)
+restored.value // exactly {jvmDouble: true, hi: 0x7FF80042, lo: 0x12345678}
+```
+
+### `Int64(value)` and `UInt64(value)`
+
+Explicitly wrap a valid [`int64.long`](int64.md) two-limb value for the
+MessagePack `int64` (`0xD3`) or `uint64` (`0xCF`) wire type. Both wrappers
+borrow the value and return `:error` for invalid limbs; serialization validates
+the value again. `int64?(value)` and `uint64?(value)` identify the wrappers.
+The markers `__msgpack_i64__` and `__msgpack_u64__` are reserved for these
+wrappers. An unwrapped `int64.long` object continues to encode as a map.
+The eight-byte payload shares the validated big-endian
+[`int64-bytes`](int64-bytes.md) codec with NIO's explicit network-order long
+methods; tags and wrapper semantics remain MessagePack-specific.
+
+`parse` and `parsePacket` return these wrappers for `0xD3` and `0xCF`, even
+when the value fits in a smaller number; access the exact limbs as `.value`.
+For unsigned values with the top bit set, the signed `hi` limb is negative;
+use `int64.cmpUnsigned` for unsigned ordering. `int64.toText` is signed, not
+an unsigned decimal formatter. No JS `Number` conversion is needed.
+
+### `parse(data)` and `parsePacket(bytes)`
+
+Decode one supported MessagePack value from a byte string or byte list, or
+return `:error` for malformed/truncated input. These functions decode the
+first value and do not reject trailing bytes.
+
 ## Supported Value Types
 
 - `?` -> `nil`
 - `bool` -> `true` / `false`
 - `int` -> fixint/int8/int16/int32/uint8/uint16/uint32
+- `Int64(value)` / `UInt64(value)` -> exact int64 / uint64
+- `float` -> float64; `encodeFloat32` explicitly emits float32
 - `string` -> fixstr/str8/str16/str32
 - `atom` -> encoded as string
 - `list` -> fixarray/array16/array32
@@ -70,10 +125,13 @@ Returns true when `value` is a `Binary(...)` wrapper object.
 
 ## Current Limitations
 
-- `float` values are not encoded yet (`serializeSafe` returns `:error`)
-- integer support is currently bounded to signed 32-bit / unsigned 32-bit range
-- map/object key order is not guaranteed
-- no MessagePack deserializer yet
+- Ordinary Oak integers use the signed 32-bit / unsigned 32-bit range;
+  exact 64-bit values require explicit wrappers.
+- MessagePack integer map keys are not preserved as typed keys; Oak object
+  keys are strings.
+- Map/object key order is not guaranteed.
+- Host floats cannot guarantee NaN payload or negative-zero wire identity.
+- Extension types are not implemented; this is not a full MessagePack profile.
 
 ## Examples
 
@@ -99,13 +157,30 @@ wrapped := msgpack.Binary(payload)
 bytes := msgpack.serializePacket({ type: 'blob', data: wrapped })
 ```
 
+### Exact integers beyond JavaScript's safe range
+
+```oak
+msgpack := import('msgpack')
+int64 := import('int64')
+
+// 2^53 + 1, represented by signed high and unsigned low limbs.
+value := int64.long(2097152, 1)
+raw := msgpack.serialize({id: msgpack.Int64(value)})
+restored := msgpack.parse(raw)
+int64.toText(restored.id.value) // => '9007199254740993'
+```
+
+The wrapped value uses nine wire bytes including its type tag. The unwrapped
+record above remains a map (22 bytes in this example), not a MessagePack
+integer. The two encodings have different types and are not interchangeable.
+
 ### Safe mode vs fallback mode
 
 ```oak
 msgpack := import('msgpack')
 
-msgpack.serializeSafe(3.14) // => :error
-msgpack.serialize(3.14)     // => byte string [0xC0]
+msgpack.serializeSafe(fn() 0) // => :error
+msgpack.serialize(fn() 0)     // => byte string [0xC0]
 ```
 
 ## Parallel Batch Operations

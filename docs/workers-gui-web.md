@@ -121,8 +121,8 @@ those callbacks to mutate a running GUI.
   Send data back and present it on the owning context. With manual workers,
   the host must call `GUI.poll` or `GUI.run` on subsequent browser event-loop
   turns; a tight synchronous loop prevents worker messages arriving. Web
-  `GUI.run` returns on idle without a frame-timing spin, so the host must
-  schedule the next call. `webFrameBridge` can deliver a completed command
+  `GUI.run` returns on idle or after a bounded input batch without a frame-timing
+  spin, so the host must schedule the next call. `webFrameBridge` can deliver a completed command
   list to an external host renderer; it does not implement that renderer.
   Shared buffers require cross-origin isolation in browsers.
 - Task data must be independent and bounded; handle error results before

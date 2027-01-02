@@ -14,6 +14,8 @@ oakEmitter := import('./applet-oak.oak')
 zip := import('./applet-zip.oak')
 b64 := import('b64')
 bytes := import('bytes')
+fifoWorklist := import('fifo-worklist')
+reachability := import('bounded-reachability')
 hex := import('hex')
 crypto := import('crypto')
 json := import('json')
@@ -66,28 +68,43 @@ fn compile(inputs, config) {
 			}
 		}
 	})
+	// Private, per-compilation indexes are safe because linking never mutates
+	// parsed member names or descriptors. Small classes retain linear lookup.
+	methodIndexes := {}
+	fieldIndexes := {}
+	fn indexedMember(owner, name, desc, fields?) {
+		cls := classes.(owner)
+		members := if fields? {true -> cls.fields, _ -> cls.methods}
+		cache := if fields? {true -> fieldIndexes, _ -> methodIndexes}
+		parser.cachedMember(cache, owner, members, name, desc)
+	}
+	fn lookupMethod(owner, name, desc) indexedMember(owner, name, desc, false)
 	entry := config.entry |> default(firstName)
 	if classes.(entry) = ? & problem = ? -> problem <- 'entry class not found: ' + string(entry)
-	fn appletAncestor?(owner, depth) if true {
-		depth >= 64 -> false
-		owner = 'java/applet/Applet' | owner = 'javax/swing/JApplet' -> true
-		classes.(owner) = ? -> false
-		_ -> appletAncestor?(classes.(owner).super, depth - (0 - 1))
-	}
+	fn superEdges(owner) if classes.(owner) = ? { true -> [], _ -> [classes.(owner).super] }
+	fn appletAncestor?(owner, depth) reachability.reachesAny(owner,
+		['java/applet/Applet', 'javax/swing/JApplet'], 64 - depth, superEdges)
 	kind := if problem = ? -> if true {
 		config.method != ? -> 'method'
 		appletAncestor?(entry, 0) -> 'applet'
 		_ -> {
-			main := parser.method(classes.(entry), 'main', '([Ljava/lang/String;)V')
+			main := lookupMethod(entry, 'main', '([Ljava/lang/String;)V')
 			if main != ? & (main.flags & 9) = 9 { true -> 'application' }
 		}
 	}
+	// These specialized MIDP entry points require linker roots and runtime
+	// invariants that this implementation does not currently provide. Never
+	// accept their flags while silently linking only the ordinary lifecycle.
+	if problem = ? & (config.extraMidpPaint? = true |
+		config.extraMidpDeferredStart? = true | config.extraMidpDirectPlan != ? |
+		config.extraMidpPinnedConstructor? = true | config.constructorOnly? = true) ->
+		problem <- 'specialized MIDP paint, constructor and deferred profiles are not supported by this linker'
 	if problem = ? & kind = ? -> problem <- 'entry has no supported Applet lifecycle or static main(String[]): ' + entry
 	if problem = ? & kind != 'applet' & config.paint? = true -> problem <- 'paint(Graphics) requires an Applet entry'
 	fn findInherited(owner, name, desc, depth) if depth >= 64 | classes.(owner) = ? {
 		true -> ?
 		_ -> {
-			found := parser.method(classes.(owner), name, desc)
+			found := lookupMethod(owner, name, desc)
 			if found != ? {
 				true -> { owner: owner, method: found }
 				_ -> findInherited(classes.(owner).super, name, desc, depth - (0 - 1))
@@ -101,7 +118,7 @@ fn compile(inputs, config) {
 		true -> ?
 		_ -> {
 			cls := classes.(owner)
-			direct := parser.method(cls, name, desc)
+			direct := lookupMethod(owner, name, desc)
 			if direct != ? {
 				true -> { owner: owner, method: direct }
 				_ -> {
@@ -117,21 +134,21 @@ fn compile(inputs, config) {
 		true -> ?
 		_ -> {
 			cls := classes.(owner)
-			index := cls.fields |> std.find(fn(field) field.name = name & field.desc = desc)
-			if index != -1 {
-				true -> { owner: owner, field: cls.fields.(index) }
+			field := indexedMember(owner, name, desc, true)
+			if field != ? {
+				true -> { owner: owner, field: field }
 				_ -> findField(cls.super, name, desc, depth - (0 - 1))
 			}
 		}
 	}
-	queue := []
+	queue := fifoWorklist.create()
 	seen := {}
 	fn enqueue(owner, name, desc) {
 		id := owner + '#' + methodKey(name, desc)
 		if seen.(id) = ? {
 			true -> {
 				seen.(id) <- true
-				queue << { owner: owner, name: name, desc: desc }
+				queue.offer({ owner: owner, name: name, desc: desc })
 			}
 		}
 	}
@@ -141,7 +158,7 @@ fn compile(inputs, config) {
 		true -> {
 			parent := classes.(owner).super
 			if parent != ? -> enqueueInitialization(parent, depth - (0 - 1))
-			if parser.method(classes.(owner), '<clinit>', '()V') != ? ->
+			if lookupMethod(owner, '<clinit>', '()V') != ? ->
 				enqueue(owner, '<clinit>', '()V')
 		}
 	}
@@ -151,16 +168,11 @@ fn compile(inputs, config) {
 	instantiated := {}
 	virtualCalls := []
 	virtualSeen := {}
-	fn compatible?(owner, ancestor, depth) if true {
-		depth >= 64 | owner = ? -> false
-		owner = ancestor -> true
-		classes.(owner) = ? -> false
-		_ -> {
-			cls := classes.(owner)
-			compatible?(cls.super, ancestor, depth - (0 - 1)) |
-				(cls.interfaces |> std.some(fn(parent) compatible?(parent, ancestor, depth - (0 - 1))))
-		}
-	}
+	fn dispatchEdges(owner) if classes.(owner) = ? { true -> [], _ -> {
+		cls := classes.(owner)
+		std.append([cls.super], cls.interfaces)
+	} }
+	fn compatible?(owner, ancestor, depth) reachability.reaches(owner, ancestor, 64 - depth, dispatchEdges)
 	fn resolveVirtual(owner, ref) if compatible?(owner, ref.(0), 0) {
 		true -> {
 			found := findInherited(owner, ref.(1), ref.(2), 0)
@@ -192,7 +204,7 @@ fn compile(inputs, config) {
 			cls := classes.(entry)
 			enqueueInitialization(entry, 0)
 			if kind != 'application' -> markInstantiated(entry)
-			if kind != 'application' & parser.method(cls, '<init>', '()V') != ? ->
+			if kind != 'application' & lookupMethod(entry, '<init>', '()V') != ? ->
 				enqueue(entry, '<init>', '()V')
 			if kind {
 				'method' -> {
@@ -220,14 +232,43 @@ fn compile(inputs, config) {
 					}
 				}
 			}
+			// Explicit retained-session callbacks must be linked and verified
+			// before any guest code runs. This is a generic selected-method
+			// facility; the caller still owns its host and lifecycle policy.
+			if problem = ? & config.extraMethods != ? {
+				true -> if kind != 'method' | config.constructorOnly? = true |
+					type(config.extraMethods) != :list {
+					true -> problem <- 'extraMethods requires a selected method and list'
+					_ -> if len(config.extraMethods) > 4 {
+						true -> problem <- 'extraMethods exceeds four callbacks'
+						_ -> config.extraMethods |> each(fn(call) if problem = ? {
+							true -> if type(call) != :object | type(call.name) != :string |
+								type(call.desc) != :string | call.name = '<init>' | call.name = '<clinit>' |
+								!(call.desc = '()V' | call.desc = '(I)V' | call.desc = '(Z)V') {
+								true -> problem <- 'invalid selected callback descriptor'
+								_ -> {
+									selected := findInherited(entry, call.name, call.desc, 0)
+									if selected = ? {
+										true -> problem <- 'missing selected method ' + entry + '.' + call.name + call.desc
+										_ -> if (selected.method.flags & 1032) != 0 | selected.method.code = ? {
+											true -> problem <- 'selected callback must be a concrete instance method: ' + call.name + call.desc
+											_ -> enqueue(selected.owner, call.name, call.desc)
+										}
+									}
+								}
+							}
+						})
+					}
+				}
+			}
 		}
 	}
 	stats := { before: 0, after: 0, folds: 0, methods: 0 }
-	fn visit(i) if i < len(queue) & problem = ? {
+	fn visit() if queue.pending?() & problem = ? {
 		true -> {
-			q := queue.(i)
+			q := queue.take()
 			cls := classes.(q.owner)
-			method := parser.method(cls, q.name, q.desc)
+			method := lookupMethod(q.owner, q.name, q.desc)
 			if method = ? {
 				true -> problem <- format('missing method {{0}}.{{1}}{{2}}', q.owner, q.name, q.desc)
 				_ -> {
@@ -285,7 +326,7 @@ fn compile(inputs, config) {
 											true -> {
 												resolved := if true {
 													op = 185 -> findInterface(symbolicOwner, ref.(1), ref.(2), 0)
-													ref.(1) = '<init>' -> if direct := parser.method(classes.(symbolicOwner), ref.(1), ref.(2)) {
+													ref.(1) = '<init>' -> if direct := lookupMethod(symbolicOwner, ref.(1), ref.(2)) {
 														? -> ?
 														_ -> { owner: symbolicOwner, method: direct }
 													}
@@ -326,10 +367,10 @@ fn compile(inputs, config) {
 					}
 				}
 			}
-			visit(i + 1)
+			visit()
 		}
 	}
-	visit(0)
+	visit()
 	if problem != ? {
 		true -> _error(problem)
 		_ -> { type: :ok, value: { entry: entry, kind: kind, classes: programClasses }, stats: stats }
@@ -337,6 +378,11 @@ fn compile(inputs, config) {
 }
 
 fn run(program, params, options) runtime.run(program, params, options)
+// Retained-session entry points share the same runtime admission and budgets.
+// They do not add new host services or bypass callback verification.
+fn dispatchMethod(session, name, desc, args) runtime.dispatchMethod(session, name, desc, args)
+fn dispatchMidpPaint(session) runtime.dispatchMidpPaint(session)
+fn dispatchEvent(session, record) runtime.dispatchEvent(session, record)
 
 // Archive format: self-contained, textual .applet.json. Packaging does not
 // promise executability; translation's preflight is a separate step.
