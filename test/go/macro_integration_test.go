@@ -482,7 +482,7 @@ func TestPlatformAndSugarMacros(t *testing.T) {
 fn counter(n) class_fields(['n'], {value := n, bump := fn(d) value <- value + d})
 c := counter(4)
 c.bump(3)
-e := object_chain({}, [[1, 'asd'], ['asd', 1]])
+e := enum({}, [[1, 'asd'], ['asd', 1]])
 v := {readFile: fn(_) 'echo not executed'}
 shell := foreign(:shell, v, 'demo.sh')
 parsed := foreign(:args, ['program', 'main.oak', 'run', '--name', 'Ada'])

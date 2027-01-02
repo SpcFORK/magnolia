@@ -12,7 +12,7 @@ macro bodies in generated JavaScript and Go.
 
 **Compatibility:** `match`, `validate`, `guard`, `with_resource`,
 `state_machine`, `binary_layout`, `let_value`, `if_present`, `tap_value`,
-`recover_result`, `target_if`, `platform_if`, `class_fields`, and `object_chain`
+`recover_result`, `target_if`, `platform_if`, `class_fields`, and `enum`
 are reserved as bare call names in
 macro-processed source. Matching is syntactic, not scope-aware: a local
 function with one of those names does not suppress the built-in. Rename it or
@@ -46,7 +46,7 @@ OS detection uses the existing runtime's user-agent heuristic and is not a
 reliable capability or security check. Neither form detects architecture or
 provides OS-level compile-time pruning for cross-compilation.
 
-## Explicit class fields and object chains
+## Explicit class fields and enums
 
 The existing class assignment-block lowering is also available as a macro:
 
@@ -58,7 +58,7 @@ fn counter(start) class_fields(['start'], {
 c := counter(4)
 c.add(3) // c.value is 7
 
-e := object_chain({}, [[1, 'asd'], ['asd', 1], ['other', 9]])
+e := enum({}, [[1, 'asd'], ['asd', 1], ['other', 9]])
 // e.1 is 'asd', e.asd is 1, e.other is 9
 ```
 
@@ -73,7 +73,7 @@ reserved names. The underlying transformer is also available as
 `syntax-parse.classBodyFromAssignmentBlock(body, reservedNames)` and returns
 `[ast, success]`.
 
-`object_chain(base, [[key, value], ...])` expands to the same nested property
+`enum(base, [[key, value], ...])` expands to the same nested property
 assignments as `((base.(key1) <- value1).(key2) <- value2)`. It can add
 arbitrary one-way or reciprocal enum mappings, with no separate enum-size cap;
 the general macro AST and recursion limits still apply. Its argument pairs

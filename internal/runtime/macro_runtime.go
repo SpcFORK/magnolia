@@ -38,7 +38,7 @@ func persistedMacroMayBeUsed(declarations Value, tokens []token) bool {
 // Keep this syntactic preflight in sync with build-imports.builtinMacros.
 func isBuiltinMacroName(name string) bool {
 	switch name {
-	case "ast", "fromAst", "comprehend", "foreign", "target_if", "platform_if", "class_fields", "object_chain", "match", "guard", "with_resource", "validate",
+	case "ast", "fromAst", "comprehend", "foreign", "target_if", "platform_if", "class_fields", "enum", "match", "guard", "with_resource", "validate",
 		"state_machine", "binary_layout", "let_value", "if_present", "tap_value", "recover_result":
 		return true
 	default:
