@@ -1,0 +1,132 @@
+// One Magnolia program runs on the page and in its disposable cell worker.
+// The Pages build compiles this source for the browser; no evaluation server
+// and no handwritten JavaScript are needed.
+worker := import('worker')
+notebook := import('./notebook-lib.oak')
+std := import('std')
+str := import('str')
+
+// Magnolia strings are bytes; browser DOM strings are Unicode.
+fn hostText(value) {
+ data := bits(value)
+ bytes := __oak_js_new(globalThis.Uint8Array, data)
+ decoder := __oak_js_new(globalThis.TextDecoder)
+ call(decoder, :decode, bytes)
+}
+fn oakText(value) {
+ encoder := __oak_js_new(globalThis.TextEncoder)
+ bytes := call(encoder, :encode, value)
+ data := call(globalThis.Array, :from, bytes)
+ bits(data)
+}
+fn capture(printed, text) {
+ bytes := oakText(text)
+ remaining := 100000 - len(printed.text)
+ if remaining < 0 -> remaining <- 0
+ printed.text << std.slice(bytes, 0, remaining)
+ if len(bytes) > remaining -> printed.truncated <- true
+}
+
+if worker.worker?() -> {
+ // Browser print() presents UTF-8 text through console.log. Capture it inside
+ // this worker, including prints made by compiled standard-library modules.
+ printed := {text: '', truncated: false}
+ globalThis.console.log <- fn(text) capture(printed, text)
+ worker.onMessage(fn(source, reply) {
+  result := __oak_js_try(fn() notebook.evaluate(source))
+  output := printed.text
+  if printed.truncated -> output <- output + '\n[Output truncated]'
+  if result.type = :error {
+   true -> reply({ok: false, output: output, error: oakText(string(result.error.message))})
+   _ -> reply({ok: result.ok.ok, output: output, value: result.ok.value, error: result.ok.message})
+  }
+ })
+}
+
+if worker.main?() -> {
+ doc := globalThis.document
+ cells := call(doc, :getElementById, 'cells')
+ hint := 'Ctrl/Cmd+Enter to run'
+ count := {value: 0}
+ fn text(element, value) element.textContent <- hostText(value)
+ fn element(name, className) {
+  node := call(doc, :createElement, name)
+  if className != ? -> node.className <- className
+  node
+ }
+ fn append(parent, child) call(parent, :appendChild, child)
+ fn addCell(source) {
+  count.value <- count.value + 1
+  cell := element('section', 'cell')
+  label := element('label', 'cell-label')
+  text(label, 'Cell ' + string(count.value))
+  editor := element('textarea', ?)
+  editor.spellcheck <- false
+  editor.value <- hostText(source)
+  append(label, editor)
+  bar := element('div', 'bar')
+  runButton := element('button', ?)
+  stopButton := element('button', 'alt')
+  clearButton := element('button', 'alt')
+  text(runButton, 'Run')
+  text(stopButton, 'Stop')
+  text(clearButton, 'Clear output')
+  stopButton.disabled <- true
+  append(bar, runButton), append(bar, stopButton), append(bar, clearButton)
+  out := element('div', 'out hint')
+  call(out, :setAttribute, 'aria-live', 'polite')
+  text(out, hint)
+  append(cell, label), append(cell, bar), append(cell, out), append(cells, cell)
+  state := {current: ?, timer: ?}
+  fn finish(message, failed) {
+   active := state.current
+   state.current <- ?
+   if state.timer != ? -> call(globalThis, :clearTimeout, state.timer)
+   state.timer <- ?
+   if active != ? -> active.terminate()
+   runButton.disabled <- false
+   stopButton.disabled <- true
+   out.className <- if failed {true -> 'out err', _ -> 'out'}
+   text(out, message)
+  }
+  fn run() if state.current = ? -> {
+   out.className <- 'out hint'
+   text(out, 'Starting browser engine…')
+   current := worker.spawn()
+   if current.type = :error {
+    true -> finish('Could not start browser worker: ' + string(current.error), true)
+    _ -> {
+     state.current <- current
+     runButton.disabled <- true
+     stopButton.disabled <- false
+     current.onMessage(fn(result) if state.current = current -> {
+      prefix := std.default(result.output, '')
+      separator := if len(prefix) > 0 & !str.endsWith?(prefix, '\n') {true -> '\n', _ -> ''}
+      message := if result.ok {true -> '→ ' + string(result.value), _ -> string(result.error)}
+      finish(prefix + separator + message, !result.ok)
+     })
+     current.onError(fn(error) if state.current = current ->
+      finish('Could not run browser worker: ' + string(error.error), true))
+     state.timer <- call(globalThis, :setTimeout, fn() if state.current = current ->
+      finish('Stopped after 15 seconds. Try a smaller program.', true), 15000)
+     sent := current.send(oakText(editor.value))
+     if type(sent) = :object & sent.type = :error -> finish('Could not send cell to worker', true)
+    }
+   }
+  }
+  runButton.onclick <- fn(_) run()
+  stopButton.onclick <- fn(_) finish('Stopped.', false)
+  clearButton.onclick <- fn(_) if state.current = ? -> {
+   out.className <- 'out hint'
+   text(out, hint)
+  }
+  editor.onkeydown <- fn(event) if (event.ctrlKey | event.metaKey) & event.key = 'Enter' -> {
+   call(event, :preventDefault)
+   run()
+  }
+ }
+ addButton := call(doc, :getElementById, 'add-cell')
+ addButton.onclick <- fn(_) addCell('')
+ addCell('println(\'Hello from Magnolia\')\n2 + 3 * 4')
+ addCell('std := import(\'std\')\nstd.range(1, 6) |> std.map(fn(n) n * n)')
+}

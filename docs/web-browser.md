@@ -233,37 +233,10 @@ set the equivalent CORS header on `browser-demo.js` and `browser-web-lib.mjs`,
 and their iframe/CSP policies must allow scripts and module fetches. The module
 runs in its own frame; it does not need parent-frame global access.
 
-For existing consumers, the separate optional `attach(iframe, onLink?)` API presents each successfully committed response in a
-sandboxed `srcdoc` document. HTML uses the **host browser's** actual parser,
-DOM, CSS/layout, JavaScript engine and image decoders; plain text is escaped.
-Ordinary link clicks are forwarded to Magnolia's navigation, or to `onLink`
-when supplied. `detach()` and `close()` remove the listener and clear the
-frame. Scripts and styles in remote pages run inside the iframe, never by
-inserting markup into the containing application's DOM. Scripted frame
-navigation, fragments, popups, forms and page/parent messaging are not full
-browser navigation: a script can navigate the iframe independently and bypass
-the Magnolia history. Simulated fixtures are not a general subresource server:
-inline styles/scripts and `data:` images work in the iframe. After the second
-pump, successfully decoded PNG fixtures are transferred to the frame
-as regenerated data URLs; this handles initial `<img src>` elements but is not
-an implementation of arbitrary dynamic resource loading. External simulation
-stylesheets, scripts and other resources remain blocked even if registered with
-`web-sim`.
-
-The iframe uses `sandbox="allow-scripts"`, **never** `allow-same-origin`, and
-`referrerpolicy="no-referrer"`. Its origin is opaque, not the fetched page's
-origin. A restrictive CSP blocks iframe subresources in simulation except
-inline script/style and data/blob images; network mode allows HTTP(S)
-script/style/image/font/media/connect requests. Browser CORS applies to
-Magnolia's top-level network fetch, and iframe subresources have their own
-host-browser policies. These restrictions change site behavior; cookies,
-origin/storage, CSP, service workers, navigation and X-Frame-Options are not
-reproduced. The browser's sandbox and CSP are defense in depth, **not** a
-sanitizer, a network isolation guarantee or a CPU/memory/denial-of-service
-sandbox. Page scripts can attempt network requests or frame navigation. Do
-not rely on this to safely run hostile pages or protect sensitive data.
-See the [HTML iframe sandbox rules](https://html.spec.whatwg.org/multipage/iframe-embed-object.html)
-and [W3C CSP](https://www.w3.org/TR/CSP3/).
+The former iframe `attach`/`detach` host-rendering pathway has been removed:
+it ran pages in the host browser instead of the Magnolia preview, and scripts
+could bypass Magnolia navigation and fixture handling. Use `render(canvas)`
+for the Magnolia preview; this is a breaking change for iframe consumers.
 
 ## Navigation, limits and security
 

@@ -56,6 +56,9 @@ cs VirtualMachine {
 	callStack := []
 	macros := {}
 	declarations := []
+	// Runtime faults are separate from ordinary guest values such as
+	// {type: :error}; once raised, later expressions must not execute.
+	fault := ?
 
 	fn evalBinaryOp(op, left, right) if op {
 		// host `+` = native semantics; `<<`/append on the left operand
@@ -133,7 +136,11 @@ cs VirtualMachine {
 	}
 
 	// evaluates an expression against an internal lexical environment
-	fn evalNode(node, sc) if node.type {
+	fn evalNode(node, sc) if fault != ? {
+		true -> fault
+		_ -> evalNodeInner(node, sc)
+	}
+	fn evalNodeInner(node, sc) if node.type {
 		:null -> ?
 		:empty -> _
 		:int, :float, :string -> node.val
@@ -174,31 +181,50 @@ cs VirtualMachine {
 				fv
 			}
 		}
-		:fnCall -> if node.function.type = :identifier & node.function.val = 'import' {
+		:fnCall -> if node.function.type = :identifier & node.function.val = 'import' &
+			bindingOwner(sc, 'import') = ? {
 			true -> {
 				arg0 := node.args.(0)
-				name := arg0.val
-				source := stdlibs.(name)
-				// standard libraries resolve to the HOST module: their fns are
-				// host closures (called through the builtin path below, with
-				// virtual closures wrapped by hostArg). Re-interpreting the lib
-				// source in an empty scope returned its last expression, ?.
-				if true {
-					___runtime_lib?(name) -> import(name)
-					source = ? -> std.error('Module not found: ' + name)
-					_ -> runModule(source, {})
-				}
+				name := if arg0 = ? {true -> ?, _ -> evalNode(arg0, sc)}
+				if fault != ? {true -> fault, _ -> if type(name) != :string {
+					true -> {
+						fault <- {type: :error, kind: :runtime, message: 'import requires a module name string'}
+						fault
+					}
+					_ -> {
+						source := stdlibs.(name)
+						// Resolve standard libraries as host modules; their functions
+						// are bridged to Virtual closures by hostArg below.
+						if true {
+							___runtime_lib?(name) -> import(name)
+							source = ? -> {
+								fault <- {type: :error, kind: :runtime, message: 'Module not found: ' + name}
+								fault
+							}
+							_ -> runModule(source, {})
+						}
+					}
+				}}
 			}
 			_ -> {
 				callee := evalNode(node.function, sc)
 				args := node.args |> map(fn(arg) evalNode(arg, sc))
-				if type(callee) = :object & callee.type = :function {
-					true -> callVirtual(callee, args)
-					_ -> {
-						// try to call as builtin; virtual closures passed to host
-						// fns (std.each(xs, fn ..)) become host-callable
-						if type(callee) = :function {
+				if fault != ? {
+					true -> fault
+					_ -> if type(callee) = :object & callee.type = :function {
+						true -> callVirtual(callee, args)
+						_ -> if type(callee) = :function {
+							// Virtual closures passed to host functions become host-callable.
 							true -> callee(args |> map(hostArg)...)
+							_ -> {
+								label := if node.function.type = :identifier {
+									true -> node.function.val
+									_ -> string(callee)
+								}
+								fault <- {type: :error, kind: :runtime,
+									message: label + ' is not a function and cannot be called'}
+								fault
+							}
 						}
 					}
 				}
@@ -209,14 +235,17 @@ cs VirtualMachine {
 			// Boolean &/* and |/+ short-circuit, but integer/byte-string
 			// bitwise and arithmetic operands must still evaluate both sides.
 			short := type(left) = :bool & ((left = false & (node.op = :and | node.op = :times)) | (left = true & (node.op = :or | node.op = :plus)))
-			if short {
+			if fault != ? {true -> fault, _ -> if short {
 				true -> left
-				_ -> evalBinaryOp(node.op, left, evalNode(node.right, sc))
-			}
+				_ -> {
+					right := evalNode(node.right, sc)
+					if fault != ? {true -> fault, _ -> evalBinaryOp(node.op, left, right)}
+				}
+			}}
 		}
 		:unary -> {
 			right := evalNode(node.right, sc)
-			evalUnaryOp(node.op, right)
+			if fault != ? {true -> fault, _ -> evalUnaryOp(node.op, right)}
 		}
 		:propertyAccess -> {
 			obj := evalNode(node.left, sc)
@@ -225,11 +254,11 @@ cs VirtualMachine {
 				// raw key: lists need int indexes; host .() keys objects natively
 				_ -> evalNode(node.right, sc)
 			}
-			obj.(key)
+			if fault != ? {true -> fault, _ -> obj.(key)}
 		}
 		:assignment -> {
 			val := evalNode(node.right, sc)
-			if node.left.type {
+			if fault != ? {true -> fault, _ -> if node.left.type {
 				:identifier -> if node.local? = true {
 					true -> putBinding(sc, node.left.val, val)
 					_ -> updateBinding(sc, node.left.val, val)
@@ -240,10 +269,10 @@ cs VirtualMachine {
 						true -> node.left.right.val
 						_ -> evalNode(node.left.right, sc)
 					}
-					obj.(key) <- val
+					if fault != ? {true -> fault, _ -> obj.(key) <- val}
 				}
 				_ -> val
-			}
+			}}
 		}
 		:ifExpr -> {
 			cond := evalNode(node.cond, sc)
@@ -290,7 +319,7 @@ cs VirtualMachine {
 		sc := asScope(sc)
 		result := ?
 		nodes |> each(fn(node) result <- evalNode(node, sc))
-		result
+		if fault != ? {true -> fault, _ -> result}
 	}
 
 	// expand delegates to syntax-macros.expandMacros — ONE macro walker is
@@ -345,8 +374,10 @@ cs VirtualMachine {
 	}
 
 	fn runAst(ast, scope) {
+		fault <- ?
 		scope := merge(clone(globalScope), scope |> default({}))
-		evalAst(expand(ast), scope)
+		result := evalAst(expand(ast), scope)
+		if fault != ? {true -> fault, _ -> result}
 	}
 
 	// Imports are separate source modules, not REPL evaluations in the
@@ -381,17 +412,32 @@ cs VirtualMachine {
 		// expands any registered macros in an AST node or AST list
 		expand: expand
 
-		// evaluates an expression
-		evalExpr: fn(node, scope) evalNode(node, asScope(scope))
+		// Each public evaluation starts with a clean fault state.
+		evalExpr: fn(node, scope) {
+			fault <- ?
+			result := evalNode(node, asScope(scope))
+			if fault != ? {true -> fault, _ -> result}
+		}
 
 		// Invoke a Virtual closure from host code with the same lexical rules.
-		call: callVirtual
+		call: fn(callee, args) {
+			fault <- ?
+			result := callVirtual(callee, args)
+			if fault != ? {true -> fault, _ -> result}
+		}
 
 		// evaluates a list of AST nodes against the given raw scope
-		evalNodes: evalNodes
+		evalNodes: fn(nodes, scope) {
+			fault <- ?
+			evalNodes(nodes, scope)
+		}
 
 		// evaluates one AST node or a list of nodes against the given raw scope
-		evalAst: evalAst
+		evalAst: fn(ast, scope) {
+			fault <- ?
+			result := evalAst(ast, scope)
+			if fault != ? {true -> fault, _ -> result}
+		}
 
 		// evaluates an AST
 		eval: runAst

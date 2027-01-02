@@ -1045,7 +1045,10 @@ fn invokeCallable(vm, callee, args) if true {
 		stackPush(vm, result)
 	}
 	_ -> {
-		stackPush(vm, ?)
+		vm.finished <- true
+		vm.result <- {type: :error, kind: :runtime,
+			message: string(callee) + ' is not a function and cannot be called'}
+		vm.fault <- vm.result
 	}
 }
 
@@ -1124,6 +1127,7 @@ fn runChunk(rawChunk, opts) {
 		importFn: importFn
 		finished: false
 		result: ?
+		fault: ?
 		stepCount: 0
 		trace: opts.trace |> default(false)
 		debug: opts.debug |> default(false)
@@ -1528,9 +1532,14 @@ fn runChunk(rawChunk, opts) {
 						true -> invokeCallable(vm, modImportClosure, [name])
 						_ -> {
 							importFnResult := if vm.importFn != ? -> vm.importFn(name)
-							if importFnResult != ? {
-								true -> stackPush(vm, importFnResult)
-								_ -> stackPush(vm, vm.globals.(name) |> default(?))
+							module := if importFnResult != ? {true -> importFnResult, _ -> vm.globals.(name)}
+							if module = ? {
+								true -> {
+									vm.finished <- true
+									vm.result <- {type: :error, kind: :runtime, message: 'Module not found: ' + name}
+									vm.fault <- vm.result
+								}
+								_ -> stackPush(vm, module)
 							}
 						}
 					}
@@ -1551,7 +1560,14 @@ fn runChunk(rawChunk, opts) {
 								_ -> vm.globals.(name) |> default(?)
 							}
 							if vm.trace -> print('[VM] IMPORT_DYN result type: ' + string(type(result)))
-							stackPush(vm, result)
+							if result = ? {
+								true -> {
+									vm.finished <- true
+									vm.result <- {type: :error, kind: :runtime, message: 'Module not found: ' + name}
+									vm.fault <- vm.result
+								}
+								_ -> stackPush(vm, result)
+							}
 						}
 					}
 				}
@@ -1613,7 +1629,9 @@ fn runChunk(rawChunk, opts) {
 	// callClosureSync: run a bytecode closure to completion in a nested
 	// step loop. Used by wrapClosureArgs to let host functions call
 	// bytecode closures as callbacks (e.g. std.each).
-	vm.callClosureSync <- fn(closure, callArgs) {
+	vm.callClosureSync <- fn(closure, callArgs) if vm.fault != ? {
+		true -> vm.fault
+		_ -> {
 		baseFrames := len(vm.frames)
 		savedPC := vm.pc
 		savedSP := vm.sp
@@ -1635,17 +1653,19 @@ fn runChunk(rawChunk, opts) {
 		// orphaned frames and restore the stack pointer. Without this, leaked
 		// frames corrupt the caller's RETURN path and eventually cause the main
 		// step loop to read an operand byte as an opcode (misaligned PC).
+		nestedFault := vm.fault != ?
 		result := if vm.finished {
 			true -> {
 				if len(vm.frames) != baseFrames -> vm.frames <- stdSlice(vm.frames, 0, baseFrames)
 				vm.sp <- savedSP
-				?
+				if nestedFault {true -> vm.result, _ -> ?}
 			}
 			_ -> stackPop(vm)
 		}
-		vm.finished <- wasFinished
+		if !nestedFault -> vm.finished <- wasFinished
 		vm.pc <- savedPC
 		result
+		}
 	}
 
 	// In a browser/JS context (__jsSetTimeout is available), run asynchronously
