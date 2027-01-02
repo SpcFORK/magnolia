@@ -24,3 +24,13 @@ GDI pixels and a real window. Neither a headless export nor cross-compilation
 proves visual quality, real monitor transitions, or interactive performance;
 manual Windows testing at multiple DPI settings is still needed. Linux and
 macOS installers currently use a terminal interface rather than this GUI.
+
+The offline GUI requests Vulkan presentation first, then OpenGL and other
+available Windows presenters, falling back to GDI when a backend cannot be
+initialized or fails while presenting. The fragment field itself is currently
+computed on the CPU and the controls are painted into a GDI backbuffer before
+presentation; selecting Vulkan/OpenGL is not proof that the shader is running
+on the GPU. The standalone download screen still uses GDI, and the terminal
+installers on Linux/macOS have no GPU presentation path. Native GPU testing is
+needed: library presence and a selected backend alone do not prove successful
+presentation or hardware acceleration.

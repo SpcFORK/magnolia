@@ -201,7 +201,7 @@ The main installer reuses its contours when the animation time is unchanged and
 its retained DrawList until the UI changes; the web bootstrapper reuses its
 bitmap across repaints and its two contour pens within each paint.
 
-The Windows installer targets a frame interval of 100 ms (rather than 250 ms)
+The Windows installer targets a nominal frame interval of 50 ms
 and reuses its bitmap on intervening repaint requests. The shader clock advances at
 most once per 100 ms and does not catch up in a burst if rendering is slow, so
 the achieved frame rate and animation speed may be lower on slower machines.
